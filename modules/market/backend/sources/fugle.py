@@ -40,7 +40,7 @@ from talyx_sdk.i18n import mark, t
 from .. import bars, calendars
 from ..common import DAY_NS, NS, MarketError, now_ns, ns_of_iso
 from ..network import source_name
-from .base import RPM_SETTING, History, MeteredSource, coverage, empty_history, row
+from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 from .quotes import make_quote
 
 URL = "https://api.fugle.tw/marketdata/v1.0/stock"
@@ -84,7 +84,7 @@ class FugleSource(MeteredSource):
         "supports": ["catalog", "history"],
         "attribution": "Market data by Fugle (Fugle market data API)",
         "settings": [
-            RPM_SETTING,
+            rpm_setting(60),
             {"name": "apiKey", "label": mark("Fugle API key"), "type": "string", "secret": True, "required": True},
         ],
     }

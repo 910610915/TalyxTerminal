@@ -200,13 +200,20 @@ def _build_exposure_figures(
         sess_to_day = {int(ord_val): idx for idx, ord_val in enumerate(result.daily_session_ids.tolist())}
     for f in result.fills:
         if 0 <= f.bar_idx < data.n_bars and sess_to_day:
-            d_idx = sess_to_day.get(int(data.session_ids[f.bar_idx, 0]))
+            d_idx = sess_to_day.get(int(data.daily_day_ids[f.bar_idx]))
         else:
             d_idx = None
         if d_idx is None:
             d_idx = min(n_days - 1, max(0, f.bar_idx))
         mult = data.specs[f.symbol_idx].contract_multiplier if 0 <= f.symbol_idx < data.n_symbols else 1.0
-        daily_traded[d_idx] += abs(float(f.qty) * mult * float(f.price))
+        fx = (
+            float(data.fx_rates[f.bar_idx, f.symbol_idx])
+            if data.fx_rates is not None and 0 <= f.bar_idx < data.n_bars and 0 <= f.symbol_idx < data.n_symbols
+            else 1.0
+        )
+        if not math.isfinite(fx) or fx <= 0.0:
+            fx = 1.0
+        daily_traded[d_idx] += abs(float(f.qty) * mult * float(f.price) * fx)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         daily_turn = np.where(eq_vals > 0.0, (daily_traded / 2.0 / eq_vals) * float(ann), 0.0)
@@ -222,13 +229,20 @@ def _build_exposure_figures(
 
     if data.n_symbols > 1:
         if n_days >= 2 and result.holdings_daily is not None and result.holdings_daily.shape == (n_days, data.n_symbols) and data.n_bars > 0:
-            sess_col0 = data.session_ids[:, 0]
-            ends = np.empty(data.n_bars, dtype=np.bool_)
-            ends[:-1] = sess_col0[1:] != sess_col0[:-1]
-            ends[-1] = True
+            ends = data.session_ends.copy()
             ends[:max(0, int(trade_from_bar))] = False
             raw_c = data.raw_close[ends]
             bwd_c = data.bwd_close[ends]
+            fx_d = data.fx_rates[ends] if data.fx_rates is not None else None
+            if len(raw_c) != n_days and result.daily_session_ids is not None and len(result.daily_session_ids) == n_days:
+                end_indices = np.flatnonzero(ends)
+                day_to_bar = {int(data.daily_day_ids[b]): int(b) for b in end_indices}
+                matched_bars = [day_to_bar.get(int(o)) for o in result.daily_session_ids.tolist()]
+                if all(b is not None for b in matched_bars):
+                    idx_arr = np.asarray(matched_bars, dtype=np.int64)
+                    raw_c = data.raw_close[idx_arr]
+                    bwd_c = data.bwd_close[idx_arr]
+                    fx_d = data.fx_rates[idx_arr] if data.fx_rates is not None else None
             if len(raw_c) == n_days:
                 mults = np.array([sp.contract_multiplier for sp in data.specs], dtype=np.float64)
                 long_ret = np.zeros(n_days, dtype=np.float64)
@@ -239,13 +253,20 @@ def _build_exposure_figures(
                     prev_px = raw_c[d - 1]
                     prev_bwd = bwd_c[d - 1]
                     cur_bwd = bwd_c[d]
-                    valid = np.isfinite(prev_px) & (prev_px > 0.0) & np.isfinite(prev_bwd) & (prev_bwd > 0.0) & np.isfinite(cur_bwd)
+                    prev_fx = fx_d[d - 1] if fx_d is not None else np.ones(data.n_symbols, dtype=np.float64)
+                    cur_fx = fx_d[d] if fx_d is not None else prev_fx
+                    valid = (
+                        np.isfinite(prev_px) & (prev_px > 0.0)
+                        & np.isfinite(prev_bwd) & (prev_bwd > 0.0) & np.isfinite(cur_bwd)
+                        & np.isfinite(prev_fx) & (prev_fx > 0.0)
+                        & np.isfinite(cur_fx) & (cur_fx > 0.0)
+                    )
                     if not valid.any():
                         continue
                     s_ret = np.zeros(data.n_symbols, dtype=np.float64)
-                    s_ret[valid] = cur_bwd[valid] / prev_bwd[valid] - 1.0
-                    long_mv = np.where(valid & (prev_qty > 0.0), prev_qty * mults * prev_px, 0.0)
-                    short_mv = np.where(valid & (prev_qty < 0.0), -prev_qty * mults * prev_px, 0.0)
+                    s_ret[valid] = (cur_bwd[valid] * cur_fx[valid]) / (prev_bwd[valid] * prev_fx[valid]) - 1.0
+                    long_mv = np.where(valid & (prev_qty > 0.0), prev_qty * mults * prev_px * prev_fx, 0.0)
+                    short_mv = np.where(valid & (prev_qty < 0.0), -prev_qty * mults * prev_px * prev_fx, 0.0)
                     l_tot = float(long_mv.sum())
                     s_tot = float(short_mv.sum())
                     if l_tot > 0.0:
@@ -481,16 +502,28 @@ def _build_benchmark_returns(
     # Default equal-weight hold of traded symbols on exact PIT backward-adjusted closes
     if data.n_bars == 0 or len(daily_index) == 0:
         return None, None, "No benchmark"
-    sess_col0 = data.session_ids[:, 0]
-    ends = np.empty(data.n_bars, dtype=np.bool_)
-    ends[:-1] = sess_col0[1:] != sess_col0[:-1]
-    ends[-1] = True
+    day_col = data.daily_day_ids
+    ends = data.session_ends.copy()
     ends[:max(0, int(trade_from_bar))] = False
     bwd_c = (data.total_return_close if data.total_return_close is not None else data.bwd_close)[ends]
-    # Normalize each symbol to its first finite value
+    if data.fx_rates is not None:
+        bwd_c = bwd_c * data.fx_rates[ends]
+    # Normalize each symbol to its first finite value on the exact daily_index (handles WF OOS subsets cleanly).
+    tz = getattr(daily_index, "tz", None)
+    end_days = (
+        daily_index
+        if len(bwd_c) == len(daily_index)
+        else pd.DatetimeIndex([pd.Timestamp(date.fromordinal(int(o)), tz=tz) for o in day_col[ends]])
+    )
     levels = []
     for s in range(data.n_symbols):
-        col = bwd_c[:, s]
+        if len(bwd_c) == len(daily_index):
+            col = bwd_c[:, s]
+        else:
+            raw_ser = pd.Series(bwd_c[:, s], index=end_days)
+            if raw_ser.index.has_duplicates:
+                raw_ser = raw_ser[~raw_ser.index.duplicated(keep="last")]
+            col = raw_ser.reindex(daily_index).to_numpy(dtype=np.float64)
         fin = np.flatnonzero(np.isfinite(col) & (col > 0.0))
         if len(fin):
             first_v = float(col[fin[0]])
@@ -552,15 +585,14 @@ def _return_stats_table(
         eq = np.concatenate(([1.0], np.cumprod(1.0 + vals)))
         grow = M.cagr(vals, annualization)
         dd = M.equity_drawdown(eq)
-        short = len(vals) < M.RUN_MINIMUM
         stats = {
             "totalReturn": _r(float(eq[-1] - 1.0)),
-            "cagr": None if short else _r(grow),
-            "volatility": None if short else _r(M.volatility(vals, annualization)),
-            "sharpe": None if short else _r(M.sharpe(vals, annualization, rf_per_bar)),
-            "sortino": None if short else _r(M.sortino(vals, annualization, rf_per_bar)),
-            "calmar": None if short else _r(M.calmar(grow, dd)),
-            "probabilisticSharpe": None if short else _r(M.probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"])),
+            "cagr": _r(grow),
+            "volatility": _r(M.volatility(vals, annualization)),
+            "sharpe": _r(M.sharpe(vals, annualization, rf_per_bar)),
+            "sortino": _r(M.sortino(vals, annualization, rf_per_bar)),
+            "calmar": _r(M.calmar(grow, dd)),
+            "probabilisticSharpe": _r(M.probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"])),
             "maxDrawdown": _r(dd),
         }
     var95, cvar95 = M.value_at_risk(vals, 0.95)
@@ -647,14 +679,21 @@ def build_strategy_report(
         qty_val = parse_trade_amount(tr.qty, field_name="trade.qty")
         entry_px_val = parse_trade_amount(tr.entry_price, field_name="trade.entry_price")
         exit_px_val = parse_trade_amount(tr.exit_price, field_name="trade.exit_price") if tr.exit_price is not None else None
+        def _bar_open_ms(bar_i: int, sym_i: int) -> int:
+            if data.bar_open_times_ns is not None:
+                v = int(data.bar_open_times_ns[bar_i, sym_i])
+                if v > 0:
+                    return v // 1_000_000
+            return int(data.open_times_ns[bar_i]) // 1_000_000
+
         trade_rows.append({
             "id": tr.trade_id,
             "instrument": tr.symbol,
             "instrumentId": tr.instrument_id,
             "side": tr.side,
             "entry": tr.entry_time_ns // 1_000_000,
-            "entryBarTime": int(data.open_times_ns[tr.entry_bar]) // 1_000_000,
-            "exitBarTime": int(data.open_times_ns[tr.exit_bar]) // 1_000_000 if tr.exit_bar is not None else None,
+            "entryBarTime": _bar_open_ms(tr.entry_bar, tr.symbol_idx),
+            "exitBarTime": _bar_open_ms(tr.exit_bar, tr.symbol_idx) if tr.exit_bar is not None else None,
             "exit": (tr.exit_time_ns // 1_000_000) if tr.exit_time_ns is not None else None,
             "entryPrice": _r(entry_px_val, 10),
             "exitPrice": _r(exit_px_val, 10) if exit_px_val is not None else None,
@@ -664,9 +703,11 @@ def build_strategy_report(
             "pnl": _r(pnl_val, 6),
             "ret": _r(tr.ret, 6),
             "fees": _r(tr.fees, 6),
+            "tax": _r(tr.tax, 6),
             "spread": _r(tr.spread, 6),
             "impact": _r(tr.impact, 6),
             "funding": _r(tr.funding, 6),
+            "swap": _r(tr.swap, 6),
             "borrow": _r(tr.borrow, 6),
             "dividends": _r(tr.dividends, 6),
             "cashInLieu": _r(tr.cash_in_lieu, 6),
@@ -740,8 +781,11 @@ def build_strategy_report(
         {
             "at": r["time_ns"] // 1_000_000,
             "barIdx": r["bar_idx"],
-            "targets": r["targets"],
-            "orderCount": len(r["order_ids"]),
+            "targets": dict(r.get("targets") or {}),
+            "actual": dict(r.get("actual") or {}),
+            "unfilled": list(r.get("unfilled") or []),
+            "skipped": r.get("skipped"),
+            "orderCount": len(r.get("order_ids") or []),
         }
         for r in result.rebalances
     ]
@@ -753,7 +797,7 @@ def build_strategy_report(
     against = _against_benchmark(returns, bench_ret, ann, rf_per_bar=rf_scalar)
     stats = dict(result.stats)
     stats["rejected"] = order_counts.get("Rejected", 0)
-    if bench_ret is not None and len(bench_ret) >= M.RUN_MINIMUM:
+    if bench_ret is not None and len(bench_ret) >= 2:
         b_cagr = M.cagr(bench_ret.to_numpy(), ann)
         stats["benchmarkCagr"] = _r(b_cagr)
         if stats.get("cagr") is not None and b_cagr is not None:
@@ -761,6 +805,17 @@ def build_strategy_report(
 
     run_ret_rows = _return_stats_table(returns, stats, ann, rf_per_bar=rf_arr)
     bench_ret_rows = _return_stats_table(bench_ret, None, ann, rf_per_bar=rf_arr) if bench_ret is not None else {}
+
+    short_sample = len(returns) < M.RUN_MINIMUM
+    short_sample_notice = (
+        t(
+            "Short sample ({days} daily observations < {minimum}); annualized ratios are computed for reference and carry higher estimation variance.",
+            days=len(returns),
+            minimum=M.RUN_MINIMUM,
+        )
+        if short_sample
+        else None
+    )
 
     # 1. summary
     sec_summary = {
@@ -776,6 +831,9 @@ def build_strategy_report(
         "userStats": result.user_stats,
         "bankrupt": result.bankrupt,
         "bankruptcyDeficit": result.bankruptcy_deficit,
+        "shortSample": short_sample,
+        "shortSampleNotice": short_sample_notice,
+        "intradayMetrics": dict(result.intraday_metrics or {}),
     }
 
     # 2. equity
@@ -1008,7 +1066,7 @@ def build_strategy_report(
         sec = by_sec.setdefault(sector, {"sector": sector, "net": 0.0, "costs": 0.0, "names": set()})
         sec["names"].add(sym)
         sec["net"] += tr.pnl
-        sec["costs"] += tr.fees + tr.spread + tr.impact + tr.funding + tr.borrow
+        sec["costs"] += tr.fees + tr.tax + tr.spread + tr.impact + tr.funding + tr.swap + tr.borrow
         entry = by_inst.setdefault(sym, {
             "instrument": sym,
             "instrumentId": r["instrumentId"],
@@ -1016,9 +1074,11 @@ def build_strategy_report(
             "trades": 0,
             "pnl": 0.0,
             "fees": 0.0,
+            "tax": 0.0,
             "spread": 0.0,
             "impact": 0.0,
             "funding": 0.0,
+            "swap": 0.0,
             "borrow": 0.0,
             "wins": 0,
         })
@@ -1027,9 +1087,11 @@ def build_strategy_report(
         entry["trades"] += 1
         entry["pnl"] += r["pnl"] or 0.0
         entry["fees"] += r["fees"] or 0.0
+        entry["tax"] += r["tax"] or 0.0
         entry["spread"] += r["spread"] or 0.0
         entry["impact"] += r["impact"] or 0.0
         entry["funding"] += r["funding"] or 0.0
+        entry["swap"] += r["swap"] or 0.0
         entry["borrow"] += r["borrow"] or 0.0
         if (r["pnl"] or 0.0) > 0.0:
             entry["wins"] += 1
@@ -1039,16 +1101,20 @@ def build_strategy_report(
         row["winRate"] = _r(row["wins"] / row["trades"], 4) if row["trades"] else None
         total_costs = (
             (row["fees"] or 0.0)
+            + (row["tax"] or 0.0)
             + (row["spread"] or 0.0)
             + (row["impact"] or 0.0)
             + (row["funding"] or 0.0)
+            + (row["swap"] or 0.0)
             + (row["borrow"] or 0.0)
         )
         row["pnl"] = _r(row["pnl"], 4)
         row["fees"] = _r(row["fees"], 4)
+        row["tax"] = _r(row["tax"], 4)
         row["spread"] = _r(row["spread"], 4)
         row["impact"] = _r(row["impact"], 4)
         row["funding"] = _r(row["funding"], 4)
+        row["swap"] = _r(row["swap"], 4)
         row["borrow"] = _r(row["borrow"], 4)
         row["costs"] = _r(total_costs, 4)
         row["gross"] = _r((row["pnl"] or 0.0) + total_costs, 4)
@@ -1098,29 +1164,47 @@ def build_strategy_report(
         }
 
     # 12. costs
+    from .. import capabilities as CAP
+
     c = result.costs
+    report_projection = CAP.report_projection_for_markets(
+        [sp.market for sp in data.specs],
+        currencies=[sp.currency for sp in data.specs],
+        has_contract_multiplier=any(abs(sp.contract_multiplier - 1.0) > 1e-12 for sp in data.specs),
+        has_shorting=config.shorting == "allowed",
+        has_margin=any(sp.leverage > 1.0 for sp in data.specs) or config.shorting == "allowed",
+    )
     breakdown_items = [
         ("Gross P&L", c["gross"]),
         ("Fees", -(c["fees"] or 0.0)),
-        ("Tax", -(c.get("tax") or 0.0)),
+        *([("Tax", -(c.get("tax") or 0.0))] if report_projection["hasTax"] or c.get("tax") else []),
         ("Spread", -(c["spread"] or 0.0)),
         ("Impact", -(c["impact"] or 0.0)),
-        ("Borrow", -(c["borrow"] or 0.0)),
+        *([("Borrow", -(c["borrow"] or 0.0))] if report_projection["hasBorrow"] or c.get("borrow") else []),
         *([("Funding", -(c["funding"] or 0.0))] if c.get("fundingIncluded") or c.get("funding") else []),
+        *([("Swap", -(c.get("swap") or 0.0))] if c.get("swapIncluded") or c.get("swap") else []),
         ("Net P&L", c["net"]),
     ]
     gross_v = c["gross"] or 0.0
+    init_cap = result.initial_capital or 0.0
     sec_costs = {
+        "currency": result.currency,
         "breakdown": [
             {
                 "name": name,
                 "amount": _r(val, 4),
                 "shareOfGross": _r(-val / gross_v) if gross_v and name not in ("Gross P&L", "Net P&L") else None,
-                "shareOfCapital": _r(-val / result.initial_capital) if name not in ("Gross P&L", "Net P&L") else None,
+                "shareOfCapital": (
+                    _r(val / init_cap)
+                    if init_cap and name in ("Gross P&L", "Net P&L")
+                    else (_r(-val / init_cap) if init_cap else None)
+                ),
             }
             for name, val in breakdown_items
         ],
         "incomplete": c.get("incomplete") or [],
+        "shortBorrow": _r(c.get("shortBorrow", 0.0), 4),
+        "marginInterest": _r(c.get("marginInterest", 0.0), 4),
     }
 
     # 13. crisis
@@ -1208,6 +1292,10 @@ def build_strategy_report(
         "stats": stats,
         "costs": result.costs,
         "warnings": result.warnings,
+        "intradayMetrics": dict(result.intraday_metrics or {}),
+        "reportProjection": report_projection,
+        "shortSample": short_sample,
+        "shortSampleNotice": short_sample_notice,
         "equity": [[t_ms, _r(float(v), 4)] for t_ms, v in zip(daily_times_ms, eq_vals.tolist(), strict=True)],
         "drawdown": [[t_ms, _r(float(v), 6)] for t_ms, v in zip(daily_times_ms, dd_vals.tolist(), strict=True)],
         "benchmark": bench_eq_points,
@@ -1223,6 +1311,7 @@ def build_strategy_report(
     return {
         "work": work,
         "sections": sections,
+        "reportProjection": report_projection,
         "toc": [{"id": sid, "title": title} for sid, title in SECTIONS_TOC],
         "tables": {
             "trades": trade_rows,

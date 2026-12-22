@@ -1,11 +1,11 @@
 /* Real SVG charts for the Market board: responsive sparklines, intraday/daily candles, financing balance + 000001.SH overlay, breadth histogram, and heatmap colours. */
 import { useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { tokenValue, TxEmpty } from "@talyx/sdk";
+import { tokenValue, TxButton, TxEmpty } from "@talyx/sdk";
 import { t } from "../i18n";
 import { closed, halted, sessionOf } from "./day";
 import { compact, num, pct } from "./format";
 import { useContainerWidth } from "./polling";
-import type { BoardCandle, BoardInstrument, Bucket, IntradayPoint, MarginPoint } from "./types";
+import type { BoardCandle, BoardInstrument, Bucket, IntradayPoint, MarginPoint, MarketCode, Session } from "./types";
 
 /** Measure an element's inner width & height via ResizeObserver so flex charts fill available space cleanly. */
 function useContainerSize(ref: RefObject<HTMLElement | null>, fallbackW: number, fallbackH: number): { w: number; h: number } {
@@ -40,7 +40,7 @@ const tone = (r: BoardInstrument) =>
 /** Last N daily closes in a table row; returns null when halted or fewer than 2 real points exist. */
 export function SparkDaily({ r, w, h = 16, n = 60 }: { r: BoardInstrument; w: number; h?: number; n?: number }) {
   if (halted(r)) return null;
-  const pts = (r.spark ?? []).filter(Number.isFinite).slice(-n);
+  const pts = (r.dailySpark ?? []).filter(Number.isFinite).slice(-n);
   if (pts.length < 2) return null;
   const lo = Math.min(...pts), hi = Math.max(...pts), span = (hi - lo) || 1;
   const line = pts.map((v, i) => (i ? "L" : "M") + fixed(i / (pts.length - 1) * w) + " " + fixed(0.5 + (h - 1) * (1 - (v - lo) / span))).join("");
@@ -48,27 +48,15 @@ export function SparkDaily({ r, w, h = 16, n = 60 }: { r: BoardInstrument; w: nu
   return <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}><path d={line} fill="none" stroke={stroke} strokeWidth={1} strokeLinejoin="round" /></svg>;
 }
 
-/** Resolve sparkline points for a row, falling back to finite OHLC / prev->last points when dense spark samples are missing (e.g. metals). */
-export function sparkPointsOf(r: Pick<BoardInstrument, "spark" | "prev" | "open" | "low" | "high" | "last">): number[] {
-  const direct = (r.spark ?? []).filter(Number.isFinite);
-  if (direct.length >= 2) return direct;
-  const fallback: number[] = [];
-  if (r.prev != null && Number.isFinite(r.prev)) fallback.push(r.prev);
-  if (r.open != null && Number.isFinite(r.open) && fallback[fallback.length - 1] !== r.open) fallback.push(r.open);
-  if (r.low != null && Number.isFinite(r.low) && r.high != null && Number.isFinite(r.high) && r.low !== r.high) {
-    fallback.push(r.low, r.high);
-  }
-  if (r.last != null && Number.isFinite(r.last)) {
-    if (fallback.length === 0) return direct;
-    fallback.push(r.last);
-  }
-  return fallback.length >= 2 ? fallback : direct;
+/** Real intraday sparkline points only (never backfilled with daily closes or fabricated OHLC V-lines). */
+export function intradaySparkPointsOf(r: Pick<BoardInstrument, "intradaySpark">): number[] {
+  return (r.intradaySpark ?? []).filter(Number.isFinite);
 }
 
 /** Intraday / native-session trend line in a row; dimmed when market is closed (prices stay normal brightness). */
 export function Spark({ r, w, h = 16 }: { r: BoardInstrument; w: number; h?: number }) {
   if (halted(r)) return null;
-  const pts = sparkPointsOf(r);
+  const pts = intradaySparkPointsOf(r);
   if (pts.length < 2) {
     return <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
       <line x1={0} x2={w} y1={fixed(h / 2)} y2={fixed(h / 2)} stroke="var(--tx-text-4)" strokeDasharray="1 2" />
@@ -84,6 +72,127 @@ export function Spark({ r, w, h = 16 }: { r: BoardInstrument; w: number; h?: num
     <line x1={0} x2={w} y1={fixed(Y(0))} y2={fixed(Y(0))} stroke="var(--tx-text-4)" strokeDasharray="1 2" />
     <path d={line} fill="none" stroke={tone(r)} strokeWidth={1} strokeLinejoin="round" />
   </svg>;
+}
+
+const TZ_BY_MARKET: Partial<Record<MarketCode, string>> = {
+  CN: "Asia/Shanghai",
+  HK: "Asia/Hong_Kong",
+  US: "America/New_York",
+  TW: "Asia/Taipei",
+};
+
+const localClockCache = new Map<string, Intl.DateTimeFormat>();
+
+function localDateAndMinutes(ms: number, timeZone: string): { dateKey: string; minutes: number } | null {
+  if (!Number.isFinite(ms)) return null;
+  let fmt = localClockCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    localClockCache.set(timeZone, fmt);
+  }
+  const parts = fmt.formatToParts(new Date(ms));
+  let y = "", mo = "", d = "", h = 0, mi = 0;
+  for (const part of parts) {
+    if (part.type === "year") y = part.value;
+    else if (part.type === "month") mo = part.value;
+    else if (part.type === "day") d = part.value;
+    else if (part.type === "hour") h = Number(part.value);
+    else if (part.type === "minute") mi = Number(part.value);
+  }
+  if (!y || !mo || !d) return null;
+  return { dateKey: `${y}-${mo}-${d}`, minutes: (h % 24) * 60 + mi };
+}
+
+function sessionFractionForMinute(market: MarketCode, mins: number): number {
+  if (market === "CN") {
+    // 09:30–11:30 (120m) + 13:00–15:00 (120m) = 240m
+    if (mins <= 570) return 0;
+    if (mins <= 690) return (mins - 570) / 240;
+    if (mins < 780) return 120 / 240;
+    if (mins <= 900) return (120 + (mins - 780)) / 240;
+    return 1;
+  }
+  if (market === "HK") {
+    // 09:30–12:00 (150m) + 13:00–16:00 (180m) = 330m
+    if (mins <= 570) return 0;
+    if (mins <= 720) return (mins - 570) / 330;
+    if (mins < 780) return 150 / 330;
+    if (mins <= 960) return (150 + (mins - 780)) / 330;
+    return 1;
+  }
+  if (market === "TW") {
+    // 09:00–13:30 = 270m
+    if (mins <= 540) return 0;
+    if (mins >= 810) return 1;
+    return (mins - 540) / 270;
+  }
+  // US: 09:30–16:00 = 390m
+  if (mins <= 570) return 0;
+  if (mins >= 960) return 1;
+  return (mins - 570) / 390;
+}
+
+/** Clip intraday points to a single session/24h window and compute real timestamp x-axis fractions in [0, 1]. */
+export function intradayXFractions(
+  points: ReadonlyArray<IntradayPoint>,
+  market: MarketCode,
+  session: Session,
+): { points: IntradayPoint[]; fracs: number[] } {
+  const valid = points.filter(p => Number.isFinite(p.c));
+  if (valid.length < 2) return { points: [], fracs: [] };
+
+  const parsedMs = valid.map(p => Date.parse(p.t));
+  const hasRealTime = parsedMs.every(Number.isFinite);
+  if (!hasRealTime) {
+    return {
+      points: valid,
+      fracs: valid.map((_, i) => i / Math.max(1, valid.length - 1)),
+    };
+  }
+
+  if (session.roll || market === "CR" || market === "FX") {
+    const latestMs = parsedMs[parsedMs.length - 1]!;
+    const windowStart = latestMs - 86_400_000;
+    const clippedPts: IntradayPoint[] = [];
+    const clippedFracs: number[] = [];
+    for (let i = 0; i < valid.length; i += 1) {
+      const ms = parsedMs[i]!;
+      if (ms < windowStart) continue;
+      clippedPts.push(valid[i]!);
+      clippedFracs.push(Math.max(0, Math.min(1, (ms - windowStart) / 86_400_000)));
+    }
+    if (clippedPts.length < 2) return { points: [], fracs: [] };
+    return { points: clippedPts, fracs: clippedFracs };
+  }
+
+  const tz = TZ_BY_MARKET[market] ?? "America/New_York";
+  const localInfo = parsedMs.map(ms => localDateAndMinutes(ms, tz));
+  const latestDay = localInfo.reduce<string | null>((acc, info) => (info ? info.dateKey : acc), null);
+  if (!latestDay) {
+    return {
+      points: valid,
+      fracs: valid.map((_, i) => i / Math.max(1, valid.length - 1)),
+    };
+  }
+
+  const dayPts: IntradayPoint[] = [];
+  const dayFracs: number[] = [];
+  for (let i = 0; i < valid.length; i += 1) {
+    const info = localInfo[i];
+    if (!info || info.dateKey !== latestDay) continue;
+    dayPts.push(valid[i]!);
+    dayFracs.push(sessionFractionForMinute(market, info.minutes));
+  }
+  if (dayPts.length < 2) return { points: [], fracs: [] };
+  return { points: dayPts, fracs: dayFracs };
 }
 
 const AX = 52, GAP = 10, VH = 28;
@@ -148,18 +257,20 @@ export function computeIntradayAvgRel(src: ReadonlyArray<{ c: number; v?: number
 }
 
 /** Real intraday line against previous close + volume bars. Responsive width (and optional flex height) via ResizeObserver. */
-export function Intraday({ r, points, w: fallbackW = 384, h: fallbackH, fill = false }: {
+export function Intraday({ r, points, w: fallbackW = 384, h: fallbackH, fill = false, onSwitchDaily }: {
   r: BoardInstrument;
   points?: IntradayPoint[];
   w?: number;
   h: number;
   fill?: boolean;
+  onSwitchDaily?: () => void;
 }) {
   const id = useId().replace(/:/g, "");
   const box = useRef<HTMLDivElement>(null);
-  const src = (points && points.length >= 2)
-    ? points
-    : (r.spark && r.spark.length >= 2 ? r.spark.map((c, idx) => ({ t: String(idx), c, v: 0 })) : []);
+  const S = sessionOf(r);
+  const mapped = intradayXFractions(points ?? [], r.market, S);
+  const src = mapped.points;
+  const fracs = mapped.fracs;
   const vols = src.map(p => Math.max(0, p.v || 0));
   const hasVol = vols.some(v => v > 0);
   const volGap = hasVol ? GAP : 0;
@@ -167,38 +278,42 @@ export function Intraday({ r, points, w: fallbackW = 384, h: fallbackH, fill = f
   const measured = useContainerSize(box, fallbackW, Math.max(96, fallbackH) + volGap + volH + 18);
   const w = measured.w;
   const h = fill ? Math.max(96, measured.h - volGap - volH - 18) : fallbackH;
-  const S = sessionOf(r), PW = Math.max(80, w - AX), V0 = h + volGap, totalH = V0 + volH + 18;
+  const PW = Math.max(80, w - AX), V0 = h + volGap, totalH = V0 + volH + 18;
   const boxCls = fill ? "mkb-chart-fill" : undefined;
   const boxStyle = fill ? undefined : { width: "100%" };
   const svgCls = fill ? "mkb-chart-svg-fill" : undefined;
   if (src.length < 2) {
     return <div ref={box} className={boxCls} style={boxStyle}>
-      <svg className={svgCls} width="100%" height={totalH} viewBox={`0 0 ${w} ${totalH}`}>
-        <line x1={0} x2={PW} y1={fixed(h / 2)} y2={fixed(h / 2)} stroke="var(--tx-text-4)" strokeDasharray="2 3" />
-        <text className="ax" x={0} y={V0 + volH + 14}>{S.labels[0]}</text>
-        <text className="ax" x={PW} y={V0 + volH + 14} textAnchor="end">{S.labels[2]}</text>
-      </svg>
+      <div className="mkb-intra-empty" style={{ minHeight: `${Math.max(96, fallbackH)}px` }}>
+        <span className="mkb-intra-empty-text">{t("No intraday data")}</span>
+        {onSwitchDaily && (
+          <TxButton size="sm" variant="quiet" onClick={onSwitchDaily}>
+            <span>{t("View daily chart")}</span>
+          </TxButton>
+        )}
+      </div>
     </div>;
   }
-  const prev = r.prev && Number.isFinite(r.prev) && r.prev > 0 ? r.prev : src[0].c;
+  const prev = r.prev && Number.isFinite(r.prev) && r.prev > 0 ? r.prev : src[0]!.c;
   const rel = src.map(p => prev > 0 ? ((p.c - prev) / prev) * 100 : 0);
   const hiP = Math.max(...rel), loP = Math.min(...rel);
   const lo = Math.min(loP, 0), hi = Math.max(hiP, 0), pad = (hi - lo) * 0.14 || 0.2, y0 = lo - pad, y1 = hi + pad;
-  const X = (i: number) => i / Math.max(1, rel.length - 1) * PW;
+  const X = (i: number) => fracs[i]! * PW;
   const Y = (v: number) => h - (v - y0) / (y1 - y0) * h;
   const Yb = Y(0);
   const xs = rel.map((_, i) => X(i));
   const ys = rel.map(v => Y(v));
   const line = smoothLinePath(xs, ys);
-  const vmax = Math.max(...vols, 1), bw = Math.max(1, PW / rel.length - 0.6);
+  const vmax = Math.max(...vols, 1), bw = Math.max(1, PW / Math.max(S.T, rel.length) - 0.5);
   const ticks = ([[hiP, "var(--tx-text-2)"], [0, "var(--tx-text-3)"], [loP, "var(--tx-text-2)"]] as [number, string][])
     .filter((tick, i, all) => tick[0] === 0
       ? i === 1
       : (Math.abs(Y(tick[0]) - Yb) > 13 && all.findIndex(z => z[0] === tick[0]) === i));
-  const area = `${line}L${fixed(X(rel.length - 1), 2)} ${fixed(Yb, 2)}L0 ${fixed(Yb, 2)}Z`;
+  const area = `${line}L${fixed(xs[xs.length - 1]!, 2)} ${fixed(Yb, 2)}L${fixed(xs[0]!, 2)} ${fixed(Yb, 2)}Z`;
   const avg = computeIntradayAvgRel(src, prev);
   const avgLine = avg.map((v, i) => (i ? "L" : "M") + fixed(X(i), 2) + " " + fixed(Y(v), 2)).join("");
   const average = r.market === "CN" && r.kind !== "index";
+  const midX = S.mid !== undefined ? (S.mid / S.T) * PW : PW / 2;
   return <div ref={box} className={boxCls} style={boxStyle}>
     <svg className={svgCls} width="100%" height={totalH} viewBox={`0 0 ${w} ${totalH}`}>
       <defs>
@@ -213,17 +328,17 @@ export function Intraday({ r, points, w: fallbackW = 384, h: fallbackH, fill = f
           <stop offset="100%" stopColor="var(--tx-down)" stopOpacity={0.14} />
         </linearGradient>
       </defs>
-      {S.mid !== undefined && <line x1={fixed(PW / 2)} x2={fixed(PW / 2)} y1={0} y2={V0 + volH} stroke="var(--tx-chart-grid)" />}
+      {S.mid !== undefined && <line x1={fixed(midX)} x2={fixed(midX)} y1={0} y2={V0 + volH} stroke="var(--tx-chart-grid)" />}
       <path d={area} fill={`url(#${id}gu)`} clipPath={`url(#${id}a)`} />
       <path d={area} fill={`url(#${id}gd)`} clipPath={`url(#${id}b)`} />
       <line x1={0} x2={PW} y1={fixed(Yb)} y2={fixed(Yb)} stroke="var(--tx-text-4)" strokeDasharray="2 3" />
       {average && <path d={avgLine} fill="none" stroke="var(--tx-series-5)" strokeWidth={1} opacity={0.75} />}
       <path d={line} fill="none" stroke="var(--tx-text)" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={fixed(X(rel.length - 1), 2)} cy={fixed(Y(rel[rel.length - 1]), 2)} r={2} fill="var(--tx-text)" />
+      <circle cx={fixed(xs[xs.length - 1]!, 2)} cy={fixed(ys[ys.length - 1]!, 2)} r={2} fill="var(--tx-text)" />
       {hasVol && <g fill="var(--tx-text-4)">{vols.map((v, i) => v > 0 ? <rect key={i} x={fixed(X(i) - bw / 2, 2)} y={fixed(V0 + volH - v / vmax * volH)} width={fixed(bw, 2)} height={fixed(v / vmax * volH)} /> : null)}</g>}
       {ticks.map(([value, fill], i) => <text key={`${i}-${value}`} className="ax" x={w} y={fixed(Y(value) + 3.5)} textAnchor="end" style={{ fill }}>{value === 0 ? num(prev, r.dp) : pct(value)}</text>)}
       <text className="ax" x={0} y={V0 + volH + 14}>{S.labels[0]}</text>
-      {S.labels[1] && <text className="ax" x={fixed(PW / 2)} y={V0 + volH + 14} textAnchor="middle">{S.labels[1]}</text>}
+      {S.labels[1] && <text className="ax" x={fixed(midX)} y={V0 + volH + 14} textAnchor="middle">{S.labels[1]}</text>}
       <text className="ax" x={PW} y={V0 + volH + 14} textAnchor="end">{S.labels[2]}</text>
     </svg>
   </div>;

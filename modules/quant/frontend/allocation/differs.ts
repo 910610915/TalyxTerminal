@@ -34,9 +34,10 @@ function canonicalPool(value: unknown): unknown {
   return value
     .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
     .map(row => ({
-      ticker: String(row.versionId ?? row.ticker ?? "").trim(),
+      ticker: String(row.versionId ?? row.strategyObjectId ?? row.ticker ?? "").trim(),
       group: String(row.group ?? "Other").trim(),
       versionId: String(row.versionId ?? "").trim(),
+      strategyObjectId: String(row.strategyObjectId ?? "").trim(),
       from: String(row.from ?? "").trim(),
     })).sort((a,b) => a.ticker.localeCompare(b.ticker));
 }

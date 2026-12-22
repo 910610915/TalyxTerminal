@@ -6,6 +6,7 @@ from typing import Any
 
 from talyx_sdk.i18n import t
 
+from ..common import NS, iso_of_ns
 from .common import _fmt_hhmm, _opt_float, _opt_int, complete_industry_name, is_non_theme_concept
 
 
@@ -295,7 +296,13 @@ def parse_eastmoney_lhb_seats(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return out[:5]
 
 
-def _spark_entry_from_meta(meta: dict[str, Any], closes: list[float]) -> dict[str, Any] | None:
+def _spark_entry_from_meta(
+    meta: dict[str, Any],
+    closes: list[float],
+    *,
+    timestamps: list[Any] | None = None,
+    volumes: list[Any] | None = None,
+) -> dict[str, Any] | None:
     last = _opt_float(meta.get("regularMarketPrice"))
     if last is None and closes:
         last = closes[-1]
@@ -307,6 +314,23 @@ def _spark_entry_from_meta(meta: dict[str, Any], closes: list[float]) -> dict[st
         or meta.get("chartPreviousClose")
     )
     pct_v = round((last / prev - 1.0) * 100.0, 2) if (prev and prev > 0) else None
+    intraday: list[dict[str, Any]] = []
+    if timestamps and len(timestamps) == len(closes):
+        vols = volumes if (volumes and len(volumes) == len(closes)) else []
+        for idx, (ts, c) in enumerate(zip(timestamps, closes, strict=False)):
+            if ts is None:
+                continue
+            try:
+                ts_int = int(ts)
+            except (TypeError, ValueError):
+                continue
+            v = _opt_float(vols[idx]) if idx < len(vols) else 0.0
+            intraday.append({
+                "t": iso_of_ns(ts_int * NS),
+                "c": round(float(c), 4),
+                "v": float(v or 0.0),
+            })
+    sp_vals = [round(x, 4) for x in closes[-80:]]
     return {
         "last": last,
         "prev": prev,
@@ -315,12 +339,14 @@ def _spark_entry_from_meta(meta: dict[str, Any], closes: list[float]) -> dict[st
         "high": _opt_float(meta.get("regularMarketDayHigh")),
         "low": _opt_float(meta.get("regularMarketDayLow")),
         "volume": _opt_float(meta.get("regularMarketVolume")),
-        "spark": [round(x, 4) for x in closes[-80:]],
+        "spark": sp_vals,
+        "intradaySpark": sp_vals,
+        "intraday": intraday,
     }
 
 
 def parse_yahoo_spark(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Parse Yahoo ``/v8/finance/spark`` JSON response into ``{yahoo_symbol: {last, prev, pct, spark}}``."""
+    """Parse Yahoo ``/v8/finance/spark`` JSON response into ``{yahoo_symbol: {last, prev, pct, spark, intraday}}``."""
     out: dict[str, dict[str, Any]] = {}
     if not isinstance(payload, dict):
         return out
@@ -333,8 +359,26 @@ def parse_yahoo_spark(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
             resp = (entry.get("response") or [{}])[0] if isinstance(entry.get("response"), list) and entry.get("response") else {}
             meta = resp.get("meta") if isinstance(resp, dict) else {}
             ind = ((resp.get("indicators") or {}).get("quote") or [{}])[0] if isinstance(resp, dict) else {}
-            closes = [float(x) for x in (ind.get("close") or []) if x is not None and float(x) == float(x)]
-            parsed = _spark_entry_from_meta(meta or {}, closes)
+            raw_ts = resp.get("timestamp") if isinstance(resp, dict) else None
+            raw_closes = ind.get("close") or []
+            raw_vols = ind.get("volume") or []
+            closes: list[float] = []
+            ts_clean: list[Any] = []
+            vol_clean: list[Any] = []
+            has_ts = isinstance(raw_ts, list) and len(raw_ts) == len(raw_closes)
+            for idx, x in enumerate(raw_closes):
+                if x is None or float(x) != float(x):
+                    continue
+                closes.append(float(x))
+                if has_ts:
+                    ts_clean.append(raw_ts[idx])
+                    vol_clean.append(raw_vols[idx] if idx < len(raw_vols) else 0.0)
+            parsed = _spark_entry_from_meta(
+                meta or {},
+                closes,
+                timestamps=ts_clean if has_ts else None,
+                volumes=vol_clean if has_ts else None,
+            )
             if sym and parsed is not None:
                 out[sym] = parsed
         return out
@@ -342,8 +386,18 @@ def parse_yahoo_spark(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for sym, entry in payload.items():
         if not isinstance(entry, dict):
             continue
-        closes = [float(x) for x in (entry.get("close") or []) if x is not None and float(x) == float(x)]
-        parsed = _spark_entry_from_meta(entry, closes)
+        raw_ts = entry.get("timestamp")
+        raw_closes = entry.get("close") or []
+        closes = []
+        ts_clean = []
+        has_ts = isinstance(raw_ts, list) and len(raw_ts) == len(raw_closes)
+        for idx, x in enumerate(raw_closes):
+            if x is None or float(x) != float(x):
+                continue
+            closes.append(float(x))
+            if has_ts:
+                ts_clean.append(raw_ts[idx])
+        parsed = _spark_entry_from_meta(entry, closes, timestamps=ts_clean if has_ts else None)
         if parsed is not None:
             out[str(sym)] = parsed
     return out

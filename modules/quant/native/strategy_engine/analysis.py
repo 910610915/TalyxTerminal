@@ -142,7 +142,7 @@ def run_by_year(
     if n_bars == 0:
         return {"years": []}
 
-    years_per_bar = [date.fromordinal(int(ord_val)).year for ord_val in data.session_ids[:, 0].tolist()]
+    years_per_bar = [date.fromordinal(int(ord_val)).year for ord_val in data.daily_day_ids.tolist()]
     unique_years = sorted(set(years_per_bar))
     rows: list[dict[str, Any]] = []
 
@@ -264,3 +264,280 @@ def run_monte_carlo(
 
 def extract_closed_pnls(result: RunResult) -> list[float]:
     return [float(tr.pnl) for tr in result.trades if tr.exit_bar is not None and math.isfinite(tr.pnl)]
+
+
+def run_walk_forward_lookahead_check(
+    data: MarketData,
+    strategy_factory,
+    config: EngineConfig,
+    wf_params: dict[str, Any],
+    *,
+    cut_fraction: float = 0.75,
+    tol: float = 1e-9,
+) -> dict[str, Any]:
+    """Truncation consistency check for Walk-Forward: re-runs param selection + continuous execution on truncated data."""
+    from .sweep import _compute_walk_windows, run_walk_forward
+
+    n_bars = data.n_bars
+    now_ms = int(time.time() * 1000)
+    axes = list(wf_params.get("axes") or [])
+    window_type = str(wf_params.get("windowType") or "rolling")
+    unit = str(wf_params.get("unit") or "month")
+    train_len = int(wf_params.get("trainLength") or wf_params.get("trainMonths") or 12)
+    test_len = int(wf_params.get("testLength") or wf_params.get("testMonths") or 3)
+    warmup_bars = wf_params.get("warmupBars")
+    pick_by = str(wf_params.get("pickBy") or "sharpe")
+
+    clock_ns = (
+        data.open_times_ns
+        if unit in ("day", "week")
+        else (data.daily_day_ids.astype(np.int64) - 719163) * 86_400_000_000_000
+    )
+    windows = _compute_walk_windows(clock_ns, window_type=window_type, unit=unit, train_length=train_len, test_length=test_len)
+    if not windows or n_bars < 6:
+        return {
+            "status": "inconclusive",
+            "scope": "walk_forward_selection_and_execution",
+            "description": "Checks Walk-Forward parameter selection and execution consistency on truncated data (too few windows).",
+            "cutBar": None,
+            "cutDate": None,
+            "mismatches": [],
+            "checkedAt": now_ms,
+        }
+
+    first_te_end = windows[0][3]
+    cut = max(first_te_end, min(n_bars - 2, int(round(n_bars * cut_fraction))))
+    if cut >= n_bars - 1:
+        return {
+            "status": "inconclusive",
+            "scope": "walk_forward_selection_and_execution",
+            "description": "Checks Walk-Forward parameter selection and execution consistency (too few bars after first OOS window).",
+            "cutBar": None,
+            "cutDate": None,
+            "mismatches": [],
+            "checkedAt": now_ms,
+        }
+
+    wf_cfg = replace(config, lightweight=False, risk_free_per_day=0.0)
+    full_wf = run_walk_forward(
+        data,
+        axes,
+        wf_cfg,
+        strategy_factory=strategy_factory,
+        window_type=window_type,
+        unit=unit,
+        train_length=train_len,
+        test_length=test_len,
+        warmup_bars=warmup_bars,
+        pick_by=pick_by,
+        include_run_result=True,
+    )
+    trunc_data = slice_market_data(data, 0, cut + 1)
+    trunc_wf = run_walk_forward(
+        trunc_data,
+        axes,
+        wf_cfg,
+        strategy_factory=strategy_factory,
+        window_type=window_type,
+        unit=unit,
+        train_length=train_len,
+        test_length=test_len,
+        warmup_bars=warmup_bars,
+        pick_by=pick_by,
+        include_run_result=True,
+    )
+
+    mismatches: list[dict[str, Any]] = []
+    # 1. Verify picked parameters for every shared window match identically
+    shared_w = min(len(full_wf["windows"]), len(trunc_wf["windows"]))
+    for idx in range(shared_w):
+        if full_wf["windows"][idx]["pickedParams"] != trunc_wf["windows"][idx]["pickedParams"]:
+            mismatches.append({
+                "kind": "picked_params",
+                "window": idx + 1,
+                "fullParams": full_wf["windows"][idx]["pickedParams"],
+                "truncatedParams": trunc_wf["windows"][idx]["pickedParams"],
+            })
+
+    # 2. Compare bar-level equity curve on [first_te_start .. cut]
+    full_res: RunResult = full_wf["runResult"]
+    trunc_res: RunResult = trunc_wf["runResult"]
+    start_b = windows[0][2]
+    eq_full = full_res.equity_curve[start_b : cut + 1]
+    eq_trunc = trunc_res.equity_curve[start_b : cut + 1]
+    max_eq_diff = float(np.max(np.abs(eq_full - eq_trunc))) if len(eq_full) else 0.0
+    if max_eq_diff > tol:
+        first_rel = int(np.flatnonzero(np.abs(eq_full - eq_trunc) > tol)[0])
+        mismatches.append({
+            "kind": "equity",
+            "firstBar": start_b + first_rel,
+            "fullValue": float(eq_full[first_rel]),
+            "truncatedValue": float(eq_trunc[first_rel]),
+            "maxAbsDiff": max_eq_diff,
+        })
+
+    # 3. Compare fills strictly up to cut
+    fills_full = [(f.bar_idx, f.symbol, f.side, round(f.qty, 8), round(f.price, 8)) for f in full_res.fills if f.bar_idx <= cut]
+    fills_trunc = [(f.bar_idx, f.symbol, f.side, round(f.qty, 8), round(f.price, 8)) for f in trunc_res.fills if f.bar_idx <= cut]
+    if fills_full != fills_trunc:
+        mismatches.append({
+            "kind": "fills",
+            "fullCount": len(fills_full),
+            "truncatedCount": len(fills_trunc),
+        })
+
+    cut_date = date.fromordinal(int(data.session_ids[cut, 0])).isoformat()
+    return {
+        "status": "clean" if not mismatches else "mismatch",
+        "scope": "walk_forward_selection_and_execution",
+        "description": "Re-runs Walk-Forward parameter selection and continuous execution on a truncated prefix.",
+        "cutBar": cut,
+        "cutDate": cut_date,
+        "maxEquityDiff": max_eq_diff,
+        "mismatches": mismatches,
+        "checkedAt": now_ms,
+    }
+
+
+def run_walk_forward_by_year(
+    wf_result: RunResult,
+    config: EngineConfig,
+    *,
+    data: MarketData | None = None,
+) -> dict[str, Any]:
+    """Slice continuous Walk-Forward OOS equity & trades by calendar year."""
+    years_out: list[dict[str, Any]] = []
+    if len(wf_result.daily_session_ids) == 0:
+        return {"years": years_out}
+    year_arr = np.array([date.fromordinal(int(o)).year for o in wf_result.daily_session_ids], dtype=np.int32)
+    for yr in sorted({int(y) for y in year_arr}):
+        idxs = np.flatnonzero(year_arr == yr)
+        if len(idxs) == 0:
+            continue
+        i0, i1 = int(idxs[0]), int(idxs[-1])
+        seg_eq = wf_result.daily_equity[i0 : i1 + 2]
+        yr_start_ns = int(wf_result.daily_times_ns[i0])
+        yr_end_ns = int(wf_result.daily_close_times_ns[i1])
+        yr_pnls = [tr.pnl for tr in wf_result.trades if tr.exit_time_ns is not None and yr_start_ns <= tr.exit_time_ns <= yr_end_ns]
+        yr_trades = sum(1 for tr in wf_result.trades if yr_start_ns <= tr.entry_time_ns <= yr_end_ns)
+        yr_fees = 0.0
+        yr_tax = 0.0
+        yr_spread = 0.0
+        yr_impact = 0.0
+        for f in wf_result.fills:
+            if yr_start_ns <= f.fill_time_ns <= yr_end_ns:
+                fx = (
+                    float(data.fx_rates[f.bar_idx, f.symbol_idx])
+                    if data is not None and data.fx_rates is not None and 0 <= f.bar_idx < data.n_bars
+                    else 1.0
+                )
+                tfx = (
+                    float(data.tax_fx_rates[f.bar_idx, f.symbol_idx])
+                    if data is not None and data.tax_fx_rates is not None and 0 <= f.bar_idx < data.n_bars
+                    else fx
+                )
+                yr_fees += float(f.fee) * fx
+                yr_tax += float(f.tax) * tfx
+                yr_spread += float(f.spread_cost) * fx
+                yr_impact += float(f.impact_cost) * fx
+        yr_funding = 0.0
+        yr_swap = 0.0
+        yr_borrow = 0.0
+        for row in wf_result.ledger:
+            if yr_start_ns <= row.time_ns <= yr_end_ns:
+                if row.kind == "funding":
+                    yr_funding += -float(row.amount)
+                elif row.kind == "swap":
+                    yr_swap += -float(row.amount)
+                elif row.kind in ("borrow", "margin_interest"):
+                    yr_borrow += -float(row.amount)
+        yr_total_costs = yr_fees + yr_tax + yr_spread + yr_impact + yr_funding + yr_swap + yr_borrow
+        yr_net = float(seg_eq[-1] - seg_eq[0]) if len(seg_eq) >= 2 else 0.0
+        st = M.run_statistics(
+            seg_eq,
+            config.annualization,
+            0.0,
+            pnls=yr_pnls,
+            trades=max(yr_trades, len(yr_pnls)),
+            costs=yr_total_costs,
+        )
+        years_out.append({
+            "year": yr,
+            "stats": st,
+            "bars": int(len(idxs)),
+            "finalEquity": float(seg_eq[-1]) if len(seg_eq) else float(config.initial_capital),
+            "costs": {
+                "fees": yr_fees,
+                "tax": yr_tax,
+                "spread": yr_spread,
+                "impact": yr_impact,
+                "funding": yr_funding,
+                "swap": yr_swap,
+                "borrow": yr_borrow,
+                "total": yr_total_costs,
+                "gross": yr_net + yr_total_costs,
+                "net": yr_net,
+            },
+            "start": date.fromordinal(int(wf_result.daily_session_ids[i0])).isoformat(),
+            "end": date.fromordinal(int(wf_result.daily_session_ids[i1])).isoformat(),
+        })
+    return {"years": years_out}
+
+
+def run_walk_forward_cost_sensitivity(
+    data: MarketData,
+    strategy_factory,
+    config: EngineConfig,
+    wf_params: dict[str, Any],
+    *,
+    cost_multiples: list[float] | None = None,
+    capitals: list[float] | None = None,
+) -> dict[str, Any]:
+    """Re-run continuous carried-position Walk-Forward across cost multiples and capital scales."""
+    from .sweep import run_walk_forward
+
+    axes = list(wf_params.get("axes") or [])
+    window_type = str(wf_params.get("windowType") or "rolling")
+    unit = str(wf_params.get("unit") or "month")
+    train_len = int(wf_params.get("trainLength") or wf_params.get("trainMonths") or 12)
+    test_len = int(wf_params.get("testLength") or wf_params.get("testMonths") or 3)
+    warmup_bars = wf_params.get("warmupBars")
+    pick_by = str(wf_params.get("pickBy") or "sharpe")
+
+    multiples = list(cost_multiples) if cost_multiples is not None else [0.0, 0.5, 1.0, 1.5, 2.0]
+    base_cap = float(config.initial_capital)
+    cap_list = list(capitals) if capitals is not None else [base_cap * s for s in (0.5, 1.0, 2.0, 5.0)]
+
+    def scenario(key: str, value: float, **overrides: Any) -> dict[str, Any]:
+        sc_cfg = replace(config, lightweight=False, **overrides)
+        wf = run_walk_forward(
+            data,
+            axes,
+            sc_cfg,
+            strategy_factory=strategy_factory,
+            window_type=window_type,
+            unit=unit,
+            train_length=train_len,
+            test_length=test_len,
+            warmup_bars=warmup_bars,
+            pick_by=pick_by,
+            include_run_result=True,
+        )
+        oos_res = wf["runResult"]
+        st = wf["stitchedStats"]
+        return {
+            key: value,
+            "finalEquity": float(oos_res.final_equity),
+            "totalReturn": st.get("totalReturn"),
+            "cagr": st.get("cagr"),
+            "sharpe": st.get("sharpe"),
+            "maxDrawdown": st.get("maxDrawdown"),
+            "trades": st.get("trades"),
+            "costsTotal": float((oos_res.costs or {}).get("total") or 0.0),
+            "stats": st,
+        }
+
+    return {
+        "costMultiples": [scenario("costMultiple", float(m), cost_multiple=float(m)) for m in multiples],
+        "capitals": [scenario("capital", float(c), initial_capital=float(c)) for c in cap_list],
+    }

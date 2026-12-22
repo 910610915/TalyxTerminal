@@ -61,7 +61,7 @@
 
 .mkb-dp-gives-grid > span:nth-child(odd) {
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   color: var(--tx-text-2);
 }
 
@@ -106,6 +106,75 @@
 .mkb-dp-route-port {
   flex: 0 0 78px;
   width: 78px;
+}
+
+/* Source configuration form inside Sources detail (credentials + settings) */
+.mkb-dp-cfg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2-half);
+}
+
+.mkb-dp-cfg-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+}
+
+.mkb-dp-cfg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  min-height: 20px;
+}
+
+.mkb-dp-cfg-label {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-2);
+  font-weight: var(--tx-weight-medium);
+}
+
+.mkb-dp-cfg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.mkb-dp-cfg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-3);
+  min-height: 28px;
+}
+
+.mkb-dp-secret-area {
+  min-height: 82px;
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+/* Honest empty state inside Intraday chart */
+.mkb-intra-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--tx-space-2);
+  border: var(--tx-hairline) dashed var(--tx-line);
+  border-radius: var(--tx-radius-sm);
+  padding: var(--tx-space-3);
+  text-align: center;
+}
+
+.mkb-intra-empty-text {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
 }
 
 /* Get data: top mode switcher (Download history vs Live recording) */
@@ -763,26 +832,82 @@
   font-size: var(--tx-size-xs);
 }
 
-.mkb-dp-term-item {
-  align-items: flex-start;
-  padding-top: var(--tx-space-1-half);
-  padding-bottom: var(--tx-space-1-half);
-  height: auto;
+/* MT5 right pane: compact status bar, clean terminal display/select, and dropdown server clock */
+.mkb-dp-mt5-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-3);
+  padding-top: var(--tx-space-2);
+  padding-bottom: var(--tx-space-2);
 }
 
-.mkb-dp-term-main {
-  flex: 1;
+.mkb-dp-mt5-status .tx-btn {
+  flex: none;
+  margin: 0;
+}
+
+.mkb-dp-mt5-status-copy {
+  display: flex;
+  align-items: baseline;
+  gap: var(--tx-space-2);
   min-width: 0;
+}
+
+.mkb-dp-mt5-status-label {
+  font-size: var(--tx-size-sm);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text);
+  white-space: nowrap;
+}
+
+.mkb-dp-mt5-status-val {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+  white-space: nowrap;
+}
+
+.mkb-dp-term-info {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  margin-top: var(--tx-space-1-half);
+  padding: var(--tx-space-1-half) var(--tx-space-2);
+  border-radius: var(--tx-radius-sm);
+  background: var(--tx-white-025);
+  border: var(--tx-hairline) solid var(--tx-line);
+  min-width: 0;
+}
+
+.mkb-dp-term-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  min-width: 0;
 }
 
 .mkb-dp-term-name {
+  font-size: var(--tx-size-sm);
+  color: var(--tx-text);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mkb-dp-term-acct {
+  flex: none;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.mkb-dp-term-select {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+  margin-top: var(--tx-space-1-half);
+  min-width: 0;
 }
 
 .mkb-dp-term-path {
@@ -792,6 +917,59 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mkb-f-sec > h3.mkb-dp-tz-head {
+  align-items: center;
+  gap: var(--tx-space-1);
+}
+
+.mkb-f-sec > h3.mkb-dp-tz-head .mkb-dp-info-tip {
+  margin-left: 0;
+  display: inline-flex;
+  align-items: center;
+  color: var(--tx-text-3);
+  cursor: help;
+}
+
+.mkb-f-sec > h3.mkb-dp-tz-head .mkb-dp-info-tip:hover {
+  color: var(--tx-text-2);
+}
+
+.mkb-f-sec > h3.mkb-dp-tz-head .mkb-dp-info-tip .tx-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.mkb-f-sec > h3.mkb-dp-tz-head .mkb-dp-tz-state {
+  margin-left: auto;
+}
+
+.mkb-dp-tz-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+  margin-top: var(--tx-space-1-half);
+}
+
+.mkb-dp-tz-row {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+}
+
+.mkb-dp-tz-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.mkb-dp-tz-offset {
+  flex: 0 0 96px;
+  width: 96px;
+}
+
+.mkb-dp-tz-acts {
+  margin-top: 0;
 }
 
 .mkb-dp-groups {

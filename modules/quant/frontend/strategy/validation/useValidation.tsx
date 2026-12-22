@@ -9,8 +9,11 @@ import type { TaskProgress } from "../../shared/tasks";
 import { validationApi, type SweepRequest, type WalkRequest } from "./api";
 import { planRanges, runWord, type RangePlan } from "./ranges";
 
+import type { WalkUnit } from "./types";
+
 export const WALK_DEFAULT = {
   windowType: "rolling" as "anchored" | "rolling",
+  unit: "month" as WalkUnit,
   pickOn: 12,
   trade: 3,
   warmupBars: null as number | null,
@@ -150,6 +153,7 @@ export function useValidation({
     const body: WalkRequest = {
       axes: activePlan.axes,
       windowType: cfg.windowType,
+      unit: cfg.unit ?? "month", // i18n-ignore
       pickOn: cfg.pickOn,
       trade: cfg.trade,
       warmupBars: cfg.warmupBars,

@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxIcon, TxSegmented, TxSelect } from "@talyx/sdk";
 import { mdy, nf, pc, toneClass } from "../shared/format";
-import type { StrategyApi, Trade } from "./api";
+import type { ReportProjection, StrategyApi, Trade } from "./api";
 import { useVirtual } from "./useVirtual";
 
 export const TRADE_ROW = 26;
@@ -40,6 +40,7 @@ export function TradesTable({
   runId,
   multi,
   cell,
+  projection,
   picked,
   onPick,
   extra,
@@ -51,6 +52,7 @@ export function TradesTable({
   currency: string;
   multi?: boolean;
   cell?: number | null;
+  projection?: ReportProjection | null;
   picked: number | null;
   onPick(trade: Trade): void;
   extra?: ReactNode;
@@ -102,6 +104,8 @@ export function TradesTable({
 
   const at = picked === null ? -1 : rows.findIndex(row => row.id === picked);
   useEffect(() => {if (at >= 0) view.scrollTo(at);}, [picked, at >= 0]);
+  const showFunding = projection ? Boolean(projection.hasFunding) : rows.some(row => row.funding != null && row.funding !== 0);
+  const showSwap = projection ? Boolean(projection.hasSwap) : rows.some(row => row.swap != null && row.swap !== 0);
 
   return <div className="qx-trades qx-blk">
     <div className="qx-bh">
@@ -156,7 +160,8 @@ export function TradesTable({
             <th>{t("MAE")}</th>
             <th>{t("MFE")}</th>
             <th>{t("Fees")}</th>
-            <th>{t("Funding")}</th>
+            {showFunding && <th>{t("Funding")}</th>}
+            {showSwap && <th>{t("Swap")}</th>}
           </tr>
         </thead>
         <tbody>
@@ -175,7 +180,8 @@ export function TradesTable({
               <td>{row.mae === null ? "—" : pc(row.mae, 2)}</td>
               <td>{row.mfe === null ? "—" : pc(row.mfe, 2)}</td>
               <td>{row.fees ? "−" + nf(Math.abs(row.fees), 2) : nf(0, 2)}</td>
-              <td className={toneClass(row.funding === null ? null : -row.funding)}>{signed(row.funding === null ? null : -row.funding)}</td>
+              {showFunding && <td className={toneClass(row.funding === null ? null : -row.funding)}>{signed(row.funding === null ? null : -row.funding)}</td>}
+              {showSwap && <td className={toneClass(row.swap == null ? null : -row.swap)}>{signed(row.swap == null ? null : -row.swap)}</td>}
             </tr>
           ))}
           {view.after > 0 && <tr aria-hidden style={{height: view.after}} />}

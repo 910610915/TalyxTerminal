@@ -92,7 +92,7 @@ Sources that need your key:
 - **Tushare Pro**, paid: A-share daily bars, monthly index weights, share counts.
 - **Databento**, paid per use: US equity bars from the chosen dataset: **XNAS.ITCH** (Nasdaq only, from May 2018), **EQUS.MINI** (several exchanges and ATSs combined, from March 2023) or **EQUS.SUMMARY** (daily bars only). Databento retired **DBEQ.BASIC**; if you had chosen it, TALYX switches the setting to EQUS.MINI, its successor.
 
-For these four, set **Requests per minute** to your plan's limit; Market paces its requests accordingly. **Interactive Brokers (IB Gateway)** and **Futu (OpenD)** can serve history through their local apps.
+For these four, set **Requests per minute** to your plan's limit; Market paces its requests accordingly. **Futu OpenAPI** connects directly using API credentials without running OpenD, while **Interactive Brokers (IB Gateway)** and **Futu (OpenD)** serve data through their local apps.
 
 For each market and kind of data, Market ranks the sources (mostly by history depth) and takes a series from one source only. If a paid source stops working, it falls back to the next.
 
@@ -137,7 +137,7 @@ Chart follows TradingView. A Chart panel is one layout of 1 to 8 charts, and a w
 - **Bottom bar**: date-range presets, **Go to date**, **Time zone**, **ADJ** (dividend adjustment), log and auto scale, and the **Screener** and **Editor** tabs.
 - **Right rail**: **Watchlist**, **Alerts**, **Object tree and data window**. **Drawing tools** are on the left; drawings are anchored to time and price.
 
-Chart types include candles, bars, lines, areas, baseline, Heikin Ashi, and Renko, Kagi, Point & figure, Line break and Range. A chart loads the latest 10,000 bars and up to 30,000 as you scroll back. The legend shows the feed state (live, delayed, history only, market closed, recovering, or failed with **Retry**).
+Chart types include candles, bars, lines, areas, baseline, Heikin Ashi, and Renko, Kagi, Point & figure, Line break and Range. A chart opens with the latest 10,000 bars and supports unlimited historical browsing through a 50,000-bar sliding window (including one-step **Go to date** jumps and smooth re-attach to live). The legend shows the feed state (live, delayed, history only, market closed, recovering, or failed with **Retry**).
 
 **Indicators.** **Built-in** has 48 indicators (44 PyneCore scripts, including **External Signal Markers**, plus 4 native order-flow indicators: **CVD**, **Delta**, **Liquidity heatmap**, and **Volume footprint**); there are also **Favorites** and **My indicators**. Volume is an indicator on every new chart. A failing indicator shows the reason in its own legend; the rest keep working. Indicators can read other symbols and timeframes (`request.security`), Market's derived series by suffix (`_OI`, `_FR` funding rate, `_MARK`, `_INDEX`), and external signal channels ([External signals](#7-external-signals)).
 

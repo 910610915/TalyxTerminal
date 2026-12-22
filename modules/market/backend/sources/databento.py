@@ -23,7 +23,7 @@ from talyx_sdk.i18n import mark, t
 from .. import bars, calendars
 from ..common import NS, MarketError, now_ns
 from ..routing import in_worker
-from .base import RPM_SETTING, History, MeteredSource, coverage, empty_history, row
+from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 from .gateways import _intraday_columns
 
 URL = "https://hist.databento.com/v0/timeseries.get_range"
@@ -166,10 +166,10 @@ class DatabentoSource(MeteredSource):
     descriptor = {"name": "Databento", "sourceIds": ["databento"], "kinds": ["bars", "trades", "order_book"],
                   "assetClasses": ["equity", "fund"], "credentials": "required", "paid": True,
                   "supports": ["history", "configure"],
-                  "settings": [RPM_SETTING, {"name": "apiKey", "label": mark("Databento API key"), "type": "string", "secret": True,
+                  "settings": [rpm_setting(100), {"name": "apiKey", "label": mark("Databento API key"), "type": "string", "secret": True,
                                 "required": True},
                                {"name": "dataset", "label": mark("Dataset (billed per use)"), "type": "choice",
-                                "choices": list(_DATASETS), "secret": False, "required": True}]}
+                                "choices": list(_DATASETS), "secret": False, "required": True, "default": "XNAS.ITCH"}]}
     secret_settings = ("apiKey",)
 
     def _dataset(self) -> str:

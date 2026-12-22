@@ -168,6 +168,27 @@ class InstrumentSpec:
 
     # Tax schedule rows: list of (effective_from_iso, effective_until_iso | None, buy_rate, sell_rate)
     tax_schedule: tuple[tuple[str, str | None, float, float], ...] = ()
+    tax_currency: str = ""
+    # MT5 CFD contract & overnight swap fields (populated from Market terms.cfd)
+    commission_per_lot: float = 0.0
+    volume_max: float = 0.0
+    cfd_point: float = 0.0
+    cfd_tick_value: float = 0.0
+    cfd_tick_value_currency: str = ""
+    cfd_margin_rate: float = 0.0
+    cfd_margin_initial: float = 0.0
+    cfd_margin_maintenance: float = 0.0
+    cfd_spread_points: float = 0.0
+    cfd_swap_mode: int = 0
+    cfd_swap_long: float = 0.0
+    cfd_swap_short: float = 0.0
+    cfd_swap_rollover_3days: int = 3
+    cfd_swap_enabled: bool = True
+    cfd_currency_base: str = ""
+    cfd_currency_profit: str = ""
+    cfd_currency_margin: str = ""
+    cfd_calc_mode: int = 0
+    cfd_chart_mode: str = "bid"
 
     def __post_init__(self) -> None:
         if not self.instrument_id:
@@ -299,14 +320,16 @@ class BarsSlice:
         sess_r = data.session_ids[t]
         has_mark = data.mark_close is not None
         has_index = data.index_close is not None
+        bar_open_2d = data.bar_open_times_ns
+        bar_close_2d = data.bar_close_times_ns
         valid_syms = self._valid_symbols
         valid_syms.clear()
         views = self._views
         for s in range(data._n_symbols):
             bv = views[s]
             bv.bar_idx = t
-            bv.open_time_ns = open_ns
-            bv.close_time_ns = close_ns
+            bv.open_time_ns = int(bar_open_2d[t, s]) if bar_open_2d is not None else open_ns
+            bv.close_time_ns = int(bar_close_2d[t, s]) if bar_close_2d is not None else close_ns
             bv.session_id = int(sess_r[s])
             if valid_row[s]:
                 bv.is_valid = True
@@ -580,15 +603,18 @@ class Position:
         "mae",
         "mfe",
         "trade_fees",
+        "trade_tax",
         "trade_spread",
         "trade_impact",
         "trade_funding",
+        "trade_swap",
         "trade_borrow",
         "trade_dividends",
         "trade_cash_in_lieu",
         "trade_realized_partial",
         "last_valid_price",
         "last_valid_bar",
+        "last_valid_fx",
         "stale_trading_days",
         "interest_halted",
         "interest_halted_warned",
@@ -613,15 +639,18 @@ class Position:
         self.mae = 0.0
         self.mfe = 0.0
         self.trade_fees = 0.0
+        self.trade_tax = 0.0
         self.trade_spread = 0.0
         self.trade_impact = 0.0
         self.trade_funding = 0.0
+        self.trade_swap = 0.0
         self.trade_borrow = 0.0
         self.trade_dividends = 0.0
         self.trade_cash_in_lieu = 0.0
         self.trade_realized_partial = 0.0
         self.last_valid_price = 0.0
         self.last_valid_bar = -1
+        self.last_valid_fx = 1.0
         self.stale_trading_days = 0
         self.interest_halted = False
         self.interest_halted_warned = False
@@ -642,9 +671,11 @@ class Position:
         self.mae = 0.0
         self.mfe = 0.0
         self.trade_fees = 0.0
+        self.trade_tax = 0.0
         self.trade_spread = 0.0
         self.trade_impact = 0.0
         self.trade_funding = 0.0
+        self.trade_swap = 0.0
         self.trade_borrow = 0.0
         self.trade_dividends = 0.0
         self.trade_cash_in_lieu = 0.0
@@ -683,6 +714,8 @@ class TradeRecord:
     bars: int
     days: float
     exit_by: str
+    swap: float = 0.0
+    tax: float = 0.0
 
 
 @dataclass(slots=True)
@@ -735,8 +768,9 @@ class EngineConfig:
     fill_mode: str = "nextOpen"  # nextOpen | nextClose
     shorting: str = "allowed"  # allowed | off
     max_position: float = 1.0
-    cost_multiple: float = 1.0  # scales fees/spread/impact/slippage (keeps funding/dividends at 1x)
+    cost_multiple: float = 1.0  # scales fees/spread/impact/slippage (keeps funding/dividends/swap at 1x)
     funding_enabled: bool = True
+    swap_enabled: bool = True
     liquidation_enabled: bool = True
     annualization: int = 252
     lightweight: bool = False
@@ -790,3 +824,4 @@ class RunResult:
     daily_session_ids: Any = None  # np.ndarray int32 (one per session)
     traded_notional: float = 0.0
     closed_pnls: list[float] = field(default_factory=list)
+    intraday_metrics: dict[str, Any] = field(default_factory=dict)

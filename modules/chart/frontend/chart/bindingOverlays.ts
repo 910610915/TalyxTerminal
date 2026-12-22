@@ -37,6 +37,7 @@ export function computeEventQueryWindow(
   timeframe: string,
   nowMs = Date.now(),
   cutoffMs: number | null = null,
+  hasMoreAfter = false,
 ): EventQueryWindow {
   const daily = isDailyOrLonger(timeframe);
   const firstMs = bars?.time[0];
@@ -48,6 +49,15 @@ export function computeEventQueryWindow(
     const end = new Date(cutoffMs).toISOString().slice(0, 10);
     const macroStart = daily
       ? new Date(Math.min(lastStart ?? cutoffMs, cutoffMs) - 86_400_000).toISOString().slice(0, 10)
+      : start;
+    return { daily, start, macroStart, end };
+  }
+  if (hasMoreAfter && lastMs !== undefined) {
+    // Historical sliding window: cap event query end at the active window end so the 5,000-item
+    // pagination quota is not wasted on recent years outside the viewed period.
+    const end = new Date(lastMs + 86_400_000).toISOString().slice(0, 10);
+    const macroStart = daily
+      ? new Date((lastStart ?? lastMs) - 86_400_000).toISOString().slice(0, 10)
       : start;
     return { daily, start, macroStart, end };
   }
@@ -168,7 +178,9 @@ export class BindingEventsManager {
     const entry = chartEntry(this.chartId);
     const bars = entry?.feed.bars;
     const cutoffMs = effectiveCutoff(entry);
-    const { daily, start, macroStart, end } = computeEventQueryWindow(bars, document.series.timeframe ?? "1d", Date.now(), cutoffMs);
+    const { daily, start, macroStart, end } = computeEventQueryWindow(
+      bars, document.series.timeframe ?? "1d", Date.now(), cutoffMs, Boolean(entry?.feed.hasMoreAfter),
+    );
     const evCfg = document.display.events;
     const wantCorp = evCfg?.corporate !== false;
     const wantEarn = evCfg?.earnings !== false;

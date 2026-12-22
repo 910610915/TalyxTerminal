@@ -64,14 +64,162 @@ def column_aliases(instruments, columns):
     return {alias: next(iter(indices)) for alias, indices in owners.items() if len(indices) == 1}
 
 
-class CandidateHistory:
-    """Materialize only the code, identity and last known bar at a worker's decision instant."""
+class MarketFactsView:
+    """Strictly causal (<= as_of_ms) market & fundamental facts view for 3-arg ``select_universe(as_of, candidates, facts)``.
 
-    def __init__(self, bars, info):
+    Every property and history slice strictly filters ``knownAt <= as_of_ms`` so zero future data
+    is ever reachable during universe selection.
+    """
+
+    def __init__(
+        self,
+        *,
+        as_of_ms: int,
+        visible_ids: tuple[str, ...],
+        bar_frames: dict[str, pd.DataFrame],
+        shares: dict[str, float],
+        is_st: dict[str, bool],
+        fx: dict[str, float],
+    ) -> None:
+        self._as_of_ms = int(as_of_ms)
+        self.as_of = pd.Timestamp(self._as_of_ms, unit="ms", tz="UTC")
+        self._visible_ids = tuple(visible_ids)
+        self._bar_frames = bar_frames
+        self._field_cache: dict[str, pd.DataFrame] = {}
+        self.shares = pd.Series(
+            [shares.get(iid, np.nan) for iid in self._visible_ids],
+            index=list(self._visible_ids),
+            dtype=np.float64,
+        )
+        self.is_st = pd.Series(
+            [bool(is_st.get(iid, False)) for iid in self._visible_ids],
+            index=list(self._visible_ids),
+            dtype=bool,
+        )
+        self.fx = pd.Series(
+            [float(fx.get(iid, 1.0)) for iid in self._visible_ids],
+            index=list(self._visible_ids),
+            dtype=np.float64,
+        )
+        latest_close = pd.Series(
+            [
+                float(bar_frames[iid]["close"].iloc[-1])
+                if iid in bar_frames and not bar_frames[iid].empty
+                else np.nan
+                for iid in self._visible_ids
+            ],
+            index=list(self._visible_ids),
+            dtype=np.float64,
+        )
+        self.market_cap = latest_close * self.shares * self.fx
+
+    def _build_field(self, field: str) -> pd.DataFrame:
+        if field in self._field_cache:
+            return self._field_cache[field]
+        cols: dict[str, pd.Series] = {}
+        for iid in self._visible_ids:
+            df = self._bar_frames.get(iid)
+            if df is None or df.empty or field not in df.columns:
+                continue
+            time_col = "closeAt" if "closeAt" in df.columns else "time"
+            idx = pd.to_datetime(df[time_col].to_numpy(dtype=np.int64), unit="ms", utc=True)
+            vals = pd.to_numeric(df[field], errors="coerce").to_numpy(dtype=np.float64)
+            s = pd.Series(vals, index=idx)
+            if s.index.has_duplicates:
+                s = s[~s.index.duplicated(keep="last")]
+            cols[iid] = s
+        if not cols:
+            out = pd.DataFrame(index=pd.DatetimeIndex([], tz="UTC"), columns=list(self._visible_ids), dtype=np.float64)
+        else:
+            out = pd.DataFrame(cols).sort_index().reindex(columns=list(self._visible_ids))
+        self._field_cache[field] = out
+        return out
+
+    @property
+    def close(self) -> pd.DataFrame:
+        return self._build_field("close")
+
+    @property
+    def open(self) -> pd.DataFrame:
+        return self._build_field("open")
+
+    @property
+    def high(self) -> pd.DataFrame:
+        return self._build_field("high")
+
+    @property
+    def low(self) -> pd.DataFrame:
+        return self._build_field("low")
+
+    @property
+    def volume(self) -> pd.DataFrame:
+        return self._build_field("volume")
+
+    @property
+    def turnover(self) -> pd.DataFrame:
+        return self._build_field("turnover")
+
+    def history(self, field: str = "close", window: int | None = None) -> pd.DataFrame:
+        frame = self._build_field(field)
+        return frame.tail(int(window)) if window is not None and window > 0 else frame
+
+
+def _parse_extra_series(extra_payload: dict | None, *, value_keys: tuple[str, ...]) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Build causal (sorted_known_ms, best_idx, values) release tables keyed by instrumentId / symbol."""
+    out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if not isinstance(extra_payload, dict):
+        return out
+    by_inst = extra_payload.get("byInstrument") if isinstance(extra_payload.get("byInstrument"), dict) else extra_payload
+    if not isinstance(by_inst, dict):
+        return out
+    for key, item in by_inst.items():
+        rows = item.get("rows") if isinstance(item, dict) else (item if isinstance(item, list) else None)
+        if not rows:
+            continue
+        known_list: list[int] = []
+        val_list: list[float] = []
+        invert = bool(item.get("invert")) if isinstance(item, dict) else False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            k_raw = row.get("knownAt") or row.get("effectiveAt") or row.get("closeAt") or row.get("date") or row.get("label")
+            k_ms = instant_ms(k_raw)
+            if k_ms is None:
+                continue
+            val = None
+            for vk in value_keys:
+                if vk in row and row[vk] is not None:
+                    val = row[vk]
+                    break
+            if val is None:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(fval):
+                continue
+            if invert and fval > 0.0:
+                fval = 1.0 / fval
+            known_list.append(int(k_ms))
+            val_list.append(fval)
+        if not known_list:
+            continue
+        sorted_k, best = _release_table(np.asarray(known_list, dtype=np.int64))
+        vals_arr = np.asarray(val_list, dtype=np.float64)
+        out[str(key)] = (sorted_k, best, vals_arr)
+    return out
+
+
+class CandidateHistory:
+    """Materialize only the code, identity, last known bar, and causal MarketFactsView at a worker's decision instant."""
+
+    def __init__(self, bars, info, *, extras: dict | None = None, base_currency: str = "USD"):
         self._series = {}
         self._instruments = {item["instrumentId"]: item for item in info["instruments"]}
+        self._base_currency = str(base_currency or "USD").upper()
         self._intervals = {}
-        if info["members"] and not info["requested"]["index"].get("at"):
+        if info.get("members") and not (info.get("requested") or {}).get("index", {}).get("at"):
             for row in info["members"]["rows"]:
                 self._intervals.setdefault(row["instrumentId"], []).append(row)
         for iid, frame in bars.groupby("instrumentId", sort=False):
@@ -79,6 +227,77 @@ class CandidateHistory:
                 continue
             ordered = frame.sort_values(["time", "knownAt"]).reset_index(drop=True)
             self._series[iid] = (*_release_table(ordered["knownAt"]), ordered)
+        extras_map = extras or {}
+        self._shares = _parse_extra_series(
+            extras_map.get("shares"),
+            value_keys=("shares", "floatShares", "totalShares", "value"),
+        )
+        self._st = _parse_extra_series(
+            extras_map.get("st"),
+            value_keys=("isSt", "is_st", "st", "value"),
+        )
+        self._fx = _parse_extra_series(
+            extras_map.get("fx"),
+            value_keys=("close", "rate", "value"),
+        )
+
+    @staticmethod
+    def _latest_from_table(table: tuple[np.ndarray, np.ndarray, np.ndarray] | None, as_of_ms: int) -> float | None:
+        if table is None:
+            return None
+        sorted_k, best, vals = table
+        pos = int(best[np.searchsorted(sorted_k, as_of_ms, side="right")])
+        if pos < 0:
+            return None
+        return float(vals[pos])
+
+    def _lookup_extra(self, store: dict, iid: str, inst: dict, as_of_ms: int) -> float | None:
+        for key in (iid, inst.get("column"), inst.get("displaySymbol"), inst.get("symbol")):
+            if key and str(key) in store:
+                return self._latest_from_table(store[str(key)], as_of_ms)
+        return None
+
+    def _fx_rate_for(self, inst: dict, as_of_ms: int) -> float:
+        ccy = str(inst.get("currency") or inst.get("quote") or self._base_currency).upper()
+        if ccy in ("USDT", "USDC") and self._base_currency == "USD":
+            ccy = "USD"
+        if not ccy or ccy == self._base_currency:
+            return 1.0
+        for cand in (f"FX:{ccy}_{self._base_currency}", f"{ccy}{self._base_currency}", f"{ccy}/{self._base_currency}"):
+            val = self._latest_from_table(self._fx.get(cand), as_of_ms)
+            if val is not None and val > 0.0:
+                return val
+        for cand in (f"FX:{self._base_currency}_{ccy}", f"{self._base_currency}{ccy}", f"{self._base_currency}/{ccy}"):
+            val = self._latest_from_table(self._fx.get(cand), as_of_ms)
+            if val is not None and val > 0.0:
+                return 1.0 / val
+        return 1.0
+
+    def facts_at(self, as_of_ms: int, visible_ids: tuple[str, ...]) -> MarketFactsView:
+        bar_frames: dict[str, pd.DataFrame] = {}
+        shares_map: dict[str, float] = {}
+        st_map: dict[str, bool] = {}
+        fx_map: dict[str, float] = {}
+        for iid in visible_ids:
+            inst = self._instruments.get(iid) or {}
+            if iid in self._series:
+                _sorted_k, _best, frame = self._series[iid]
+                causal = frame[frame["knownAt"] <= as_of_ms]
+                bar_frames[iid] = causal
+            sh = self._lookup_extra(self._shares, iid, inst, as_of_ms)
+            if sh is not None:
+                shares_map[iid] = sh
+            st_val = self._lookup_extra(self._st, iid, inst, as_of_ms)
+            st_map[iid] = bool(st_val and st_val > 0.5)
+            fx_map[iid] = self._fx_rate_for(inst, as_of_ms)
+        return MarketFactsView(
+            as_of_ms=as_of_ms,
+            visible_ids=visible_ids,
+            bar_frames=bar_frames,
+            shares=shares_map,
+            is_st=st_map,
+            fx=fx_map,
+        )
 
     def at(self, as_of_ms: int) -> tuple[dict, ...]:
         from vocabulary.trading_day import trading_day_iso
@@ -114,10 +333,24 @@ class CandidateHistory:
         return tuple(visible)
 
     def select(self, as_of_ms: int, callback) -> tuple[str, ...]:
-        """Call only in the user-code worker. A callback cannot amend the allowed set."""
+        """Call only in the user-code worker. Supports both 2-arg (as_of, candidates) and 3-arg (as_of, candidates, facts)."""
+        import inspect
+
         records = self.at(as_of_ms)
         allowed = {record["instrumentId"]: None for record in records}
-        chosen = callback(pd.Timestamp(as_of_ms, unit="ms", tz="UTC"), records)
+        ts = pd.Timestamp(as_of_ms, unit="ms", tz="UTC")
+        sig = inspect.signature(callback)
+        params = list(sig.parameters.values())
+        positional = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        if has_varargs or len(positional) >= 3:
+            facts = self.facts_at(as_of_ms, tuple(allowed.keys()))
+            chosen = callback(ts, records, facts)
+        else:
+            chosen = callback(ts, records)
         if not isinstance(chosen, (list, tuple, set)) or any(not isinstance(i, str) or i not in allowed for i in chosen):
             raise ValueError(t("select_universe must return instrument IDs from the visible candidates."))
         if len(set(chosen)) != len(chosen):

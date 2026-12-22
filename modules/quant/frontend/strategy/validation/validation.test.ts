@@ -1,10 +1,12 @@
 import React from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { ModuleContext } from "@talyx/sdk";
 import { metricText, span, valueText } from "./format";
 import { EVERY, parseList, planRanges, runWord } from "./ranges";
 import { SweepView, edgeNote, heatGrid } from "./SweepView";
 import type { SweepCase, SweepDetail, Walk } from "./types";
-import { pickedText, tradedSharpe, valuesText, walkNumbers } from "./WalkView";
+import { pickedText, tradedSharpe, valuesText, walkNumbers, walkUnitShort } from "./WalkView";
+import { normalizeWalkDoc, validationApi } from "./api";
 
 const axes = [
   { name: "lookback", label: "Lookback", values: [24, 48, 96] },
@@ -161,6 +163,65 @@ describe("Walk-forward helpers", () => {
     expect(walkNumbers({...idle, stitchedStats: {sharpe: 0}}).sharpeOut).toBe(0);
     expect(tradedSharpe({ ...walk.windows[1], sharpeTraded: null, trades: null })).toBeNull();
     expect(walkNumbers({ ...walk, stitched: [], windows: [] }).maxDrawdown).toBeNull();
+  });
+
+  it("normalizes continuous-carry walk-forward day/week/month units and legacy v0.3.81 walk docs", async () => {
+    const continuous = normalizeWalkDoc("wf_new", "completed", {
+      windowType: "rolling",
+      unit: "week",
+      trainLength: 8,
+      testLength: 2,
+      handoff: "continuous_carry",
+      reportBuilt: true,
+      pickBy: "sharpe",
+      axes: [{ name: "fast", label: "Fast", values: [5, 10] }],
+      stitched: [[1_700_000_000_000, 10000], [1_701_000_000_000, 10200]],
+      stitchedDates: ["2024-01-01", "2024-01-15"],
+      windows: [{ window: 1, trainFrom: "2023-11-01", trainTo: "2023-12-31", testFrom: "2024-01-01", testTo: "2024-01-15", pickedParams: { fast: 10 }, sharpePicked: 1.4, sharpeTraded: 1.1, oosReturn: 0.02, trades: 3 }],
+    });
+    expect(continuous.walk?.unit).toBe("week");
+    expect(continuous.walk?.trainLength).toBe(8);
+    expect(continuous.walk?.testLength).toBe(2);
+    expect(continuous.walk?.handoff).toBe("continuous_carry");
+    expect(continuous.walk?.reportBuilt).toBe(true);
+    expect((continuous.figures.walk as { data: { meta: { role: string } }[] }).data[0].meta.role).toBe("main");
+    expect(walkUnitShort("day")).toBe("d");
+    expect(walkUnitShort("week")).toBe("wk");
+    expect(walkUnitShort("month")).toBe("mo");
+
+    // Legacy v0.3.81 doc without unit / trainLength / reportBuilt
+    const legacy = normalizeWalkDoc("wf_old", "completed", {
+      windowType: "anchored",
+      trainMonths: 12,
+      testMonths: 3,
+      pickBy: "sharpe",
+      axes: [],
+      stitched: [],
+      windows: [],
+    });
+    expect(legacy.walk?.unit).toBe("month");
+    expect(legacy.walk?.pickOn).toBe(12);
+    expect(legacy.walk?.trade).toBe(3);
+    expect(legacy.walk?.handoff).toBeUndefined();
+
+    // #17: validateWalkForward forwards unit / trainLength / testLength to quant.validate_object
+    const callSpy = vi.fn(async () => ({ mode: "walk_forward", valid: true }));
+    const wfCtx = { actions: { call: callSpy } } as unknown as ModuleContext;
+    await validationApi(wfCtx).validateWalkForward(
+      "obj_wf",
+      [{ name: "fast", values: [5, 10] }],
+      { windowType: "rolling", unit: "week", trainLength: 12, testLength: 4 },
+    );
+    expect(callSpy).toHaveBeenCalledWith(
+      "quant.validate_object",
+      {
+        mode: "walk_forward",
+        objectId: "obj_wf",
+        axes: [{ name: "fast", values: [5, 10] }],
+        window: { windowType: "rolling", unit: "week", trainLength: 12, testLength: 4 },
+      },
+      undefined,
+    );
   });
 });
 

@@ -171,15 +171,19 @@ chartId: string
  */
 to?: (string | null)
 bars?: (number | null)
+direction?: ("backward" | "forward")
 }
 /**
- * ``reachedStart``: Market has nothing older. ``limitReached``: the window is at 30,000 bars;
- * ``to`` was not reached when either is true.
+ * ``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
+ * ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
+ * smoothly re-attached to live updates.
  */
 export interface BackfillResult {
 loaded: number
 reachedStart: boolean
-limitReached: boolean
+limitReached?: boolean
+hasMoreAfter?: boolean
+reattached?: boolean
 }
 export interface ExportChart {
 chartId: string

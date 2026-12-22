@@ -5,7 +5,7 @@
 import { t } from "../i18n";
 import { useMemo, useRef, useState } from "react";
 import { TxButton, TxIcon, TxPopover, TxSearch, TxTextarea } from "@talyx/sdk";
-import type { FormulaError, OperatorSpec } from "./api";
+import type { FormulaError, FormulaWarning, OperatorSpec } from "./api";
 
 const FIELD_DESCRIPTIONS: Record<string, string> = {
   "$open": t("Open price"),
@@ -31,6 +31,7 @@ const OPERATOR_GROUP_LABELS: Record<string, string> = {
 export function SignalFormulaBar({
   value,
   error,
+  warnings = [],
   validating,
   operators,
   fields,
@@ -42,6 +43,7 @@ export function SignalFormulaBar({
 }: {
   value: string;
   error: FormulaError | null;
+  warnings?: FormulaWarning[];
   validating: boolean;
   operators: OperatorSpec[];
   fields: string[];
@@ -230,5 +232,11 @@ export function SignalFormulaBar({
         )}
       </div>
     )}
+    {!error && warnings.length > 0 && warnings.map((warn, idx) => (
+      <div key={`${warn.code}-${idx}`} className="sg-formula-warn" role="status">
+        <TxIcon name="alert" />
+        <span>{warn.message}</span>
+      </div>
+    ))}
   </section>;
 }

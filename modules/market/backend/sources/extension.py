@@ -129,10 +129,17 @@ class ExtensionSource(Source):
 
     async def configure(self, source_id: str, values: dict) -> dict:
         result = await self._call(source_id, "configure", {"sourceId": source_id, "values": values})
-        secret = {item["name"] for item in (self.descriptor.get("settings") or []) if item.get("secret")}
+        declared = self.descriptor.get("settings") or []
+        secret = {item["name"] for item in declared if item.get("secret")}
         plain = {name: value for name, value in values.items() if name not in secret}
         self.settings.update(plain)
         self.key_configured = bool(result["keyConfigured"])
+        if isinstance(result.get("configuredSecrets"), list):
+            self.configured_secrets = {str(name) for name in result["configuredSecrets"] if name in secret}
+        elif self.key_configured:
+            self.configured_secrets = set(secret)
+        else:
+            self.configured_secrets = set()
         return result
 
     async def live(self, source_id: str, target: Target, kind: str, timeframe: str | None, price_basis: str = "last",

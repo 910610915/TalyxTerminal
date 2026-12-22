@@ -336,7 +336,21 @@ def bound_flags(weights: pd.Series, settings: dict[str, Any]) -> dict[str, str]:
 def fitted_covariance(window: pd.DataFrame, settings: dict[str, Any], model=None, *, cov_annual: float = 252.0) -> np.ndarray:
     if model is not None:
         return np.asarray(model.prior_estimator_.return_distribution_.covariance, dtype=np.float64)
-    return np.asarray(prior(settings, cov_annual=cov_annual, window_obs=len(window)).fit(window).return_distribution_.covariance, dtype=np.float64)
+    assets = list(window.columns)
+    flat = set(flat_assets(window))
+    non_flat = [a for a in assets if a not in flat]
+    if not non_flat:
+        return np.zeros((len(assets), len(assets)), dtype=np.float64)
+    if len(non_flat) == len(assets):
+        return np.asarray(prior(settings, cov_annual=cov_annual, window_obs=len(window)).fit(window).return_distribution_.covariance, dtype=np.float64)
+    sub_cov = np.asarray(
+        prior(settings, cov_annual=cov_annual, window_obs=len(window)).fit(window[non_flat]).return_distribution_.covariance,
+        dtype=np.float64,
+    )
+    cov = np.zeros((len(assets), len(assets)), dtype=np.float64)
+    idx = [assets.index(a) for a in non_flat]
+    cov[np.ix_(idx, idx)] = sub_cov
+    return cov
 
 
 def risk_shares(weights: pd.Series, window: pd.DataFrame, settings: dict[str, Any], covariance=None, *, cov_annual: float = 252.0) -> pd.Series:
@@ -399,8 +413,10 @@ def pre_strip_window(
     delisted_assets: set[str] | None = None,
     stale_assets: set[str] | None = None,
 ) -> tuple[pd.DataFrame, list[dict[str, str]]]:
-    """Strip delisted, >= 20d stale, NaN-corrupt, and zero-variance columns BEFORE covariance/Ledoit-Wolf.
+    """Strip delisted, >= 20d stale, and NaN-corrupt columns BEFORE covariance/Ledoit-Wolf.
 
+    Zero-variance / flat-return strategies (e.g. sitting in cash during the lookback window)
+    are RETAINED in the active pool rather than kicked out.
     Returns ``(active_window, dropped_records)`` where each dropped item has ``{"asset", "reason"}``.
     """
     dropped: list[dict[str, str]] = []
@@ -417,12 +433,9 @@ def pre_strip_window(
             dropped.append({"asset": name, "reason": "stale"})
             continue
         vals = window[col].to_numpy(dtype=np.float64)
-        if np.isnan(vals).any():
+        if len(vals) < 2 or np.isnan(vals).any():
             # If the column has trailing NaNs or missing observations in the fit window, exclude it.
             dropped.append({"asset": name, "reason": "missing_data"})
-            continue
-        if len(vals) < 2 or float(np.std(vals, ddof=0)) <= 1e-15:
-            dropped.append({"asset": name, "reason": "zero_variance"})
             continue
         keep_cols.append(name)
 
@@ -469,6 +482,29 @@ def fit_period(
 
     fixed = locked if locked is not None else pd.Series(dtype=float)
     residual, scale = residual_limits(settings, fixed)
+    net_frac = (float(settings["net"]) if _is_set(settings.get("net")) else 100.0) / 100.0
+    short_frac = (float(settings["short_cap"]) if _is_set(settings.get("short_cap")) else 0.0) / 100.0
+
+    # Explicit 0% target net exposure (100% cash) when long-only or unit-budget method scaled to 0.
+    if (scale <= EPS and not O.SPEC["methods"][settings["objective"]]["net"]) or (
+        abs(net_frac) <= EPS and short_frac <= EPS and fixed.empty
+    ):
+        zeros = pd.Series(0.0, index=everyone, dtype=float)
+        zeros.loc[fixed.index] = fixed
+        check_target(zeros, settings, assets, previous)
+        cov = fitted_covariance(active_window, settings, cov_annual=eff_cov_ann)
+        return {
+            "weights": zeros,
+            "riskShare": pd.Series(0.0, index=everyone, dtype=float),
+            "status": "optimal",
+            "note": t("100% held in cash."),
+            "seconds": time.perf_counter() - started,
+            "bound": bound_flags(zeros, settings),
+            "used": assets,
+            "dropped": dropped,
+            "covariance": cov,
+        }
+
     check_feasible(residual, assets)
     prev_active = None
     dropped_to = 0.0
@@ -487,6 +523,101 @@ def fit_period(
             raise SettingsError("The benchmark has no price on some days of the tracking window.", ["benchmark"])
         y = {"y": aligned}
 
+    flat_cols = set(flat_assets(active_window))
+    non_flat_assets = [a for a in assets if a not in flat_cols]
+    objective = settings["objective"]
+
+    # If ALL active columns are zero-variance (e.g. every strategy sat in cash during lookback),
+    # avoid covariance/correlation singular failures and assign equal weights scaled to target net.
+    if not non_flat_assets:
+        target_sum = (_effective_budget(residual) * scale) if O.SPEC["methods"][objective]["net"] else scale
+        weights = pd.Series(target_sum / len(assets), index=assets, dtype=float)
+        covariance = np.zeros((len(assets), len(assets)), dtype=np.float64)
+        r_shares = pd.Series(0.0, index=assets, dtype=float)
+        full_weights = weights.reindex(everyone).fillna(0.0)
+        full_weights.loc[fixed.index] = fixed
+        check_target(full_weights, settings, assets, previous)
+        return {
+            "weights": full_weights,
+            "riskShare": r_shares.reindex(everyone).fillna(0.0),
+            "status": "optimal",
+            "note": t("All active assets had zero variance over the lookback window; assigned equal weights."),
+            "seconds": time.perf_counter() - started,
+            "bound": bound_flags(full_weights, settings),
+            "used": assets,
+            "dropped": dropped,
+            "covariance": covariance,
+        }
+
+    # Risk/correlation-based methods cannot compute inverse-std or Pearson correlation on zero-variance columns.
+    # Retain flat strategies in ``used`` (never kick them out into ``dropped``), fit the estimator on non-flat
+    # columns (holding flat columns at max(0, min_weight) if min_weight > 0, else 0.0), and embed covariance.
+    _NEEDS_POSITIVE_VAR = {
+        "inverse_volatility",
+        "risk_parity",
+        "risk_budget",
+        "hrp",
+        "herc",
+        "nco",
+        "schur",
+        "max_diversification",
+    }
+    covariance = None
+    if flat_cols and objective in _NEEDS_POSITIVE_VAR:
+        min_w_flat = (
+            max(0.0, float(settings["min_weight"]) / 100.0)
+            if _is_set(settings.get("min_weight"))
+            else 0.0
+        )
+        flat_fixed = pd.Series(min_w_flat, index=[a for a in assets if a in flat_cols], dtype=float)
+        combined_fixed = pd.concat([fixed, flat_fixed]) if not fixed.empty else flat_fixed
+        sub_res, sub_scale = residual_limits(settings, combined_fixed)
+        check_feasible(sub_res, non_flat_assets)
+        sub_prev = None
+        sub_dropped_to = 0.0
+        if previous is not None:
+            prev = pd.Series(previous, index=everyone)
+            sub_prev = prev.loc[non_flat_assets].to_numpy() / max(sub_scale, 1e-12)
+            sub_dropped_to = float(prev.drop([*non_flat_assets, *combined_fixed.index]).abs().sum()) / (2 * max(sub_scale, 1e-12))
+        sub_model = estimator(
+            sub_res,
+            non_flat_assets,
+            previous=sub_prev,
+            benchmark=benchmark,
+            cov_annual=eff_cov_ann,
+            window_obs=len(active_window),
+            dropped_turnover=sub_dropped_to,
+        )
+        try:
+            sub_model.fit(active_window[non_flat_assets], **y)
+            sub_w = pd.Series(np.asarray(sub_model.weights_, dtype=np.float64) * sub_scale, index=non_flat_assets, dtype=float)
+            if not np.isfinite(sub_w).all():
+                raise RuntimeError("non-finite weights")
+        except _solver_failures() as error:
+            if "infeasible" in str(error).lower():
+                raise SettingsError(t("No feasible allocation under the requested limits ({field}).",
+                                      field=str(error)), ["constraints"]) from error
+            raise ValueError(t("Allocation solver failed. {reason}", reason=str(error))) from error
+        weights = pd.Series(0.0, index=assets, dtype=float)
+        weights.loc[non_flat_assets] = sub_w
+        weights.loc[flat_fixed.index] = flat_fixed
+        covariance = fitted_covariance(active_window, settings, cov_annual=eff_cov_ann)
+        r_shares = risk_shares(weights, active_window, settings, covariance, cov_annual=eff_cov_ann)
+        full_weights = weights.reindex(everyone).fillna(0.0)
+        full_weights.loc[fixed.index] = fixed
+        check_target(full_weights, settings, assets, previous)
+        return {
+            "weights": full_weights,
+            "riskShare": r_shares.reindex(everyone).fillna(0.0),
+            "status": status,
+            "note": note,
+            "seconds": time.perf_counter() - started,
+            "bound": bound_flags(full_weights, settings),
+            "used": assets,
+            "dropped": dropped,
+            "covariance": covariance,
+        }
+
     model = estimator(
         residual,
         assets,
@@ -496,7 +627,6 @@ def fit_period(
         window_obs=len(active_window),
         dropped_turnover=dropped_to,
     )
-    covariance = None
     try:
         model.fit(active_window, **y)
         weights = pd.Series(np.asarray(model.weights_, dtype=np.float64), index=assets, dtype=float)

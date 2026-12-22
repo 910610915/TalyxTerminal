@@ -5,13 +5,14 @@ import asyncio
 import base64
 import binascii
 import logging
+import time
 import uuid
 from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from . import bars, exports, redirects, research
+from . import avwap, bars, exports, redirects, research
 from .alert_sound import (
     DEFAULT_DURATION,
     DEFAULT_SOUND_ID,
@@ -60,6 +61,8 @@ class ChartApp:
                              self.workspaces.publish, Notifier(ctx, sound_player=self.sound_player),
                              defaults_of=lambda ws: self.defaults.get(ws, AlertDefaults().model_dump()))
         self.flows: dict[tuple[str, str], list[ChartFlow]] = {}
+        self.avwap_cache = avwap.AvwapPrefixCache()
+        self._export_downloads: dict[str, tuple[str, Path, str, str, float]] = {}
         self._ui_acks: dict[str, dict] = {}
         self._indicator_fingerprint: tuple[tuple[str, int, int], ...] | None = None
         self._indicator_sync_timer: asyncio.TimerHandle | None = None
@@ -250,7 +253,32 @@ class ChartApp:
 
     async def backfill(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
-        return await self.flow(workspace, body.chartId).backfill(body.to, body.bars)
+        return await self.flow(workspace, body.chartId).backfill(
+            body.to, body.bars, direction=body.direction, end=body.end,
+        )
+
+    async def jump_latest(self, workspace, body):
+        self.charts.entry(workspace, body.chartId)
+        return await self.flow(workspace, body.chartId).jump_latest()
+
+    async def avwap_prefix(self, workspace, body):
+        entry = self.charts.entry(workspace, body.chartId)
+        flow = self.flow(workspace, body.chartId)
+        feed = flow.shown
+        if not flow.current or feed is None or not feed.ready.is_set():
+            raise ContractError("unavailable", t("The chart has no bars yet"))
+        raw = feed.raw
+        doc = flow.document or entry.document
+        return await avwap.compute_avwap_prefix(
+            self.market,
+            raw.instrument,
+            raw.series,
+            body.anchorTime,
+            body.windowStart,
+            chart_type=doc.chartType,
+            revision_hint=int(getattr(raw, "revision", 0)),
+            cache=self.avwap_cache,
+        )
 
     async def set_view(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
@@ -436,7 +464,46 @@ class ChartApp:
 
     async def export_chart(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
-        return await asyncio.to_thread(exports.export, self.flow(workspace, body.chartId), body.format)
+        flow = self.flow(workspace, body.chartId)
+        bar_columns, indicator_snaps = exports.snapshot(flow)
+        export_name = exports.filename(flow, body.format)
+
+        def _build() -> dict:
+            columns = exports.assemble_table(bar_columns, indicator_snaps)
+            return exports.hand_over(self.export_folder, export_name, body.format, columns)
+
+        result = await asyncio.to_thread(_build)
+        now = time.time()
+        cutoff = now - 86_400
+        for stale_id in [k for k, v in self._export_downloads.items() if v[4] < cutoff]:
+            self._export_downloads.pop(stale_id, None)
+        while len(self._export_downloads) >= 256:
+            oldest_id = min(self._export_downloads, key=lambda k: self._export_downloads[k][4])
+            self._export_downloads.pop(oldest_id, None)
+        download_id = uuid.uuid4().hex
+        self._export_downloads[download_id] = (
+            workspace,
+            Path(result["file"]["path"]),
+            result["mediaType"],
+            result["filename"],
+            now,
+        )
+        return {**result, "downloadId": download_id}
+
+    def export_download(self, workspace: str, download_id: str) -> tuple[Path, str, str]:
+        entry = self._export_downloads.get(download_id)
+        if entry is None:
+            raise ContractError("not_found", t("Export download not found or expired"))
+        owner, path, media_type, fname, created = entry
+        if owner != workspace:
+            raise ContractError("not_found", t("Export download not found or expired"))
+        if time.time() - created > 86_400:
+            self._export_downloads.pop(download_id, None)
+            raise ContractError("not_found", t("Export download not found or expired"))
+        if not path.is_file():
+            self._export_downloads.pop(download_id, None)
+            raise ContractError("not_found", t("Export file is no longer available"))
+        return path, media_type, fname
 
     def templates(self) -> list[dict]:
         """Indicator, chart-settings and drawing templates: global, every workspace sees them."""
@@ -597,7 +664,8 @@ class ChartApp:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
-                "/charts/backfill": self.backfill, "/charts/view": self.set_view,
+                "/charts/backfill": self.backfill, "/charts/jump-latest": self.jump_latest,
+                "/charts/avwap-prefix": self.avwap_prefix, "/charts/view": self.set_view,
                 "/charts/refresh": self.refresh_chart,
                 "/charts/retry-indicator": self.retry_indicator, "/charts/export": self.export_chart,
                 "/panel/ack": self.ack_ui_command,

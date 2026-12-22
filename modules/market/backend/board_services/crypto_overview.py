@@ -300,11 +300,24 @@ class CryptoBoardService:
             async def _load_spark() -> dict[str, Any] | None:
                 client = entry.source.client(venue, "production")
                 ohlcv = await asyncio.wait_for(client.fetch_ohlcv(sym, "1h", limit=25), timeout=timeout)
-                closes = [float(bar[4]) for bar in (ohlcv or []) if len(bar) >= 5 and bar[4] is not None and float(bar[4]) > 0]
-                if len(closes) < 2:
+                valid_bars = [bar for bar in (ohlcv or []) if len(bar) >= 5 and bar[4] is not None and float(bar[4]) > 0]
+                if len(valid_bars) < 2:
                     return None
+                tail = valid_bars[-24:]
+                closes = [float(bar[4]) for bar in tail]
+                sp_vals = [round(x, 6 if x < 1 else 4 if x < 100 else 2) for x in closes]
+                intraday_pts = [
+                    {
+                        "t": iso_of_ns(int(bar[0]) * 1_000_000),
+                        "c": float(bar[4]),
+                        "v": float(bar[5] or 0.0) if len(bar) >= 6 and bar[5] is not None else 0.0,
+                    }
+                    for bar in tail
+                ]
                 return {
-                    "spark": [round(x, 6 if x < 1 else 4 if x < 100 else 2) for x in closes[-24:]],
+                    "spark": sp_vals,
+                    "intradaySpark": sp_vals,
+                    "intraday": intraday_pts,
                     "prev": closes[0],
                     "last": closes[-1],
                 }

@@ -1,6 +1,6 @@
 /* Live domain types for the Market board (markets, watchlists, screener, events, shared detail). */
 
-export type MarketCode = "CN" | "HK" | "US" | "CR" | "FX";
+export type MarketCode = "CN" | "HK" | "US" | "TW" | "CR" | "FX";
 export type InstrumentKind = "equity" | "index" | "fx" | "perp" | "spot";
 
 export interface Session {
@@ -91,6 +91,9 @@ export interface BoardInstrument {
   halted?: boolean;
   volatility?: number | null;
   spark?: number[];
+  intradaySpark?: number[];
+  dailySpark?: number[];
+  intraday?: IntradayPoint[];
 }
 
 export interface AvailableListItem {

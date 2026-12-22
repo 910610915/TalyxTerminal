@@ -42,6 +42,8 @@ export function focusMatchesChart(
   return true;
 }
 
+export type BackfillRequest = { to: number } | { bars: number; direction?: "backward" | "forward" };
+
 export interface HistoryHost {
   readonly ctx: ModuleContext;
   readonly chartId: string;
@@ -52,19 +54,21 @@ export interface HistoryHost {
   backfilling: boolean;
   backfillToken?: number;
   showFocus(): void;
-  settleKeepCenter?(completedRange?: { to: number } | { bars: number }, failed?: boolean): void;
-  fetchOlder(range: { to: number } | { bars: number }): void;
+  settleKeepCenter?(completedRange?: BackfillRequest, failed?: boolean): void;
+  fetchOlder(range: BackfillRequest): void;
+  updateAwayFromLatest?(): void;
   onNotice?(title: string, detail: string): void;
 }
 
-/** Brings the focus time to the middle of the view, the visible width kept; older than the window, Market's bars
-    back to it come first (the replace that follows calls this again). */
+/** Brings the focus time to the middle of the view, the visible width kept; outside the active sliding window,
+    Market's bars around it come first (the replace that follows calls this again). */
 export function showChartFocus(host: HistoryHost): void {
   const view = host.view, entry = chartEntry(host.chartId), focus = entry?.focus;
   if (!view || !focus || !entry.feed.loaded || !focusMatchesChart(focus, host.document, host.barsSeries)) return;
   const feed = entry.feed, start = "at" in focus ? focus.at : focus.from;
-  if (feed.bars.time.length && start < feed.bars.time[0]) {
-    if (feed.hasMoreBefore && !feed.limitReached) {
+  const count = feed.bars.time.length;
+  if (count && start < feed.bars.time[0]) {
+    if (feed.hasMoreBefore) {
       host.fetchOlder({ to: start });
       return;
     }
@@ -72,28 +76,39 @@ export function showChartFocus(host: HistoryHost): void {
       const earliest = new Date(feed.bars.time[0]).toISOString().slice(0, 10);
       host.onNotice?.(
         t("Go to date"),
-        feed.limitReached
-          ? t("Loaded window limit reached; earliest bar shown is {date}", { date: earliest })
-          : t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
+        t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
       );
     }
+  } else if (count && feed.hasMoreAfter && start > feed.bars.time[count - 1]) {
+    host.fetchOlder({ to: start });
+    return;
   }
   focusChart(host.chartId, null);
   if ("at" in focus) view.centerOn(Math.max(focus.at, feed.bars.time[0] ?? focus.at));
-  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[feed.bars.time.length - 1], focus.research);
+  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[count - 1], focus.research);
 }
 
-/** Scrolled near the oldest bar: Market's older bars come back as a replace of a longer window. */
+/** Scrolled near the oldest bar: Market's older bars come back as a replace of a sliding window. */
 export function backfillChartHistory(host: HistoryHost): void {
   if (host.disposed) return;
   const entry = chartEntry(host.chartId);
   if (!entry?.chart) return;
   const feed = entry.feed;
-  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore || feed.limitReached) return;
-  host.fetchOlder({ bars: BACKFILL_BARS });
+  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore) return;
+  host.fetchOlder({ bars: BACKFILL_BARS, direction: "backward" });
 }
 
-export function fetchOlderHistory(host: HistoryHost, range: { to: number } | { bars: number }): void {
+/** Scrolled near the right edge of a historical sliding window: newer bars come back and smoothly re-attach at live. */
+export function backfillChartForward(host: HistoryHost): void {
+  if (host.disposed) return;
+  const entry = chartEntry(host.chartId);
+  if (!entry?.chart) return;
+  const feed = entry.feed;
+  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreAfter) return;
+  host.fetchOlder({ bars: BACKFILL_BARS, direction: "forward" });
+}
+
+export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): void {
   if (host.backfilling) return;
   const feed = chartEntry(host.chartId).feed;
   if (!feed.loaded || !feed.current || feed.partial) return;
@@ -103,17 +118,23 @@ export function fetchOlderHistory(host: HistoryHost, range: { to: number } | { b
   const isCurrent = () => host.backfillToken === undefined || host.backfillToken === token;
   const seriesId = host.document?.series.seriesId;
   setDataLoading(host.chartId, "history");
-  const body = "to" in range ? { to: Math.round(range.to) } : { bars: Math.round(range.bars) };
-  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }).then(result => {
+  const body = "to" in range
+    ? { to: Math.round(range.to) }
+    : { bars: Math.round(range.bars), ...(range.direction ? { direction: range.direction } : {}) };
+  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }, { timeoutMs: 60_000 }).then(result => {
     if (host.disposed || !isCurrent() || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
     if (!result.loaded) {
       feed.hasMoreBefore = !result.reachedStart;
       feed.limitReached = result.limitReached;
+      if (result.hasMoreAfter !== undefined) {
+        feed.hasMoreAfter = result.hasMoreAfter;
+        host.updateAwayFromLatest?.();
+      }
       host.backfilling = false;
       if ("to" in range) {
         const pending = chartEntry(host.chartId)?.focus;
         if (pending && focusMatchesChart(pending, host.document, host.barsSeries)) {
-          if (result.reachedStart || result.limitReached) host.showFocus();
+          if (result.reachedStart || result.hasMoreAfter === false) host.showFocus();
           else focusChart(host.chartId, null);
         }
       }
@@ -329,9 +350,10 @@ export type ViewSyncPayload =
 export function buildViewSyncPayload(
   shown: { from: number; to: number; following: boolean; rightMargin: number },
   times: readonly number[],
+  hasMoreAfter = false,
 ): ViewSyncPayload | null {
   const margin = shown.rightMargin > 0 ? { rightMargin: shown.rightMargin } : {};
-  if (shown.following) {
+  if (shown.following && !hasMoreAfter) {
     const bars = shown.to - shown.from + 1;
     return Number.isFinite(bars) && bars >= 1 ? { bars, ...margin } : null;
   }
@@ -368,9 +390,10 @@ export class ChartViewSync {
 
   send(view: ChartView | null, immediate = false): void {
     const shown = view?.visibleBars();
-    const times = view?.barTimes?.() ?? chartEntry(this.chartId)?.feed.bars.time;
+    const entry = chartEntry(this.chartId);
+    const times = view?.barTimes?.() ?? entry?.feed.bars.time;
     if (!shown || !times || times.length === 0) return;
-    const payload = buildViewSyncPayload(shown, times);
+    const payload = buildViewSyncPayload(shown, times, Boolean(entry?.feed.hasMoreAfter));
     if (!payload) return;
     this.next = payload;
     if (immediate) {

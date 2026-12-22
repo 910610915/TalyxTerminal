@@ -52,21 +52,17 @@ export function formatInstrumentTitle(instrument: { name?: string | null; displa
   return raw;
 }
 
-/** Subscribe only to structural feed flags (hasBars / limitReached) so Legend chrome never re-renders per tick or hover. */
-function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean; limitReached: boolean } {
+/** Subscribe only to structural feed flags (hasBars) so Legend chrome never re-renders per tick or hover. */
+function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean } {
   const feed = entry?.feed;
   const [meta, setMeta] = useState(() => ({
     hasBars: (feed?.bars.time.length ?? 0) > 0,
-    limitReached: Boolean(feed?.limitReached),
   }));
   useEffect(() => {
     if (!feed) return;
     const sync = () => {
       const nextHasBars = feed.bars.time.length > 0;
-      const nextLimit = feed.limitReached;
-      setMeta(prev => (prev.hasBars === nextHasBars && prev.limitReached === nextLimit
-        ? prev
-        : { hasBars: nextHasBars, limitReached: nextLimit }));
+      setMeta(prev => (prev.hasBars === nextHasBars ? prev : { hasBars: nextHasBars }));
     };
     sync();
     return feed.listen(event => { if (event.kind === "bars") sync(); });
@@ -135,7 +131,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const [infoOpen, setInfoOpen] = useState(false);
   const [fpOpen, setFpOpen] = useState(false);
   const [remedyBusy, setRemedyBusy] = useState(false);
-  const { hasBars, limitReached } = useFeedStructure(entry);
+  const { hasBars } = useFeedStructure(entry);
   const status = entry?.status;
   const quiet = quietLabel(status?.state, status?.delayMinutes);
   const [shown, show] = useState("");
@@ -300,7 +296,6 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
       {more}
     </div>}
     {expanded && more && <div className="chart-data-state">{details.slice(1).map((text, i) => <div key={i}>{text}</div>)}</div>}
-    {entry.atStart && limitReached && <div className="chart-legend-row chart-data-state" title={t("Use a longer timeframe to see further back")}>{t("30,000 bar limit reached")}</div>}
     {document.comparisons.map((comparison, at) => <ComparisonRow key={comparison.id} ctx={ctx} chartId={chartId} entry={entry} comparison={comparison} color={comparison.color ?? comparisonColor(at)} />)}
     {!collapsed && document.indicators.filter(indicator => indicator.paneId === PRICE_PANE).map(row)}
     {document.indicators.some(indicator => indicator.paneId === PRICE_PANE) && <TxIconButton size="sm" className="chart-legend-toggle" label={collapsed ? t("Show indicator legend") : t("Hide indicator legend")}

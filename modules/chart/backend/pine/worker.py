@@ -168,7 +168,11 @@ _forming_io_locks: dict[str, threading.Lock] = {}
 _forming_feeds: dict[str, tuple[Path, list | None, bool, int]] = {}
 _STOP = object()
 _DRAWING_MODULES = (lib.line, lib.label, lib.box, lib.table, lib.polyline, lib.linefill)
-MAX_BARS = 30_000
+MAX_BARS = 50_000
+
+
+def _sec_key(scope: str, symbol: str, timeframe: str) -> str:
+    return f"{scope}\x1e{symbol}@{timeframe}" if scope else f"{symbol}@{timeframe}"
 
 
 _protocol = sys.stdout
@@ -596,9 +600,10 @@ def _merge_signal_payloads(
 
 
 class Series:
-    def __init__(self, syminfo: dict, bars: dict, replay: bool = False):
+    def __init__(self, syminfo: dict, bars: dict, replay: bool = False, scope: str = ""):
         self.syminfo = syminfo
         self.replay = replay
+        self.scope = scope
         keys = ("time", "closeTime", "open", "high", "low", "close", "volume")
         self.bars = [dict(zip(keys, values)) for values in zip(*(bars[key] for key in keys))]
         self.forming: dict | None = None
@@ -935,7 +940,8 @@ class Instance(threading.Thread):
                               timezone=info["timezone"])
             history_through = self.history[-1]["closeTime"] if self.history else 0
             provider = TalyxFeed(config=TalyxFeedConfig(
-                directory=str(FEEDS), history_through=history_through, replay=self.series.replay))
+                directory=str(FEEDS), history_through=history_through,
+                replay=self.series.replay, scope=self.series.scope))
             provider.history_ends_dataset = self.forming is None  # a closed market: its last bar is islast
             # Pine's last_bar_index and last_bar_time on historical bars: the dataset's last bar (the real-time
             # one when the market is open); PyneCore's live run would report each bar as its own last.
@@ -1011,9 +1017,11 @@ class Instance(threading.Thread):
         if len({(item.symbol, item.timeframe) for item in pairs}) > MAX_CONTEXTS:
             return  # the run stops at the limit in ``need``
         emitted = False
+        scope = self.series.scope
         for item in pairs:
-            if f"{item.symbol}@{item.timeframe}" not in READY:
-                emit({"id": self.instance_id, "op": "need", "symbol": item.symbol, "timeframe": item.timeframe,
+            if _sec_key(scope, item.symbol, item.timeframe) not in READY:
+                emit({"id": self.instance_id, "op": "need", "scope": scope, "symbol": item.symbol,
+                      "timeframe": item.timeframe,
                       **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
                 emitted = True
         if emitted:
@@ -1023,14 +1031,15 @@ class Instance(threading.Thread):
         """Another symbol's or timeframe's bars, when PyneCore resolves a context: Chart is asked
         and this instance's thread waits until they are written, Chart says why it cannot
         supply them, or the time runs out."""
-        key = f"{symbol}@{timeframe}"
+        scope = self.series.scope
+        key = _sec_key(scope, symbol, timeframe)
         if key not in self.needs and len(self.needs) >= MAX_CONTEXTS:
             raise MissingData(f"request.security({symbol!r}, {timeframe!r}): a script can request at most "
                               f"{MAX_CONTEXTS} symbol and timeframe pairs", [symbol, timeframe, "too_many", MAX_CONTEXTS])
         self.needs.add(key)
         with _feeds:
             FAILED.pop(key, None)
-        emit({"id": self.instance_id, "op": "need", "symbol": symbol, "timeframe": timeframe,
+        emit({"id": self.instance_id, "op": "need", "scope": scope, "symbol": symbol, "timeframe": timeframe,
               **({"calc_bars_count": self.calc_bars_count} if self.calc_bars_count else {})}, self)
         _clear_active_owner(self)
         deadline = time.monotonic() + NEED_SECONDS
@@ -1364,7 +1373,12 @@ def main() -> None:
             for instance in old.instances.values() if old else ():
                 instance.stop()
                 instances.pop(instance.instance_id, None)
-            series[message["series"]] = Series(message["syminfo"], message["bars"], bool(message.get("replay", False)))
+            series[message["series"]] = Series(
+                message["syminfo"],
+                message["bars"],
+                bool(message.get("replay", False)),
+                str(message.get("scope") or ""),
+            )
         elif op == "start":  # a new instance, or one starting again (the old run stops)
             old = instances.pop(message["id"], None)
             if old is not None:
@@ -1445,8 +1459,11 @@ def main() -> None:
             # Another symbol's or timeframe's bars: the whole history ("replace": the Host's history
             # file, then the bars after it) or one bar. Forming ticks stay in memory and flush lazily
             # to a single companion file before an instance observes them, avoiding command-thread I/O.
+            scope = str(message.get("scope") or "")
             symbol, timeframe = message["symbol"], message["timeframe"]
-            path, fpath, key = feed_file(FEEDS, symbol, timeframe), forming_file(FEEDS, symbol, timeframe), f"{symbol}@{timeframe}"
+            path = feed_file(FEEDS, symbol, timeframe, scope)
+            fpath = forming_file(FEEDS, symbol, timeframe, scope)
+            key = _sec_key(scope, symbol, timeframe)
             if message["kind"] == "replace":
                 # Give any stopped instances referencing this secondary feed a brief grace period to close child readers before replacing the file.
                 draining = stopping_by_need.pop(key, ())
@@ -1520,14 +1537,16 @@ def main() -> None:
         elif op == "feed_drop":
             # The Host let the feed go (its file stays until a new history replaces it): a run that asks
             # for it again waits for that history.
-            key = f"{message['symbol']}@{message['timeframe']}"
+            scope = str(message.get("scope") or "")
+            key = _sec_key(scope, message["symbol"], message["timeframe"])
             with _feeds:
                 ready.discard(key)
             with _forming_lock:
                 _forming_feeds.pop(key, None)
         elif op == "feed_failed":
             # Chart cannot supply a feed: instances waiting for it fail with why, running ones too.
-            key = f"{message['symbol']}@{message['timeframe']}"
+            scope = str(message.get("scope") or "")
+            key = _sec_key(scope, message["symbol"], message["timeframe"])
             with _feeds:
                 ready.discard(key)
                 FAILED[key] = message["message"]

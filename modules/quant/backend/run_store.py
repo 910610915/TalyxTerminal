@@ -180,6 +180,23 @@ class RunStore(RunFiles):
                        and (obj["settings"].get("fromRun") or {}).get("runId") == run_id]
             if reviews:
                 raise ContractError("conflict", t("This run is used by a review notebook."), {"objectIds": reviews})
+            alloc_refs = [
+                r["id"]
+                for r in self.records.list(RUN)
+                if not r.get("deleted")
+                and r.get("objectKind") == "allocation"
+                and r.get("workspaceId") == record["workspaceId"]
+                and any(
+                    isinstance(ref, dict) and ref.get("resolvedRunId") == run_id
+                    for ref in r.get("workspaceStrategyRefs") or []
+                )
+            ]
+            if alloc_refs:
+                raise ContractError(
+                    "conflict",
+                    t("This run is referenced by Allocation run(s) and cannot be deleted."),
+                    {"runIds": alloc_refs},
+                )
             if library_store is not None:
                 versions = library_store.versions_for_run(run_id)
                 if versions:

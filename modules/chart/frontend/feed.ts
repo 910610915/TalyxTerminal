@@ -20,13 +20,14 @@ type BarsItem = Extract<ChartItem, { type: "bars" }>;
 type IndicatorItem = Extract<ChartItem, { type: "indicator" }>;
 type ComparisonItem = Extract<ChartItem, { type: "comparison" }>;
 
-export const MAX_BARS = 30_000;
+export const MAX_BARS = 50_000;
 
 export class ChartFeed {
   lastReceivedAt: number | null = null;
   bars: Bars = emptyBars();
   priceFormat: PriceFormat = { precision: 2, minMove: 0.01 };
   hasMoreBefore = false;
+  hasMoreAfter = false;
   limitReached = false;
   /** True while the latest replace is a temporary filling page before Market's full initial window arrives. */
   partial = false;
@@ -88,16 +89,36 @@ export class ChartFeed {
       this.bars = rows;
       this.priceFormat = item.priceFormat!;
       this.hasMoreBefore = item.hasMoreBefore === true;
+      this.hasMoreAfter = item.hasMoreAfter === true;
       this.limitReached = item.limitReached === true;
       this.partial = item.partial === true;
       this.boxSize = item.boxSize ?? null;
       this.loaded = true;
       this.windowRows = item.windowRows ?? rows.time.length;
     } else if (item.op === "splice") {
+      const beforeLen = this.bars.time.length;
       this.forming = null;
       this.hasForming = false;
       truncateBars(this.bars, item.start!);
       appendBars(this.bars, rows);
+      const drop = this.bars.time.length - MAX_BARS;
+      let trimmed = false;
+      if (drop > 0) {
+        for (const col of [this.bars.time, this.bars.closeTime, this.bars.open, this.bars.high, this.bars.low, this.bars.close, this.bars.volume]) {
+          col.splice(0, drop);
+        }
+        for (const data of this.indicators.values()) {
+          for (const col of Object.values(data.values)) col.splice(0, drop);
+          for (const col of Object.values(data.colors)) col.splice(0, drop);
+          data.barIndexOffset = (data.barIndexOffset ?? 0) + drop;
+        }
+        for (const data of this.comparisons.values()) data.value.splice(0, drop);
+        this.hasMoreBefore = true;
+        trimmed = true;
+      }
+      if (trimmed || item.start! < Math.max(0, beforeLen - 1)) {
+        insertedBeforeForming = true;
+      }
     } else {
       const hadForming = this.hasForming;
       this.stripForming();
@@ -119,7 +140,6 @@ export class ChartFeed {
         }
         for (const data of this.comparisons.values()) data.value.splice(0, drop);
         this.hasMoreBefore = true;
-        this.limitReached = true;
         trimmed = true;
       }
       this.applyForming();
@@ -148,7 +168,7 @@ export class ChartFeed {
     this.forming = null;
     this.hasForming = false;
     this.bars = emptyBars();
-    this.hasMoreBefore = false; this.limitReached = false; this.partial = false; this.loaded = false;
+    this.hasMoreBefore = false; this.hasMoreAfter = false; this.limitReached = false; this.partial = false; this.loaded = false;
     for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, received: false });
     for (const data of this.comparisons.values()) data.value = [];
     this.emit({ kind: "bars", replace: true });

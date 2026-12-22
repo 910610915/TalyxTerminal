@@ -25,7 +25,7 @@ from typing import Literal
 import numpy as np
 from scipy.signal import lfilter
 
-MAX_PROJECTED_BARS = 60_000
+MAX_PROJECTED_BARS = 100_000
 MAX_STEPS_PER_BAR = 4_096  # box or range units one raw bar may cross (Renko and Range loop per unit)
 
 TIME, SOURCE_TIME, CLOSE_TIME, OPEN, HIGH, LOW, CLOSE, VOLUME, DIRECTION, CONFIRMED, BOXES = range(11)

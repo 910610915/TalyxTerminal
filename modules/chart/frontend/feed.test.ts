@@ -86,11 +86,11 @@ describe("ChartFeed", () => {
     expect(events).toEqual([]);
   });
 
-  it("trims beyond 30,000 bars while preserving Pine drawings with barIndexOffset", () => {
+  it("trims beyond 50,000 bars while preserving Pine drawings with barIndexOffset", () => {
     const feed = new ChartFeed();
     const events: string[] = [];
     feed.listen(ev => events.push(`${ev.kind}:${"replace" in ev ? ev.replace : ""}`));
-    const n = 30_000;
+    const n = 50_000;
     const arr = Array.from({ length: n }, (_, i) => i * 60_000);
     feed.takeBars({
       type: "bars", op: "replace", replay: false,
@@ -106,8 +106,10 @@ describe("ChartFeed", () => {
       type: "bars", op: "append", replay: false,
       time: [n * 60_000, (n + 1) * 60_000], closeTime: [0, 0], open: [1, 2], high: [1, 2], low: [1, 2], close: [1, 2], volume: [1, 2],
     });
-    expect(feed.bars.time.length).toBe(30_000);
+    expect(feed.bars.time.length).toBe(50_000);
     expect(feed.bars.time[0]).toBe(2 * 60_000);
+    expect(feed.hasMoreBefore).toBe(true);
+    expect(feed.limitReached).toBe(false);
     expect(events.at(-1)).toBe("bars:true");
 
     const drawData = feed.indicators.get("draw1")!;

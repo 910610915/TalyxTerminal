@@ -91,9 +91,16 @@ class AllocationAdapter(DomainAdapter):
             pool = list(params_cfg.get("pool") or [])
             pool.append({"versionId": args["fromVersion"], "group": "Strategies"})
             params_cfg["pool"] = pool
+        inherited_data = dict(args.get("_fromVersionData") or {})
+        user_data = dict(args.get("data") or {})
+        alloc_data: dict[str, Any] = {"timeframe": "1d"}
+        for key in ("since", "start", "until", "end"):
+            if inherited_data.get(key) and key not in user_data:
+                alloc_data[key] = inherited_data[key]
+        alloc_data.update(user_data)
         settings = {
             "mode": mode,
-            "data": dict(args.get("data") or {"timeframe": "1d"}),
+            "data": alloc_data,
             "params": params_cfg,
             "run": dict(args.get("run") or {}),
             "libraryInputs": dict(args.get("libraryInputs") or {}),
@@ -110,10 +117,14 @@ class AllocationAdapter(DomainAdapter):
         out = dict(settings)
         effective_mode = self.validate_mode(mode or out.get("mode"))
         out["mode"] = effective_mode
-        if "heldOutFrom" in (out.get("data") or {}) or "heldOut" in (out.get("data") or {}):
-            raise ContractError("invalid_input", t("Global heldOutFrom has been removed."))
-        if out.get("data", {}).get("timeframe", "1d") != "1d":
-            raise ContractError("invalid_input", t("Allocation requires daily observations."))
+        data_cfg = out.get("data")
+        if isinstance(data_cfg, dict):
+            if "heldOutFrom" in data_cfg or "heldOut" in data_cfg:
+                raise ContractError("invalid_input", t("Global heldOutFrom has been removed."))
+            if data_cfg.get("timeframe", "1d") != "1d":
+                raise ContractError("invalid_input", t("Allocation requires daily observations."))
+            if "adjustment" in data_cfg:
+                out["data"] = {k: v for k, v in data_cfg.items() if k != "adjustment"}
         out["params"] = P.validate_allocation_settings(out.get("params") or {}, code=effective_mode == "code")
         return out
 
@@ -173,7 +184,7 @@ class AllocationAdapter(DomainAdapter):
             "primaryObjectives": list(O.PRIMARY_OBJECTIVES),
             "advancedObjectives": list(O.ADVANCED_OBJECTIVES),
             "covariances": list(O.COVARIANCES.keys()),
-            "frequencies": ["weekly", "monthly", "quarterly", "yearly"],
+            "frequencies": ["daily", "weekly", "monthly", "quarterly", "yearly"],
             "parameters": params,
             "codeErrors": errors,
         }

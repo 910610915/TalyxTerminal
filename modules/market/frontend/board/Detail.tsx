@@ -53,7 +53,89 @@ export function openInstrumentInChart(ctx: ModuleContext | null, r: BoardInstrum
   });
 }
 
-let lastMode: "1D" | "D" = "1D";
+export interface BoardDetailModeValue {
+  mode: "1D" | "D";
+  setMode: (next: "1D" | "D") => void;
+}
+
+export const BoardDetailModeContext = createContext<BoardDetailModeValue | null>(null);
+
+export interface ResolvedDetailQuote {
+  last: number | null;
+  prev: number | null;
+  chg: number | null;
+  pct: number | null;
+}
+
+/**
+ * Resolve ``(last, prev, chg, pct)`` as a single coherent quote tuple so a partial row stub
+ * (e.g. Map click with ``pct`` only) never mixes an adjusted change % from one source with an
+ * unadjusted prior close from another (such as CN/HK ex-dividend days).
+ */
+export function resolveDetailQuote(
+  row: Pick<BoardInstrument, "last" | "prev" | "chg" | "pct">,
+  loadedInst: Pick<BoardInstrument, "last" | "prev" | "chg" | "pct"> | null,
+): ResolvedDetailQuote {
+  const rowLast = row.last ?? null;
+  const rowPrev = row.prev ?? null;
+  const rowChg = row.chg ?? null;
+  const rowPct = row.pct ?? null;
+
+  if (rowLast != null && rowPrev != null && rowPrev > 0) {
+    return {
+      last: rowLast,
+      prev: rowPrev,
+      chg: rowChg ?? (rowLast - rowPrev),
+      pct: rowPct ?? (((rowLast / rowPrev) - 1) * 100),
+    };
+  }
+
+  const loadedLast = loadedInst?.last ?? null;
+  const loadedPrev = loadedInst?.prev ?? null;
+  const loadedChg = loadedInst?.chg ?? null;
+  const loadedPct = loadedInst?.pct ?? null;
+
+  if (loadedLast != null) {
+    if (rowLast == null) {
+      return {
+        last: loadedLast,
+        prev: loadedPrev,
+        chg: loadedChg ?? (loadedPrev != null ? loadedLast - loadedPrev : null),
+        pct: loadedPct ?? (loadedPrev != null && loadedPrev > 0 ? ((loadedLast / loadedPrev) - 1) * 100 : null),
+      };
+    }
+    if (loadedPrev != null && loadedPrev > 0) {
+      const impliedPct = ((rowLast / loadedPrev) - 1) * 100;
+      if (rowPct == null || Math.abs(impliedPct - rowPct) <= 0.25) {
+        return {
+          last: rowLast,
+          prev: loadedPrev,
+          chg: rowLast - loadedPrev,
+          pct: impliedPct,
+        };
+      }
+      return {
+        last: loadedLast,
+        prev: loadedPrev,
+        chg: loadedChg ?? (loadedLast - loadedPrev),
+        pct: loadedPct ?? (((loadedLast / loadedPrev) - 1) * 100),
+      };
+    }
+    return {
+      last: rowLast,
+      prev: null,
+      chg: rowChg ?? loadedChg,
+      pct: rowPct ?? loadedPct,
+    };
+  }
+
+  return {
+    last: rowLast,
+    prev: rowPrev,
+    chg: rowChg ?? (rowLast != null && rowPrev != null ? rowLast - rowPrev : null),
+    pct: rowPct ?? (rowLast != null && rowPrev != null && rowPrev > 0 ? ((rowLast / rowPrev) - 1) * 100 : null),
+  };
+}
 
 interface DetailPayload {
   found: boolean;
@@ -147,8 +229,10 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
 }) {
   const ctx = useContext(ModuleContextProvider);
   const ctxDownload = useContext(BoardDownloadContext);
+  const ctxMode = useContext(BoardDetailModeContext);
   const triggerDownload = onDownload ?? ctxDownload;
-  const [mode, setMode] = useState<"1D" | "D">(lastMode);
+  const [localMode, setLocalMode] = useState<"1D" | "D">("1D");
+  const mode = ctxMode ? ctxMode.mode : localMode;
   const [fundingUnit, setFundingUnit] = useState<"8h" | "ann">("8h");
   const [priceBasis, setPriceBasis] = useState<PriceBasisOption>("last");
   const [loaded, setLoaded] = useState<DetailPayload | null>(null);
@@ -189,10 +273,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
   }, [ctx, keyId, r.instrumentId, r.symbol, r.code]);
 
   const loadedInst = loaded?.found && loaded.instrument ? loaded.instrument : null;
-  const liveLast = r.last ?? loadedInst?.last ?? null;
-  const livePrev = r.prev ?? loadedInst?.prev ?? null;
-  const livePct = r.pct ?? (liveLast != null && livePrev != null && livePrev > 0 ? ((liveLast / livePrev) - 1) * 100 : loadedInst?.pct ?? null);
-  const liveChg = r.chg ?? (liveLast != null && livePrev != null ? liveLast - livePrev : loadedInst?.chg ?? null);
+  const { last: liveLast, prev: livePrev, chg: liveChg, pct: livePct } = resolveDetailQuote(r, loadedInst);
   const loadedName = loadedInst?.name?.trim();
   const loadedNameIsJustCode = Boolean(
     loadedName && (loadedName === loadedInst?.code || loadedName === loadedInst?.symbol || loadedName === r.code),
@@ -223,7 +304,14 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
   const cn = item.market === "CN";
   const off = halted(item);
   const both = k === "index" || k === "fx";
-  const where = item.where ?? (item.market === "CN" ? (item.industry || t("A-shares")) : item.market === "US" ? t("US") : item.market === "HK" ? t("HK") : k === "perp" ? `${item.venue || ""} · ${t("perpetual")}` : item.venue || "");
+  const where = item.where ?? (
+    item.market === "CN" ? (item.industry || t("A-shares"))
+      : item.market === "US" ? t("US")
+        : item.market === "HK" ? t("HK")
+          : item.market === "TW" ? t("Taiwan")
+            : k === "perp" ? `${item.venue || ""} · ${t("perpetual")}`
+              : item.venue || ""
+  );
   const title = item.crypto ? item.name.replace(".P", "") : item.name;
   const code = item.crypto || k === "index" || item.noCode ? "" : item.code;
   const state = off ? t("Halted") : closed(item) ? closedLabel(item) : item.delay ?? "";
@@ -347,7 +435,10 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
     return true;
   }, "detail");
   const finScope = financials[0]?.periodScope === "cumulative" ? t("cumulative") : t("single quarter");
-  const pickMode = (next: "1D" | "D") => { lastMode = next; setMode(next); };
+  const pickMode = (next: "1D" | "D") => {
+    if (ctxMode) ctxMode.setMode(next);
+    else setLocalMode(next);
+  };
 
   return <aside className="mkb-focus" data-place={place}>
     <div className="mkb-f-head">
@@ -396,7 +487,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
                 options={[{ value: "1D", label: S.roll ? t("24h") : t("Intraday") }, { value: "D", label: t.c("chart", "Daily") }]} />
             </div>
           </div>
-          {mode === "D" ? <Daily r={item} candles={daily} w={w} h={150} /> : <Intraday r={item} points={intraday} w={w} h={150} />}
+          {mode === "D" ? <Daily r={item} candles={daily} w={w} h={150} /> : <Intraday r={item} points={intraday} w={w} h={150} onSwitchDaily={() => pickMode("D")} />}
         </div>)}
       {supportsBasis && <div className="mkb-f-crow" style={{ padding: "4px 16px 0" }}>
         <span className="avg">{t("Price basis")}</span>

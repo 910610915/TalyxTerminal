@@ -22,15 +22,37 @@ describe("Data settings pure helpers", () => {
     expect(rangeLabel("2016-01-01", "latest")).toBe("2016-01-01 – latest");
   });
 
-  it("unblocks FX:XAUUSD and FX:XAGUSD precious metals", () => {
-    expect(Data.isQuantSelectableInstrument({ venueId: "FX", marketType: "spot", assetClass: "precious_metal", identityVersion: 2 })).toBe(true);
-    expect(Data.isQuantSelectableInstrument({ venueId: "US", marketType: "spot", assetClass: "equity", identityVersion: 2 })).toBe(true);
-    const swap = {venueId: "OKX", marketType: "swap", assetClass: "crypto", identityVersion: 2,
+  it("filters instruments by workbench capability (Strategy vs Signal/Allocation/Notebook)", () => {
+    // Strategy admits Dukascopy FX/metals, CN/HK/US equities, crypto spot & linear perpetual, and MT5 CFD
+    expect(Data.isQuantSelectableInstrument({ venueId: "FX", symbol: "XAUUSD", marketType: "spot", assetClass: "precious_metal", identityVersion: 2 }, "strategy")).toBe(true);
+    expect(Data.isQuantSelectableInstrument({ venueId: "FX", symbol: "EURUSD", marketType: "spot", assetClass: "fx", identityVersion: 2 }, "strategy")).toBe(true);
+    expect(Data.isQuantSelectableInstrument({ venueId: "US", symbol: "AAPL", marketType: "spot", assetClass: "equity", identityVersion: 2 }, "strategy")).toBe(true);
+    expect(Data.isQuantSelectableInstrument({ venueId: "MT5:ICMarkets", symbol: "EURUSD", marketType: "cfd", assetClass: "fx", identityVersion: 2 }, "strategy")).toBe(true);
+    const swap = {venueId: "OKX", symbol: "BTC-USDT-SWAP", marketType: "swap", assetClass: "crypto", identityVersion: 2,
       contractOrientation: "linear", quote: "USDT", settle: "USDT", contractSize: "1"} as const;
-    expect(Data.isQuantSelectableInstrument(swap)).toBe(true);
-    expect(Data.isQuantSelectableInstrument({...swap, contractOrientation: "inverse"})).toBe(false);
-    expect(Data.isQuantSelectableInstrument({...swap, marketType: "future"})).toBe(false);
-    expect(Data.isQuantSelectableInstrument({...swap, marketType: "cfd"})).toBe(false);
+    expect(Data.isQuantSelectableInstrument(swap, "strategy")).toBe(true);
+    expect(Data.isQuantSelectableInstrument({...swap, contractOrientation: "inverse"}, "strategy")).toBe(false);
+    expect(Data.isQuantSelectableInstrument({...swap, marketType: "future"}, "strategy")).toBe(false);
+    expect(Data.isQuantSelectableInstrument({...swap, marketType: "option"}, "strategy")).toBe(false);
+
+    // Strategy blocks TW, indices, Yahoo =F and =X
+    const tw = { venueId: "XTAI", symbol: "2330.TW", marketType: "spot", assetClass: "equity", identityVersion: 2 } as const;
+    const spx = { venueId: "US", symbol: "^GSPC", marketType: "spot", assetClass: "index", identityVersion: 2 } as const;
+    const yahooFx = { venueId: "FX", symbol: "EURUSD=X", marketType: "spot", assetClass: "fx", identityVersion: 2 } as const;
+    const yahooFut = { venueId: "US", symbol: "ES=F", marketType: "future", assetClass: "commodity", identityVersion: 2 } as const;
+    expect(Data.isQuantSelectableInstrument(tw, "strategy")).toBe(false);
+    expect(Data.isQuantSelectableInstrument(spx, "strategy")).toBe(false);
+    expect(Data.isQuantSelectableInstrument(yahooFx, "strategy")).toBe(false);
+    expect(Data.isQuantSelectableInstrument(yahooFut, "strategy")).toBe(false);
+
+    // Signal / Allocation / Notebook allow TW, indices, FX, and Yahoo series, while still blocking options
+    for (const kind of ["signal", "allocation", "notebook"] as const) {
+      expect(Data.isQuantSelectableInstrument(tw, kind)).toBe(true);
+      expect(Data.isQuantSelectableInstrument(spx, kind)).toBe(true);
+      expect(Data.isQuantSelectableInstrument(yahooFx, kind)).toBe(true);
+      expect(Data.isQuantSelectableInstrument(yahooFut, kind)).toBe(true);
+      expect(Data.isQuantSelectableInstrument({...swap, marketType: "option"}, kind)).toBe(false);
+    }
   });
 
   it("strips stale list/index/universe keys when withSymbol adds a symbol", () => {

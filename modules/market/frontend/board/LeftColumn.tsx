@@ -14,11 +14,11 @@ import type { BoardInstrument, Bucket, InstrumentKind, MarketCode } from "./type
 
 export function instrumentToBoardItem(inst: Instrument): BoardInstrument {
   const venue = inst.venueId || "";
-  const isCnHkUs = venue === "CN" || venue === "HK" || venue === "US";
+  const isCnHkUsTw = venue === "CN" || venue === "HK" || venue === "US" || venue === "TW";
   const isFx = venue === "FX" || venue.startsWith("mt5:");
-  const market: MarketCode = isCnHkUs ? venue : isFx ? "FX" : "CR";
+  const market: MarketCode = isCnHkUsTw ? venue : isFx ? "FX" : "CR";
   const rawSym = inst.symbol || inst.displaySymbol || "";
-  const symbol = isCnHkUs ? rawSym : (rawSym.includes(":") ? rawSym : `${venue}:${rawSym}`);
+  const symbol = isCnHkUsTw ? rawSym : (rawSym.includes(":") ? rawSym : `${venue}:${rawSym}`);
   const rawMt = (inst.marketType || "").toLowerCase();
   const kind: InstrumentKind = inst.assetClass === "index"
     ? "index"
@@ -342,7 +342,7 @@ export function LeftColumn({
       )}
       {loading && !shownBench.length && current >= 0
         ? <TxEmpty title={t("Loading…")} />
-        : current < 0 ? chart : activeBench ? <Intraday r={activeBench} w={384} h={chartH} fill /> : null}
+        : current < 0 ? chart : activeBench ? <Intraday r={activeBench} points={activeBench.intraday} w={384} h={chartH} fill /> : null}
     </div>
     <div className="mkb-breadth">
       <div className="mkb-breadth-head">

@@ -84,6 +84,24 @@
   --tx-chart-order-3: #ABA58C;
   --tx-chart-order-4: #EEC469;
 
+  /* Analytical plot palette (isolated from general --tx-series-* and --tx-chart-* tokens).
+     Restrained steel-blue, teal-slate, muted gold, indigo, warm taupe and cool slate, avoiding brand orange, bright pink and directional green/red. */
+  --tx-plot-1: #5B9BD5;   /* Steel blue: primary analytical series */
+  --tx-plot-2: #4EA8AA;   /* Teal-slate: secondary / comparison series */
+  --tx-plot-3: #CCA452;   /* Muted gold: warm analytical series */
+  --tx-plot-4: #9684D1;   /* Soft indigo: grouped series */
+  --tx-plot-5: #AD9882;   /* Warm taupe: supplementary series */
+  --tx-plot-6: #7E8FA3;   /* Cool slate: auxiliary series */
+  /* Ordered quantile / group gradient from cool steel blue to muted gold, stepping brighter from low to high */
+  --tx-plot-order-1: #3E6EA8;
+  --tx-plot-order-2: #7E7BB8;
+  --tx-plot-order-3: #AE9D79;
+  --tx-plot-order-4: #DFB860;
+  /* Auxiliary analytical slots: restrained reference line, neutral bar/histogram, and subtle single-line area wash */
+  --tx-plot-ref: #8698AE;
+  --tx-plot-neutral: #747E8C;
+  --tx-plot-wash: rgba(91, 155, 213, .10);
+
   /* Drawing color choices are saved with user data. */
   --tx-user-palette-1: #FFFFFF;
   --tx-user-palette-2: #B8BDC8;
@@ -402,6 +420,21 @@
   --tx-chart-order-3: #857D63;
   --tx-chart-order-4: #B88618;
 
+  /* Analytical plot palette deepened for crisp contrast on warm paper-stone light surfaces */
+  --tx-plot-1: #265D96;
+  --tx-plot-2: #1B6E73;
+  --tx-plot-3: #8C6416;
+  --tx-plot-4: #5F4FA3;
+  --tx-plot-5: #7A6450;
+  --tx-plot-6: #506072;
+  --tx-plot-order-1: #23528A;
+  --tx-plot-order-2: #5D589B;
+  --tx-plot-order-3: #7E6F4E;
+  --tx-plot-order-4: #9A6E14;
+  --tx-plot-ref: #56677B;
+  --tx-plot-neutral: #67707B;
+  --tx-plot-wash: rgba(38, 93, 150, .09);
+
   --tx-glass-saturate: 180%;
   --tx-glass-fill: rgba(255, 254, 252, .36);
   --tx-glass-sheen: rgba(255, 255, 255, .24);
@@ -481,6 +514,19 @@
   --tx-red: #F04760;
   --tx-chart-grid: rgba(255, 255, 255, .055);
   --tx-chart-legend: rgba(11, 11, 13, .78);
+  --tx-plot-1: #5B9BD5;
+  --tx-plot-2: #4EA8AA;
+  --tx-plot-3: #CCA452;
+  --tx-plot-4: #9684D1;
+  --tx-plot-5: #AD9882;
+  --tx-plot-6: #7E8FA3;
+  --tx-plot-order-1: #3E6EA8;
+  --tx-plot-order-2: #7E7BB8;
+  --tx-plot-order-3: #AE9D79;
+  --tx-plot-order-4: #DFB860;
+  --tx-plot-ref: #8698AE;
+  --tx-plot-neutral: #747E8C;
+  --tx-plot-wash: rgba(91, 155, 213, .10);
   --tx-glass-fill: rgba(16, 16, 19, .62);
   --tx-glass-sheen: rgba(255, 255, 255, .04);
   --tx-glass-edge: rgba(255, 255, 255, .10);

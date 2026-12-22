@@ -75,19 +75,153 @@ def expand_axis_values(axis: dict[str, Any]) -> list[Any]:
     return vals
 
 
+def _is_strategy_row(row: dict[str, Any]) -> bool:
+    return bool(row.get("versionId") or row.get("strategyObjectId"))
+
+
+def _extract_workspace_strategy_returns(
+    strat_obj: dict[str, Any],
+    strat_run: dict[str, Any],
+    services,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Extract verified daily returns and metadata from a completed workspace Strategy single run."""
+    run_dir = services.run_store.run_dir(strat_run["id"])
+    daily_path = run_dir / "tables" / "daily.parquet"
+    if not daily_path.is_file():
+        raise ContractError(
+            "no_data",
+            t("Strategy '{name}' run has no daily returns table.", name=strat_obj["name"]),
+        )
+    daily_df = pd.read_parquet(daily_path)
+    if daily_df.empty:
+        raise ContractError(
+            "no_data",
+            t("Strategy '{name}' run has empty daily returns.", name=strat_obj["name"]),
+        )
+    report_path = run_dir / "report.json"
+    report_doc = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+    work = report_doc.get("work") or {}
+    insts = work.get("instruments") or ((strat_run.get("symbols") or {}).get("instruments") or [])
+    currencies = [inst.get("currency") for inst in insts if inst.get("currency")]
+    calendars = [inst.get("calendarId") for inst in insts if inst.get("calendarId")]
+    eff_run = (strat_run.get("effectiveSettings") or strat_run.get("settings") or {}).get("run") or {}
+    currency = str(work.get("currency") or eff_run.get("currency") or (currencies[0] if currencies else "USD"))
+    calendar_id = str(calendars[0] if len(set(calendars)) == 1 else (calendars[0] if calendars else "XNYS"))
+
+    if "closeTime" not in daily_df or daily_df["closeTime"].isna().any():
+        raise ContractError(
+            "unavailable",
+            t("Strategy '{name}' run lacks verified bar close timestamps.", name=strat_obj["name"]),
+        )
+    available = daily_df["availableAt"] if "availableAt" in daily_df else daily_df["closeTime"]
+    if available.isna().any() or (available < daily_df["closeTime"]).any():
+        raise ContractError(
+            "unavailable",
+            t("Strategy '{name}' run lacks verified availability timestamps.", name=strat_obj["name"]),
+        )
+    avail_series = pd.to_datetime(available, unit="ms", utc=True)
+    ret_col = "return" if "return" in daily_df.columns else "value"
+    out_df = pd.DataFrame({
+        "date": daily_df["date"].astype("string"),
+        "value": pd.to_numeric(daily_df[ret_col], errors="coerce").astype("float64"),
+        "availableAt": avail_series,
+    })
+    meta = {
+        "strategyObjectId": strat_obj["id"],
+        "resolvedRunId": strat_run["id"],
+        "name": strat_obj["name"],
+        "currency": currency,
+        "calendarId": calendar_id,
+        "netOfCost": True,
+    }
+    return out_df, meta
+
+
+def _freeze_workspace_strategies(
+    record: dict[str, Any],
+    services,
+    pool_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Resolve ``strategyObjectId`` pool entries to latest completed single runs and freeze their returns inside ``run_dir``."""
+    ws_rows = [r for r in pool_rows if isinstance(r, dict) and r.get("strategyObjectId") and not r.get("versionId")]
+    if not ws_rows:
+        return []
+    run_dir = services.run_store.run_dir(record["id"])
+    dest_dir = run_dir / "strategy_returns"
+    manifest_path = dest_dir / "manifest.json"
+    existing_manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    refs: list[dict[str, Any]] = []
+    manifest: dict[str, Any] = dict(existing_manifest)
+    ws_id = record["workspaceId"]
+
+    for row in ws_rows:
+        soid = str(row["strategyObjectId"])
+        parquet_path = dest_dir / f"{soid}.parquet"
+        # Preserve already-frozen returns when re-running from an existing run (`ofRunId`).
+        if soid in existing_manifest and parquet_path.is_file():
+            meta = existing_manifest[soid]
+            refs.append({
+                "strategyObjectId": soid,
+                "resolvedRunId": meta["resolvedRunId"],
+                "name": meta["name"],
+            })
+            continue
+        strat_obj = services.store.get(soid)
+        if strat_obj["kind"] != "strategy" or strat_obj["workspaceId"] != ws_id:
+            raise ContractError(
+                "conflict",
+                t("Referenced strategy '{object_id}' does not belong to this workspace.", object_id=soid),
+            )
+        runs = services.run_store.list_for_object(
+            soid, workspace_id=ws_id, run_kind="single", state=COMPLETED
+        )
+        if not runs:
+            raise ContractError(
+                "conflict",
+                t(
+                    "Strategy '{name}' has no completed single run yet. Run it first before using it in Allocation.",
+                    name=strat_obj["name"],
+                ),
+            )
+        latest_run = runs[0]
+        frame, meta = _extract_workspace_strategy_returns(strat_obj, latest_run, services)
+        frame.to_parquet(parquet_path, index=False)
+        manifest[soid] = meta
+        refs.append({
+            "strategyObjectId": soid,
+            "resolvedRunId": latest_run["id"],
+            "name": strat_obj["name"],
+        })
+
+    write_json_atomic(manifest_path, manifest)
+    services.run_store.update(record["id"], workspaceStrategyRefs=refs)
+    return refs
+
+
 def _load_strategy_snapshots(
     services,
     pool_rows: list[dict[str, Any]],
+    *,
+    strategy_returns_dir: Path | None = None,
 ):
-    """Load immutable ``strategy_returns`` snapshots referenced by ``pool[*].versionId``."""
+    """Load immutable ``strategy_returns`` snapshots (``versionId``) and frozen workspace strategy returns (``strategyObjectId``)."""
     strat_returns: dict[str, pd.Series] = {}
     strat_known = {}
     strat_calendars: dict[str, str] = {}
     enriched_pool: list[dict[str, Any]] = []
 
+    ws_manifest: dict[str, Any] = {}
+    if strategy_returns_dir is not None and (strategy_returns_dir / "manifest.json").is_file():
+        ws_manifest = json.loads((strategy_returns_dir / "manifest.json").read_text(encoding="utf-8"))
+
     for row in pool_rows:
         r = dict(row)
         vid = r.get("versionId")
+        soid = r.get("strategyObjectId") if not vid else None
         if vid:
             item, ver = services.library.store.require_kind(str(vid), {"strategy_returns"})
             frame = services.library.store.read_values_frame(str(vid))
@@ -114,6 +248,43 @@ def _load_strategy_snapshots(
             strat_known[ticker] = pd.Series(pd.DatetimeIndex(availability).as_unit("ms").asi8, index=dts)
             strat_returns[ticker] = series
             strat_calendars[ticker] = ver["calendarId"]
+        elif soid:
+            soid_s = str(soid)
+            if strategy_returns_dir is None or soid_s not in ws_manifest:
+                raise ContractError(
+                    "conflict",
+                    t("Frozen returns for workspace strategy '{object_id}' are missing; re-run the allocation.", object_id=soid_s),
+                )
+            parquet_path = strategy_returns_dir / f"{soid_s}.parquet"
+            if not parquet_path.is_file():
+                raise ContractError(
+                    "not_found",
+                    t("Frozen returns table for workspace strategy '{object_id}' is missing.", object_id=soid_s),
+                )
+            meta = ws_manifest[soid_s]
+            frame = pd.read_parquet(parquet_path)
+            dts = pd.to_datetime(frame["date"], utc=True).dt.tz_localize(None).dt.normalize()
+            vals = pd.to_numeric(frame["value"], errors="coerce").to_numpy(dtype=np.float64)
+            if dts.duplicated().any() or not np.isfinite(vals).all():
+                raise ContractError("invalid_input", t("Expected one finite strategy return per trading day."))
+            series = pd.Series(vals, index=dts)
+            ticker = soid_s
+            if ticker in strat_returns:
+                raise ContractError("invalid_input", t("Each strategy in the pool needs a unique identifier."))
+            r["ticker"] = ticker
+            r["strategyObjectId"] = soid_s
+            r["resolvedRunId"] = meta["resolvedRunId"]
+            r.setdefault("group", "Strategies")
+            r["currency"] = meta["currency"]
+            r["calendarId"] = meta["calendarId"]
+            r["netOfCost"] = bool(meta.get("netOfCost", True))
+            r["name"] = meta["name"]
+            availability = pd.to_datetime(frame["availableAt"], utc=True)
+            if availability.isna().any():
+                raise ContractError("invalid_input", t("Every strategy return needs an availability time."))
+            strat_known[ticker] = pd.Series(pd.DatetimeIndex(availability).as_unit("ms").asi8, index=dts)
+            strat_returns[ticker] = series
+            strat_calendars[ticker] = meta["calendarId"]
         enriched_pool.append(r)
     return strat_returns, strat_calendars, enriched_pool, strat_known
 
@@ -202,12 +373,12 @@ def _reconcile_pool_rows_with_bars(pool_rows, bars, info):
     instruments = info["instruments"]
     by_column = {i["column"]: i for i in instruments}
     aliases = column_aliases(instruments, list(by_column))
-    snapshot_names = {row["ticker"] for row in pool_rows if row.get("versionId")}
+    snapshot_names = {row["ticker"] for row in pool_rows if _is_strategy_row(row)}
     out, seen = [], set()
-    if not any(not row.get("versionId") for row in pool_rows):
+    if not any(not _is_strategy_row(row) for row in pool_rows):
         pool_rows = [*({"instrumentId": i["instrumentId"]} for i in instruments), *pool_rows]
     for row in pool_rows:
-        if row.get("versionId"):
+        if _is_strategy_row(row):
             out.append(row)
             continue
         name = row.get("instrumentId") or row["ticker"]
@@ -241,7 +412,7 @@ async def _freeze_for_allocation(services, settings, pool_rows, call, *, strateg
     list_id = selection["list_id"]
     index = selection["index"]
     symbols = normalize_symbol_list([*(selection["symbols"] or []),
-                                     *(r for r in pool_rows if not r.get("versionId"))])
+                                     *(r for r in pool_rows if not _is_strategy_row(r))])
     freeze_id = settings.get("freezeId") or data.get("freezeId")
     if not freeze_id:
         if symbols and list_id:
@@ -253,15 +424,20 @@ async def _freeze_for_allocation(services, settings, pool_rows, call, *, strateg
             first = min(s.index.min() for s in strategy_returns.values()).date().isoformat()
             last = max(s.index.max() for s in strategy_returns.values()).date().isoformat()
             allocation.update(strategyStart=first, strategyEnd=last,
-                              strategyCalendars=sorted({r["calendarId"] for r in pool_rows if r.get("versionId")}))
+                              strategyCalendars=sorted({r["calendarId"] for r in pool_rows if _is_strategy_row(r) and r.get("calendarId")}))
         if not symbols and not list_id and not index:
             if not strategy_returns:
                 raise ContractError("invalid_input", t("Expected daily strategy returns."))
             freeze_id = await services.freeze.allocation_auxiliaries(first, last, allocation)
         else:
+            req_extras = list(data.get("extras") or [])
+            if selection["by_code"]:
+                for extra_name in ("shares", "st", "fx"):
+                    if extra_name not in req_extras:
+                        req_extras.append(extra_name)
             result = await services.freeze.freeze_bars(
                 symbols=symbols or None, list_id=list_id, index=index, timeframe=data.get("timeframe", "1d"),
-                start=start or "2020-01-01", end=end, extras=data.get("extras"),
+                start=start or "2020-01-01", end=end, extras=req_extras or None,
                 allocation=allocation, export=False, call=call, by_code=selection["by_code"])
             freeze_id = result["freezeId"]
     return freeze_id
@@ -376,7 +552,11 @@ async def prepare_allocation(record, args, services, call):
     pool = allocation_pool(settings)
     if record["runKind"] == "sweep":
         sweep_axes(axes, settings, pool, services.run_store.run_dir(record["id"]) / "source", record["entry"])
-    returns, _, pool, _ = await asyncio.to_thread(_load_strategy_snapshots, services, pool)
+    await asyncio.to_thread(_freeze_workspace_strategies, record, services, pool)
+    strat_dir = services.run_store.run_dir(record["id"]) / "strategy_returns"
+    returns, _, pool, _ = await asyncio.to_thread(
+        _load_strategy_snapshots, services, pool, strategy_returns_dir=strat_dir if strat_dir.is_dir() else None
+    )
     return await _freeze_for_allocation(
         services, settings, pool, call, strategy_returns=returns,
         sweep_rates=any(a["name"] == "risk_free" and "tbill" in expand_axis_values(a) for a in axes),
@@ -388,14 +568,19 @@ async def compute_allocation(record, args, services, *, check=False):
     code = settings["mode"] == "code"
     data = record["dataRequest"]
     pool = allocation_pool({**settings, "data": data})
-    strat_returns, strat_calendars, pool_rows, strat_known = _load_strategy_snapshots(services, pool)
+    run_id = record["id"]
+    run_dir = services.run_store.run_dir(run_id)
+    strat_dir = (services.root / "strategy_returns") if (services.root / "strategy_returns").is_dir() else (
+        run_dir / "strategy_returns" if (run_dir / "strategy_returns").is_dir() else None
+    )
+    strat_returns, strat_calendars, pool_rows, strat_known = _load_strategy_snapshots(
+        services, pool, strategy_returns_dir=strat_dir
+    )
     bars, info, mkt_calendars, zones, delisted_dates = await _allocation_data(
         services, record["freezeId"], strat_returns, strat_calendars)
     pool_rows = _reconcile_pool_rows_with_bars(pool_rows, bars, info)
     params = {**settings["params"], "pool": pool_rows}
     bars, base_params = _wire_fx_and_benchmark(record, params, pool_rows, bars, info)
-    run_id = record["id"]
-    run_dir = services.run_store.run_dir(run_id)
     source = services.entry(record) if code else None
     if code and not source:
         raise ContractError("invalid_input", t("The allocation code is missing."))
@@ -574,12 +759,45 @@ async def publish_allocation_run(
 
     if "availableAt" not in periods_df or periods_df["availableAt"].isna().any():
         raise ContractError("no_data", t("Recalculate the allocation to obtain a verified availability time."))
-    pool = (run.get("effectiveSettings") or run["settings"])["params"].get("pool") or []
+    eff_params = (run.get("effectiveSettings") or run["settings"])["params"]
+    pool = eff_params.get("pool") or []
+    # Hard guard: NEVER auto-publish unpublished workspace strategies; explicitly ask the user to publish first.
+    unpublished_ws = [
+        str(r.get("name") or r.get("strategyObjectId"))
+        for r in pool
+        if isinstance(r, dict) and r.get("strategyObjectId") and not r.get("versionId")
+    ]
+    if not unpublished_ws:
+        for ref in run.get("workspaceStrategyRefs") or []:
+            if isinstance(ref, dict) and ref.get("strategyObjectId"):
+                unpublished_ws.append(str(ref.get("name") or ref["strategyObjectId"]))
+    if unpublished_ws:
+        raise ContractError(
+            "conflict",
+            t(
+                "Publish the referenced workspace strategy ({names}) before publishing this Allocation snapshot.",
+                names=", ".join(dict.fromkeys(unpublished_ws)),
+            ),
+            {"unpublishedStrategies": list(dict.fromkeys(unpublished_ws))},
+        )
     identities = {r["ticker"]: r.get("instrumentId") or r.get("versionId") or r["ticker"] for r in pool}
+    freq = str(eff_params.get("frequency") or "monthly")
+    _HORIZON_DAYS = {"daily": 2, "weekly": 10, "monthly": 35, "quarterly": 100, "yearly": 370}
+    horizon_td = pd.Timedelta(days=_HORIZON_DAYS.get(freq, 35))
+    records_list = periods_df.to_dict(orient="records")
     rows = []
-    for rec in periods_df.to_dict(orient="records"):
+    for idx_rec, rec in enumerate(records_list):
         held_from = str(rec["heldFrom"])[:10]
-        avail_ts = rec["availableAt"]
+        avail_ts = pd.Timestamp(rec["availableAt"])
+        if avail_ts.tzinfo is None:
+            avail_ts = avail_ts.tz_localize("UTC")
+        if idx_rec + 1 < len(records_list):
+            next_avail = pd.Timestamp(records_list[idx_rec + 1]["availableAt"])
+            if next_avail.tzinfo is None:
+                next_avail = next_avail.tz_localize("UTC")
+            valid_until = next_avail
+        else:
+            valid_until = avail_ts + horizon_td
         for col in weight_cols:
             rows.append({
                 "date": held_from,
@@ -588,8 +806,9 @@ async def publish_allocation_run(
                 "field": "weight",
                 "value": float(rec[col]),
                 "availableAt": avail_ts,
+                "validUntil": valid_until,
             })
-    frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["date", "instrument", "field", "value", "availableAt"])
+    frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["date", "instrument", "field", "value", "availableAt", "validUntil"])
     src_dir = run_dir / "source"
     return services.library.publish_from_frame(
         kind="allocation",

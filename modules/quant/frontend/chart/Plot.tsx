@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { intlLocale, TxSegmented, useThemeVersion } from "@talyx/sdk";
 import { crosshairLook, hoverMarks, hoverModel, isZoomable, plainLayout, spreadLabels, thinLine, axisUnits, type HoverPoint } from "./look";
-import { drawOrder, drawsNothing, endLabel, figureKeys, paintFigure, type ChartKey, type PlotFigure } from "./paint";
+import { drawOrder, drawsNothing, endLabel, figureKeys, paintFigure, PLOT_COLORWAY, type ChartKey, type PlotFigure } from "./paint";
 import { chartGroup, chartSection, offersLog, type ChartGroup, type ChartMember } from "./group";
 import "./chart.css";
 
@@ -34,6 +34,8 @@ const SERIES_LABELS: Record<string, string> = {
   "Equity": t("Equity"),
   "Leverage": t("Leverage"),
   "Balance": t("Balance"),
+  "Cash": t("Cash"),
+  "OOS equity": t("OOS equity"),
   "Maintenance margin": t("Maintenance margin"),
   "Margin at 1× leverage": t("Margin at 1× leverage"),
 };
@@ -310,7 +312,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
     const marksShown = lines && !horizontal;
     const layout: Record<string, unknown> = {
       template: { layout: { xaxis: xLook, yaxis: yLook, scene: { xaxis: axisLook, yaxis: axisLook, zaxis: axisLook }, polar: { bgcolor: token("--tx-clear") }, coloraxis: { colorbar: { outlinewidth: 0 } } } },
-      colorway: [10, 6, 9, 12, 7, 11, 14, 8, 13, 15].map(index => token(`--tx-user-palette-${index}`)),
+      colorway: PLOT_COLORWAY.map(token),
       xaxis: { ...xLook, ...spike }, yaxis: yLook,
       ...nativeLayout,
       paper_bgcolor: token("--tx-clear"),

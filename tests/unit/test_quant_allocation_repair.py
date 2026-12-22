@@ -63,9 +63,8 @@ def test_no_hidden_fallback_and_exposure_limits():
     assert result["weights"].sum() == pytest.approx(.5)
     result = work.fit_period(frame, {"objective": "max_return", "min_weight": -50, "short_cap": 0})
     assert result["weights"].min() >= -1e-6
-    frame["A"] = 0.
     with pytest.raises(work.SettingsError):
-        work.fit_period(frame, {"max_turnover": 0}, previous=np.array([1., 0., 0., 0.]))
+        work.fit_period(frame, {"max_turnover": 0}, previous=np.array([1., 0., 0., 0.]), delisted_assets={"A"})
     with pytest.raises(work.SettingsError):
         work.fit_free_function(frame.drop(columns="A"), lambda w, p: [2, -.5, -.5])
 

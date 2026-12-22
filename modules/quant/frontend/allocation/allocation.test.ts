@@ -3,6 +3,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import {
   allocationApi,
   allocationNotices,
+  cashRateLabel,
   covariancePeriod,
   groupDisplay,
   assetLabel,
@@ -29,12 +30,15 @@ import {
   benchmarkSyntaxError,
   buildPoolRows,
   defaultGroupBps,
+  FREQUENCY_LABELS,
   listValues,
   poolImpact,
   normalizeGroupCosts,
   shownDay,
   withStrategySnapshot,
+  withWorkspaceStrategy,
 } from "./Settings";
+import { flattenAllocationSettings } from "./Results";
 import { axisLabel, buildSweepAxisOptions, DEFAULT_SWEEP_AXIS_NAMES } from "./SweepGrid";
 import { allocationKeyNumbers } from "./Work";
 import { readAxis } from "./axis";
@@ -438,5 +442,106 @@ describe("Slimmed Allocation 14-method capabilities & PoolSheet logic", () => {
     expect(badBudget.budget.Stocks).toBeTruthy();
     expect(badBudget.budgetTotal).toBeTruthy();
     expect(badBudget.first).toBeTruthy();
+  });
+
+  it("supports daily frequency, cash holding display, workspace strategies (strategyObjectId), and translated settings snapshot", async () => {
+    expect(FREQUENCY_LABELS.daily).toBe("Daily");
+
+    // Cash holding normalized and rendered in weight evolution when under-invested
+    const runRow = normalizeAllocationRunRow({
+      runId: "r_cash",
+      number: 2,
+      runKind: "single",
+      state: "completed",
+      numbers: { cagr: 0.06, vol: 0.08, sharpe: 0.75, maxDrawdown: -0.05, turnover: 0.2, cashWeight: 0.3, cashRateBasis: "irx" },
+    });
+    expect(runRow.metrics?.cashWeight).toBeCloseTo(0.3);
+    expect(runRow.metrics?.cashRateBasis).toBe("irx");
+    const cashFig = buildWeightEvolutionFigure(
+      { "2025-01-02": { SPY: 0.7 } },
+      [{ ticker: "SPY", group: "Funds" }],
+      "group",
+    );
+    expect(cashFig?.data.map((tr: any) => tr.name)).toEqual(["Funds", "Uninvested cash"]);
+    expect((cashFig?.data[1] as { y: number[] }).y[0]).toBeCloseTo(30);
+
+    // Workspace strategy references preserved in buildPoolRows, withWorkspaceStrategy, sanitizeAllocationParams, differsFrom, assetLabel
+    const wsRows = withWorkspaceStrategy([], {
+      objectId: "strat_1",
+      name: "Momentum Alpha",
+      runId: "run_9",
+      runNumber: 9,
+      runState: "completed",
+      currency: "USD",
+    });
+    expect(wsRows).toHaveLength(1);
+    expect(wsRows[0]).toMatchObject({ kind: "workspace_strategy", strategyObjectId: "strat_1", group: "Strategies", resolvedRunId: "run_9" });
+    expect(withWorkspaceStrategy(wsRows, { objectId: "strat_1", name: "Momentum Alpha", runId: "run_9", runNumber: 9, runState: "completed" })).toHaveLength(1);
+    expect(buildPoolRows({}, wsRows)[0]).toMatchObject({ kind: "workspace_strategy", strategyObjectId: "strat_1" });
+    expect(assetLabel(wsRows, "strat_1")).toBe("Momentum Alpha");
+    expect(sanitizeAllocationParams({ pool: wsRows }).pool).toEqual([
+      { ticker: "Momentum Alpha", name: "Momentum Alpha", group: "Strategies", currency: "USD", from: "", kind: "workspace_strategy", strategyObjectId: "strat_1", resolvedRunId: "run_9" },
+    ]);
+    expect(differsFrom({ pool: wsRows }, { pool: wsRows }).size).toBe(0);
+
+    const ctx = {
+      actions: {
+        call: vi.fn(async () => ({
+          items: [
+            { objectId: "strat_1", name: "Momentum Alpha", representativeRun: { runId: "run_9", number: 9, state: "completed" } },
+          ],
+          nextCursor: null,
+        })),
+      },
+    } as unknown as ModuleContext;
+    const wsList = await allocationApi(ctx).listWorkspaceStrategies();
+    expect(wsList).toEqual([
+      { objectId: "strat_1", name: "Momentum Alpha", runId: "run_9", runNumber: 9, runState: "completed", currency: undefined },
+    ]);
+
+    // Settings snapshot translates all keys cleanly (zero raw snake_case or derived camelCase identifiers)
+    const flat = flattenAllocationSettings({
+      objective: "min_risk",
+      frequency: "daily",
+      covariance: "ledoit_wolf",
+      risk_free: "tbill",
+      annualization: 252,
+      covAnnual: 52,
+      covFreq: "weekly",
+      crossTimezone: true,
+      fxColumns: { "HK:0700": { column: "FX:HKD_USD", invert: false } },
+      benchmarkColumns: ["SPY"],
+    });
+    const flatKeys = flat.map(([k]) => k);
+    expect(flatKeys).not.toContain("annualization");
+    expect(flatKeys).not.toContain("covAnnual");
+    expect(flatKeys).not.toContain("fxColumns");
+    expect(flatKeys).not.toContain("benchmarkColumns");
+    expect(flat).toEqual([
+      ["Objective", "Minimum risk"],
+      ["Frequency", "Daily"],
+      ["Covariance", "Ledoit-Wolf"],
+      ["Risk-free", "T-bill (^IRX)"],
+      ["Return annualization", "252"],
+      ["Covariance annualization", "52"],
+      ["Covariance frequency", "Weekly (W-FRI)"],
+      ["Cross-timezone pool", "On"],
+    ]);
+
+    // Cash rate labels handle tbill, irx, fixed, and zero cleanly
+    expect(cashRateLabel("tbill")).toBe("T-bill (^IRX)");
+    expect(cashRateLabel("irx")).toBe("T-bill (^IRX)");
+    expect(cashRateLabel("fixed")).toBe("Fixed rate");
+    expect(cashRateLabel("zero")).toBe("0% cash rate");
+
+    // #19: Target total allocation / net exposure (0-100%) is exposed & preserved for non-net methods (HRP, equal_weight, risk_parity)
+    for (const nonNet of ["hrp", "herc", "nco", "schur", "equal_weight", "inverse_volatility", "risk_parity", "risk_budget", "benchmark_tracking"]) {
+      expect(isFieldVisible("net", { objective: nonNet })).toBe(true);
+    }
+    expect(sanitizeAllocationParams({ objective: "hrp", net: 70 }).net).toBe(70);
+    expect(buildAllocationParamsPatch({ objective: "hrp", net: 70 }, { objective: "min_risk", net: 70 }).net).toBe(70);
+    expect(allocationFieldErrors({ objective: "hrp", net: 120 }, DEFAULT_CAPABILITIES, ["Stocks"]).net).toContain("0%");
+    expect(allocationFieldErrors({ objective: "hrp", net: 70 }, DEFAULT_CAPABILITIES, ["Stocks"]).net).toBeUndefined();
+    expect(advancedSummary({ objective: "hrp", net: 70 })).toContain("net 70%");
   });
 });

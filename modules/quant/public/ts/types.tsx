@@ -845,8 +845,11 @@ objectId: string
  */
 axes: [Axis, ...(Axis)[]]
 windowType: ("anchored" | "rolling")
-trainMonths: number
-testMonths: number
+unit?: ("day" | "week" | "month")
+trainLength?: (number | null)
+testLength?: (number | null)
+trainMonths?: (number | null)
+testMonths?: (number | null)
 warmupBars?: (number | null)
 pickBy?: ("sharpe" | "cagr" | "calmar")
 }
@@ -931,8 +934,11 @@ targetKind?: (("signal" | "allocation" | "strategy") | null)
 }
 export interface WalkWindow {
 windowType?: ("anchored" | "rolling")
-trainMonths: number
-testMonths: number
+unit?: ("day" | "week" | "month")
+trainLength?: (number | null)
+testLength?: (number | null)
+trainMonths?: (number | null)
+testMonths?: (number | null)
 warmupBars?: (number | null)
 }
 export interface ValidationResult {

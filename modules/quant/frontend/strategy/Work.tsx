@@ -9,9 +9,11 @@ import type { LookaheadBadge, Stats, StrategyWork } from "./api";
 const sign = (value: number, digits: number) => (value > 0 ? "+" : value < 0 ? "−" : "") + nf(Math.abs(value), digits);
 
 export function costsText(value: number): string {
-  const digits = value !== 0 && Math.abs(value) < 0.001 ? 2 : 1;
-  const shown = pct(value, digits);
-  return (/[1-9]/.test(shown) ? "−" : "") + shown;
+  if (Math.abs(value) < 5e-7) return "0.0%";
+  const digits = Math.abs(value) < 0.001 ? 2 : 1;
+  const shown = pct(Math.abs(value), digits);
+  if (!/[1-9]/.test(shown)) return shown;
+  return (value > 0 ? "−" : "+") + shown;
 }
 
 export function benchNames(label: string | null | undefined): {short: string; long: string} {
@@ -31,6 +33,7 @@ function costsTitle(work: StrategyWork): string {
     [t.c("trading costs", "Spread"), costs.spread],
     [t("Impact"), costs.impact],
     [t("Funding"), costs.funding],
+    [t("Swap"), costs.swap ?? 0],
     [t("Borrow"), costs.borrow],
   ]
     .filter(([, value]) => Number(value) !== 0)
@@ -128,11 +131,15 @@ export function KeyNumbersRow({
   go(section: string): void;
 }) {
   const lhText = lookaheadText(lookahead);
+  const sampleNote = work.shortSample
+    ? (work.shortSampleNotice || t("Short sample (< 60 days): annualized metrics are less stable."))
+    : null;
   return <div className="qx-keys">
     <TxKeyNumbers items={keyNumbers(work, go, compared)} />
-    {(lhText || work.warnings.length > 0) && (
+    {(lhText || sampleNote || work.warnings.length > 0) && (
       <div className="qx-notes" role="status">
-        {lhText && <span className={lookahead?.status === "mismatch" ? "qx-warn" : undefined}>{lhText}</span>}
+        {lhText && <span className={lookahead?.status === "mismatch" || lookahead?.status === "leak_detected" ? "qx-warn" : undefined}>{lhText}</span>}
+        {sampleNote && <span>{sampleNote}</span>}
         {work.warnings.map((note, index) => <span key={index}>{note}</span>)}
       </div>
     )}

@@ -26,12 +26,17 @@ import {
   buildQuantileFigure,
   buildTurnoverFigure,
   defaultSignalTab,
+  signalModeLabel,
   signalResultTabs,
   type CrossSectionRow,
   type SignalApi,
+  type SignalMode,
   type SignalResultsBundle,
   type SignalTabId,
 } from "./api";
+import { ALGO_LABELS, FEATURE_SETS } from "./SignalSetup";
+import { intervalName } from "../DataSettings";
+import { symbolEntryDisplay, type SymbolEntry } from "../objects";
 
 const STYLE_LABELS: Record<string, string> = {
   "Beta": t("Beta (252d)"),
@@ -43,17 +48,153 @@ const STYLE_LABELS: Record<string, string> = {
   "Size": t.c("factor", "Size"),
 };
 
-function flattenSettings(settings: Record<string, unknown>, prefix = ""): [string, string][] {
+const SIGNAL_SETTING_LABELS: Record<string, () => string> = {
+  mode: () => t("Mode"),
+  formula: () => t("Formula"),
+  labelFormula: () => t("Label formula"),
+  "data.adjustment": () => t("Prices"),
+  "data.since": () => t("From"),
+  "data.start": () => t("From"),
+  "data.until": () => t("To"),
+  "data.end": () => t("To"),
+  "data.timeframe": () => t("Interval"),
+  "data.symbols": () => t("Symbols"),
+  "data.list": () => t("Research list"),
+  "data.listId": () => t("Research list"),
+  "data.index": () => t("Index"),
+  "data.universe": () => t("Universe"),
+  "data.candidates": () => t("Candidates"),
+  minNames: () => t("Min names"),
+  libraryInputs: () => t("Library inputs"),
+  returnClock: () => t("Return clock"),
+  holding: () => t("Holding"),
+  delay: () => t("Delay"),
+  groups: () => t("Quantiles"),
+  costBps: () => t("Trade cost"),
+  borrowPct: () => t("Short borrow"),
+  extremes: () => t("Extremes"),
+  scale: () => t("Scale"),
+  neutralize: () => t("Neutralize"),
+  "filters.halted": () => t("Exclude halted bars"),
+  "filters.newListingDays": () => t("Min listing age"),
+  "filters.illiquidPercentile": () => t("Drop bottom liquidity"),
+  inputs: () => t("Inputs"),
+  weighting: () => t("Weighting"),
+  window: () => t("Window"),
+  minValidDays: () => t("Min valid days"),
+  negativeIc: () => t("Negative IC"),
+  minCoverage: () => t("Min coverage"),
+  postScale: () => t("Post-scale"),
+  algorithm: () => t("Algorithm"),
+  featureSet: () => t("Feature set"),
+  trainBars: () => t("Train bars"),
+  valBars: () => t("Validation bars"),
+  testBars: () => t("Test bars"),
+  stepBars: () => t("Step bars"),
+  expanding: () => t("Expanding training window"),
+  seed: () => t("Seed"),
+  "hyperparams.n_estimators": () => t("Trees"),
+  "hyperparams.iterations": () => t("Iterations"),
+  "hyperparams.learning_rate": () => t("Learning rate"),
+  "hyperparams.num_leaves": () => t("Max leaves"),
+  "hyperparams.max_depth": () => t("Max depth"),
+  "hyperparams.depth": () => t("Tree depth"),
+  "hyperparams.min_child_samples": () => t("Min leaf samples"),
+  "hyperparams.subsample": () => t("Row subsample"),
+  "hyperparams.colsample_bytree": () => t("Feature subsample"),
+  "hyperparams.alpha": () => t("Regularization (alpha)"),
+};
+
+const SIGNAL_SKIP_KEYS = new Set(["data.freezeId", "data.extras", "data.byCode", "freezeId"]);
+
+function formatSignalSettingValue(key: string, v: unknown): string {
+  if (typeof v === "boolean") return v ? t("On") : t("Off");
+  if (key === "mode") return signalModeLabel(String(v) as SignalMode);
+  if (key === "data.adjustment") {
+    return v === "split_dividend" ? t("Split & dividend") : v === "split" ? t("Split only") : v === "raw" ? t("Unadjusted") : String(v);
+  }
+  if (key === "data.timeframe") return intervalName(String(v));
+  if ((key === "data.until" || key === "data.end") && v === "latest") return t("Latest close");
+  if (key === "weighting") {
+    return v === "equal" ? t("Equal weight") : v === "rolling_ic" ? t("Rolling IC") : v === "rolling_icir" ? t("Rolling ICIR") : String(v);
+  }
+  if (key === "algorithm") return ALGO_LABELS[String(v)] ?? String(v);
+  if (key === "featureSet") return FEATURE_SETS.find(item => item.value === String(v))?.label ?? String(v);
+  if (key === "returnClock") return v === "next_open_to_next_open" ? t("Next open → Next open") : t("Close → Close");
+  if (key === "extremes") return v === "mad3" ? t("MAD × 3") : v === "pct1" ? t("1% / 99% winsorize") : t("None");
+  if (key === "scale" || key === "postScale") return v === "zscore" ? t("Z-score") : v === "rank" ? t("Rank [0, 1]") : t("None");
+  if (key === "neutralize") {
+    return v === "industry" ? t("Industry") : v === "size" ? t("Size") : v === "industry+size" ? t("Industry + Size") : t("None");
+  }
+  if (key === "negativeIc") return v === "clip_zero" ? t("Clip to zero") : t("Flip sign");
+  if (key === "filters.illiquidPercentile" && typeof v === "number") return `${Math.round(v * 100)}%`;
+  if (key === "minCoverage" && typeof v === "number") return `${Math.round(v * 100)}%`;
+  return String(v);
+}
+
+export function flattenSignalSettings(settings: Record<string, unknown>, prefix = ""): [string, string][] {
   const rows: [string, string][] = [];
   for (const [k, v] of Object.entries(settings)) {
-    const label = prefix ? `${prefix}.${k}` : k;
+    const path = prefix ? `${prefix}.${k}` : k;
     if (v === null || v === undefined || v === "") continue;
+    const stripped = path.replace(/^(run|params)\./, "");
+    if (SIGNAL_SKIP_KEYS.has(stripped) || SIGNAL_SKIP_KEYS.has(path)) continue;
+    if (stripped === "data.start" && settings.since !== undefined && settings.since !== "") continue;
+    if (stripped === "data.end" && settings.until !== undefined && settings.until !== "") continue;
+    if (stripped === "data.listId" && settings.list !== undefined && settings.list !== "") continue;
+    const label = SIGNAL_SETTING_LABELS[stripped]?.() ?? SIGNAL_SETTING_LABELS[k]?.() ?? stripped;
     if (Array.isArray(v)) {
-      rows.push([label, v.length === 0 ? t("none") : `${v.length} items`]);
+      if (stripped === "data.symbols" || stripped === "data.candidates") {
+        if (v.length === 0) {
+          rows.push([label, t("None")]);
+        } else if (v.length <= 3) {
+          const shown = v.map(item => (typeof item === "string" || (typeof item === "object" && item !== null)
+            ? symbolEntryDisplay(item as SymbolEntry)
+            : String(item)));
+          rows.push([label, shown.join(", ")]);
+        } else {
+          rows.push([label, t("{count} symbols", { count: v.length })]);
+        }
+      } else {
+        rows.push([label, v.length === 0 ? t("None") : t("{count} items", { count: v.length })]);
+      }
     } else if (typeof v === "object") {
-      rows.push(...flattenSettings(v as Record<string, unknown>, label));
+      if (stripped === "data.index") {
+        const rec = v as Record<string, unknown>;
+        const inst = rec.instrument as Record<string, unknown> | undefined;
+        const name = String(inst?.displaySymbol ?? inst?.symbol ?? rec.symbol ?? "");
+        const at = rec.at ? ` (${String(rec.at)})` : "";
+        if (name) rows.push([label, `${name}${at}`]);
+      } else if (stripped === "data.candidates") {
+        const rec = v as Record<string, unknown>;
+        if (rec.index && typeof rec.index === "object") {
+          const idxRec = rec.index as Record<string, unknown>;
+          const inst = idxRec.instrument as Record<string, unknown> | undefined;
+          const name = String(inst?.displaySymbol ?? inst?.symbol ?? idxRec.symbol ?? "");
+          if (name) rows.push([label, name]);
+        } else if (Array.isArray(rec.symbols)) {
+          const syms = rec.symbols;
+          const text = syms.length === 0
+            ? t("None")
+            : syms.length <= 3
+              ? syms.map(item => (typeof item === "string" || (typeof item === "object" && item !== null)
+                ? symbolEntryDisplay(item as SymbolEntry)
+                : String(item))).join(", ")
+              : t("{count} symbols", { count: syms.length });
+          rows.push([label, text]);
+        } else if (typeof rec.list === "string" && rec.list) {
+          rows.push([label, rec.list]);
+        } else if (typeof rec.listId === "string" && rec.listId) {
+          rows.push([label, rec.listId]);
+        }
+      } else if (stripped === "libraryInputs") {
+        const entries = Object.entries(v as Record<string, unknown>).filter(([, val]) => Boolean(val));
+        if (entries.length) rows.push([label, t("{count} items", { count: entries.length })]);
+      } else {
+        rows.push(...flattenSignalSettings(v as Record<string, unknown>, path));
+      }
     } else {
-      rows.push([label, String(v)]);
+      rows.push([label, formatSignalSettingValue(stripped, v)]);
     }
   }
   return rows;
@@ -494,7 +635,7 @@ export function SignalResults({
                 <div className="fx-rtable sg-card-pad">
                   <table className="fx-g">
                     <tbody>
-                      {flattenSettings(ovTab.settings).map(([k, v]) => (
+                      {flattenSignalSettings(ovTab.settings).map(([k, v]) => (
                         <tr key={k}>
                           <td className="l fx-t3">{k}</td>
                           <td className="l fx-num">{v}</td>

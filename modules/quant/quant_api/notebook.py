@@ -20,6 +20,7 @@ Design invariants:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -154,12 +155,22 @@ def _format_metric_value(key: str, value: Any) -> str:
 class RunHandle:
     """Stateless handle to a Quant run's frozen summary, materials, and tables."""
 
-    def __init__(self, summary: dict[str, Any], materials: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        summary: dict[str, Any],
+        materials: dict[str, Any] | None = None,
+        *,
+        tables: dict[str, pd.DataFrame] | None = None,
+        data_view: ResearchData | None = None,
+        report: dict[str, Any] | None = None,
+    ):
         self._summary = dict(summary)
         self._materials = dict(materials or {})
         self.cell: int | None = self._summary.get("cell")
-        self._data_cache: ResearchData | None = None
-        self._table_cache: dict[str, pd.DataFrame] = {}
+        self._data_cache: ResearchData | None = data_view
+        self._table_cache: dict[str, pd.DataFrame] = {k: v.copy() for k, v in (tables or {}).items()}
+        self._report: dict[str, Any] | None = report
+        self._in_memory: bool = bool(tables is not None or report is not None)
 
     @property
     def run_id(self) -> str:
@@ -245,7 +256,11 @@ class RunHandle:
         date: str | None = None,
         filter: dict[str, Any] | None = None,
     ) -> pd.DataFrame:
-        """Read a run table via ``quant.read_run_table`` (using Parquet ``format='file'``)."""
+        """Read a run table via ``quant.read_run_table`` (or from in-memory notebook run tables)."""
+        if self._in_memory:
+            if name in self._table_cache:
+                return self._table_cache[name].copy()
+            raise KeyError(f"Table {name!r} is not available on this in-memory run.")
         payload: dict[str, Any] = {"runId": self.run_id, "table": name, "format": "file"}
         selected = self.cell if cell is None else cell
         if selected is not None:
@@ -263,6 +278,17 @@ class RunHandle:
 
     def part(self, part_name: str, **kwargs: Any) -> dict[str, Any]:
         """Read a deep run section or pure-memory calculation via ``quant.read_run``."""
+        if self._in_memory and self._report is not None:
+            if part_name == "results":
+                return {"runId": self.run_id, "part": "results", "data": self._report}
+            if part_name == "summary":
+                return self.summary
+            sections = self._report.get("sections") or {}
+            if part_name in sections:
+                return {"runId": self.run_id, "part": part_name, "data": sections[part_name]}
+            if part_name in self._report:
+                return {"runId": self.run_id, "part": part_name, "data": self._report[part_name]}
+            raise KeyError(f"Part {part_name!r} is not available on this in-memory run.")
         payload: dict[str, Any] = {"runId": self.run_id, "part": part_name, **kwargs}
         if self.cell is not None:
             payload.setdefault("cell", self.cell)
@@ -497,28 +523,263 @@ def run(run_id: str, *, cell: int | None = None) -> RunHandle:
     return RunHandle(summary, materials)
 
 
-def backtest(
-    strategy: str,
+class _InMemoryFreezeStore:
+    """Read-only adapter letting ``strategy_inputs.load_market_data_from_freeze`` consume ``ResearchData`` in-process."""
+
+    def __init__(self, bars: pd.DataFrame, info: dict[str, Any], extras: dict[str, Any] | None = None):
+        self._bars = bars
+        self._info = info
+        self._extras = dict(extras or {})
+
+    def read_bars(self, _freeze_id: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+        return self._bars, self._info
+
+    def read_extra(self, _freeze_id: str, kind: str) -> Any:
+        return self._extras.get(kind)
+
+
+def _run_inprocess_strategy(
+    strategy: Any,
     params: dict[str, Any] | None = None,
     *,
+    research_data: ResearchData | None = None,
+    symbols=None,
+    timeframe: str = "1d",
+    start: str | None = None,
+    end: str | None = None,
+    list: str | None = None,
+    index: dict[str, Any] | None = None,
+    adjustment: str = "split_dividend",
+    run_settings: dict[str, Any] | None = None,
     temp_signal: pd.DataFrame | pd.Series | dict[str, Any] | None = None,
     signal_param: str = "signal",
     timing_rule: str = "closeAt",
     available_at_col: str | None = None,
     poll_interval: float = 0.25,
 ) -> RunHandle:
-    """Run a strategy backtest from a notebook via ``quant.start_run(mode='notebook_backtest')``.
+    """Run a Strategy class or instance directly in-process over frozen ``ResearchData`` (preserves cell closures)."""
+    if __package__ and "." in __package__:
+        from ..backend import strategy_inputs
+        from ..native.strategy_engine.clock import ClockEngine
+        from ..native.strategy_engine.report import build_report
+        from .research import _bind_parameters
+    else:
+        from backend import strategy_inputs
+        from native.strategy_engine.clock import ClockEngine
+        from native.strategy_engine.report import build_report
+        from quant_api.research import _bind_parameters
 
-    - If ``temp_signal`` is a DataFrame/Series, writes it as Parquet inside Quant's per-``run_id``
-      private staging directory (``TALYX_RUN_STAGING_DIR``, never system TEMP) and cleans it up.
-    - Polls ``platform.tasks.get(taskId)`` (reading ``progress.runId``/``number``) and cancels
-      via ``platform.tasks.cancel(taskId)`` on ``KeyboardInterrupt``.
-    - Returns a ``RunHandle`` hydrated via ``quant.read_run``.
+    if research_data is None:
+        if symbols is None and list is None and index is None:
+            raise ValueError("Pass data=ResearchData or symbols=/list=/index= with start= when backtesting a Strategy class.")
+        research_data = data(
+            symbols=symbols,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            list=list,
+            index=index,
+            adjustment=adjustment,
+            extras=["corporate_actions", "funding", "limits", "fx"],
+            poll_interval=poll_interval,
+        )
+
+    extras = dict(getattr(research_data, "_extras", None) or {})
+    info_copy = dict(research_data.info or {})
+    if not info_copy.get("calendars") and not research_data.bars.empty:
+        cals: dict[str, dict[str, Any]] = {}
+        for inst in info_copy.get("instruments") or []:
+            cid = str(inst.get("calendarId") or "24_7")
+            if cid in cals:
+                continue
+            col = inst.get("column") or inst.get("displaySymbol") or inst.get("symbol")
+            sub = research_data.bars[research_data.bars["column"] == col] if "column" in research_data.bars.columns else research_data.bars
+            sessions = {}
+            for rec in sub.to_dict(orient="records"):
+                day_key = str(rec.get("sessionDate") or "")[:10]
+                if not day_key:
+                    day_key = str(pd.Timestamp(int(rec.get("openAt") or rec.get("label")), unit="ms", tz="UTC").date())
+                o_ms = int(rec.get("openAt") or rec.get("label"))
+                c_ms = int(rec.get("closeAt") or (o_ms + 86_400_000))
+                sessions[day_key] = [o_ms, c_ms]
+            cals[cid] = {"sessions": sessions, "breaks": {}}
+        info_copy["calendars"] = cals
+    mem_store = _InMemoryFreezeStore(research_data.bars, info_copy, extras)
+
+    def _by_inst(payload: Any) -> dict[str, Any] | None:
+        if not isinstance(payload, dict):
+            return None
+        inner = payload.get("byInstrument")
+        return inner if isinstance(inner, dict) else payload
+
+    def _attach_available_at(
+        frame: pd.DataFrame,
+        *,
+        t_rule: str,
+        avail_col: str | None,
+    ) -> pd.DataFrame:
+        out = frame.copy()
+        col_name = avail_col or "availableAt"
+        if col_name in out.columns:
+            if col_name != "availableAt":
+                out = out.rename(columns={col_name: "availableAt"})
+            return out
+        if "availableAt" in out.columns:
+            return out
+        if "date" not in out.columns:
+            raise ValueError("temp_signal must contain an 'availableAt' or 'date' column.")
+        if t_rule not in _VALID_TIMING_RULES:
+            raise ValueError(f"timing_rule must be one of {_VALID_TIMING_RULES}, got {t_rule!r}")
+        sess_map: dict[str, tuple[int, int]] = {}
+        bars_df = research_data.bars
+        if bars_df is not None and not bars_df.empty:
+            for rec in bars_df.to_dict(orient="records"):
+                o_ms = int(rec.get("openAt") if rec.get("openAt") is not None else rec.get("label"))
+                c_ms = int(rec.get("closeAt") if rec.get("closeAt") is not None else (o_ms + 86_400_000))
+                d_key = str(rec.get("sessionDate") or "")[:10]
+                if not d_key:
+                    d_key = pd.Timestamp(o_ms, unit="ms", tz="UTC").strftime("%Y-%m-%d")
+                prev = sess_map.get(d_key)
+                if prev is None:
+                    sess_map[d_key] = (o_ms, c_ms)
+                else:
+                    sess_map[d_key] = (min(prev[0], o_ms), max(prev[1], c_ms))
+        date_strs = pd.to_datetime(out["date"], utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna(
+            out["date"].astype("string").str.slice(0, 10)
+        )
+        side_idx = 1 if t_rule == "closeAt" else 0
+        stamps: list[int] = []
+        for ds in date_strs:
+            pair = sess_map.get(str(ds))
+            if pair is not None:
+                stamps.append(pair[side_idx])
+            else:
+                ts = pd.Timestamp(str(ds), tz="UTC")
+                stamps.append(int(ts.value // 1_000_000) + (86_399_999 if side_idx == 1 else 0))
+        out["availableAt"] = pd.to_datetime(stamps, unit="ms", utc=True)
+        return out
+
+    signals_frames: dict[str, pd.DataFrame] | None = None
+    if temp_signal is not None:
+        if isinstance(temp_signal, dict) and temp_signal.get("path"):
+            sig_path = Path(temp_signal["path"])
+            raw_sig = pd.read_parquet(sig_path) if sig_path.suffix.lower() == ".parquet" else pd.read_csv(sig_path)
+            sig_df = _attach_available_at(
+                raw_sig,
+                t_rule=str(temp_signal.get("timingRule") or timing_rule),
+                avail_col=temp_signal.get("availableAtCol") or available_at_col,
+            )
+            signals_frames = {str(temp_signal.get("param") or signal_param): sig_df}
+        else:
+            raw_sig = _normalize_temp_signal_frame(temp_signal)
+            sig_df = _attach_available_at(raw_sig, t_rule=timing_rule, avail_col=available_at_col)
+            signals_frames = {signal_param: sig_df}
+
+    md, cfg, _info = strategy_inputs.load_market_data_from_freeze(
+        mem_store,
+        "inprocess",
+        dict(run_settings or {}),
+        terms_by_id=_by_inst(extras.get("limits") or extras.get("terms")),
+        corporate_actions_payload=_by_inst(extras.get("corporate_actions")),
+        funding_payload=_by_inst(extras.get("funding")),
+        signals_frames=signals_frames,
+        adjustment=research_data.adjustment,
+    )
+    cfg.params = dict(params or {})
+
+    _bind_parameters(params)
+    try:
+        strat_instance = strategy() if isinstance(strategy, type) else strategy
+        if not (hasattr(strat_instance, "on_bars") or hasattr(strat_instance, "on_bar")):
+            raise TypeError("strategy class/instance must define on_bars(ctx, bars) or on_bar(ctx, bar).")
+        engine = ClockEngine(md, strat_instance, cfg)
+        run_res = engine.run()
+    finally:
+        _bind_parameters(None)
+
+    report_doc = build_report(run_res, md, cfg)
+    raw_tables = report_doc.get("tables") or {}
+    tables = {
+        k: (v if isinstance(v, pd.DataFrame) else pd.DataFrame(v))
+        for k, v in raw_tables.items()
+    }
+    strat_name = strategy.__name__ if isinstance(strategy, type) else type(strategy).__name__
+    run_id = f"nb-{uuid4().hex[:12]}"
+    summary = {
+        "runId": run_id,
+        "objectId": "",
+        "objectKind": "strategy",
+        "runKind": "single",
+        "number": 0,
+        "state": "completed",
+        "name": strat_name,
+        "freezeId": research_data.info.get("freezeId"),
+        "metrics": dict((report_doc.get("work") or {}).get("stats") or {}),
+        "warnings": [*((report_doc.get("work") or {}).get("warnings") or ())],
+        "resolvedUntil": str(research_data.info.get("end") or ""),
+    }
+    return RunHandle(
+        summary,
+        {"runId": run_id, "objectKind": "strategy", "state": "completed", "files": [{"name": f"tables/{k}.parquet"} for k in tables]},
+        tables=tables,
+        data_view=research_data,
+        report=report_doc,
+    )
+
+
+def backtest(
+    strategy: str | type | Any,
+    params: dict[str, Any] | None = None,
+    *,
+    data: ResearchData | None = None,
+    symbols=None,
+    timeframe: str = "1d",
+    start: str | None = None,
+    end: str | None = None,
+    list: str | None = None,
+    index: dict[str, Any] | None = None,
+    adjustment: str = "split_dividend",
+    run_settings: dict[str, Any] | None = None,
+    temp_signal: pd.DataFrame | pd.Series | dict[str, Any] | None = None,
+    signal_param: str = "signal",
+    timing_rule: str = "closeAt",
+    available_at_col: str | None = None,
+    poll_interval: float = 0.25,
+) -> RunHandle:
+    """Run a strategy backtest from a notebook.
+
+    - When ``strategy`` is a Python class or Strategy instance, runs ``ClockEngine`` **in-process**
+      over frozen ``data`` (preserving closures, helper functions, and variables from prior cells)
+      and returns a standard ``RunHandle``.
+    - When ``strategy`` is a string objectId or name, runs via ``quant.start_run(mode='notebook_backtest')``.
     """
-    if not isinstance(strategy, str) or not strategy.strip():
-        raise ValueError("strategy must be a non-empty strategy objectId or name.")
     if timing_rule not in _VALID_TIMING_RULES:
         raise ValueError(f"timing_rule must be one of {_VALID_TIMING_RULES}, got {timing_rule!r}")
+
+    if not isinstance(strategy, str):
+        if isinstance(strategy, type) or hasattr(strategy, "on_bars") or hasattr(strategy, "on_bar"):
+            return _run_inprocess_strategy(
+                strategy,
+                params,
+                research_data=data,
+                symbols=symbols,
+                timeframe=timeframe,
+                start=start,
+                end=end,
+                list=list,
+                index=index,
+                adjustment=adjustment,
+                run_settings=run_settings,
+                temp_signal=temp_signal,
+                signal_param=signal_param,
+                timing_rule=timing_rule,
+                available_at_col=available_at_col,
+                poll_interval=poll_interval,
+            )
+        raise ValueError("strategy must be a strategy objectId/name string or a Strategy class/instance.")
+
+    if not strategy.strip():
+        raise ValueError("strategy must be a non-empty strategy objectId or name.")
 
     payload: dict[str, Any] = {"mode": "notebook_backtest", "strategy": strategy}
     if params is not None:
@@ -562,6 +823,315 @@ def backtest(
         return run(str(run_id))
     finally:
         _cleanup_staging_file(staged_path)
+
+
+class SignalEvaluation(dict):
+    """Structured in-process signal evaluation result with rich notebook summary rendering."""
+
+    def _repr_mimebundle_(self, include=None, exclude=None) -> dict[str, Any]:
+        metrics = self.get("metrics") or {}
+        rows = [
+            {"name": k, "code": "", "text": _format_metric_value(k, v)}
+            for k, v in list(metrics.items())[:6]
+            if v is not None
+        ]
+        return {
+            "text/plain": repr(dict(self)),
+            "application/vnd.talyx.runsummary+json": {
+                "label": t("Signal Evaluation"),
+                "title": str(self.get("name") or "Signal"),
+                "meta": f"holding={self.get('holding')} · groups={self.get('groupsCount')}",
+                "rows": rows,
+            },
+        }
+
+
+def evaluate_signal(
+    signal: pd.DataFrame | pd.Series,
+    research_data: ResearchData,
+    *,
+    holding: int = 5,
+    delay: int = 1,
+    return_clock: str = "close_to_close",
+    groups: int = 5,
+    cost_bps: float = 5.0,
+    borrow_pct: float = 0.0,
+    filter_halted: bool = True,
+    new_listing_days: int = 0,
+    illiquid_percentile: float = 0.0,
+    name: str | None = None,
+) -> SignalEvaluation:
+    """Evaluate a cross-sectional signal DataFrame in-process over ``ResearchData`` using ``native.signal_engine``."""
+    import numpy as np
+
+    if __package__ and "." in __package__:
+        from ..native.signal_engine.evaluator import evaluate_signal as _eval_native
+        from ..native.signal_engine.panel import (
+            SignalPanel,
+            parse_industry_extra,
+            parse_shares_extra,
+        )
+    else:
+        from native.signal_engine.evaluator import evaluate_signal as _eval_native
+        from native.signal_engine.panel import (
+            SignalPanel,
+            parse_industry_extra,
+            parse_shares_extra,
+        )
+
+    if not isinstance(research_data, ResearchData):
+        raise TypeError("research_data must be a ResearchData instance returned by q.data(...).")
+
+    extras = dict(getattr(research_data, "_extras", None) or {})
+    panel = SignalPanel.from_bars(
+        research_data.bars,
+        research_data.info,
+        adjustment=research_data.adjustment,
+    )
+    if extras.get("industry") is not None:
+        raw_ind = extras["industry"]
+        if isinstance(raw_ind, pd.DataFrame):
+            panel.industry = raw_ind.reindex(index=panel.dates, columns=panel.columns)
+        else:
+            panel.industry = parse_industry_extra(
+                raw_ind,
+                panel.dates,
+                panel.columns,
+                panel.info,
+                close_times=panel.close_times,
+            )
+    if extras.get("shares") is not None:
+        raw_sh = extras["shares"]
+        if isinstance(raw_sh, np.ndarray):
+            panel.shares = raw_sh
+        else:
+            panel.shares = parse_shares_extra(
+                raw_sh,
+                panel.dates,
+                panel.columns,
+                panel.info,
+                close_times=panel.close_times,
+            )
+    if extras.get("fx"):
+        fx_df = research_data._fx_frame() if hasattr(research_data, "_fx_frame") else None
+        if fx_df is not None:
+            aligned_fx = fx_df.reindex(index=panel.dates, columns=panel.columns).ffill().fillna(1.0)
+            panel.fx = aligned_fx.to_numpy(dtype=np.float64)
+
+    elig, _ = panel.filter_mask(
+        filter_halted=filter_halted,
+        new_listing_days=int(new_listing_days),
+        illiquid_percentile=float(illiquid_percentile),
+        min_keep=max(3, int(groups)),
+    )
+    panel.eligible = elig
+
+    # Align signal DataFrame (wide date x symbol OR tidy long date/symbol/value) to panel (T, N).
+    if isinstance(signal, pd.Series):
+        wide = signal.unstack() if isinstance(signal.index, pd.MultiIndex) else signal.to_frame()
+    elif isinstance(signal, pd.DataFrame):
+        cols_l = {str(c).lower(): c for c in signal.columns}
+        if "date" in cols_l and "symbol" in cols_l and "value" in cols_l:
+            tmp = signal.copy()
+            tmp["_dt"] = pd.to_datetime(tmp[cols_l["date"]], utc=True)
+            wide = tmp.pivot_table(index="_dt", columns=cols_l["symbol"], values=cols_l["value"], aggfunc="last")
+        else:
+            wide = signal.copy()
+    else:
+        raise TypeError("signal must be a pandas DataFrame or Series.")
+
+    if isinstance(wide.index, pd.DatetimeIndex):
+        if wide.index.tz is None:
+            wide = wide.copy()
+            wide.index = wide.index.tz_localize("UTC")
+        else:
+            wide = wide.copy()
+            wide.index = wide.index.tz_convert("UTC")
+    aligned = wide.reindex(index=panel.dates, columns=panel.columns)
+    sig_arr = np.where(panel.eligible, aligned.to_numpy(dtype=np.float64), np.nan)
+    fwd, _, _ = panel.forward_returns(holding=int(holding), delay=int(delay), return_clock=return_clock)
+    ev = _eval_native(
+        panel,
+        sig_arr,
+        fwd,
+        holding=int(holding),
+        delay=int(delay),
+        return_clock=return_clock,
+        n_groups=int(groups),
+        cost_bps=float(cost_bps),
+        borrow_pct=float(borrow_pct),
+    )
+    return SignalEvaluation({
+        "name": name or "Signal",
+        "holding": int(holding),
+        "groupsCount": int(groups),
+        "metrics": ev.get("metrics") or {},
+        "sections": ev.get("tabs") or ev.get("sections") or {},
+        "dailyTable": ev.get("dailyTable"),
+        "raw": ev,
+    })
+
+
+_CHART_INLINE_LIMIT = 256_000
+
+
+def _iso_utc(val: Any) -> str:
+    if isinstance(val, (int, float)):
+        return dt.datetime.fromtimestamp(int(val) / 1000.0, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    text = str(val).strip()
+    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+        return f"{text}T00:00:00Z"
+    ts = pd.Timestamp(text)
+    ts = ts.tz_convert("UTC") if ts.tzinfo is not None else ts.tz_localize("UTC")
+    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _is_file_ref(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("path"), str)
+        and isinstance(obj.get("sha256"), str)
+        and isinstance(obj.get("bytes"), int)
+    )
+
+
+def show_in_chart(
+    target: RunHandle | dict[str, Any],
+    *,
+    symbol: str | None = None,
+    timeframe: str | None = None,
+    chart_id: str | None = None,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Push a Quant run's ResearchLayer or a custom ResearchLayer dict into the optional Chart module.
+
+    - Uses ``quant.read_run(part="chartLayer")`` for persisted runs and builds a schema-valid
+      ``ResearchLayer`` for in-process ``RunHandle`` instances.
+    - Stages payloads larger than 256 KB to a private staging JSON file as a valid ``FileRef``
+      (``{path, sha256, bytes}``) and writes via ``chart.write_chart`` (``create`` or ``edit``).
+    - Raises a clear error when the optional ``chart`` module is unavailable.
+    """
+    layer: dict[str, Any]
+    if isinstance(target, RunHandle):
+        layer = {}
+        if not target._in_memory and target.run_id:
+            req_layer: dict[str, Any] = {"runId": target.run_id, "part": "chartLayer"}
+            if symbol:
+                req_layer["symbol"] = symbol
+            try:
+                built = _channel()("quant.read_run", req_layer, timeout=30)
+                data_part = built.get("data") if isinstance(built, dict) and isinstance(built.get("data"), dict) else built
+                if isinstance(data_part, dict) and isinstance(data_part.get("layer"), dict):
+                    layer = dict(data_part["layer"])
+            except Exception:
+                layer = {}
+        if not layer:
+            markers: list[dict[str, Any]] = []
+            fills_df = target._table_cache.get("fills")
+            inferred_sym = symbol
+            stamp_list: list[str] = []
+            if fills_df is not None and not fills_df.empty:
+                for row in fills_df.to_dict(orient="records"):
+                    row_sym = str(row.get("instrument") or row.get("symbol") or "")
+                    if symbol and row_sym and row_sym != symbol:
+                        continue
+                    if not inferred_sym and row_sym:
+                        inferred_sym = row_sym
+                    t_val = row.get("barOpenTime") if row.get("barOpenTime") is not None else (
+                        row.get("time") if row.get("time") is not None else row.get("fillTime")
+                    )
+                    if t_val is None:
+                        continue
+                    t_iso = _iso_utc(t_val)
+                    stamp_list.append(t_iso)
+                    raw_side = str(row.get("side") or "").strip().lower()
+                    side = "buy" if raw_side.startswith("b") else "sell"
+                    qty_val = float(row.get("qty") if row.get("qty") is not None else (row.get("quantity") or 0.0))
+                    markers.append({
+                        "time": t_iso,
+                        "side": side,
+                        "price": float(row.get("price") or 0.0),
+                        "quantity": qty_val,
+                    })
+            daily_df = target._table_cache.get("daily")
+            if daily_df is not None and not daily_df.empty and "date" in daily_df.columns:
+                from_iso = _iso_utc(daily_df["date"].iloc[0])
+                to_iso = _iso_utc(daily_df["date"].iloc[-1])
+            elif stamp_list:
+                from_iso, to_iso = min(stamp_list), max(stamp_list)
+            else:
+                now_iso = dt.datetime.now(tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                from_iso, to_iso = now_iso, now_iso
+            resolved_inst = inferred_sym or symbol or ""
+            layer = {
+                "id": f"quant:notebook:{target.run_id or uuid4().hex[:12]}:{resolved_inst or 'run'}",
+                "label": str(title or target.name or target.run_id or "Notebook run"),
+                "instrumentId": resolved_inst,
+                "timeframe": str(timeframe or "1d"),
+                "adjustment": "raw",
+                "window": {"from": from_iso, "to": to_iso},
+                "panes": [],
+                "series": [],
+                "markers": markers,
+            }
+        elif title and not _is_file_ref(layer):
+            layer["label"] = title
+    elif isinstance(target, dict):
+        layer = dict(target)
+        if title and not _is_file_ref(layer) and "label" not in layer:
+            layer["label"] = title
+    else:
+        raise TypeError("show_in_chart expects a RunHandle or a chart layer dict.")
+
+    layer_or_ref: dict[str, Any]
+    if _is_file_ref(layer):
+        layer_or_ref = layer
+    else:
+        encoded = json.dumps(layer, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > _CHART_INLINE_LIMIT:
+            staged = _staging_dir() / f"chart-layer-{uuid4().hex[:16]}.json"
+            staged.write_bytes(encoded)
+            layer_or_ref = {
+                "path": str(staged),
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "bytes": len(encoded),
+            }
+        else:
+            layer_or_ref = layer
+
+    try:
+        call = _channel()
+        if chart_id:
+            existing = call("chart.read_chart", {"view": "one", "chartId": chart_id}, timeout=30)
+            base_rev = int(
+                existing.get("revision")
+                if isinstance(existing, dict) and existing.get("revision") is not None
+                else ((existing.get("chart") or {}).get("revision") if isinstance(existing, dict) else 0)
+                or 0
+            )
+            operation: dict[str, Any] = {
+                "op": "edit",
+                "chartId": chart_id,
+                "baseRevision": base_rev,
+                "changes": [{"kind": "layer", "layer": layer_or_ref}],
+            }
+        else:
+            operation = {
+                "op": "create",
+                "layers": [layer_or_ref],
+            }
+            if symbol:
+                operation["symbol"] = symbol
+            if timeframe:
+                operation["timeframe"] = timeframe
+        return call("chart.write_chart", {"operation": operation}, timeout=30)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("unknown operation", "not_found", "unavailable", "no such operation", "chart")):
+            raise RuntimeError(
+                t("Chart module is not available for show_in_chart: {reason}", reason=str(exc))
+            ) from exc
+        raise
 
 
 class _LibraryClient:
@@ -756,4 +1326,4 @@ class _LibraryClient:
 
 library = _LibraryClient()
 
-__all__ = ["LibraryValues", "RunHandle", "backtest", "data", "library", "run"]
+__all__ = ["LibraryValues", "RunHandle", "SignalEvaluation", "backtest", "data", "evaluate_signal", "library", "run", "show_in_chart"]

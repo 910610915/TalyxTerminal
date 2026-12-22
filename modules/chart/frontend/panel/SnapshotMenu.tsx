@@ -18,10 +18,19 @@ export function SnapshotMenu({ ctx, chartId, binding, name }: { ctx: ModuleConte
   const toast = useTxToast();
   const fail = (error: unknown) => toast({ title: t("Couldn't finish"), detail: message(error), tone: "failed" });
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
-  const exportAs = (format: "csv" | "json" | "parquet") => post(ctx, "/charts/export", { chartId, format }).then(file => {
-    save(new Blob([Uint8Array.from(atob(file.data), char => char.charCodeAt(0))], { type: file.mediaType }), file.filename);
-    toast({ title: t("Exported {rows} rows", { rows: file.rows.toLocaleString("en-US") }), detail: file.filename });
-  }, fail);
+  const exportAs = async (format: "csv" | "json" | "parquet") => {
+    try {
+      const file = await post(ctx, "/charts/export", { chartId, format }, { timeoutMs: 60_000 });
+      const response = await ctx.routes.fetch(`/charts/export/${encodeURIComponent(file.downloadId)}`);
+      if (!response.ok) {
+        throw new Error(t("{path} answered {status}", { path: "/charts/export", status: response.status }));
+      }
+      save(await response.blob(), file.filename);
+      toast({ title: t("Exported {rows} rows", { rows: file.rows.toLocaleString("en-US") }), detail: file.filename });
+    } catch (error) {
+      fail(error);
+    }
+  };
   const viewReady = useStore(state => Boolean(state.charts[chartId]?.viewReady));
   const shown = viewReady || Boolean(binding()?.view);
   return <TxMenu label={t("Snapshot and export")} align="end" trigger={<TxButton variant="tool" size="sm" aria-label={t("Snapshot and export")}><TxIcon name="camera" /></TxButton>}

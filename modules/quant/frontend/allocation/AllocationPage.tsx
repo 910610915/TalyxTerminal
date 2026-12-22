@@ -7,7 +7,7 @@ import { useHistory } from "../shared/history";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  TxButton, TxFailure, TxIcon, TxSkeleton, useTxToast,
+  ContractError, TxButton, TxFailure, TxIcon, TxSkeleton, useTxToast,
   type ModuleContext, type TxMenuItem,
 } from "@talyx/sdk";
 import { TxRunButton, TxRunProgress } from "../ui";
@@ -41,6 +41,7 @@ import {
   type CostRow,
   type PoolRow,
   type StrategyLibraryCandidate,
+  type WorkspaceStrategyCandidate,
 } from "./api";
 import { differsFrom } from "./differs";
 import { buildAllocationParamsPatch, isFieldVisible, isMaxTurnoverDisabled } from "./settingsRules";
@@ -49,10 +50,13 @@ import {
   allocationFieldErrors,
   benchmarkSyntaxError,
   buildPoolRows,
+  COVARIANCE_LABELS,
+  FREQUENCY_LABELS,
   listValues,
   normalizeGroupCosts,
   OBJECTIVE_LABELS,
   PoolSheet,
+  RISK_MEASURE_LABELS,
 } from "./Settings";
 import { AllocationRunsDock, AllocationWork } from "./Work";
 import { AllocationResults } from "./Results";
@@ -99,11 +103,38 @@ const ALLOCATION_DIFF_LABELS: Record<string, string> = {
 
 function formatAllocValue(key: string, value: unknown): string {
   if (value == null || value === "") return "—";
-  if (key === "objective" && typeof value === "string" && Object.hasOwn(OBJECTIVE_LABELS, value)) {
-    return OBJECTIVE_LABELS[value];
-  }
   if (typeof value === "boolean") return value ? t("On") : t("Off");
-  return String(value);
+  const str = String(value);
+  if (key === "objective" && Object.hasOwn(OBJECTIVE_LABELS, str)) return OBJECTIVE_LABELS[str];
+  if ((key === "risk_measure" || key === "risk_cap_measure") && Object.hasOwn(RISK_MEASURE_LABELS, str)) {
+    return RISK_MEASURE_LABELS[str];
+  }
+  if (key === "covariance" && Object.hasOwn(COVARIANCE_LABELS, str)) return COVARIANCE_LABELS[str];
+  if (key === "frequency" && Object.hasOwn(FREQUENCY_LABELS, str)) return FREQUENCY_LABELS[str];
+  if (key === "risk_free") return str === "zero" ? t("Zero") : (str === "irx" || str === "tbill") ? t("T-bill (^IRX)") : t("Fixed");
+  if (key === "align") {
+    return str === "auto" ? t("Auto (weekly for cross-timezone)")
+      : (str === "common" || str === "daily") ? t("Daily")
+      : str === "weekly" ? t("Weekly (W-FRI)")
+      : str === "monthly" ? t("Monthly") : str;
+  }
+  if (key === "expected_returns") {
+    return str === "historical" ? t("Historical") : str === "shrunk" ? t("Shrunk") : str === "equilibrium" ? t("Equilibrium") : str;
+  }
+  if (key === "distance") {
+    return str === "pearson" ? t("Pearson")
+      : str === "kendall" ? t("Kendall")
+      : str === "spearman" ? t("Spearman")
+      : str === "covariance" ? t("Covariance")
+      : str === "mutual_information" ? t("Mutual information") : str;
+  }
+  if (key === "linkage") {
+    return str === "ward" ? t("Ward")
+      : str === "single" ? t("Single")
+      : str === "complete" ? t("Complete")
+      : str === "average" ? t("Average") : str;
+  }
+  return str;
 }
 
 export function AllocationPage({
@@ -115,6 +146,7 @@ export function AllocationPage({
   update,
   title,
   menu,
+  onOpenObject,
 }: {
   ctx: ModuleContext;
   api: Api;
@@ -124,6 +156,7 @@ export function AllocationPage({
   update(patch: Partial<ShellState>): void;
   title: ReactNode;
   menu: TxMenuItem[];
+  onOpenObject?(id: string): void;
 }) {
   const aapi = useMemo(() => allocationApi(ctx), [ctx]);
   const toast = useTxToast();
@@ -236,15 +269,24 @@ export function AllocationPage({
     return () => { live = false; };
   }, [ctx, mode, detail.id, detail.directory, detail.name, detail.developer?.projectId]);
 
-  // ── PoolSheet & Strategy Snapshots ──
+  // ── PoolSheet, Strategy Snapshots & Workspace Strategies ──
   const [poolOpen, setPoolOpen] = useState(false);
   const [snapshots, setSnapshots] = useState<StrategyLibraryCandidate[] | null>(null);
+  const [workspaceStrategies, setWorkspaceStrategies] = useState<WorkspaceStrategyCandidate[] | null>(null);
   const snapshotRequest = useRef(0);
+  const wsRequest = useRef(0);
   const loadSnapshots = useCallback(() => {
     const request = ++snapshotRequest.current;
     void aapi.listStrategySnapshots().then(
       rows => { if (snapshotRequest.current === request) setSnapshots(rows); },
       reason => { if (snapshotRequest.current === request) fail(reason); },
+    );
+  }, [aapi, fail]);
+  const loadWorkspaceStrategies = useCallback(() => {
+    const request = ++wsRequest.current;
+    void aapi.listWorkspaceStrategies().then(
+      rows => { if (wsRequest.current === request) setWorkspaceStrategies(rows); },
+      reason => { if (wsRequest.current === request) fail(reason); },
     );
   }, [aapi, fail]);
 
@@ -469,19 +511,57 @@ export function AllocationPage({
 
   const [publishOpen, setPublishOpen] = useState(false);
   const [publishBusy, setPublishBusy] = useState(false);
-  useEffect(() => setPublishOpen(false), [selected?.id, selectedCell]);
+  const [publishError, setPublishError] = useState<string | null>(null);
+  const [conflictStrategies, setConflictStrategies] = useState<{ objectId?: string; name: string }[]>([]);
+  useEffect(() => {
+    setPublishOpen(false);
+    setPublishError(null);
+    setConflictStrategies([]);
+  }, [selected?.id, selectedCell]);
+  const unpublishedInRun = useMemo(() => {
+    const seen = new Set<string>();
+    const out: { objectId?: string; name: string }[] = [];
+    for (const row of reportPool) {
+      if (row.strategyObjectId && !row.versionId && !seen.has(row.strategyObjectId)) {
+        seen.add(row.strategyObjectId);
+        out.push({ objectId: row.strategyObjectId, name: row.name || row.ticker || row.strategyObjectId });
+      }
+    }
+    for (const item of conflictStrategies) {
+      const key = item.objectId ?? item.name;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(item);
+      }
+    }
+    return out;
+  }, [reportPool, conflictStrategies]);
   const publishable = usable(selected) && (selected?.runKind === "single" ||
     sweepData?.cells.some(cell => cell.cell === selectedCell && cell.state === "completed"));
   const handlePublish = async (name: string, note: string) => {
     if (!selected || !publishable) return;
     setPublishBusy(true);
+    setPublishError(null);
     try {
       const res = await aapi.publishSnapshot(selected.id, name, note || undefined, selected.runKind === "sweep" ? selectedCell : null);
       setPublishOpen(false);
+      setConflictStrategies([]);
       toast({ title: t("Published {name} v{version}", { name: res.name, version: res.version }), tone: "info" });
       await loadRuns();
     } catch (reason) {
-      fail(reason);
+      if (reason instanceof ContractError && reason.code === "conflict") {
+        const details = reason.value.details as { unpublishedStrategies?: ({ objectId?: string; name?: string } | string)[] } | undefined;
+        if (Array.isArray(details?.unpublishedStrategies) && details.unpublishedStrategies.length > 0) {
+          setConflictStrategies(
+            details.unpublishedStrategies.map(item =>
+              typeof item === "string"
+                ? { name: item }
+                : { objectId: item.objectId, name: item.name || item.objectId || t("Strategy") },
+            ),
+          );
+        }
+      }
+      setPublishError(draftFailureMessage(reason));
     } finally {
       setPublishBusy(false);
     }
@@ -598,6 +678,7 @@ export function AllocationPage({
                 mode={mode}
                 values={values}
                 pool={pool}
+                poolSummary={universeText(data, null)}
                 capabilities={capabilities}
                 changed={changed}
                 extraChangedCount={extraChangedCount}
@@ -773,8 +854,10 @@ export function AllocationPage({
         pool={pool}
         costs={costs}
         snapshots={snapshots}
+        workspaceStrategies={workspaceStrategies}
         onClose={() => setPoolOpen(false)}
         onLoadSnapshots={loadSnapshots}
+        onLoadWorkspaceStrategies={loadWorkspaceStrategies}
         data={data} values={values} api={api} draft={draft} objectId={detail.id}
         onApply={(nextData, nextPool, nextCosts, extra, universeCode) => draft.save({
           data: nextData, params: {...values, ...extra, pool: nextPool, costs: nextCosts},
@@ -800,7 +883,10 @@ export function AllocationPage({
         defaultName={detail.name}
         source={[selected && "#" + selected.number, cellTitle, finished?.settings.data?.since, finished?.resolvedUntil].filter(Boolean).join(" · ")}
         busy={publishBusy}
-        onClose={() => setPublishOpen(false)}
+        unpublishedStrategies={unpublishedInRun}
+        error={publishError}
+        onOpenStrategy={onOpenObject}
+        onClose={() => { setPublishOpen(false); setPublishError(null); }}
         onPublish={(name, note) => void handlePublish(name, note)}
       />
       {restoreDialog}

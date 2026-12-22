@@ -47,6 +47,7 @@ function venueToMarket(venue: string): MarketCode {
   if (venue === "CN") return "CN";
   if (venue === "HK") return "HK";
   if (venue === "US") return "US";
+  if (venue === "TW") return "TW";
   if (venue === "FX" || venue.startsWith("mt5:")) return "FX";
   return "CR";
 }
@@ -115,6 +116,9 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const quoteReqId = useRef(0);
   const perfReqId = useRef(0);
   const perfAbortRef = useRef<AbortController | null>(null);
+  const visibleFetchAbortRef = useRef<AbortController | null>(null);
+  const fetchedVisibleRef = useRef<Set<string>>(new Set());
+  const inflightVisibleRef = useRef<Set<string>>(new Set());
   const activeListRef = useRef<WatchlistRecord | null>(null);
   const viewRef = useRef<View>(view);
   viewRef.current = view;
@@ -126,6 +130,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
 
   useEffect(() => () => {
     perfAbortRef.current?.abort();
+    visibleFetchAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -249,11 +254,15 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
 
     // 2. Populate Overview/Performance/Fundamentals metrics (with abort & cross-list race guard).
     const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
+    const initialVisibleIds = allIds.slice(0, 40);
+    fetchedVisibleRef.current = new Set(initialVisibleIds);
+    inflightVisibleRef.current = new Set();
+    visibleFetchAbortRef.current?.abort();
     const ac = new AbortController();
     perfAbortRef.current = ac;
     const pSeq = ++perfReqId.current;
     void panelCall<{ metrics: Record<string, Partial<BoardInstrument>>; performanceFill?: PerformanceFillState | null }>(
-      ctx, "board_watchlist_metrics", { instrumentIds: allIds, view: viewParam }, ac.signal,
+      ctx, "board_watchlist_metrics", { instrumentIds: allIds, visibleIds: initialVisibleIds, view: viewParam }, ac.signal,
     ).then(res => {
       if (quoteReqId.current !== seq || perfReqId.current !== pSeq) return;
       setMetricsById(res.metrics ?? {});
@@ -311,7 +320,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     const seq = ++perfReqId.current;
     try {
       const res = await panelCall<{ metrics: Record<string, Partial<BoardInstrument>>; performanceFill?: PerformanceFillState | null }>(
-        ctx, "board_watchlist_metrics", { instrumentIds: allIds, view: "perf" }, ac.signal,
+        ctx, "board_watchlist_metrics", { instrumentIds: allIds, visibleIds: allIds.slice(0, 40), view: "perf" }, ac.signal,
       );
       const latestList = activeListRef.current;
       const latestCount = latestList ? latestList.sections.reduce((acc, s) => acc + s.members.length, 0) : 0;
@@ -374,8 +383,8 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
           name: inst.name || inst.displaySymbol || inst.symbol,
           market: mkt,
           venue: inst.venueId,
-          ccy: inst.quote || (mkt === "CN" ? "CNY" : mkt === "HK" ? "HKD" : "USD"),
-          dp: priceDp(lastPx, mkt === "FX" ? 4 : 2),
+          ccy: inst.quote || (mkt === "CN" ? "CNY" : mkt === "HK" ? "HKD" : mkt === "TW" ? "TWD" : "USD"),
+          dp: priceDp(lastPx, met?.dp ?? (mkt === "FX" ? 4 : 2)),
           sym: mkt === "US" || mkt === "CR",
           crypto: mkt === "CR",
           last: lastPx,
@@ -428,6 +437,62 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const fixed = totalW + 16 <= tableWidth;
 
   const visibleRows = groups.flatMap(g => closedSections.has(g.id ?? g.name) ? [] : ordered(g.rows, allCols, sort));
+  const visibleRowIdsKey = visibleRows.map(r => r.instrumentId || "").join(",");
+  const visibleRowsRef = useRef(visibleRows);
+  visibleRowsRef.current = visibleRows;
+  const metricsByIdRef = useRef(metricsById);
+  metricsByIdRef.current = metricsById;
+
+  // Bounded enrichment of intraday sparklines for rows scrolled into view beyond the initial slice.
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el || !activeList) return;
+    let timer: number | null = null;
+    const listId = activeList.id;
+    const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
+    const requestVisible = () => {
+      const rows = visibleRowsRef.current;
+      if (!rows.length) return;
+      const rowH = 26;
+      const start = Math.max(0, Math.floor(el.scrollTop / rowH) - 6);
+      const count = Math.max(20, Math.ceil((el.clientHeight || 600) / rowH) + 12);
+      const sliceIds = rows
+        .slice(start, start + count)
+        .map(r => r.instrumentId)
+        .filter((id): id is string => Boolean(id));
+      const needed = sliceIds
+        .filter(id => !fetchedVisibleRef.current.has(id) && !inflightVisibleRef.current.has(id) && !(metricsByIdRef.current[id]?.intradaySpark?.length))
+        .slice(0, 40);
+      if (!needed.length) return;
+      visibleFetchAbortRef.current?.abort();
+      inflightVisibleRef.current.clear();
+      needed.forEach(id => inflightVisibleRef.current.add(id));
+      const ac = new AbortController();
+      visibleFetchAbortRef.current = ac;
+      void panelCall<{ metrics: Record<string, Partial<BoardInstrument>> }>(
+        ctx, "board_watchlist_metrics", { instrumentIds: needed, visibleIds: needed, view: viewParam }, ac.signal,
+      ).then(res => {
+        if (activeListRef.current?.id !== listId || ac.signal.aborted) return;
+        needed.forEach(id => fetchedVisibleRef.current.add(id));
+        if (res.metrics && Object.keys(res.metrics).length) {
+          setMetricsById(prev => ({ ...prev, ...res.metrics }));
+        }
+      }).catch(() => undefined).finally(() => {
+        needed.forEach(id => inflightVisibleRef.current.delete(id));
+      });
+    };
+    const onScroll = () => {
+      if (timer != null) window.clearTimeout(timer);
+      timer = window.setTimeout(requestVisible, 220);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    timer = window.setTimeout(requestVisible, 220);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [ctx, activeList?.id, view, visibleRowIdsKey]);
+
   const current = allRows.find(r => rowKey(r) === selected) ?? visibleRows[0] ?? null;
   const activeKey = current ? rowKey(current) : null;
 
@@ -654,7 +719,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     perfAbortRef.current = ac;
     const seq = ++perfReqId.current;
     void panelCall<{ metrics: Record<string, Partial<BoardInstrument>>; performanceFill?: PerformanceFillState | null }>(
-      ctx, "board_watchlist_metrics", { instrumentIds: allIds, view: "perf", startFill: true }, ac.signal,
+      ctx, "board_watchlist_metrics", { instrumentIds: allIds, visibleIds: allIds.slice(0, 40), view: "perf", startFill: true }, ac.signal,
     ).then(res => {
       const latestList = activeListRef.current;
       const latestCount = latestList ? latestList.sections.reduce((acc, s) => acc + s.members.length, 0) : 0;

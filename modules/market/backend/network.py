@@ -131,6 +131,7 @@ _SOURCE_NAMES: dict[str, str] = {
     "dukascopy": "Dukascopy",
     "ib": "IB Gateway",
     "futu": "OpenD",
+    "futu_openapi": "Futu OpenAPI",
     "mt5": "MT5",
     "baostock": mark("Baostock"),
     "alpaca": mark("Alpaca"),

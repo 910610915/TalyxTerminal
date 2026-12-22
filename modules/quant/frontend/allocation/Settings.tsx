@@ -33,6 +33,7 @@ import type {
   MethodCapability,
   PoolRow,
   StrategyLibraryCandidate,
+  WorkspaceStrategyCandidate,
 } from "./api";
 import {
   ADVANCED_OBJECTIVES,
@@ -94,6 +95,7 @@ export const COVARIANCE_LABELS: Record<string, string> = {
 };
 
 export const FREQUENCY_LABELS: Record<string, string> = {
+  daily: t("Daily"),
   weekly: t("Weekly"),
   monthly: t("Monthly"),
   quarterly: t("Quarterly"),
@@ -123,10 +125,10 @@ export function defaultGroupForInstrument(inst: Instrument): string {
   return map[inst.assetClass ?? ""] ?? "Other";
 }
 
-/** Merge Market symbols from data.symbols and strategy snapshot entries from params.pool into unified PoolRow[]. */
+/** Merge Market symbols from data.symbols and strategy entries (snapshots & workspace strategies) from params.pool into unified PoolRow[]. */
 export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
   const saved = Array.isArray(rawPool) ? (rawPool as PoolRow[]) : [];
-  const byTicker = new Map(saved.filter(r => !r.versionId).map(r => [r.instrumentId || r.ticker, r]));
+  const byTicker = new Map(saved.filter(r => !r.versionId && !r.strategyObjectId).map(r => [r.instrumentId || r.ticker, r]));
   const rows: PoolRow[] = [];
 
   for (const sym of data.symbols ?? []) {
@@ -145,7 +147,7 @@ export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
   }
 
   for (const item of saved) {
-    if (!item.versionId && !rows.some(r => item.instrumentId ? item.instrumentId === r.instrumentId : r.ticker === item.ticker)) {
+    if (!item.versionId && !item.strategyObjectId && !rows.some(r => item.instrumentId ? item.instrumentId === r.instrumentId : r.ticker === item.ticker)) {
       rows.push(item);
     }
     if (item.versionId) {
@@ -159,6 +161,18 @@ export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
         versionId: item.versionId, version: item.version,
         calendarId: item.calendarId,
         netOfCost: item.netOfCost,
+      });
+    } else if (item.strategyObjectId) {
+      rows.push({
+        ticker: item.ticker || item.name || item.strategyObjectId,
+        name: item.name || item.ticker || item.strategyObjectId,
+        group: item.group || "Strategies",
+        currency: item.currency,
+        from: item.from ?? "",
+        kind: "workspace_strategy",
+        strategyObjectId: item.strategyObjectId,
+        resolvedRunId: item.resolvedRunId ?? null,
+        resolvedRunNumber: item.resolvedRunNumber ?? null,
       });
     }
   }
@@ -180,6 +194,25 @@ export function withStrategySnapshot(rows: PoolRow[], snap: StrategyLibraryCandi
       versionId: snap.versionId, version: snap.version,
       calendarId: snap.calendarId,
       netOfCost: snap.netOfCost,
+    },
+  ];
+}
+
+/** Add a workspace strategy reference to pool rows (deduplicated by strategyObjectId). */
+export function withWorkspaceStrategy(rows: PoolRow[], strategy: WorkspaceStrategyCandidate): PoolRow[] {
+  if (rows.some(r => r.strategyObjectId === strategy.objectId)) return rows;
+  return [
+    ...rows,
+    {
+      ticker: strategy.name,
+      name: strategy.name,
+      group: "Strategies",
+      currency: strategy.currency ?? "",
+      from: "",
+      kind: "workspace_strategy",
+      strategyObjectId: strategy.objectId,
+      resolvedRunId: strategy.runId,
+      resolvedRunNumber: strategy.runNumber,
     },
   ];
 }
@@ -224,6 +257,7 @@ export interface AllocationFieldErrors {
   min_weight?: string;
   max_weight?: string;
   min_return?: string;
+  net?: string;
   max_turnover?: string;
   max_tracking?: string;
   risk_cap?: string;
@@ -351,6 +385,18 @@ export function allocationFieldErrors(
     }
   }
 
+  {
+    const parsed = parseOptionalNumber(values.net);
+    if (!parsed.empty) {
+      if (!parsed.ok) {
+        errors.net = t("Enter a valid percentage");
+      } else if (!caps.net && (parsed.value < 0 || parsed.value > 100)) {
+        errors.net = t("Must be between 0% and 100%");
+      }
+      recordFirst(errors.net);
+    }
+  }
+
   return errors;
 }
 
@@ -364,8 +410,10 @@ type PoolProps = {
   pool: PoolRow[];
   costs: CostRow[];
   snapshots: StrategyLibraryCandidate[] | null;
+  workspaceStrategies?: WorkspaceStrategyCandidate[] | null;
   onClose(): void;
   onLoadSnapshots(): void;
+  onLoadWorkspaceStrategies?(): void;
   onApply(data:DataSettings, pool:PoolRow[], costs:CostRow[], extra:Record<string, unknown>, code?:string):Promise<void>;
 };
 
@@ -384,7 +432,7 @@ export function poolImpact(before: PoolRow[], after: PoolRow[], values:Record<st
 }
 
 /** All edits, including membership and associated fees, are staged until Apply. */
-function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:initialCosts, snapshots, onClose, onLoadSnapshots, onApply}: PoolProps) {
+function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:initialCosts, snapshots, workspaceStrategies = null, onClose, onLoadSnapshots, onLoadWorkspaceStrategies, onApply}: PoolProps) {
   const [selection, setSelection] = useState(data);
   const [code, setCode] = useState<string | undefined>();
   const [pool, onPoolChange] = useState(initial);
@@ -393,13 +441,17 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
   const [editingSource, setEditingSource] = useState(false);
   const [addingSymbol, setAddingSymbol] = useState(!dynamic && initial.length === 0);
   const [addingStrategy, setAddingStrategy] = useState(false);
+  const [addingWorkspaceStrategy, setAddingWorkspaceStrategy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const {items:lists,error:listsError} = useResearchLists(ctx,api);
   const indexes = useIndexMaterials(ctx);
   const impact = poolImpact(initial, pool, values);
   const [shares, setShares] = useState<Record<string,string>>({});
-  const effectiveCosts = useMemo(() => normalizeGroupCosts(pool, costs), [pool, costs]);
+  const effectiveCosts = useMemo(
+    () => (dynamic && pool.length === 0 ? (costs.length ? costs : [{ group: "Stocks", bps: defaultGroupBps("Stocks") }]) : normalizeGroupCosts(pool, costs)),
+    [dynamic, pool, costs],
+  );
   const active = effectiveCosts.map(row => row.group);
   const budget = (values.budget as BudgetRow[] | undefined) ?? [];
   const nextBudget = active.map(group => ({group,share:shares[group] ?? budget.find(row => row.group === group)?.share ?? ""}));
@@ -416,12 +468,17 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
   useEffect(() => {
     if (addingStrategy && snapshots === null) onLoadSnapshots();
   }, [addingStrategy, snapshots, onLoadSnapshots]);
+  useEffect(() => {
+    if ((addingWorkspaceStrategy || pool.some(r => Boolean(r.strategyObjectId))) && workspaceStrategies === null) {
+      onLoadWorkspaceStrategies?.();
+    }
+  }, [addingWorkspaceStrategy, pool, workspaceStrategies, onLoadWorkspaceStrategies]);
 
   const updateSelection = (next:DataSettings, nextCode?:string) => {
     const keep = new Set((next.symbols ?? []).map(symbolEntryId));
     setSelection({...next, timeframe:"1d"});
     setCode(nextCode);
-    onPoolChange(buildPoolRows(next,pool.filter(r => !!r.versionId || !!r.instrumentId && keep.has(r.instrumentId))));
+    onPoolChange(buildPoolRows(next, pool.filter(r => Boolean(r.versionId || r.strategyObjectId) || (Boolean(r.instrumentId) && keep.has(r.instrumentId!)))));
     setEditingSource(false);
   };
   const onRemoveSymbol = (id:string) => {
@@ -446,18 +503,19 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
     data={selection} lists={lists} indexes={indexes} busy={busy} multiple error={listsError} onClose={() => setEditingSource(false)}
     onApply={updateSelection}/>;
 
-  const marketRows = pool.filter(r => !r.versionId);
-  const strategyRows = pool.filter(r => Boolean(r.versionId));
-  const usedVersionIds = new Set(strategyRows.map(r => r.versionId));
+  const marketRows = pool.filter(r => !r.versionId && !r.strategyObjectId);
+  const strategyRows = pool.filter(r => Boolean(r.versionId || r.strategyObjectId));
+  const usedVersionIds = new Set(strategyRows.map(r => r.versionId).filter(Boolean));
+  const usedStrategyIds = new Set(strategyRows.map(r => r.strategyObjectId).filter(Boolean));
   const availableSnapshots = (snapshots ?? []).filter(s => !usedVersionIds.has(s.versionId));
+  const availableWorkspaceStrategies = (workspaceStrategies ?? []).filter(s => !usedStrategyIds.has(s.objectId));
+  const wsById = new Map((workspaceStrategies ?? []).map(s => [s.objectId, s]));
 
+  const rowIdentity = (row: PoolRow) => row.versionId ?? row.strategyObjectId ?? row.instrumentId ?? row.ticker;
   const updateRow = (target: PoolRow, patch: Partial<PoolRow>) => {
+    const id = rowIdentity(target);
     onPoolChange(
-      pool.map(row =>
-        (target.versionId ? row.versionId === target.versionId : (row.instrumentId || row.ticker) === (target.instrumentId || target.ticker))
-          ? { ...row, ...patch }
-          : row,
-      ),
+      pool.map(row => (rowIdentity(row) === id ? { ...row, ...patch } : row)),
     );
   };
 
@@ -482,15 +540,21 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
     >
       <div className="al-poolsheet">
         <div className="qx-data-symbols">
-          {!dynamic && <TxButton size="sm" aria-pressed={addingSymbol} onClick={() => { setAddingStrategy(false); setAddingSymbol(v => !v); }}>
+          {!dynamic && <TxButton size="sm" aria-pressed={addingSymbol} onClick={() => { setAddingStrategy(false); setAddingWorkspaceStrategy(false); setAddingSymbol(v => !v); }}>
             <TxIcon name="plus" />
             <span>{t("Symbols")}</span>
           </TxButton>}
-          <TxButton size="sm" aria-pressed={addingStrategy} onClick={() => { setAddingSymbol(false); setAddingStrategy(v => !v); }}>
+          <TxButton size="sm" aria-pressed={addingStrategy} onClick={() => { setAddingSymbol(false); setAddingWorkspaceStrategy(false); setAddingStrategy(v => !v); }}>
             <TxIcon name="bookmark" />
             <span>{t("Add strategy snapshot")}</span>
           </TxButton>
-          <TxButton size="sm" variant="quiet" onClick={() => {setAddingSymbol(false);setAddingStrategy(false);setEditingSource(true);}}>
+          {onLoadWorkspaceStrategies && (
+            <TxButton size="sm" aria-pressed={addingWorkspaceStrategy} onClick={() => { setAddingSymbol(false); setAddingStrategy(false); setAddingWorkspaceStrategy(v => !v); }}>
+              <TxIcon name="bolt" />
+              <span>{t("Add workspace strategy")}</span>
+            </TxButton>
+          )}
+          <TxButton size="sm" variant="quiet" onClick={() => {setAddingSymbol(false);setAddingStrategy(false);setAddingWorkspaceStrategy(false);setEditingSource(true);}}>
             {t("Universe")}<TxIcon name="chevron"/>
           </TxButton>
         </div>
@@ -498,7 +562,7 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
         {dynamic &&
           <div>{t("Universe")} · {universeText(selection,lists,indexes.items)}</div>}
         {addingSymbol && !dynamic && <div className="qd-pool-search">
-          <QuantSymbolSearch ctx={ctx} selected={new Set((selection.symbols ?? []).map(symbolEntryId))}
+          <QuantSymbolSearch ctx={ctx} kind="allocation" selected={new Set((selection.symbols ?? []).map(symbolEntryId))}
             onSelected={inst => {
               if (marketRows.some(row => row.instrumentId === inst.instrumentId)) onRemoveSymbol(inst.instrumentId);
               else updateSelection(withSymbol(selection, inst));
@@ -555,8 +619,45 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
           </div>
         )}
 
-        {pool.length === 0 && !dynamic ? (
-          <p className="fx-empty">{t("Pool is empty. Add Market symbols, published strategy snapshots, or mix both.")}</p>
+        {addingWorkspaceStrategy && (
+          <div className="al-pool-picker" role="region" aria-label={t("Workspace strategies")}>
+            <div className="al-picker-title">{t("Workspace strategies (uses latest completed run)")}</div>
+            {workspaceStrategies === null ? (
+              <TxSkeleton width="60%" />
+            ) : availableWorkspaceStrategies.length === 0 ? (
+              <p className="fx-empty">
+                {workspaceStrategies.length > 0
+                  ? t("All workspace strategies are already in this pool.")
+                  : t("No strategies in this workspace yet.")}
+              </p>
+            ) : (
+              <div className="al-snap-list">
+                {availableWorkspaceStrategies.map(ws => (
+                  <TxButton
+                    key={ws.objectId}
+                    size="sm"
+                    variant="row"
+                    className="al-snap-row"
+                    onClick={() => {
+                      onPoolChange(withWorkspaceStrategy(pool, ws));
+                      setAddingWorkspaceStrategy(false);
+                    }}
+                  >
+                    <span>{ws.name}</span>
+                    <span className="fx-num fx-t3">
+                      {ws.runNumber != null && ws.runState === "completed"
+                        ? t("Run #{number}", { number: ws.runNumber })
+                        : t("No completed run")}
+                    </span>
+                  </TxButton>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {pool.length === 0 ? (
+          !dynamic && <p className="fx-empty">{t("Pool is empty. Add Market symbols, published strategy snapshots, or workspace strategies.")}</p>
         ) : (
           <div className="fx-rtable">
             <table className="fx-g al-pool-table" aria-label={t("Pool items")}>
@@ -592,30 +693,39 @@ function EditPool({ctx, api, draft, objectId, data, values, pool:initial, costs:
                     </td>
                   </tr>
                 ))}
-                {strategyRows.map(row => (
-                  <tr key={row.versionId}>
-                    <td className="l" title={row.versionId}>{row.name ?? row.ticker}{row.version ? ` v${row.version}` : ""}</td>
-                    <td className="l">
-                      <PropertyInput
-                        aria-label={t("Group of {ticker}", { ticker: row.ticker })}
-                        value={row.group}
-                        onChange={event => updateRow(row, { group: event.target.value })}
-                      />
-                    </td>
-                    <td className="l fx-t3">
-                      {`${row.calendarId || "—"} · ${row.netOfCost == null ? "—" : row.netOfCost ? t("net of cost") : t("before costs")}`}
-                    </td>
-                    <td className="l fx-t3">{row.currency || "—"}</td>
-                    <td>
-                      <TxIconButton
-                        size="sm"
-                        icon="close"
-                        label={t("Remove {ticker}", { ticker: row.ticker })}
-                        onClick={() => onPoolChange(pool.filter(r => r.versionId !== row.versionId))}
-                      />
-                    </td>
-                  </tr>
-                ))}
+                {strategyRows.map(row => {
+                  const ws = row.strategyObjectId ? wsById.get(row.strategyObjectId) : undefined;
+                  const runNum = ws?.runNumber ?? row.resolvedRunNumber;
+                  const wsStatus = row.strategyObjectId
+                    ? (ws?.runState === "completed" && runNum != null
+                      ? t("Workspace · #{number} (unpublished)", { number: runNum })
+                      : row.resolvedRunId
+                        ? t("Workspace · resolved (unpublished)")
+                        : t("Workspace · no completed run"))
+                    : `${row.calendarId || "—"} · ${row.netOfCost == null ? "—" : row.netOfCost ? t("net of cost") : t("before costs")}`;
+                  return (
+                    <tr key={row.versionId ?? row.strategyObjectId ?? row.ticker}>
+                      <td className="l" title={row.versionId ?? row.strategyObjectId}>{row.name ?? row.ticker}{row.version ? ` v${row.version}` : ""}</td>
+                      <td className="l">
+                        <PropertyInput
+                          aria-label={t("Group of {ticker}", { ticker: row.ticker })}
+                          value={row.group}
+                          onChange={event => updateRow(row, { group: event.target.value })}
+                        />
+                      </td>
+                      <td className="l fx-t3">{wsStatus}</td>
+                      <td className="l fx-t3">{row.currency || ws?.currency || "—"}</td>
+                      <td>
+                        <TxIconButton
+                          size="sm"
+                          icon="close"
+                          label={t("Remove {ticker}", { ticker: row.ticker })}
+                          onClick={() => onPoolChange(pool.filter(r => rowIdentity(r) !== rowIdentity(row)))}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -662,6 +772,7 @@ export interface AllocationSettingsProps {
   mode: AllocationMode;
   values: Record<string, unknown>;
   pool: PoolRow[];
+  poolSummary?: string | null;
   capabilities: Record<string, MethodCapability>;
   changed: Set<string>;
   extraChangedCount?: number;
@@ -681,6 +792,7 @@ export function AllocationSettings({
   mode,
   values,
   pool,
+  poolSummary,
   capabilities,
   changed,
   extraChangedCount = 0,
@@ -764,7 +876,7 @@ export function AllocationSettings({
         <TxParamRow label={t("Pool")}>
           <span className="al-inline">
             <TxParamValue text>
-              {pool.length === 0 ? t("Empty") : t("{count} items", { count: pool.length })}
+              {pool.length === 0 ? (poolSummary || t("Empty")) : t("{count} items", { count: pool.length })}
             </TxParamValue>
             <TxButton size="sm" variant="quiet" className="al-inline-btn" onClick={onEditPool}>{t("Edit")}</TxButton>
           </span>
@@ -783,7 +895,7 @@ export function AllocationSettings({
             value={String(values.frequency ?? DEFAULTS.frequency)}
             onChange={event => onValue("frequency", event.target.value)}
           >
-            {(["weekly", "monthly", "quarterly", "yearly"] as const).map(f => (
+            {(["daily", "weekly", "monthly", "quarterly", "yearly"] as const).map(f => (
               <option key={f} value={f}>{FREQUENCY_LABELS[f]}</option>
             ))}
           </PropertySelect>
@@ -851,7 +963,7 @@ export function AllocationSettings({
         <span className="al-inline">
           <TxParamValue text>
             {pool.length === 0
-              ? t("Empty")
+              ? (poolSummary || t("Empty"))
               : t("{count} in {groups} grp", { count: pool.length, groups: groups.length })}
           </TxParamValue>
           <TxButton size="sm" variant="quiet" className="al-inline-btn" onClick={onEditPool}>{t("Edit")}</TxButton>
@@ -928,14 +1040,14 @@ export function AllocationSettings({
       {/* 6. Lookback */}
       {sweepableNumber("lookback", t("Lookback"), "d", t("Trading days before each rebalance"), t("trading days"))}
 
-      {/* 7. Frequency (weekly / monthly / quarterly / yearly) */}
+      {/* 7. Frequency (daily / weekly / monthly / quarterly / yearly) */}
       <TxParamRow label={t("Frequency")} changed={changed.has("frequency")}>
         <PropertySelect
           aria-label={t("Frequency")}
           value={String(values.frequency ?? DEFAULTS.frequency)}
           onChange={event => onValue("frequency", event.target.value)}
         >
-          {(["weekly", "monthly", "quarterly", "yearly"] as const).map(id => (
+          {(["daily", "weekly", "monthly", "quarterly", "yearly"] as const).map(id => (
             <option key={id} value={id}>{FREQUENCY_LABELS[id]}</option>
           ))}
         </PropertySelect>
@@ -1165,7 +1277,7 @@ export function AllocationSettings({
           </TxParamRow>
         )}
 
-        {shows("short_cap") && (
+        {shows("short_cap") ? (
           <TxParamRow wide changed={changed.has("long_cap") || changed.has("short_cap") || changed.has("net")}>
             <table className="tx-params-mini">
               <thead>
@@ -1200,6 +1312,8 @@ export function AllocationSettings({
                       label={t("Net exposure")}
                       value={Number(values.net ?? DEFAULTS.net)}
                       unit="%"
+                      min={caps.net ? undefined : 0}
+                      max={caps.net ? undefined : 100}
                       onValue={v => { if (v !== null) onValue("net", v); }}
                     />
                   </td>}
@@ -1207,7 +1321,22 @@ export function AllocationSettings({
               </tbody>
             </table>
           </TxParamRow>
-        )}
+        ) : shows("net") ? (
+          <TxParamRow
+            label={t("Target allocation")}
+            hint={t("Remainder below 100% stays in cash")}
+            changed={changed.has("net")}
+          >
+            <NumberBox
+              label={t("Target allocation")}
+              value={Number(values.net ?? DEFAULTS.net)}
+              unit="%"
+              min={0}
+              max={100}
+              onValue={v => { if (v !== null) onValue("net", v); }}
+            />
+          </TxParamRow>
+        ) : null}
 
         {/* Group limits: ONLY group, min, max — NO count column! */}
         {shows("group_limits") && groups.length > 0 && (

@@ -301,9 +301,16 @@ def drawing_view(drawing) -> dict:
     return value
 
 
-def chart_summary(app, entry) -> dict:
+def chart_summary(app, entry, workspace: str | None = None) -> dict:
     document = entry.document
-    feed = app.hub.feeds.get(document.series["seriesId"])
+    series_id = document.series["seriesId"]
+    feed = None
+    if workspace is not None:
+        open_flows = app.flows.get((workspace, entry.id))
+        if open_flows and open_flows[-1].feed is not None:
+            feed = open_flows[-1].feed.raw
+    if feed is None:
+        feed = app.hub.feeds.get(f"{series_id}@{entry.id}") or app.hub.feeds.get(series_id)
     status = feed.status if feed is not None else None
     return {"chartId": entry.id, "symbol": symbol_of(document.instrument),
             "instrumentId": document.instrument["instrumentId"], "timeframe": document.series["timeframe"],
@@ -325,7 +332,7 @@ async def read_chart(app, value: dict, call_ctx) -> dict:
         items = [{key: item[key] for key in ("id", "name", "kind")} for item in app.templates()]
         return paged(items, value, 50, 200, lambda page, cursor: {"templates": page, "nextCursor": cursor})
     if value["view"] == "list":
-        charts = [chart_summary(app, app.charts.entry(workspace, chart_id))
+        charts = [chart_summary(app, app.charts.entry(workspace, chart_id), workspace)
                   for chart_id in app.store.charts(workspace)]
         return fitted(lambda size: {"view": "list", "charts": charts}, len(charts))
     if value["view"] == "layer":
@@ -354,7 +361,7 @@ async def read_chart(app, value: dict, call_ctx) -> dict:
         replay_state = {
             "active": True,
             "at": iso(replay_at_ms),
-            "end": raw_replay.shown >= len(raw_replay.all["time"]) and raw_replay.forming is None,
+            "end": raw_replay.shown >= len(raw_replay.all["time"]) and raw_replay.forming is None and not getattr(raw_replay, "has_more_after", False),
         }
     else:
         replay_state = {"active": False, "at": None, "end": False}
@@ -376,7 +383,7 @@ async def read_chart(app, value: dict, call_ctx) -> dict:
         )
         return {"error": err, "outputs": outs}
 
-    head = {"view": "one", "chart": chart_summary(app, entry),
+    head = {"view": "one", "chart": chart_summary(app, entry, workspace),
             "canUndo": bool(entry.undo), "canRedo": bool(entry.redo), "replay": replay_state,
             "display": document.display,
             "panes": [pane.model_dump(mode="json") for pane in document.panes],
@@ -414,8 +421,14 @@ async def first_output(app, feed, ref: dict, params: dict) -> dict:
         if signals_hub is not None:
             channel_ids = await app.catalog.signal_channels(ref, definition, params)
             times = feed.columns["time"]
+            closes = feed.columns.get("closeTime") or ()
             since_ms = times[0] if times else None
-            until_ms = getattr(feed.raw, "at", None) if getattr(feed.raw, "replay", False) else None
+            if getattr(feed.raw, "replay", False):
+                until_ms = getattr(feed.raw, "at", None)
+            elif getattr(feed.raw, "has_more_after", False) or getattr(feed.raw, "_historical", False):
+                until_ms = (closes[-1] if closes else times[-1]) if times else None
+            else:
+                until_ms = None
             initial_signals = await signals_hub.prepare_snapshot(
                 channel_ids, since_ms, until_ms, update_feed_cache=False,
             )
@@ -500,6 +513,8 @@ async def read_data(app, value: dict, call_ctx) -> dict:
     flows = app.flows.get((workspace, value.get("chartId")))
     flow = flows[-1] if flows and flows[-1].current else None
     replay = flow.replay if flow else None
+    if flow is not None and flow.extended and chart_type in PROJECTED and value.get("chartId"):
+        projection = flow._effective_projection(document)
     feed = replay.feed if replay else await window_of(app, instrument, series, chart_type, projection, recent,
                                                       flow.chart_id if flow and flow.extended else None)
     try:
@@ -512,6 +527,7 @@ async def read_data(app, value: dict, call_ctx) -> dict:
                 outputs[indicator_id] = (ref, params, message)
         columns = {name: list(feed.columns[name]) for name in ("time", "open", "high", "low", "close", "volume")}
         status, forming, more = feed.status, feed.forming, feed.has_more_before
+        has_more_after = bool(getattr(feed, "has_more_after", False))
     finally:
         if replay is None:
             await app.hub.release(feed)
@@ -546,7 +562,13 @@ async def read_data(app, value: dict, call_ctx) -> dict:
             "columns": chosen,
             "forming": None if forming is None else {**forming, "time": iso(forming["time"]),
                                                      "closeTime": iso(forming["closeTime"])},
-            "window": {"bars": len(times), "first": iso(times[0]) if times else None, "marketHasOlder": more},
+            "window": {
+                "bars": len(times),
+                "first": iso(times[0]) if times else None,
+                "last": iso(times[-1]) if times else None,
+                "marketHasOlder": more,
+                "hasMoreAfter": has_more_after,
+            },
             "indicators": described}
 
     def build(size: int) -> dict:

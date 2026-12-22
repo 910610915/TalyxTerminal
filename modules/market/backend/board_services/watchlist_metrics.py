@@ -10,6 +10,7 @@ import numpy as np
 
 from ..common import MarketError
 from ..routing import in_worker
+from ..sources.precious import canonical_precious_code, precious_price_decimals
 from ..store import SeriesKey
 from .common import _opt_float, _to_yahoo_symbol, adjusted_daily_closes, compute_adjusted_metrics
 from .watchlist_enrichment import _compute_period_returns, _yahoo_raw
@@ -26,16 +27,23 @@ class WatchlistMetricsService:
     async def watchlist_metrics(self, value: dict[str, Any], workspace_id: str | None = None) -> dict[str, Any]:
         """Compute Overview/Performance/Fundamentals metrics with live quote overlay and cold-start enrichment."""
         inst_ids = [str(x) for x in (value.get("instrumentIds") or []) if x][:1000]
+        raw_visible = value.get("visibleIds")
+        visible_ids = (
+            [str(x) for x in raw_visible if x][:60]
+            if isinstance(raw_visible, list)
+            else inst_ids[:30]
+        )
+        visible_set = set(visible_ids)
         view_mode = str(value.get("view") or "overview")
         start_fill = bool(value.get("startFill", False))
         if not inst_ids:
             return {"metrics": {}, "performanceFill": None}
 
         recs_by_id = await in_worker(self._load_records, inst_ids)
-        targets = self._classify_targets(recs_by_id)
-        live_tc = await self._prefetch_live_sources(targets)
+        targets = self._classify_targets(recs_by_id, visible_set)
+        live_tc, live_tc_min = await self._prefetch_live_sources(targets)
         metrics, missing_1y = await in_worker(
-            self._build_metrics_batch, inst_ids, recs_by_id, targets["precious"], live_tc
+            self._build_metrics_batch, inst_ids, recs_by_id, targets["precious"], live_tc, live_tc_min
         )
         still_missing_1y = await self._enrich_and_merge_caches(inst_ids, recs_by_id, metrics, missing_1y, view_mode)
         perf_fill = (
@@ -49,39 +57,48 @@ class WatchlistMetricsService:
         ident = self.board.market.identity
         return {iid: rec for iid in inst_ids if (rec := ident.record(iid))}
 
-    def _classify_targets(self, recs_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    def _classify_targets(self, recs_by_id: dict[str, dict[str, Any]], visible_set: set[str]) -> dict[str, Any]:
         b = self.board
         y_syms: list[str] = []
         tc_pairs: list[tuple[str, str]] = []
+        tc_min_pairs: list[tuple[str, str]] = []
         crypto_pairs: list[tuple[str, str]] = []
         crypto_venues_needed: set[tuple[str, str]] = set()
         precious_codes: set[str] = set()
         flags = {"crypto": False, "us": False, "cn": False, "hk": False}
-        for rec in recs_by_id.values():
+        for iid, rec in recs_by_id.items():
             v, sym = str(rec.get("venueId") or ""), str(rec.get("symbol") or "")
+            is_visible = iid in visible_set
             if rec.get("identityVersion") == 1:
                 flags["crypto"] = True
                 mt = "swap" if rec.get("marketType") == "swap" else "spot"
                 if v and sym:
-                    crypto_pairs.append((v, sym))
+                    if is_visible:
+                        crypto_pairs.append((v, sym))
                     if not b._crypto_snapshots.get((v, mt)):
                         crypto_venues_needed.add((v, mt))
-            elif v == "FX" and sym.upper() in ("XAUUSD", "XAGUSD"):
-                precious_codes.add(sym.upper())
+            elif v.upper() == "FX" and (p_code := canonical_precious_code(sym)):
+                precious_codes.add(p_code)
             else:
-                if (ys := _to_yahoo_symbol(sym, v)):
-                    y_syms.append(ys)
                 if v == "US":
                     flags["us"] = True
+                    if is_visible and (ys := _to_yahoo_symbol(sym, v)):
+                        y_syms.append(ys)
                 elif v in ("CN", "HK"):
                     flags[v.lower()] = True
                     tc_pairs.append((v, sym))
+                    if is_visible:
+                        tc_min_pairs.append((v, sym))
+                elif is_visible and (ys := _to_yahoo_symbol(sym, v)):
+                    y_syms.append(ys)
         return {
-            "y_syms": y_syms, "tc_pairs": tc_pairs, "crypto_pairs": crypto_pairs,
+            "y_syms": y_syms, "tc_pairs": tc_pairs, "tc_min_pairs": tc_min_pairs, "crypto_pairs": crypto_pairs,
             "crypto_venues": crypto_venues_needed, "precious": precious_codes, "flags": flags,
         }
 
-    async def _prefetch_live_sources(self, targets: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    async def _prefetch_live_sources(
+        self, targets: dict[str, Any]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         b = self.board
         flags = targets["flags"]
         tasks: list[Any] = []
@@ -104,7 +121,24 @@ class WatchlistMetricsService:
             tasks.append(b.refresh_hk_snapshot_if_stale(wait=True, timeout=5.0))
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        return await b._fetch_tencent_batch(targets["tc_pairs"][:60]) if targets["tc_pairs"] else {}
+        live_tc: dict[str, dict[str, Any]] = {}
+        live_tc_min: dict[str, dict[str, Any]] = {}
+        tc_coros: list[Any] = []
+        if targets["tc_pairs"]:
+            tc_coros.append(b._fetch_tencent_batch(targets["tc_pairs"][:60]))
+        if targets["tc_min_pairs"]:
+            tc_coros.append(b._fetch_tencent_minute_batch(targets["tc_min_pairs"], max_items=40))
+        if tc_coros:
+            res = await asyncio.gather(*tc_coros, return_exceptions=True)
+            idx = 0
+            if targets["tc_pairs"]:
+                if isinstance(res[idx], dict):
+                    live_tc = res[idx]
+                idx += 1
+            if targets["tc_min_pairs"]:
+                if isinstance(res[idx], dict):
+                    live_tc_min = res[idx]
+        return live_tc, live_tc_min
 
     def _build_metrics_batch(
         self,
@@ -112,6 +146,7 @@ class WatchlistMetricsService:
         recs_by_id: dict[str, dict[str, Any]],
         precious_codes: set[str],
         live_tc: dict[str, dict[str, Any]],
+        live_tc_min: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], list[str]]:
         b = self.board
         cg = b._coingecko_source()
@@ -122,6 +157,7 @@ class WatchlistMetricsService:
             "hk": {str(r.get("code") or "").upper(): r for r in (b._hk_snapshot.get("rows") or [])},
             "cr": {str(r.get("symbol") or ""): r for rows in b._crypto_snapshots.values() for r in rows},
             "tc": live_tc,
+            "tc_min": live_tc_min or {},
             "precious": precious_codes,
         }
         fin_docs = b.market.research.documents["financials"]
@@ -166,8 +202,32 @@ class WatchlistMetricsService:
                     item["volume"] = float(cols["volume"][-1])
 
         self._overlay_live_item(item, rec, is_crypto, lookups)
+        if not item.get("intradaySpark"):
+            self._overlay_local_intraday_spark(iid, rec, is_crypto, item)
         self._overlay_local_research(iid, item, mc_docs, fin_docs)
         return item, bar_count < (340 if is_crypto else 200)
+
+    def _overlay_local_intraday_spark(
+        self, iid: str, rec: dict[str, Any], is_crypto: bool, item: dict[str, Any]
+    ) -> None:
+        store = self.board.market.store
+        session_scope = "continuous" if is_crypto else "regular"
+        for tf in ("1m", "5m", "15m"):
+            cols = store.last_rows(SeriesKey(iid, "ohlcv", "last", session_scope, tf), None, 1500)
+            if cols and len(cols.get("time", ())):
+                clipped, _fresh = self.board._detail._clip_intraday_columns(rec, cols)
+                if len(clipped) >= 2:
+                    closes = [p["c"] for p in clipped]
+                    if len(closes) > 80:
+                        step = max(1, len(closes) // 64)
+                        sp = [closes[i] for i in range(0, len(closes), step)]
+                        if sp[-1] != closes[-1]:
+                            sp.append(closes[-1])
+                    else:
+                        sp = closes
+                    item["intradaySpark"] = sp
+                    item["spark"] = sp
+                    break
 
     def _overlay_live_item(
         self, item: dict[str, Any], rec: dict[str, Any], is_crypto: bool, lookups: dict[str, Any]
@@ -199,7 +259,8 @@ class WatchlistMetricsService:
                 if sp.get(fk) is not None:
                     item[fk] = sp[fk]
             if sp.get("spark"):
-                item["spark"] = sp["spark"]
+                item["intradaySpark"] = sp.get("intradaySpark") or sp["spark"]
+                item["spark"] = item["intradaySpark"]
             if sp.get("volume") is not None and item.get("volume") is None:
                 item["volume"] = sp["volume"]
                 if item.get("turnover") is None and item.get("last") is not None:
@@ -218,12 +279,26 @@ class WatchlistMetricsService:
                 if tc.get(fk) is not None and item.get(fk) is None:
                     item[fk] = tc[fk]
 
-        if v == "FX" and sym_u in lookups["precious"]:
-            self._overlay_precious_metric(item, sym_u)
+        if sym in lookups["tc_min"]:
+            tc_m = lookups["tc_min"][sym]
+            if tc_m.get("spark"):
+                item["intradaySpark"] = tc_m["spark"]
+                item["spark"] = tc_m["spark"]
+            if item.get("prev") is None and tc_m.get("prev") is not None:
+                item["prev"] = tc_m["prev"]
+            if item.get("last") is None and tc_m.get("last") is not None:
+                item["last"] = tc_m["last"]
+            if item.get("pct") is None and tc_m.get("pct") is not None:
+                item["pct"] = tc_m["pct"]
+
+        p_code = canonical_precious_code(sym) if v.upper() == "FX" else None
+        if p_code and p_code in lookups["precious"]:
+            self._overlay_precious_metric(item, p_code)
         if is_crypto:
             self._overlay_crypto_metric(item, rec, v, sym, lookups["cg"])
 
     def _overlay_precious_metric(self, item: dict[str, Any], sym_u: str) -> None:
+        item["dp"] = precious_price_decimals(sym_u)
         pq = self.board._precious_quotes.get(sym_u)
         pctx = self.board._precious_context.get(sym_u) or {}
         if pq and pq.get("last") is not None:
@@ -236,14 +311,16 @@ class WatchlistMetricsService:
             sp_pts = list(pctx["spark"])
             if item.get("last") is not None and (not sp_pts or sp_pts[-1] != item["last"]):
                 sp_pts.append(item["last"])
-            item["spark"] = sp_pts[-60:]
+            item["intradaySpark"] = sp_pts[-60:]
+            item["spark"] = item["intradaySpark"]
 
     def _overlay_crypto_metric(
         self, item: dict[str, Any], rec: dict[str, Any], v: str, sym: str, cg_by_sym: dict[str, Any]
     ) -> None:
         sp_c = self.board._crypto_sparks.get(f"{v}:{sym}")
         if sp_c and sp_c.get("spark"):
-            item["spark"] = sp_c["spark"]
+            item["intradaySpark"] = sp_c.get("intradaySpark") or sp_c["spark"]
+            item["spark"] = item["intradaySpark"]
             if item.get("last") is None and sp_c.get("last") is not None:
                 item["last"] = sp_c["last"]
             if item.get("prev") is None and sp_c.get("prev") is not None:
@@ -332,8 +409,8 @@ class WatchlistMetricsService:
                 for k in ("p5", "p1m", "p3m", "ytd", "p1y", "last", "prev", "pct", "volume", "turnover"):
                     if item.get(k) is None and c1y.get(k) is not None:
                         item[k] = c1y[k]
-                if not item.get("spark") and c1y.get("spark"):
-                    item["spark"] = c1y["spark"]
+                if not item.get("dailySpark") and c1y.get("dailySpark"):
+                    item["dailySpark"] = c1y["dailySpark"]
             cfund = b._wl_fund_cache.get(iid)
             if cfund:
                 for k in ("pe", "pb", "roe", "cap", "volume"):

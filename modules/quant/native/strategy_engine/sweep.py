@@ -476,6 +476,12 @@ def slice_market_data(data: MarketData, start_bar: int, end_bar: int) -> MarketD
         impact_vol=data.impact_vol[sl] if data.impact_vol is not None else None,
         impact_adv=data.impact_adv[sl] if data.impact_adv is not None else None,
         known_times_ns=data.known_times_ns[sl],
+        bar_open_times_ns=data.bar_open_times_ns[sl] if data.bar_open_times_ns is not None else None,
+        bar_close_times_ns=data.bar_close_times_ns[sl] if data.bar_close_times_ns is not None else None,
+        bar_known_times_ns=data.bar_known_times_ns[sl] if data.bar_known_times_ns is not None else None,
+        fx_rates=data.fx_rates[sl] if data.fx_rates is not None else None,
+        tax_fx_rates=data.tax_fx_rates[sl] if data.tax_fx_rates is not None else None,
+        margin_fx_rates=data.margin_fx_rates[sl] if data.margin_fx_rates is not None else None,
         session_ends=data.session_ends[sl],
         interest_days=data.interest_days,
         membership=data.membership[sl] if data.membership is not None else None,
@@ -521,35 +527,52 @@ def _compute_walk_windows(
     open_times_ns: np.ndarray,
     *,
     window_type: str,
-    train_months: int,
-    test_months: int,
+    train_months: int | None = None,
+    test_months: int | None = None,
+    unit: str = "month",
+    train_length: int | None = None,
+    test_length: int | None = None,
 ) -> list[tuple[int, int, int, int]]:
-    """Return list of ``(train_start, train_end, test_start, test_end)`` bar index spans."""
+    """Return list of ``(train_start, train_end, test_start, test_end)`` bar index spans.
+
+    Supports ``unit`` in ``{"day", "week", "month"}`` while preserving legacy
+    ``train_months`` / ``test_months`` keyword arguments.
+    """
     import pandas as pd
 
+    u = str(unit or "month").strip().lower()
+    if u not in ("day", "week", "month"):
+        raise ValueError("Walk-forward unit must be 'day', 'week', or 'month'.")
+    tr_len = train_length if train_length is not None else train_months
+    te_len = test_length if test_length is not None else test_months
     if len(open_times_ns) < 4:
         return []
-    if train_months < 1 or test_months < 1:
-        raise ValueError("Walk-forward month counts must be positive")
+    if tr_len is None or te_len is None or tr_len < 1 or te_len < 1:
+        raise ValueError("Walk-forward window lengths must be positive.")
     first = pd.Timestamp(int(open_times_ns[0]), unit="ns", tz="UTC")
 
-    def boundary(month):
-        stamp = first + pd.DateOffset(months=month)
+    def boundary(step: int) -> int:
+        if u == "day":
+            stamp = first + pd.Timedelta(days=step)
+        elif u == "week":
+            stamp = first + pd.Timedelta(weeks=step)
+        else:
+            stamp = first + pd.DateOffset(months=step)
         return int(np.searchsorted(open_times_ns, stamp.value))
 
     windows = []
     offset = 0
     while True:
         tr_s = 0 if window_type == "anchored" else boundary(offset)
-        tr_e = boundary(offset + train_months)
+        tr_e = boundary(offset + tr_len)
         if tr_e == len(open_times_ns):
             return windows
-        te_e = boundary(offset + train_months + test_months)
+        te_e = boundary(offset + tr_len + te_len)
         if te_e > tr_e:
             if tr_e - tr_s < 2:
                 raise ValueError("Insufficient training data before the next validation window.")
             windows.append((tr_s, tr_e, tr_e, te_e))
-        offset += test_months
+        offset += te_len
 
 
 def window_rates(data, config, start_bar, end_bar):
@@ -569,72 +592,106 @@ def run_walk_forward(
     *,
     strategy_factory,
     window_type: str = "rolling",
-    train_months: int = 12,
-    test_months: int = 3,
+    train_months: int | None = 12,
+    test_months: int | None = 3,
+    unit: str = "month",
+    train_length: int | None = None,
+    test_length: int | None = None,
     warmup_bars: int | None = None,
     pick_by: str = "sharpe",
     base_params: dict[str, Any] | None = None,
+    max_workers: int = 4,
+    include_run_result: bool = False,
 ) -> dict[str, Any]:
-    """Execute Anchored or Rolling Walk-Forward validation from flat + warmup + OOS handoff close cost."""
+    """Execute continuous carried-position Anchored or Rolling Walk-Forward validation.
+
+    - Supports ``day`` / ``week`` / ``month`` window units (legacy ``train_months``/``test_months`` compatible).
+    - Enforces ``known_times_ns[tr_e - 1] <= open_times_ns[te_s]`` at every window boundary.
+    - Parallelizes training-window parameter grid evaluation when multiple combos are present.
+    - Carries real cash, positions, cost basis, and CN T+1 ``sellable_qty`` seamlessly across
+      OOS boundaries without forced closes; cancels leftover unfilled orders at each boundary and
+      warms up newly selected strategy indicators on ``[te_s - warmup, te_s)`` without order/ledger mutation.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     if window_type not in ("anchored", "rolling"):
         raise ValueError("windowType must be 'anchored' or 'rolling'.")
     if pick_by not in ("sharpe", "cagr", "calmar"):
         raise ValueError("pickBy must be 'sharpe', 'cagr', or 'calmar'.")
+    eff_unit = str(unit or "month").strip().lower()
+    eff_train = int(train_length if train_length is not None else (train_months if train_months is not None else 12))
+    eff_test = int(test_length if test_length is not None else (test_months if test_months is not None else 3))
 
     norm_axes, combos = expand_axes(axes)
+    clock_ns = (
+        data.open_times_ns
+        if eff_unit in ("day", "week")
+        else (data.daily_day_ids.astype(np.int64) - 719163) * 86_400_000_000_000
+    )
     windows = _compute_walk_windows(
-        (data.session_ids[:, 0].astype(np.int64) - 719163) * 86_400_000_000_000,
+        clock_ns,
         window_type=window_type,
-        train_months=train_months,
-        test_months=test_months,
+        unit=eff_unit,
+        train_length=eff_train,
+        test_length=eff_test,
     )
     if not windows:
-        raise ValueError("too_few_windows: Date range is too short for the requested trainMonths + testMonths.")
+        raise ValueError(
+            f"too_few_windows: Date range is too short for the requested {eff_train} + {eff_test} ({eff_unit}) walk-forward windows."
+        )
 
     base_params = {**config.params, **(base_params or {})}
     derived_warmup = _derive_warmup_bars(data, strategy_factory, combos, base_params, warmup_bars)
-    window_rows: list[dict[str, Any]] = []
-    stitched_points: list[tuple[int, float]] = []
-    stitched_dates: list[str] = []
-    stitched_close_ms: list[int] = []
-    stitched_known_ms: list[int] = []
-    stitched_level = float(config.initial_capital)
-    total_handoff_cost = 0.0
-    all_oos_pnls: list[float] = []
-    total_oos_traded = 0.0
-    total_oos_costs = 0.0
+
+    selected_windows: list[dict[str, Any]] = []
+    segments: list[tuple[int, int, Any, dict[str, Any], int]] = []
 
     for w_idx, (tr_s, tr_e, te_s, te_e) in enumerate(windows):
-        # Train sweep on [max(0, tr_s - warmup), tr_e) with trade_from_bar = warmup_len
+        # Strictly enforce zero training -> test leakage across all units
+        if data.known_times_ns[tr_e - 1] > data.open_times_ns[te_s]:
+            raise ValueError("Training observations are not available before the next validation window.")
+
         tr_warm_s = max(0, tr_s - derived_warmup)
         tr_trade_from = tr_s - tr_warm_s
         tr_data = slice_market_data(data, tr_warm_s, tr_e)
         tr_rates = window_rates(data, config, tr_s, tr_e)
-        if data.known_times_ns[tr_e - 1] > data.open_times_ns[te_s]:
-            raise ValueError("Training observations are not available before the next validation window.")
+
+        def _eval_combo(combo: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str | None]:
+            merged = {**(base_params or {}), **combo}
+            try:
+                strat = strategy_factory(merged)
+                tr_cfg = replace(
+                    config,
+                    lightweight=True,
+                    trade_from_bar=tr_trade_from,
+                    risk_free_per_day=tr_rates,
+                    params=merged,
+                )
+                tr_res = ClockEngine(tr_data, strat, tr_cfg).run()
+                return combo, dict(tr_res.stats), None
+            except Exception as exc:  # noqa: BLE001
+                return combo, None, f"{type(exc).__name__}: {exc}"
+
+        if max_workers > 1 and len(combos) >= 4:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(combos))) as pool:
+                eval_results = list(pool.map(_eval_combo, combos))
+        else:
+            eval_results = [_eval_combo(c) for c in combos]
 
         best_combo: dict[str, Any] | None = None
         best_score = -math.inf
         best_train_stats: dict[str, Any] = {}
         train_failures: list[dict[str, Any]] = []
 
-        for combo in combos:
-            merged = {**(base_params or {}), **combo}
-            try:
-                strat = strategy_factory(merged)
-                tr_cfg = replace(config, lightweight=True, trade_from_bar=tr_trade_from,
-                                 risk_free_per_day=tr_rates, params=merged)
-                tr_res = ClockEngine(tr_data, strat, tr_cfg).run()
-            except Exception as exc:  # noqa: BLE001 - isolate bad parameter cell and record failure explicitly
-                train_failures.append({"params": combo, "error": f"{type(exc).__name__}: {exc}"})
+        for combo, tr_stats, err in eval_results:
+            if err is not None or tr_stats is None:
+                train_failures.append({"params": combo, "error": err or "unknown error"})
                 continue
-
-            tr_stats = tr_res.stats
             val = tr_stats.get(pick_by)
             if isinstance(val, (int, float)) and math.isfinite(val) and val > best_score:
                 best_score = float(val)
                 best_combo = combo
-                best_train_stats = dict(tr_stats)
+                best_train_stats = tr_stats
 
         if best_combo is None:
             if len(train_failures) == len(combos):
@@ -642,65 +699,105 @@ def run_walk_forward(
                 raise ValueError(
                     f"Walk-Forward window {w_idx + 1}: all {len(combos)} train parameter combinations failed ({sample_err})."
                 )
-            raise ValueError(t("Window {window} has no comparable {metric} scores. Train on at least {days} daily observations.",
-                               window=w_idx + 1, metric=pick_by, days=M.RUN_MINIMUM))
+            raise ValueError(
+                t(
+                    "Window {window} has no comparable {metric} scores (ensure the strategy places trades during training).",
+                    window=w_idx + 1,
+                    metric=pick_by,
+                )
+            )
 
-        # OOS test window runs from FLAT + warmup with OOS handoff close cost!
-        te_warm_s = max(0, te_s - derived_warmup)
-        te_trade_from = te_s - te_warm_s
-        te_data = slice_market_data(data, te_warm_s, te_e)
         oos_params = {**(base_params or {}), **best_combo}
-        te_cfg = replace(config, lightweight=False, trade_from_bar=te_trade_from, exit_at_end=True,
-                         risk_free_per_day=window_rates(data, config, te_s, te_e), params=oos_params)
-        oos_res = ClockEngine(te_data, strategy_factory(oos_params), te_cfg).run()
-        handoff_cost = sum(f.fee + f.tax + f.impact_cost + f.spread_cost
-                           for f in oos_res.fills if f.tag == "exit:handoff")
-        total_handoff_cost += handoff_cost
-        scale = stitched_level / config.initial_capital
-        total_oos_traded += oos_res.traded_notional * scale
-        total_oos_costs += oos_res.costs["total"] * scale
-        all_oos_pnls.extend(pnl * scale for pnl in oos_res.closed_pnls)
-        for opened, closed, known, session, equity in zip(
-            oos_res.daily_times_ns, oos_res.daily_close_times_ns, oos_res.daily_known_times_ns,
-            oos_res.daily_session_ids, oos_res.daily_equity[1:], strict=True
-        ):
-            stitched_level = float(equity) * scale
-            stitched_points.append((int(opened) // 1_000_000, stitched_level))
-            stitched_close_ms.append(int(closed) // 1_000_000)
-            stitched_known_ms.append(int(known) // 1_000_000)
-            stitched_dates.append(date.fromordinal(int(session)).isoformat())
-        oos_stats = oos_res.stats
+        te_warm_len = te_s - max(0, te_s - derived_warmup)
+        segments.append((te_s, te_e, strategy_factory(oos_params), oos_params, derived_warmup))
+        selected_windows.append({
+            "w_idx": w_idx,
+            "tr_s": tr_s,
+            "tr_e": tr_e,
+            "te_s": te_s,
+            "te_e": te_e,
+            "warmupBars": te_warm_len,
+            "best_combo": best_combo,
+            "best_score": best_score,
+            "best_train_stats": best_train_stats,
+            "train_failures": train_failures,
+        })
+
+    # Execute ONE continuous carried-position ClockEngine across all OOS test windows!
+    oos_rates = window_rates(data, config, windows[0][2], windows[-1][3])
+    oos_cfg = replace(
+        config,
+        lightweight=False,
+        exit_at_end=False,
+        trade_from_bar=windows[0][2],
+        risk_free_per_day=oos_rates,
+        params=segments[0][3],
+    )
+    cont_engine = ClockEngine(data, segments[0][2], oos_cfg)
+    oos_result = cont_engine.run_continuous_segments(segments)
+
+    # Extract stitched daily series and per-window OOS metrics from the single continuous ledger
+    stitched_points: list[tuple[int, float]] = [
+        (int(opened) // 1_000_000, float(eq))
+        for opened, eq in zip(oos_result.daily_times_ns, oos_result.daily_equity[1:], strict=True)
+    ]
+    stitched_close_ms = [int(closed) // 1_000_000 for closed in oos_result.daily_close_times_ns]
+    stitched_known_ms = [int(known) // 1_000_000 for known in oos_result.daily_known_times_ns]
+    stitched_dates = [date.fromordinal(int(sess)).isoformat() for sess in oos_result.daily_session_ids]
+
+    window_rows: list[dict[str, Any]] = []
+    daily_open_ns = oos_result.daily_times_ns
+    for item in selected_windows:
+        tr_s, tr_e, te_s, te_e = item["tr_s"], item["tr_e"], item["te_s"], item["te_e"]
+        t_start_ns = int(data.open_times_ns[te_s])
+        t_end_ns = int(data.open_times_ns[te_e - 1])
+        mask = (daily_open_ns >= t_start_ns) & (daily_open_ns <= t_end_ns)
+        idxs = np.flatnonzero(mask)
+        if len(idxs) > 0:
+            first_i, last_i = int(idxs[0]), int(idxs[-1])
+            seg_eq = oos_result.daily_equity[first_i : last_i + 2]
+            win_trades = sum(
+                1 for tr in oos_result.trades
+                if tr.entry_bar is not None and te_s <= tr.entry_bar < te_e
+            )
+            win_closed_pnls = [
+                tr.pnl for tr in oos_result.trades
+                if tr.exit_bar is not None and te_s <= tr.exit_bar < te_e
+            ]
+            win_rf = window_rates(data, config, te_s, te_e)
+            win_stats = M.run_statistics(
+                seg_eq,
+                config.annualization,
+                win_rf,
+                pnls=win_closed_pnls,
+                trades=max(win_trades, len(win_closed_pnls)),
+            )
+        else:
+            win_stats = {}
+            win_trades = 0
+
+        best_score = item["best_score"]
+        train_failures = item["train_failures"]
         window_rows.append({
-            "window": w_idx + 1,
+            "window": item["w_idx"] + 1,
             "trainFrom": int(data.open_times_ns[tr_s]) // 1_000_000,
             "trainTo": int(data.open_times_ns[tr_e - 1]) // 1_000_000,
-            "testFrom": int(data.open_times_ns[te_s]) // 1_000_000,
-            "testTo": int(data.open_times_ns[te_e - 1]) // 1_000_000,
-            "warmupBars": te_trade_from,
-            "pickedParams": best_combo,
+            "testFrom": t_start_ns // 1_000_000,
+            "testTo": t_end_ns // 1_000_000,
+            "warmupBars": item["warmupBars"],
+            "pickedParams": item["best_combo"],
             "pickedMetric": pick_by,
             "pickedValue": best_score if math.isfinite(best_score) else None,
-            "sharpePicked": best_train_stats.get("sharpe"),
-            "sharpeTraded": oos_stats.get("sharpe"),
-            "oosReturn": oos_stats.get("totalReturn"),
-            "oosMaxDrawdown": oos_stats.get("maxDrawdown"),
-            "trades": int(oos_stats.get("trades") or 0),
-            "handoffCloseCost": round(handoff_cost, 6),
-            "bankrupt": bool(oos_res.bankrupt),
+            "sharpePicked": item["best_train_stats"].get("sharpe"),
+            "sharpeTraded": win_stats.get("sharpe"),
+            "oosReturn": win_stats.get("totalReturn"),
+            "oosMaxDrawdown": win_stats.get("maxDrawdown"),
+            "trades": int(win_trades),
+            "handoffCloseCost": 0.0,
+            "bankrupt": bool(oos_result.bankrupt and oos_result.bankrupt_bar is not None and oos_result.bankrupt_bar < te_e),
             "trainFailedCount": len(train_failures),
             **({"trainErrors": train_failures} if train_failures else {}),
         })
-
-    stitched_eq_arr = np.array([config.initial_capital, *(v for _, v in stitched_points)], dtype=np.float64)
-    stitched_stats = M.run_statistics(
-        stitched_eq_arr,
-        config.annualization,
-        window_rates(data, config, windows[0][2], windows[-1][3]),
-        pnls=all_oos_pnls,
-        trades=sum(r["trades"] for r in window_rows),
-        traded=total_oos_traded,
-        costs=total_oos_costs,
-    )
 
     picked_sharpes = [r["sharpePicked"] for r in window_rows if isinstance(r["sharpePicked"], (int, float))]
     traded_sharpes = [r["sharpeTraded"] for r in window_rows if isinstance(r["sharpeTraded"], (int, float))]
@@ -710,11 +807,14 @@ def run_walk_forward(
         else None
     )
 
-    return {
-        "handoff": "close_then_flat",
+    payload: dict[str, Any] = {
+        "handoff": "continuous_carry",
         "windowType": window_type,
-        "trainMonths": train_months,
-        "testMonths": test_months,
+        "unit": eff_unit,
+        "trainLength": eff_train,
+        "testLength": eff_test,
+        "trainMonths": eff_train if eff_unit == "month" else None,
+        "testMonths": eff_test if eff_unit == "month" else None,
         "warmupBars": derived_warmup,
         "pickBy": pick_by,
         "axes": norm_axes,
@@ -723,7 +823,12 @@ def run_walk_forward(
         "stitchedDates": stitched_dates,
         "stitchedCloseTimes": stitched_close_ms,
         "stitchedKnownTimes": stitched_known_ms,
-        "stitchedStats": stitched_stats,
+        "stitchedStats": dict(oos_result.stats),
         "efficiency": M.finite(efficiency),
-        "totalHandoffCloseCost": round(total_handoff_cost, 6),
+        "totalHandoffCloseCost": 0.0,
+        "oosStartBar": int(windows[0][2]),
+        "oosEndBar": int(windows[-1][3]),
     }
+    if include_run_result:
+        payload["runResult"] = oos_result
+    return payload

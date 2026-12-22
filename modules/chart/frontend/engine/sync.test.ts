@@ -655,7 +655,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     expect(centerOn).toHaveBeenCalledWith(4_000, false);
     expect(fakeBinding.keepCenterAt).toBeNull();
 
-    // Case 3: history exhausted (!hasMoreBefore) or 30,000-bar cap (limitReached) -> clamps safely to earliest bar.
+    // Case 3: history exhausted (!hasMoreBefore) -> clamps safely to earliest bar;
+    // sliding window allows backfilling even when limitReached flag is set.
     fetchOlder.mockClear();
     syncCenterOn.mockClear();
     feed.hasMoreBefore = false;
@@ -667,8 +668,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     feed.hasMoreBefore = true;
     feed.limitReached = true;
     ChartBinding.prototype.syncTimeTo.call(fakeBinding, 500);
-    expect(syncCenterOn).toHaveBeenCalledWith(2_000);
-    expect(fetchOlder).not.toHaveBeenCalled();
+    expect(fetchOlder).toHaveBeenCalledWith({ to: 500 });
+    expect(syncCenterOn).not.toHaveBeenCalled();
   });
 
   it("handles rapid consecutive time clicks during an in-flight backfill without dropping the newer target or clobbering loading state", async () => {

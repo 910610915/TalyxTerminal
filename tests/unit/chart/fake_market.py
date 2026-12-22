@@ -22,7 +22,7 @@ def ns(ms: int) -> str:
 def market_columns(rows: list[dict]) -> dict:
     return {"time": [ns(row["time"]) for row in rows], "closeTime": [ns(row["time"] + 60_000) for row in rows],
             **{key: [repr(row[key]) for row in rows] for key in ("open", "high", "low", "close")},
-            "volume": [repr(row["volume"]) for row in rows]}
+            "volume": [None if row["volume"] is None else repr(row["volume"]) for row in rows]}
 
 
 def market_row(row: dict) -> dict:

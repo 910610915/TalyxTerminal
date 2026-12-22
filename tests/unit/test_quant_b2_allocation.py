@@ -191,10 +191,11 @@ def test_c9_ledoit_wolf_zero_var_stripping_and_a8_symbols_reporting():
     cfg = {"objective": "min_risk", "covariance": "ledoit_wolf", "pool": pool, "annualization": 252}
     res = W.fit_period(rets, cfg)
     assert res["status"] == "optimal"
-    # Critical C9 check: Ledoit-Wolf would have assigned ~50% weight to FLAT_STRAT without pre-stripping!
-    assert res["weights"]["FLAT_STRAT"] == 0.0
-    assert "FLAT_STRAT" not in res["used"]
-    assert any(d["asset"] == "FLAT_STRAT" and d["reason"] == "zero_variance" for d in res["dropped"])
+    # v0.3.9: Zero-variance / flat strategy is RETAINED in used (never kicked out as dropped),
+    # with valid finite weights summing to 1.0!
+    assert "FLAT_STRAT" in res["used"]
+    assert not any(d["asset"] == "FLAT_STRAT" and d["reason"] == "zero_variance" for d in res["dropped"])
+    assert np.isfinite(res["weights"].to_numpy()).all()
     assert math.isclose(float(res["weights"].sum()), 1.0, abs_tol=1e-6)
 
 

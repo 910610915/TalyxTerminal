@@ -304,17 +304,30 @@ def build_pool_panel(
             ticker = row.get("ticker")
             code = money(row.get("currency"))
             if ticker in present_pool and code and code != base:
-                for invert, pair in ((False, (code, base)), (True, (base, code))):
-                    candidates = (
-                        f"FX:{pair[0]}_{pair[1]}",
-                        f"{pair[0]}{pair[1]}=X",
-                        f"{pair[0]}{pair[1]}",
-                        f"{pair[0]}/{pair[1]}",
-                    )
-                    found = next((text for text in candidates if text in all_closes.columns), None)
-                    if found:
-                        fx_columns[ticker] = {"column": found, "invert": invert}
+                code_alts = [code, "CNY"] if code == "CNH" else ([code, "CNH"] if code == "CNY" else [code])
+                base_alts = [base, "CNY"] if base == "CNH" else ([base, "CNH"] if base == "CNY" else [base])
+                found_rate = None
+                for c_alt in code_alts:
+                    for b_alt in base_alts:
+                        if c_alt == b_alt:
+                            continue
+                        for invert, pair in ((False, (c_alt, b_alt)), (True, (b_alt, c_alt))):
+                            candidates = (
+                                f"FX:{pair[0]}_{pair[1]}",
+                                f"{pair[0]}{pair[1]}=X",
+                                f"{pair[0]}{pair[1]}",
+                                f"{pair[0]}/{pair[1]}",
+                            )
+                            found = next((text for text in candidates if text in all_closes.columns), None)
+                            if found:
+                                found_rate = {"column": found, "invert": invert}
+                                break
+                        if found_rate:
+                            break
+                    if found_rate:
                         break
+                if found_rate:
+                    fx_columns[ticker] = found_rate
     for row in settings.get("pool") or []:
         ticker = row.get("ticker")
         code = money(row.get("currency"))

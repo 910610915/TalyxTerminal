@@ -12939,6 +12939,29 @@
     "required": {
      "title": "Required",
      "type": "boolean"
+    },
+    "multiline": {
+     "default": false,
+     "title": "Multiline",
+     "type": "boolean"
+    },
+    "default": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "integer"
+      },
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Default"
     }
    },
    "required": [

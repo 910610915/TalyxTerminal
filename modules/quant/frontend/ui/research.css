@@ -117,12 +117,12 @@
 .tx-params-mini .tx-affix { height: 24px; padding-right: var(--tx-space-1-half); }
 .tx-params-mini .tx-affix .tx-input { padding-left: var(--tx-space-1); }
 
-.tx-heatmap { --q-heat: var(--tx-user-palette-11); --q-heat-alpha: 0; display: grid; gap: 8px; min-width: 0; align-content: start; }
+.tx-heatmap { --q-heat: var(--tx-plot-1); --q-heat-alpha: 0; display: grid; gap: 8px; min-width: 0; align-content: start; }
 .tx-heatmap > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: var(--tx-size-sm); min-height: 26px; }
 .tx-heatmap > header h3 { margin: 0; font-size: var(--tx-size-sm); font-weight: var(--tx-weight-strong); }
 .tx-heatmap > header .tx-heataxes { font-size: var(--tx-size-xs); color: var(--tx-text-3); }
 .tx-heatmap > header .tx-heatscale { margin-left: auto; display: flex; align-items: center; gap: 8px; font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-3); }
-.tx-heatmap > header .tx-heatscale i { width: 64px; height: 6px; border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--tx-user-palette-11) 12%, var(--tx-panel)), color-mix(in srgb, var(--tx-user-palette-11) 70%, var(--tx-panel))); }
+.tx-heatmap > header .tx-heatscale i { width: 64px; height: 6px; border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--tx-plot-1) 12%, var(--tx-panel)), color-mix(in srgb, var(--tx-plot-1) 70%, var(--tx-panel))); }
 .tx-heatmap[data-scale="updown"] > header .tx-heatscale i { background: linear-gradient(90deg, color-mix(in srgb, var(--tx-down) 58%, var(--tx-clear)), var(--tx-white-04), color-mix(in srgb, var(--tx-up) 58%, var(--tx-clear))); }
 .tx-heatmap table { width: 100%; border-collapse: separate; border-spacing: 2px; font-family: var(--tx-font-mono); font-size: 11.5px; letter-spacing: var(--tx-tracking-tight); }
 .tx-heatmap th { font-weight: var(--tx-weight); color: var(--tx-text-3); padding: 0 6px; height: 22px; white-space: nowrap; text-align: center; }

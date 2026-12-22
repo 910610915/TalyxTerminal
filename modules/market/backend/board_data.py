@@ -4,6 +4,7 @@ watchlists/screener live) on top of a unified ``SingleflightCache``, without mix
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from .board_services import (
@@ -48,6 +49,7 @@ from .board_services.constants import (
     EASTMONEY_POOL_URLS,
     KNOWN_BENCHMARK_NAMES,
     NON_THEME_CONCEPTS,
+    TENCENT_MINUTE_URL,
     TENCENT_QUOTE_URL,
     YAHOO_CHART_URL,
     YAHOO_SPARK_URL,
@@ -81,6 +83,7 @@ __all__ = [
     "KNOWN_BENCHMARK_NAMES",
     "NON_THEME_CONCEPTS",
     "SingleflightCache",
+    "TENCENT_MINUTE_URL",
     "TENCENT_QUOTE_URL",
     "YAHOO_CHART_URL",
     "YAHOO_SPARK_URL",
@@ -117,6 +120,8 @@ _SERVICE_DELEGATES: dict[str, str] = {
     "_dc_json": "_transport",
     "_fetch_yahoo_spark": "_transport",
     "_fetch_tencent_batch": "_transport",
+    "_fetch_tencent_minute": "_transport",
+    "_fetch_tencent_minute_batch": "_transport",
     "_local_summary": "_transport",
     "_market_instruments": "_transport",
     "load_cn_boards": "_cn",
@@ -169,6 +174,8 @@ class BoardService:
         self._cn_lhb_seats: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = _BoundedDict(256)
         self._cn_margin_series: list[dict[str, Any]] = []
         self._live_spark: dict[str, dict[str, Any]] = _BoundedDict(2048)
+        self._tencent_minute_cache: dict[str, dict[str, Any]] = _BoundedDict(1024)
+        self._tencent_minute_sem = asyncio.Semaphore(6)
         self._precious_quotes: dict[str, dict[str, Any]] = {}
         self._precious_context: dict[str, dict[str, Any]] = {}
         self._wl_1y_cache: dict[str, dict[str, Any]] = _BoundedDict(1024)
@@ -187,6 +194,7 @@ class BoardService:
         self.yahoo_spark_url = YAHOO_SPARK_URL
         self.yahoo_chart_url = YAHOO_CHART_URL
         self.tencent_quote_url = TENCENT_QUOTE_URL
+        self.tencent_minute_url = TENCENT_MINUTE_URL
         self.swissquote_url = SWISSQUOTE_URL
 
         self._transport = BoardTransportService(self)

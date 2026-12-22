@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vocabulary.python.types import Symbol, TaskState
 
@@ -101,9 +101,25 @@ class Axis(_Input):
 
 class WalkWindow(_Input):
     windowType: Literal["anchored", "rolling"] = "rolling"
-    trainMonths: int = Field(ge=1)
-    testMonths: int = Field(ge=1)
+    unit: Literal["day", "week", "month"] = "month"
+    trainLength: int | None = Field(default=None, ge=1)
+    testLength: int | None = Field(default=None, ge=1)
+    trainMonths: int | None = Field(default=None, ge=1)
+    testMonths: int | None = Field(default=None, ge=1)
     warmupBars: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _resolve_lengths(self) -> WalkWindow:
+        tr = self.trainLength if self.trainLength is not None else self.trainMonths
+        te = self.testLength if self.testLength is not None else self.testMonths
+        if tr is None or te is None:
+            raise ValueError("Provide trainLength/testLength (or legacy trainMonths/testMonths).")
+        self.trainLength = int(tr)
+        self.testLength = int(te)
+        if self.unit == "month":
+            self.trainMonths = self.trainLength
+            self.testMonths = self.testLength
+        return self
 
 
 class ValidateObject(_Input):
@@ -137,10 +153,26 @@ class StartWalkForwardRun(_Input):
     objectId: str = Field(min_length=1)
     axes: list[Axis] = Field(min_length=1)
     windowType: Literal["anchored", "rolling"]
-    trainMonths: int = Field(ge=1)
-    testMonths: int = Field(ge=1)
+    unit: Literal["day", "week", "month"] = "month"
+    trainLength: int | None = Field(default=None, ge=1)
+    testLength: int | None = Field(default=None, ge=1)
+    trainMonths: int | None = Field(default=None, ge=1)
+    testMonths: int | None = Field(default=None, ge=1)
     warmupBars: int | None = Field(default=None, ge=0)
     pickBy: Literal["sharpe", "cagr", "calmar"] = "sharpe"
+
+    @model_validator(mode="after")
+    def _resolve_lengths(self) -> StartWalkForwardRun:
+        tr = self.trainLength if self.trainLength is not None else self.trainMonths
+        te = self.testLength if self.testLength is not None else self.testMonths
+        if tr is None or te is None:
+            raise ValueError("Provide trainLength/testLength (or legacy trainMonths/testMonths).")
+        self.trainLength = int(tr)
+        self.testLength = int(te)
+        if self.unit == "month":
+            self.trainMonths = self.trainLength
+            self.testMonths = self.testLength
+        return self
 
 
 class TempSignalSpec(_Input):

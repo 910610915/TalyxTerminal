@@ -15,6 +15,7 @@ import { dayText, nf, pc, pct, toneClass } from "../shared/format";
 import { allocationKeyNumbers } from "./Work";
 import {
   assetLabel,
+  cashRateLabel,
   covariancePeriod,
   groupDisplay,
   buildPortfolioEquityFigure,
@@ -28,6 +29,9 @@ import {
   type PoolRow,
   type ShockScenarioRow,
 } from "./api";
+import { COVARIANCE_LABELS, FREQUENCY_LABELS, OBJECTIVE_LABELS, RISK_MEASURE_LABELS } from "./Settings";
+import { intervalName } from "../DataSettings";
+import { symbolEntryDisplay, type SymbolEntry } from "../objects";
 
 export const ALLOCATION_RESULT_TABS: { value: AllocationTabId; label: string }[] = [
   { value: "summary", label: t("Summary") },
@@ -49,18 +53,158 @@ const STYLE_LABELS: Record<string, string> = {
   "Specific": t("Specific"),
 };
 
-function flattenSettings(obj: Record<string, unknown>, prefix = ""): [string, string][] {
+const ALLOCATION_SETTING_LABELS: Record<string, () => string> = {
+  mode: () => t("Mode"),
+  currency: () => t("Currency"),
+  align: () => t("Align"),
+  annualization: () => t("Return annualization"),
+  covAnnual: () => t("Covariance annualization"),
+  covFreq: () => t("Covariance frequency"),
+  crossTimezone: () => t("Cross-timezone pool"),
+  "data.since": () => t("From"),
+  "data.start": () => t("From"),
+  "data.until": () => t("To"),
+  "data.end": () => t("To"),
+  "data.timeframe": () => t("Interval"),
+  "data.symbols": () => t("Symbols"),
+  "data.list": () => t("Research list"),
+  "data.listId": () => t("Research list"),
+  "data.index": () => t("Index"),
+  "data.universe": () => t("Universe"),
+  objective: () => t("Objective"),
+  risk_measure: () => t("Risk measure"),
+  covariance: () => t("Covariance"),
+  lookback: () => t("Lookback"),
+  frequency: () => t("Frequency"),
+  min_weight: () => t("Min weight"),
+  max_weight: () => t("Max weight"),
+  benchmark: () => t("Benchmark"),
+  risk_free: () => t("Risk-free"),
+  risk_free_pct: () => t("Risk-free rate"),
+  risk_aversion: () => t("Risk aversion"),
+  ew_half_life: () => t("EW half-life"),
+  expected_returns: () => t("Expected returns"),
+  min_return: () => t("Minimum return"),
+  confidence: () => t("Confidence"),
+  l1: () => t("L1 regularization"),
+  l2: () => t("L2 regularization"),
+  long_cap: () => t("Long cap"),
+  short_cap: () => t("Short cap"),
+  net: () => t("Net exposure"),
+  max_turnover: () => t("Turnover cap"),
+  max_tracking: () => t("Tracking error cap"),
+  risk_cap_measure: () => t("Risk cap measure"),
+  risk_cap: () => t("Risk cap"),
+  cost_aware: () => t("Cost-aware objective"),
+  distance: () => t("Distance"),
+  linkage: () => t("Linkage"),
+  capital: () => t("Capital"),
+  group_limits: () => t("Group limits"),
+  budget: () => t("Risk budget"),
+};
+
+const ALLOCATION_SKIP_KEYS = new Set([
+  "fxColumns",
+  "benchmarkColumns",
+  "benchmarkLabel",
+  "benchmarkUnavailable",
+  "data.freezeId",
+  "data.extras",
+  "data.adjustment",
+  "data.byCode",
+  "freezeId",
+]);
+
+function formatAllocationSettingValue(key: string, v: unknown): string {
+  if (typeof v === "boolean") return v ? t("On") : t("Off");
+  if (key === "mode") return v === "code" ? t("Code") : t("Standard");
+  if (key === "objective") return OBJECTIVE_LABELS[String(v)] ?? String(v);
+  if (key === "risk_measure" || key === "risk_cap_measure") return RISK_MEASURE_LABELS[String(v)] ?? String(v);
+  if (key === "covariance") return COVARIANCE_LABELS[String(v)] ?? String(v);
+  if (key === "frequency") return FREQUENCY_LABELS[String(v)] ?? String(v);
+  if (key === "covFreq") return covariancePeriod(String(v));
+  if (key === "data.timeframe") return intervalName(String(v));
+  if ((key === "data.until" || key === "data.end") && v === "latest") return t("Latest close");
+  if (key === "risk_free") return v === "zero" ? t("Zero") : (v === "irx" || v === "tbill") ? t("T-bill (^IRX)") : t("Fixed");
+  if (key === "expected_returns") {
+    return v === "historical" ? t("Historical") : v === "shrunk" ? t("Shrunk") : v === "equilibrium" ? t("Equilibrium") : String(v);
+  }
+  if (key === "distance") {
+    return v === "pearson" ? t("Pearson")
+      : v === "kendall" ? t("Kendall")
+      : v === "spearman" ? t("Spearman")
+      : v === "covariance" ? t("Covariance")
+      : v === "mutual_information" ? t("Mutual information") : String(v);
+  }
+  if (key === "linkage") {
+    return v === "ward" ? t("Ward")
+      : v === "single" ? t("Single")
+      : v === "complete" ? t("Complete")
+      : v === "average" ? t("Average") : String(v);
+  }
+  if (key === "align") {
+    return v === "auto" ? t("Auto (weekly for cross-timezone)")
+      : (v === "common" || v === "daily") ? t("Daily")
+      : v === "weekly" ? t("Weekly (W-FRI)")
+      : v === "monthly" ? t("Monthly") : String(v);
+  }
+  return String(v);
+}
+
+export function flattenAllocationSettings(obj: Record<string, unknown>, prefix = ""): [string, string][] {
   const out: [string, string][] = [];
   for (const [k, v] of Object.entries(obj)) {
     if (v === null || v === undefined || v === "") continue;
     const key = prefix ? `${prefix}.${k}` : k;
+    const stripped = key.replace(/^params\./, "");
+    if (ALLOCATION_SKIP_KEYS.has(k) || ALLOCATION_SKIP_KEYS.has(key) || ALLOCATION_SKIP_KEYS.has(stripped)) continue;
+    if (stripped === "data.start" && obj.since !== undefined && obj.since !== "") continue;
+    if (stripped === "data.end" && obj.until !== undefined && obj.until !== "") continue;
+    if (stripped === "data.listId" && obj.list !== undefined && obj.list !== "") continue;
+    const label = ALLOCATION_SETTING_LABELS[stripped]?.() ?? ALLOCATION_SETTING_LABELS[k]?.() ?? ALLOCATION_SETTING_LABELS[key]?.() ?? stripped;
     if (Array.isArray(v)) {
-      if (k === "pool") for (const row of v as PoolRow[]) out.push([assetLabel(v, row.ticker), [groupDisplay(row.group), row.currency, row.calendarId, row.netOfCost == null ? null : row.netOfCost ? t("net of cost") : t("before costs")].filter(Boolean).join(" · ")]);
-      else if (k === "costs") for (const row of v) out.push([groupDisplay(row.group), `${row.bps} bps`]);
-      else if (v.length) out.push([key, JSON.stringify(v)]);
+      if (k === "pool") {
+        for (const row of v as PoolRow[]) {
+          const itemKey = row.versionId ?? row.strategyObjectId ?? row.ticker;
+          const desc = [
+            groupDisplay(row.group),
+            row.currency,
+            row.strategyObjectId ? t("Workspace strategy") : row.calendarId,
+            row.netOfCost == null ? null : row.netOfCost ? t("net of cost") : t("before costs"),
+          ].filter(Boolean).join(" · ");
+          out.push([assetLabel(v as PoolRow[], itemKey), desc]);
+        }
+      } else if (k === "costs") {
+        for (const row of v as { group: string; bps: number }[]) out.push([groupDisplay(row.group), `${row.bps} bps`]);
+      } else if (k === "group_limits" && v.length) {
+        for (const row of v as { group: string; min?: string; max?: string }[]) {
+          if (row.min || row.max) out.push([`${t("Group limits")} · ${groupDisplay(row.group)}`, `${row.min || "—"}% – ${row.max || "—"}%`]);
+        }
+      } else if (k === "budget" && v.length) {
+        for (const row of v as { group: string; share?: number | string }[]) {
+          out.push([`${t("Risk budget")} · ${groupDisplay(row.group)}`, `${row.share ?? ""}%`]);
+        }
+      } else if (stripped === "data.symbols" && v.length) {
+        const shown = v.length <= 3
+          ? v.map(item => symbolEntryDisplay(item as SymbolEntry)).join(", ")
+          : t("{count} symbols", { count: v.length });
+        out.push([label, shown]);
+      } else if (v.length) {
+        out.push([label, t("{count} items", { count: v.length })]);
+      }
+    } else if (typeof v === "object") {
+      if (stripped === "data.index") {
+        const rec = v as Record<string, unknown>;
+        const inst = rec.instrument as Record<string, unknown> | undefined;
+        const name = String(inst?.displaySymbol ?? inst?.symbol ?? rec.symbol ?? "");
+        const at = rec.at ? ` (${String(rec.at)})` : "";
+        if (name) out.push([label, `${name}${at}`]);
+      } else {
+        out.push(...flattenAllocationSettings(v as Record<string, unknown>, key));
+      }
+    } else {
+      out.push([label, formatAllocationSettingValue(stripped, v)]);
     }
-    else if (typeof v === "object") out.push(...flattenSettings(v as Record<string, unknown>, key));
-    else out.push([key, String(v)]);
   }
   return out;
 }
@@ -331,6 +475,13 @@ export function AllocationResults({
         summary: (
           <>
             <TxKeyNumbers items={allocationKeyNumbers(bundle.metrics, compareBundle?.metrics, compareNumber)} />
+            {bundle.metrics.cashWeight != null && Math.abs(bundle.metrics.cashWeight) > 1e-4 && (
+              <div className="al-meta-line">
+                <span>
+                  {t("Cash")}: <b className="fx-num">{pct(bundle.metrics.cashWeight, 1)}</b> ({cashRateLabel(bundle.metrics.cashRateBasis)})
+                </span>
+              </div>
+            )}
             <section className="al-card">
               <TxRegionHead title={t("Portfolio equity & drawdown")} sub={t("Compounded, net of costs")} />
               <div className="al-card-pad">
@@ -560,7 +711,7 @@ export function AllocationResults({
                     </tbody>
                   </table>
                 ) : (
-                  <p className="fx-empty">{t("Price Styles v1 requires at least 3 stocks in the Stocks group.")}</p>
+                  <p className="fx-empty">{t("Price Styles v1 requires at least 3 market assets with sufficient history.")}</p>
                 )}
               </div>
             </section>
@@ -618,8 +769,8 @@ export function AllocationResults({
             <div className="fx-rtable al-card-pad">
               <table className="fx-g">
                 <tbody>
-                  {flattenSettings((bundle.sections.settings?.settings ?? {}) as Record<string, unknown>).map(([k, v]) => (
-                    <tr key={k}>
+                  {flattenAllocationSettings((bundle.sections.settings?.settings ?? {}) as Record<string, unknown>).map(([k, v], idx) => (
+                    <tr key={`${k}-${idx}`}>
                       <td className="l fx-t3">{k}</td>
                       <td className="l fx-num">{v}</td>
                     </tr>

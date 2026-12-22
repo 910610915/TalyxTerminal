@@ -12,15 +12,45 @@ import { dayRead } from "./shared/DayInput";
 import { useProjection } from "./shared/projection";
 
 type ResearchInstrument = Pick<Instrument, "venueId" | "marketType" | "assetClass" | "identityVersion">
-  & Partial<Pick<Instrument, "contractOrientation" | "quote" | "settle" | "contractSize" | "expiry">>;
+  & Partial<Pick<Instrument, "symbol" | "displaySymbol" | "contractOrientation" | "quote" | "settle" | "contractSize" | "expiry">>;
 
-export function isQuantSelectableInstrument(item: ResearchInstrument): boolean {
-  if (item.venueId.toUpperCase().startsWith("MT5:") || ["future", "option", "cfd"].includes(item.marketType)) return false;
-  if (item.marketType === "swap") {
-    return item.assetClass === "crypto" && item.contractOrientation === "linear" && !!item.settle
-      && item.settle === item.quote && Number(item.contractSize) > 0 && item.expiry == null;
+const DUKASCOPY_FX_PAIRS = new Set([
+  "XAUUSD", "XAGUSD", "EURUSD", "USDJPY", "GBPUSD", "AUDUSD",
+  "USDCAD", "USDCHF", "NZDUSD", "EURGBP", "EURJPY", "GBPJPY", "USDCNH",
+]);
+const TW_VENUES = new Set(["XTAI", "ROCO", "TWSE", "TPEX", "TW"]);
+
+function isLinearCryptoSwap(item: ResearchInstrument): boolean {
+  return (item.assetClass === "crypto" || item.assetClass === "tokenized_equity")
+    && item.contractOrientation === "linear"
+    && !!item.settle
+    && item.settle === item.quote
+    && Number(item.contractSize) > 0
+    && item.expiry == null;
+}
+
+/** Capability-driven instrument filter: Strategy admits tradable execution instruments; Signal/Allocation/Notebook admit broader research series. */
+export function isQuantSelectableInstrument(item: ResearchInstrument, kind: Kind = "strategy"): boolean {
+  const asset: string = item.assetClass;
+  if (item.marketType === "option" || asset === "option") return false;
+  const venueUp = item.venueId.toUpperCase();
+  const symUp = String(item.symbol ?? item.displaySymbol ?? "").toUpperCase();
+  const isMt5 = venueUp.startsWith("MT5:") || venueUp === "MT5" || item.marketType === "cfd";
+  if (kind !== "strategy") {
+    if (item.marketType === "swap") return isLinearCryptoSwap(item);
+    return true;
   }
-  return item.assetClass !== "crypto" || item.marketType === "spot";
+  if (isMt5) return true;
+  if (item.marketType === "future" || symUp.endsWith("=F") || symUp.endsWith("=X")) return false;
+  if (asset === "index" || asset === "rate" || asset === "rates" || symUp.startsWith("^")) return false;
+  if (TW_VENUES.has(venueUp) || symUp.endsWith(".TW") || symUp.endsWith(".TWO")) return false;
+  if (item.marketType === "swap") return isLinearCryptoSwap(item);
+  if (asset === "crypto" || asset === "tokenized_equity") return item.marketType === "spot";
+  if (asset === "fx" || asset === "precious_metal" || asset === "commodity") {
+    const pair = symUp.replace(/[^A-Z]/g, "");
+    return DUKASCOPY_FX_PAIRS.has(pair);
+  }
+  return asset === "equity" || asset === "stock" || asset === "etf" || asset === "fund";
 }
 
 type Universe = "symbols" | "list" | "index" | "code";
@@ -253,7 +283,7 @@ function DateFields({data, boundary, busy, onApply, onCancel}: {
   </div>;
 }
 
-const intervalName = (value: Timeframe) => value === "1d" ? t("Daily") : value;
+export const intervalName = (value: Timeframe | string) => value === "1d" ? t("Daily") : value;
 const adjustments = [
   {value: "split_dividend", label: t("Adjusted for splits and dividends"), caption: t("Adjusted")},
   {value: "split", label: t("Splits"), caption: t("Splits")},
@@ -306,7 +336,9 @@ export function DataSettingsChip(props: ChipProps) {
   const venueSummary = (() => {
     if (!defaults) return boundary !== null ? "—" : defaultsError;
     if (defaults.instruments.length > 0) {
-      const venues = [...new Set(defaults.instruments.map(item => `${item.venueLabel} ${item.marketType === "swap" ? "perpetual" : item.marketType}`))].join(", ");
+      const marketTypeLabel = (mt: string) =>
+        mt === "swap" ? t("perpetual") : mt === "spot" ? t("spot") : mt === "cfd" ? t("CFD") : mt === "future" ? t("futures") : mt;
+      const venues = [...new Set(defaults.instruments.map(item => `${item.venueLabel} ${marketTypeLabel(item.marketType)}`))].join(", ");
       const feePart = defaults.instruments.some(item => item.marketType === "cfd")
         ? t("Commission per lot, configured in Run settings")
         : defaults.account.fee === null
@@ -361,7 +393,7 @@ export function DataSettingsChip(props: ChipProps) {
       <DateFields data={data} boundary={boundary} busy={busy} onApply={commit} onCancel={() => change(false)} />
       {fault}
     </TxPopover>
-    {RESEARCH_KINDS.includes(kind) && <TxPopover open={open === "adjustment"} onOpenChange={select("adjustment")}
+    {kind !== "allocation" && RESEARCH_KINDS.includes(kind) && <TxPopover open={open === "adjustment"} onOpenChange={select("adjustment")}
       label={t("Prices")} className="qd-options"
       trigger={<TxButton size="sm" variant="quiet" title={t("Prices")}>
         <span className="qd-long">{adjustments.find(item => item.value === adjustment)?.caption}</span>
@@ -528,7 +560,7 @@ export function UniverseEditor({objectId, draft, ctx, api, kind, data, lists, in
             </span>)}
           </div>}
           <div className="qd-search-host">
-            <QuantSymbolSearch ctx={ctx} selected={batch ? added : undefined} onSelected={toggle} onClosed={() => {if (!working) onClose();}}/>
+            <QuantSymbolSearch ctx={ctx} kind={kind} selected={batch ? added : undefined} onSelected={toggle} onClosed={() => {if (!working) onClose();}}/>
           </div>
         </>}
         {source === "list" && !members && <>
@@ -555,7 +587,7 @@ export function UniverseEditor({objectId, draft, ctx, api, kind, data, lists, in
         {members && list && <>
           <span className="qx-data-note">{t("Saving changes this list for all research that uses it.")}</span>
           <ListMembers list={{...list, members}} onRemove={id => setMembers(members.filter(m => m.instrument.instrumentId !== id))}/>
-          <div className="qd-search-host"><QuantSymbolSearch ctx={ctx} onClosed={() => {if (!working) setMembers(null);}}
+          <div className="qd-search-host"><QuantSymbolSearch ctx={ctx} kind={kind} onClosed={() => {if (!working) setMembers(null);}}
             onSelected={instrument => {
               if (!members.some(m => m.instrument.instrumentId === instrument.instrumentId))
                 setMembers([...members, {instrument, displaySymbol:instrument.displaySymbol, venue:instrument.venueId}]);
@@ -803,7 +835,8 @@ const SEARCH_KINDS: Record<string, string> = {
 };
 
 /** Quant's instrument picker over Market's search action (plain-text market/kind metadata, no bordered pills). */
-export function QuantSymbolSearch({ctx, onSelected, onClosed, selected}: {
+export function QuantSymbolSearch({ctx, kind = "strategy", onSelected, onClosed, selected}: {
+  kind?: Kind;
   selected?: ReadonlySet<string>;
   ctx: ModuleContext; onSelected(instrument: Instrument): void; onClosed(): void;
 }) {
@@ -817,6 +850,10 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed, selected}: {
   const latest = useRef(0);
   const listId = useId();
   const market = useMemo(() => marketClient(ctx), [ctx]);
+  const assetTabs = useMemo(
+    () => (kind === "strategy" ? SEARCH_ASSETS.filter(item => item.value !== "index") : SEARCH_ASSETS),
+    [kind],
+  );
 
   const buildRequest = (after: string | null): MarketTypes["instruments.search"]["input"] => ({
     query: query.trim(), limit: 50, cursor: after,
@@ -832,21 +869,21 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed, selected}: {
       try {
         const page = await market["instruments.search"](buildRequest(null));
         if (latest.current !== id) return;
-        setResults(page.results.filter(item => isQuantSelectableInstrument(item.instrument)));
+        setResults(page.results.filter(item => isQuantSelectableInstrument(item.instrument, kind)));
         setCursor(page.nextCursor);
       } catch (reason) {
         if (latest.current === id) setError(message(reason));
       } finally { if (latest.current === id) setLoading(false); }
     }, 120);
     return () => clearTimeout(timer);
-  }, [query, asset, market]);
+  }, [query, asset, kind, market]);
 
   const loadMore = async () => {
     const id = latest.current;
     try {
       const page = await market["instruments.search"](buildRequest(cursor));
       if (latest.current !== id) return;
-      setResults(prev => [...prev, ...page.results.filter(item => isQuantSelectableInstrument(item.instrument))]);
+      setResults(prev => [...prev, ...page.results.filter(item => isQuantSelectableInstrument(item.instrument, kind))]);
       setCursor(page.nextCursor);
     } catch (reason) { setError(message(reason)); }
   };
@@ -870,7 +907,7 @@ export function QuantSymbolSearch({ctx, onSelected, onClosed, selected}: {
           onClosed();
         }
       }} />
-    <TxTabs value={asset} options={SEARCH_ASSETS} onChange={setAsset} />
+    <TxTabs value={asset} options={assetTabs} onChange={setAsset} />
     {loading && !results.length && <TxSkeleton width="70%" />}
     {error && <p role="alert" className="qx-error">{error}</p>}
     {!query.trim() && <TxEmpty title={t("Search for a symbol")} text={t("Type a code or a name, such as BTCUSDT, AAPL or 00700.")} />}

@@ -658,6 +658,7 @@ def run_statistics(equity, annualization, risk_free_per_bar, *, pnls, trades, tr
     shape = moments(excess) if excess is not None else moments(returns)
     out = {
         "days": days,
+        "shortSample": bool(short),
         "totalReturn": finite(floored[-1] / floored[0] - 1) if len(floored) > 1 and floored[0] else None,
         "cagr": grow,
         "volatility": volatility(returns, annualization),
@@ -676,9 +677,6 @@ def run_statistics(equity, annualization, risk_free_per_bar, *, pnls, trades, tr
     }
     if not np.isfinite(equity).all():
         for key in ("volatility", "maxDrawdown", "calmar", "sharpe", "sortino", "probabilisticSharpe", "turnover", "costsAYear", "overBenchmark", "cagr"):
-            out[key] = None
-    if short:
-        for key in ("cagr", "volatility", "calmar", "sharpe", "sortino", "probabilisticSharpe", "benchmarkCagr", "overBenchmark", "turnover", "costsAYear"):
             out[key] = None
     if idle:
         for key in ("sharpe", "sortino", "probabilisticSharpe"):

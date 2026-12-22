@@ -57,11 +57,23 @@ export interface PoolRow {
   group: string;
   currency?: string;
   from?: string;
-  kind?: "strategy_returns" | "";
+  kind?: "strategy_returns" | "workspace_strategy" | "";
   versionId?: string;
   version?: number;
+  strategyObjectId?: string;
+  resolvedRunId?: string | null;
+  resolvedRunNumber?: number | null;
   calendarId?: string;
   netOfCost?: boolean;
+}
+
+export interface WorkspaceStrategyCandidate {
+  objectId: string;
+  name: string;
+  runId: string | null;
+  runNumber: number | null;
+  runState: string | null;
+  currency?: string;
 }
 
 export interface CostRow {
@@ -88,6 +100,8 @@ export interface AllocationMetrics {
   maxDrawdown: number | null;
   turnover: number | null;
   costDrag?: number | null;
+  cashWeight?: number | null;
+  cashRateBasis?: string | null;
   vsBenchmark?: number | null;
   vsEqualWeight?: number | null;
   benchmarkLabel?: string | null;
@@ -365,6 +379,8 @@ function normalizeMetrics(raw: Record<string, unknown> | null | undefined): Allo
     maxDrawdown: toNum(raw.maxDrawdown),
     turnover: toNum(raw.turnover),
     costDrag: toNum(raw.costDrag),
+    cashWeight: toNum(raw.cashWeight),
+    cashRateBasis: typeof raw.cashRateBasis === "string" ? raw.cashRateBasis : null,
     vsBenchmark: toNum(raw.vsBenchmark),
     vsEqualWeight: toNum(raw.vsEqualWeight),
     benchmarkLabel: typeof raw.benchmarkLabel === "string" ? raw.benchmarkLabel : null,
@@ -514,9 +530,22 @@ export function buildPortfolioEquityFigure(
 }
 
 export function assetLabel(pool: PoolRow[], asset: string): string {
-  const row = pool.find(item => (item.versionId ?? item.ticker) === asset);
-  if (!row?.versionId) return asset;
-  return [row.name || row.ticker, row.version ? `v${row.version}` : ""].filter(Boolean).join(" ");
+  const row = pool.find(item => (item.versionId ?? item.strategyObjectId ?? item.ticker) === asset || item.ticker === asset);
+  if (!row) return asset;
+  if (row.versionId) {
+    return [row.name || row.ticker, row.version ? `v${row.version}` : ""].filter(Boolean).join(" ");
+  }
+  if (row.strategyObjectId) {
+    return row.name || row.ticker || asset;
+  }
+  return asset;
+}
+
+export function cashRateLabel(basis: string | null | undefined): string {
+  if (!basis || basis === "zero") return t("0% cash rate");
+  if (basis === "irx" || basis === "tbill") return t("T-bill (^IRX)");
+  if (basis === "fixed") return t("Fixed rate");
+  return basis;
 }
 
 const GROUP_DISPLAY: Record<string, string> = {
@@ -590,7 +619,7 @@ export function buildWeightEvolutionFigure(
   if (!weightsByDate) return null;
   const dates = Object.keys(weightsByDate).sort();
   if (!dates.length) return null;
-  const groupOf = new Map(pool.map(r => [r.versionId ?? r.ticker, r.group || "Other"]));
+  const groupOf = new Map(pool.map(r => [r.versionId ?? r.strategyObjectId ?? r.ticker, r.group || "Other"]));
   const allAssets = Array.from(new Set(dates.flatMap(d => Object.keys(weightsByDate[d] ?? {}))));
   const seriesNames = by === "group"
     ? Array.from(new Set(allAssets.map(a => groupOf.get(a) ?? "Other")))
@@ -615,9 +644,31 @@ export function buildWeightEvolutionFigure(
       x: dates,
       y: ys,
       meta: { role: "part", index: idx, key: `${keyPrefix}:${name}` },
-      line: { width: 0.8 },
+      line: { width: 1.2 },
     };
   });
+
+  if (keyPrefix === "weights") {
+    const allNonNegative = dates.every(d => Object.values(weightsByDate[d] ?? {}).every(w => w >= -1e-6));
+    if (allNonNegative) {
+      const cashYs = dates.map(d => {
+        const sum = Object.values(weightsByDate[d] ?? {}).reduce((acc, w) => acc + w, 0);
+        return Math.max(0, 1 - sum) * 100;
+      });
+      if (cashYs.some(v => v > 0.5)) {
+        traces.push({
+          type: "scatter",
+          mode: "lines",
+          stackgroup: "one",
+          name: groupDisplay("Uninvested cash"),
+          x: dates,
+          y: cashYs,
+          meta: { role: "part", index: traces.length, key: `${keyPrefix}:__cash__` },
+          line: { width: 1.2 },
+        });
+      }
+    }
+  }
 
   return {
     data: traces,
@@ -696,6 +747,25 @@ export const allocationApi = (ctx: ModuleContext) => {
         }
       }
       return out;
+    },
+
+    listWorkspaceStrategies: async (): Promise<WorkspaceStrategyCandidate[]> => {
+      const items = await allPages(async cursor => {
+        const page = await quant.list_objects({ scope: "workspace", kind: "strategy", limit: 200, cursor });
+        return { items: page.items, nextCursor: page.nextCursor };
+      });
+      return items.map(item => {
+        const raw = item as Record<string, unknown>;
+        const rep = (raw.representativeRun ?? raw.latestRun ?? null) as Record<string, unknown> | null;
+        return {
+          objectId: String(raw.objectId ?? ""),
+          name: String(raw.name ?? raw.objectId ?? ""),
+          runId: rep ? String(rep.runId ?? rep.id ?? "") || null : null,
+          runNumber: typeof rep?.number === "number" ? rep.number : null,
+          runState: typeof rep?.state === "string" ? rep.state : null,
+          currency: typeof rep?.currency === "string" ? rep.currency : undefined,
+        };
+      }).filter(item => Boolean(item.objectId));
     },
 
     runs: async (objectId: string): Promise<{ items: AllocationRunRow[]; total: number }> => {

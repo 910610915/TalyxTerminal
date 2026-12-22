@@ -20,7 +20,7 @@ from talyx_sdk.i18n import mark, t
 
 from .. import bars, calendars
 from ..common import NS, MarketError, now_ns
-from .base import RPM_SETTING, History, MeteredSource, coverage, empty_history, row
+from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 
 URL = "https://data.nasdaq.com/api/v3/datatables/SHARADAR"
 SCOPE = {"markets": ["US"], "assetClasses": ["equity"]}
@@ -33,7 +33,7 @@ class SharadarSource(MeteredSource):
     descriptor = {"name": "Sharadar (Nasdaq Data Link)", "sourceIds": ["sharadar"], "kinds": ["bars", "listings"],
                   "assetClasses": ["equity"], "credentials": "required", "paid": True,
                   "supports": ["history", "catalog"],
-                  "settings": [RPM_SETTING, {"name": "apiKey", "label": mark("Nasdaq Data Link API key"), "type": "string",
+                  "settings": [rpm_setting(200), {"name": "apiKey", "label": mark("Nasdaq Data Link API key"), "type": "string",
                                 "secret": True, "required": True}]}
     secret_settings = ("apiKey",)
 

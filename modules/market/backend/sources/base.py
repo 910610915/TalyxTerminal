@@ -114,6 +114,7 @@ class Source:
         self.egress = market.egress
         self.settings: dict[str, Any] = {}
         self.key_configured = False
+        self.configured_secrets: set[str] = set()
         self.secret_digest: str | None = None
 
     @property
@@ -169,8 +170,12 @@ class Source:
         for name, value in secrets.items():
             await self.market.secrets_set(f"source:{source_id}:{name}", value)
         if secrets:
-            self.key_configured = all([await self.market.secret_configured(f"source:{source_id}:{name}")
-                                       for name in self.secret_settings])
+            configured = {
+                name for name in self.secret_settings
+                if await self.market.secret_configured(f"source:{source_id}:{name}")
+            }
+            self.configured_secrets = configured
+            self.key_configured = all(name in configured for name in self.secret_settings)
             self.secret_digest = await self._compute_secret_digest(source_id)
         return {"keyConfigured": self.key_configured}
 
@@ -179,8 +184,12 @@ class Source:
 
     async def load_secrets(self, source_id: str) -> None:
         if self.secret_settings:
-            self.key_configured = all([await self.market.secret_configured(f"source:{source_id}:{name}")
-                                       for name in self.secret_settings])
+            configured = {
+                name for name in self.secret_settings
+                if await self.market.secret_configured(f"source:{source_id}:{name}")
+            }
+            self.configured_secrets = configured
+            self.key_configured = all(name in configured for name in self.secret_settings)
             self.secret_digest = await self._compute_secret_digest(source_id)
 
     async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
@@ -210,6 +219,10 @@ class Source:
 
 RPM_SETTING = {"name": "requestsPerMinute", "label": mark("Requests per minute"), "type": "integer",
                "secret": False, "required": False}
+
+
+def rpm_setting(default: int) -> dict[str, Any]:
+    return {**RPM_SETTING, "default": default}
 
 
 class MeteredSource(Source):

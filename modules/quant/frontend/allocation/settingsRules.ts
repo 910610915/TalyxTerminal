@@ -1,6 +1,17 @@
 /* Exact 14-method Allocation capability visibility & disabled rules (mirrors native/allocation_capabilities.json).
    Zero legacy fields: cardinality, threshold, robust_returns, robust_covariance, cost_multiple, linear are removed. */
 import { DEFAULT_CAPABILITIES, DEFAULTS, type MethodCapability } from "./api";
+import { t } from "../i18n";
+
+const ADVANCED_OBJECTIVE_NAMES: Record<string, () => string> = {
+  max_utility: () => t("Maximum utility"),
+  max_return: () => t("Maximum return"),
+  risk_budget: () => t("Risk budget by group"),
+  max_diversification: () => t("Maximum diversification"),
+  herc: () => t("Hierarchical equal risk contribution"),
+  nco: () => t("Nested clusters"),
+  schur: () => t("Schur complementary"),
+};
 
 const objectives = Object.keys(DEFAULT_CAPABILITIES);
 export const PRIMARY_OBJECTIVES = objectives.filter(name => DEFAULT_CAPABILITIES[name].tier === "primary");
@@ -67,7 +78,7 @@ export function isFieldVisible(
     case "l2": return caps.regularization;
     case "long_cap":
     case "short_cap": return caps.short;
-    case "net": return caps.net;
+    case "net": return true;
     case "max_turnover": return caps.maxTurnover;
     case "max_tracking": return caps.tracking;
     case "risk_cap":
@@ -103,7 +114,7 @@ export function advancedSummary(
   const parts: string[] = [];
   const obj = String(values.objective ?? "min_risk");
   const caps = capabilityOf(obj, matrix);
-  if (caps.tier === "advanced") parts.push(obj.replace(/_/g, " "));
+  if (caps.tier === "advanced") parts.push(ADVANCED_OBJECTIVE_NAMES[obj]?.() ?? obj.replace(/_/g, " "));
   if (caps.riskAversion && values.risk_aversion != null && Number(values.risk_aversion) !== 1) {
     parts.push(`λ=${values.risk_aversion}`);
   }
@@ -116,15 +127,23 @@ export function advancedSummary(
   if (caps.maxTurnover && !isMaxTurnoverDisabled(values, matrix) && values.max_turnover !== "" && values.max_turnover != null) {
     parts.push(`to≤${values.max_turnover}%`);
   }
-  if (caps.costAware && Boolean(values.cost_aware)) parts.push("cost-aware");
-  if (caps.short && (Number(values.short_cap ?? 0) > 0 || Number(values.net ?? 100) !== 100)) {
-    parts.push(`net ${values.net ?? 100}%`);
+  if (caps.costAware && Boolean(values.cost_aware)) parts.push(t("cost-aware"));
+  const netPct = values.net === "" || values.net == null ? 100 : Number(values.net);
+  if ((caps.short && Number(values.short_cap ?? 0) > 0) || (Number.isFinite(netPct) && netPct !== 100)) {
+    parts.push(t("net {pct}%", { pct: Number.isFinite(netPct) ? netPct : 100 }));
   }
   const gl = Array.isArray(values.group_limits)
     ? (values.group_limits as { min?: string; max?: string }[]).filter(r => (r.min ?? "") !== "" || (r.max ?? "") !== "")
     : [];
-  if (gl.length) parts.push(`${gl.length} grp limits`);
-  if (String(values.align ?? "auto") !== "auto") parts.push(String(values.align));
+  if (gl.length) parts.push(t("{count} group limits", { count: gl.length }));
+  const align = String(values.align ?? "auto");
+  if (align !== "auto") {
+    parts.push(
+      align === "common" || align === "daily" ? t("Daily")
+        : align === "weekly" ? t("Weekly (W-FRI)")
+        : align === "monthly" ? t("Monthly") : align,
+    );
+  }
   return parts.join(" · ");
 }
 
@@ -154,10 +173,15 @@ export function sanitizeAllocationParams(
           currency: String(row.currency ?? ""),
           from: String(row.from ?? ""),
         };
+        if (row.name) clean.name = String(row.name);
         if (row.instrumentId) clean.instrumentId = row.instrumentId;
         if (row.versionId) {
           clean.kind = "strategy_returns";
           clean.versionId = String(row.versionId);
+        } else if (row.strategyObjectId) {
+          clean.kind = "workspace_strategy";
+          clean.strategyObjectId = String(row.strategyObjectId);
+          if (row.resolvedRunId) clean.resolvedRunId = String(row.resolvedRunId);
         }
         return clean;
       });
@@ -174,7 +198,6 @@ const REMOVABLE_ALLOCATION_PARAMS = [
   "confidence",
   "cost_aware",
   "short_cap",
-  "net",
   "l1",
   "l2",
   "max_tracking",

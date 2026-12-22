@@ -6602,15 +6602,67 @@
      "title": "Windowtype",
      "type": "string"
     },
+    "unit": {
+     "default": "month",
+     "enum": [
+      "day",
+      "week",
+      "month"
+     ],
+     "title": "Unit",
+     "type": "string"
+    },
+    "trainLength": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Trainlength"
+    },
+    "testLength": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Testlength"
+    },
     "trainMonths": {
-     "minimum": 1,
-     "title": "Trainmonths",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Trainmonths"
     },
     "testMonths": {
-     "minimum": 1,
-     "title": "Testmonths",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Testmonths"
     },
     "warmupBars": {
      "anyOf": [
@@ -6640,9 +6692,7 @@
     "mode",
     "objectId",
     "axes",
-    "windowType",
-    "trainMonths",
-    "testMonths"
+    "windowType"
    ],
    "title": "StartWalkForwardRun",
    "type": "object"
@@ -7170,15 +7220,67 @@
      "title": "Windowtype",
      "type": "string"
     },
+    "unit": {
+     "default": "month",
+     "enum": [
+      "day",
+      "week",
+      "month"
+     ],
+     "title": "Unit",
+     "type": "string"
+    },
+    "trainLength": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Trainlength"
+    },
+    "testLength": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Testlength"
+    },
     "trainMonths": {
-     "minimum": 1,
-     "title": "Trainmonths",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Trainmonths"
     },
     "testMonths": {
-     "minimum": 1,
-     "title": "Testmonths",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Testmonths"
     },
     "warmupBars": {
      "anyOf": [
@@ -7194,10 +7296,6 @@
      "title": "Warmupbars"
     }
    },
-   "required": [
-    "trainMonths",
-    "testMonths"
-   ],
    "title": "WalkWindow",
    "type": "object"
   },
@@ -7469,7 +7567,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 5,
+  "formatVersion": 6,
   "replacePaths": [
    "data/work-records.sqlite3",
    "data/objects",

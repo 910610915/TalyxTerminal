@@ -7,9 +7,11 @@ import {
   clampDailyLastPx,
   computeIntradayAvgRel,
   dailyAxisIndices,
-  sparkPointsOf,
+  intradaySparkPointsOf,
+  intradayXFractions,
   spreadBucketFill,
 } from "./charts";
+import { sessionOf } from "./day";
 import { openInstrumentInChart } from "./Detail";
 import { compact } from "./format";
 import { startVisibilityPoll } from "./polling";
@@ -94,11 +96,54 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
     expect(clampDailyLastPx(Number.NaN, 105, 90, 110)).toEqual({ labelPx: 105, plotPx: 105 });
   });
 
-  it("builds fallback sparkline points for metals (Gold/Silver) when dense spark array is empty", () => {
-    expect(sparkPointsOf({ spark: [], prev: 2640, open: 2645, low: 2630, high: 2660, last: 2655 })).toEqual([
-      2640, 2645, 2630, 2660, 2655,
-    ]);
-    expect(sparkPointsOf({ spark: [], prev: 31.2, last: 31.8 })).toEqual([31.2, 31.8]);
+  it("returns only real intradaySpark points (never fabricates 5-point OHLC V-line)", () => {
+    expect(intradaySparkPointsOf({ intradaySpark: [10.1, 10.2, 10.15] })).toEqual([10.1, 10.2, 10.15]);
+    expect(intradaySparkPointsOf({ intradaySpark: [] })).toEqual([]);
+    expect(intradaySparkPointsOf({})).toEqual([]);
+  });
+
+  it("maps intraday timestamps to real trading-session x-axis fractions and clips multi-day points", () => {
+    const cnSession = sessionOf({ market: "CN" });
+    // CN: 2026-04-15 09:30, 10:30, 11:30, 13:00, 15:00 Asia/Shanghai (+08:00)
+    const cnPts = [
+      { t: "2026-04-14T14:55:00+08:00", c: 9.8 }, // prior day -> must be clipped out
+      { t: "2026-04-15T09:30:00+08:00", c: 10.0 },
+      { t: "2026-04-15T10:30:00+08:00", c: 10.1 },
+      { t: "2026-04-15T11:30:00+08:00", c: 10.2 },
+      { t: "2026-04-15T13:00:00+08:00", c: 10.2 },
+      { t: "2026-04-15T15:00:00+08:00", c: 10.5 },
+    ];
+    const cnMapped = intradayXFractions(cnPts, "CN", cnSession);
+    expect(cnMapped.points).toHaveLength(5);
+    expect(cnMapped.fracs[0]).toBeCloseTo(0, 4);
+    expect(cnMapped.fracs[1]).toBeCloseTo(0.25, 4); // 10:30 = 60/240
+    expect(cnMapped.fracs[2]).toBeCloseTo(0.5, 4);  // 11:30 = 120/240
+    expect(cnMapped.fracs[3]).toBeCloseTo(0.5, 4);  // 13:00 = 120/240
+    expect(cnMapped.fracs[4]).toBeCloseTo(1.0, 4);  // 15:00 = 240/240
+
+    const hkSession = sessionOf({ market: "HK" });
+    const hkPts = [
+      { t: "2026-04-15T09:30:00+08:00", c: 380 },
+      { t: "2026-04-15T12:00:00+08:00", c: 382 },
+      { t: "2026-04-15T16:00:00+08:00", c: 385 },
+    ];
+    const hkMapped = intradayXFractions(hkPts, "HK", hkSession);
+    expect(hkMapped.fracs[0]).toBeCloseTo(0, 4);
+    expect(hkMapped.fracs[1]).toBeCloseTo(150 / 330, 4);
+    expect(hkMapped.fracs[2]).toBeCloseTo(1.0, 4);
+
+    // Rolling 24h FX/Crypto
+    const fxSession = sessionOf({ market: "FX" });
+    const fxPts = [
+      { t: "2026-04-14T12:00:00Z", c: 1.08 },
+      { t: "2026-04-15T00:00:00Z", c: 1.085 },
+      { t: "2026-04-15T12:00:00Z", c: 1.09 },
+    ];
+    const fxMapped = intradayXFractions(fxPts, "FX", fxSession);
+    expect(fxMapped.points).toHaveLength(3);
+    expect(fxMapped.fracs[0]).toBeCloseTo(0, 4);
+    expect(fxMapped.fracs[1]).toBeCloseTo(0.5, 4);
+    expect(fxMapped.fracs[2]).toBeCloseTo(1.0, 4);
   });
 
   it("strips leading '^' on Global index codes (no 'DAX ^') and keeps full 5-digit HK codes", () => {

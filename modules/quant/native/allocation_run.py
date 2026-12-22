@@ -160,6 +160,7 @@ def execute_allocation_run(
 
     # Day-0 preserved net-of-cost Brinson attribution (A9 / C9) — NEVER slice off buy_in_day!
     groups = W.groups_of(eff_settings)
+    cash_rf = 0.0 if eff_settings.get("risk_free", "zero") == "zero" else rate
     brinson_out = None if bench_valid.empty else R.brinson(
         held_daily,
         union_returns.fillna(0.0),
@@ -168,9 +169,13 @@ def execute_allocation_run(
         bench_returns=bench_valid if len(bench_valid) else bench_series,
         costs_series=costs_series,
         benchmark_costs=bt["equal"]["costsSeries"] if is_equal_bench else None,
+        cash_rate=cash_rf,
     )
 
     last = periods[-1]
+    last_cash_weight = max(0.0, 1.0 - float(last["weights"].sum()))
+    run_metrics["cashWeight"] = last_cash_weight
+    run_metrics["cashRateBasis"] = str(eff_settings.get("risk_free") or "zero")
     cov_full = np.zeros((len(used_pool), len(used_pool)), dtype=np.float64)
     indices = [used_pool.index(c) for c in last["used"]]
     cov_full[np.ix_(indices, indices)] = last["covariance"]

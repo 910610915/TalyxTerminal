@@ -1,6 +1,6 @@
 /* The live Market panel: Markets (Global, A-shares [Overview/Sectors/Dragon-Tiger], US, HK, Crypto),
    Watchlists, Screener, Events, and Data (Library/Sources/Get data & recording). */
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   requestPanelBack, ModuleContextProvider, TxButton, TxIcon, TxIconButton, TxSearch, TxSegmented, TxTabs, type Json,
 } from "@talyx/sdk";
@@ -16,7 +16,7 @@ import { usePageBack } from "../usePageBack";
 import { CnLhb } from "./CnLhb";
 import { CnSectors } from "./CnSectors";
 import { CryptoPage, type CryptoStart } from "./CryptoPage";
-import { BoardDownloadContext, type DownloadSymbolTarget } from "./Detail";
+import { BoardDetailModeContext, BoardDownloadContext, type DownloadSymbolTarget } from "./Detail";
 import { Events } from "./Events";
 import { GlobalPage, type GlobalEditHandle } from "./GlobalPage";
 import { HkPage } from "./HkPage";
@@ -149,6 +149,8 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [globalSaveErr, setGlobalSaveErr] = useState<string | null>(null);
   const [downloadTarget, setDownloadTarget] = useState<DownloadSymbolTarget | null>(null);
+  const [detailMode, setDetailMode] = useState<"1D" | "D">("1D");
+  const detailModeValue = useMemo(() => ({ mode: detailMode, setMode: setDetailMode }), [detailMode]);
   const globalEditRef = useRef<GlobalEditHandle | null>(null);
   const stateMounted = useRef(false);
 
@@ -330,6 +332,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
   if (shown.current !== `${at}/${place.data}`) { shown.current = `${at}/${place.data}`; keys.current = null; }
 
   return <BoardDownloadContext.Provider value={openDownloadFor}>
+    <BoardDetailModeContext.Provider value={detailModeValue}>
     <div className="mkb" ref={root} tabIndex={-1} onKeyDown={onKeyDown} data-tx-density="standard" data-narrow={width > 0 && width <= 1149 ? "" : undefined}>
       <style>{boardStyles + "\n" + marketPanelStyles}</style>
       {area === "data" ? (
@@ -380,5 +383,6 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
         {content ?? <div className="mkb-blank" />}
       </>}
     </div>
+    </BoardDetailModeContext.Provider>
   </BoardDownloadContext.Provider>;
 }

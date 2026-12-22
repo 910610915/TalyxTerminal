@@ -107,9 +107,19 @@ def copy_workspace(records, library, source, destination, *, freeze_store=None, 
                     raise ContractError("invalid_input", t("Quant cannot duplicate a project link outside its source tree."))
                 if file.is_dir():
                     target.mkdir(exist_ok=True)
-                elif old.parent.name == "runs" and file.relative_to(old).as_posix() in {"invocation.json", "info.json"}:
+                elif old.parent.name == "runs" and file.relative_to(old).as_posix() in {"invocation.json", "info.json", "strategy_returns/manifest.json"}:
                     value = json.loads(file.read_bytes())
                     target.write_text(json.dumps(translate(value, ids, paths), ensure_ascii=False), encoding="utf-8")
+                elif old.parent.name == "runs" and file.parent.name == "strategy_returns" and file.suffix.lower() == ".parquet":
+                    new_stem = ids.get(file.stem, file.stem)
+                    renamed = target.with_name(f"{new_stem}.parquet")
+                    if finished:
+                        try:
+                            os.link(file, renamed)
+                        except OSError:
+                            shutil.copy2(file, renamed)
+                    else:
+                        shutil.copy2(file, renamed)
                 elif finished and file.suffix.lower() in {".parquet", ".arrow", ".feather", ".npy", ".npz"}:
                     try:
                         os.link(file, target)
@@ -136,6 +146,26 @@ def copy_workspace(records, library, source, destination, *, freeze_store=None, 
                     if item["kind"] == "notebook" and item["settings"].get("fromRun"):
                         result["settings"]["fromRun"] = translate(item["settings"]["fromRun"], ids)
                         rebind_review(item, result)
+                    elif item["kind"] == "allocation":
+                        params = dict((item["settings"] or {}).get("params") or {})
+                        pool = params.get("pool")
+                        if isinstance(pool, list):
+                            new_pool = []
+                            for row in pool:
+                                if isinstance(row, dict) and (row.get("strategyObjectId") or row.get("resolvedRunId")):
+                                    new_row = dict(row)
+                                    if new_row.get("strategyObjectId") in ids:
+                                        new_id = ids[new_row["strategyObjectId"]]
+                                        if new_row.get("ticker") == new_row["strategyObjectId"]:
+                                            new_row["ticker"] = new_id
+                                        new_row["strategyObjectId"] = new_id
+                                    if new_row.get("resolvedRunId") in ids:
+                                        new_row["resolvedRunId"] = ids[new_row["resolvedRunId"]]
+                                    new_pool.append(new_row)
+                                else:
+                                    new_pool.append(row)
+                            params["pool"] = new_pool
+                            result["settings"] = {**result["settings"], "params": params}
                 if kind == "qrun":
                     result.pop("callId", None)
                     result.pop("callOrigin", None)

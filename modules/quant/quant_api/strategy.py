@@ -133,18 +133,38 @@ def rebalance_period_key(day, schedule: str):
     return day
 
 
-def risk_size(risk_pct: float, equity: float, stop_distance: float, price: float, max_position: float) -> float:
-    """Position size risking ``risk_pct``% of ``equity`` over ``stop_distance``, capped at ``max_position`` share of equity."""
-    if stop_distance <= 0.0 or price <= 0.0:
+def risk_size(
+    risk_pct: float,
+    equity: float,
+    stop_distance: float,
+    price: float,
+    max_position: float,
+    multiplier: float = 1.0,
+) -> float:
+    """Position size risking ``risk_pct``% of ``equity`` over ``stop_distance``, capped at ``max_position`` share of equity.
+
+    Accounts for contract ``multiplier`` (default ``1.0`` preserves legacy 5-arg signature).
+    """
+    if stop_distance <= 0.0 or price <= 0.0 or multiplier <= 0.0:
         return 0.0
-    return min(risk_pct / 100.0 * equity / stop_distance, max_position * equity / price)
+    return min(
+        risk_pct / 100.0 * equity / (stop_distance * multiplier),
+        max_position * equity / (price * multiplier),
+    )
 
 
-def fit_size(free: float, price: float, margin: float, fee: float, room: float = 0.01) -> float:
-    """Largest quantity affordable with ``free`` cash at ``price`` given ``margin`` ratio, ``fee`` rate, and price ``room``."""
-    if free <= 0.0 or price <= 0.0:
+def fit_size(
+    free: float,
+    price: float,
+    margin: float,
+    fee: float,
+    room: float = 0.01,
+    multiplier: float = 1.0,
+) -> float:
+    """Largest quantity affordable with ``free`` cash at ``price`` given ``margin`` ratio, ``fee`` rate, ``room``, and contract ``multiplier``."""
+    if free <= 0.0 or price <= 0.0 or multiplier <= 0.0:
         return 0.0
-    return free / (price * (1.0 + room) * (margin + fee))
+    return free / (price * multiplier * (1.0 + room) * (margin + fee))
 
 
 __all__ = [

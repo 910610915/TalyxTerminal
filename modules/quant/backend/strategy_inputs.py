@@ -22,7 +22,7 @@ from ..native.strategy_engine.market_data import (
     compute_session_ids,
     parse_etf_factor_branch,
 )
-from ..native.strategy_engine.rules import fx_default_spec
+from ..native.strategy_engine.rules import cfd_spec_from_terms, fx_default_spec
 from ..native.strategy_engine.types import (
     CorporateAction,
     EngineConfig,
@@ -31,6 +31,7 @@ from ..native.strategy_engine.types import (
     TriggerBasis,
 )
 from . import strategy_settings
+from .allocation_prep import money
 from .research_calendar import require_clocks
 
 
@@ -58,9 +59,42 @@ def _spec_from_instrument(
     exchange = run_cfg.get("exchange") or {}
     costs = run_cfg.get("costs") or {}
 
+    if market == "MT5_CFD":
+        cfd_terms = (terms_item or {}).get("cfd") or {}
+        base = cfd_spec_from_terms(
+            symbol,
+            cfd_terms,
+            instrument_id=iid,
+            currency=str(inst.get("currency") or inst.get("quote") or run_cfg.get("currency") or "USD").upper(),
+            leverage=float(exchange["leverage"]) if exchange.get("leverage") is not None else None,
+            maintenance_margin_rate=float(exchange.get("maintenancePct") if exchange.get("maintenancePct") is not None else 1.0) / 100.0,
+            commission_per_lot=float(costs.get("commissionPerLot") or 0.0),
+            commission_rate=float(costs.get("commissionBps") or 0.0) / 10_000.0,
+            half_spread_abs=float(costs["halfSpreadAbs"]) if costs.get("halfSpreadAbs") is not None else None,
+            half_spread_bps=float(costs.get("halfSpreadBps") or 0.0),
+            slippage_bps=float(costs.get("slippageBps") or 0.0),
+            swap_enabled=bool(costs.get("swap", True)),
+        )
+        base.sector = str(inst.get("sector") or base.sector)
+        if inst.get("calendarId"):
+            base.calendar_id = str(inst["calendarId"])
+        if inst.get("timezone"):
+            base.timezone = inst["timezone"]
+        if inst.get("dayStart"):
+            base.day_start = inst["dayStart"]
+        if exchange.get("liquidation") is not None:
+            base.liquidation_enabled = bool(exchange["liquidation"])
+        if costs.get("impact") is not None:
+            base.impact_coeff = float(costs["impact"])
+        if costs.get("volumeCapPct") is not None:
+            base.volume_cap_pct = float(costs["volumeCapPct"])
+        base.limit_through_ticks = int(run_cfg.get("limitThroughTicks") or 0)
+        base.delisted_at_ns = _parse_delisted_ns(inst, base.timezone) or _parse_delisted_ns(terms_item or {}, base.timezone)
+        return base
+
     if market == "FX":
-        ccy = str(run_cfg.get("currency") or inst.get("currency") or "USD").upper()
-        base = fx_default_spec(symbol, currency=ccy)
+        inst_ccy = str(inst.get("currency") or inst.get("quote") or "").strip().upper() or None
+        base = fx_default_spec(symbol, currency=inst_ccy)
         base.instrument_id = iid
         base.sector = str(inst.get("sector") or base.sector)
         if inst.get("calendarId"):
@@ -108,8 +142,11 @@ def _spec_from_instrument(
     order_size = stock_terms.get("orderSize") or {}
     comm_terms = stock_terms.get("commission") or {}
     taxes = stock_terms.get("taxes") or []
-    if any(row["taxCurrency"] != inst["currency"] for row in taxes):
-        raise ContractError("no_data", t("Stamp duty requires a conversion rate for {symbol}.", symbol=symbol))
+    inst_ccy_u = str(inst.get("currency") or run_cfg.get("currency") or strategy_settings.MARKET_CURRENCY.get(market, "USD")).upper()
+    tax_ccy_u = next(
+        (str(row["taxCurrency"]).strip().upper() for row in taxes if row.get("taxCurrency")),
+        inst_ccy_u,
+    )
     tax_rows = tuple(
         (
             str(r["effectiveFrom"]),
@@ -247,6 +284,7 @@ def _spec_from_instrument(
         margin_interest_rate_annual=float(costs.get("marginInterestPct") if costs.get("marginInterestPct") is not None else 6.0) / 100.0,
         tax_schedule=tax_rows,
         tax_rounding=active_tax_rounding,
+        tax_currency=tax_ccy_u,
     )
 
 
@@ -274,33 +312,66 @@ def load_market_data_from_freeze(
     ]
     sym_to_idx = {inst["column"]: i for i, inst in enumerate(instruments)}
 
-    # Pivot aligned 2D (T, S) matrices
+    # Pivot aligned 2D (T, S) matrices — event-driven union clock for staggered calendars,
+    # preserving fast openAt alignment on single-calendar universes.
     clocks = require_clocks(info, df)
-    df = df.sort_values(["openAt", "column"])
-    timeline = df.groupby("openAt")[["closeAt", "knownAt"]].max()
-    calendar_sessions = clocks[specs[0].calendar_id]["sessions"]
-    observed = set(df["sessionDate"]) if info["timeframe"] != "1d" else set()
-    bounds = {
-        a: b for day, (a, b) in calendar_sessions.items()
-        if day not in observed and timeline.index[0] <= a <= timeline.index[-1]
-    }
-    if bounds:
-        # A whole-market hole is absent from every symbol's actual bars. Preserve
-        # its scheduled session in the clock without fabricating a tradeable bar.
-        timeline = timeline.reindex(timeline.index.union(sorted(bounds)))
-        timeline["closeAt"] = timeline["closeAt"].fillna(pd.Series(bounds))
-        timeline["knownAt"] = timeline["knownAt"].fillna(timeline["closeAt"])
-    unique_times_ms = timeline.index.to_numpy(dtype=np.int64)
-    n_bars = len(unique_times_ms)
     n_syms = len(specs)
-    time_to_row = {int(t_ms): i for i, t_ms in enumerate(unique_times_ms.tolist())}
-    open_ns = unique_times_ms * 1_000_000
-    close_ns = timeline["closeAt"].to_numpy(dtype=np.int64) * 1_000_000
-    known_ns = np.maximum(close_ns, timeline["knownAt"].to_numpy(dtype=np.int64) * 1_000_000)
-    if np.any(known_ns[:-1] > open_ns[1:]):
-        raise ContractError("unsupported", t("The next bar opens before the complete strategy input is available."))
-    if np.any(close_ns <= open_ns):
-        raise ContractError("conflict", t("A frozen bar has invalid trading times."))
+    unique_cals = list(dict.fromkeys(sp.calendar_id for sp in specs))
+    is_multi_cal = len(unique_cals) > 1
+
+    bar_open_2d: np.ndarray | None = None
+    bar_close_2d: np.ndarray | None = None
+    bar_known_2d: np.ndarray | None = None
+
+    if not is_multi_cal:
+        df = df.sort_values(["openAt", "column"])
+        timeline = df.groupby("openAt")[["closeAt", "knownAt"]].max()
+        calendar_sessions = clocks[specs[0].calendar_id]["sessions"]
+        observed = set(df["sessionDate"]) if info["timeframe"] != "1d" else set()
+        bounds = {
+            a: b for day, (a, b) in calendar_sessions.items()
+            if day not in observed and timeline.index[0] <= a <= timeline.index[-1]
+        }
+        if bounds:
+            timeline = timeline.reindex(timeline.index.union(sorted(bounds)))
+            timeline["closeAt"] = timeline["closeAt"].fillna(pd.Series(bounds))
+            timeline["knownAt"] = timeline["knownAt"].fillna(timeline["closeAt"])
+        unique_times_ms = timeline.index.to_numpy(dtype=np.int64)
+        n_bars = len(unique_times_ms)
+        time_to_row = {int(t_ms): i for i, t_ms in enumerate(unique_times_ms.tolist())}
+        open_ns = unique_times_ms * 1_000_000
+        close_ns = timeline["closeAt"].to_numpy(dtype=np.int64) * 1_000_000
+        known_ns = np.maximum(close_ns, timeline["knownAt"].to_numpy(dtype=np.int64) * 1_000_000)
+        if np.any(close_ns <= open_ns):
+            raise ContractError("conflict", t("A frozen bar has invalid trading times."))
+        if np.any(known_ns[:-1] > open_ns[1:]):
+            # Overlapping bars even within one calendar: fall back to event-driven closeAt clock
+            is_multi_cal = True
+
+    if is_multi_cal:
+        df = df.sort_values(["closeAt", "openAt", "column"])
+        if (df["closeAt"] <= df["openAt"]).any():
+            raise ContractError("conflict", t("A frozen bar has invalid trading times."))
+        timeline = df.groupby("closeAt", sort=True).agg(
+            openAt=("openAt", "min"),
+            knownAt=("knownAt", "max"),
+        )
+        unique_close_ms = timeline.index.to_numpy(dtype=np.int64)
+        n_bars = len(unique_close_ms)
+        close_to_row = {int(t_ms): i for i, t_ms in enumerate(unique_close_ms.tolist())}
+        open_ns = timeline["openAt"].to_numpy(dtype=np.int64) * 1_000_000
+        close_ns = unique_close_ms * 1_000_000
+        known_ns = np.maximum(close_ns, timeline["knownAt"].to_numpy(dtype=np.int64) * 1_000_000)
+        unique_times_ms = timeline["openAt"].to_numpy(dtype=np.int64)
+        bar_open_2d = np.repeat(open_ns[:, None], n_syms, axis=1)
+        bar_close_2d = np.repeat(close_ns[:, None], n_syms, axis=1)
+        bar_known_2d = np.repeat(known_ns[:, None], n_syms, axis=1)
+        # Union session calendar from all calendars in freeze
+        calendar_sessions = {}
+        for cal_id in unique_cals:
+            if cal_id in clocks:
+                calendar_sessions.update(clocks[cal_id].get("sessions") or {})
+        time_to_row = close_to_row
 
     ro = np.full((n_bars, n_syms), np.nan, dtype=np.float64)
     rh = np.full((n_bars, n_syms), np.nan, dtype=np.float64)
@@ -314,7 +385,7 @@ def load_market_data_from_freeze(
 
     for row in df.itertuples(index=False):
         s = sym_to_idx[row.column]
-        r = time_to_row[int(row.openAt)]
+        r = time_to_row[int(row.closeAt)] if is_multi_cal else time_to_row[int(row.openAt)]
         ro[r, s] = float(row.open)
         rh[r, s] = float(row.high)
         rl[r, s] = float(row.low)
@@ -324,10 +395,15 @@ def load_market_data_from_freeze(
             rt[r, s] = float(row.turnover)
         mp[r, s] = float(row.mp) if pd.notna(row.mp) and float(row.mp) > 0 else 1.0
         mv[r, s] = float(row.mv) if pd.notna(row.mv) and float(row.mv) > 0 else 1.0
+        if bar_open_2d is not None:
+            bar_open_2d[r, s] = int(row.openAt) * 1_000_000
+            bar_close_2d[r, s] = int(row.closeAt) * 1_000_000
+            bar_known_2d[r, s] = max(int(row.closeAt), int(row.knownAt)) * 1_000_000
 
     def reference(basis):
+        has_perp = any(sp.market == "CRYPTO_PERP" for sp in specs)
         if eff_run["exchange"]["stopTrigger"] != basis and not (
-            first_market == "CRYPTO_PERP" and basis == "mark" and eff_run["exchange"]["liquidation"]
+            has_perp and basis == "mark" and eff_run["exchange"]["liquidation"]
         ):
             return None
         payload = freeze_store.read_extra(freeze_id, basis)
@@ -336,19 +412,122 @@ def load_market_data_from_freeze(
         arrays = tuple(np.full_like(rc, np.nan) for _ in range(4))
         for spec in specs:
             s = sym_to_idx[spec.symbol]
+            if spec.market != "CRYPTO_PERP":
+                for array, src in zip(arrays, (ro, rh, rl, rc), strict=True):
+                    array[:, s] = src[:, s]
+                continue
             tmp = df[df["column"] == spec.symbol]
-            matches = dict(zip(tmp["time"], tmp["openAt"], strict=True))
-            for item in payload["byInstrument"][spec.instrument_id]:
+            key_col = "closeAt" if is_multi_cal else "openAt"
+            matches = dict(zip(tmp["time"], tmp[key_col], strict=True))
+            for item in payload["byInstrument"].get(spec.instrument_id, ()):
                 if item["time"] in matches:
                     r = time_to_row[matches[item["time"]]]
                     for array, field in zip(arrays, ("open", "high", "low", "close"), strict=True):
                         array[r, s] = float(item[field])
-        if any((~np.isfinite(x[np.isfinite(rc)]) | (x[np.isfinite(rc)] <= 0)).any() for x in arrays):
-            raise ContractError("no_data", t("The {basis} prices do not cover all trading bars.", basis=basis))
+        for s, spec in enumerate(specs):
+            if spec.market != "CRYPTO_PERP":
+                continue
+            valid_s = np.isfinite(rc[:, s])
+            if any((~np.isfinite(x[valid_s, s]) | (x[valid_s, s] <= 0)).any() for x in arrays):
+                raise ContractError("no_data", t("The {basis} prices do not cover all trading bars.", basis=basis))
         return arrays
 
+    # Build causal FX matrices converting each instrument's currency (tax_currency & CFD margin currency) -> account base currency
+    acct_ccy = money(eff_run["currency"])
+    need_fx = any(money(sp.currency) != acct_ccy for sp in specs)
+    need_tax_fx = any(sp.tax_currency and money(sp.tax_currency) != money(sp.currency) for sp in specs)
+    need_margin_fx = any(
+        sp.market == "MT5_CFD"
+        and sp.cfd_currency_margin
+        and money(sp.cfd_currency_margin) != money(sp.currency)
+        for sp in specs
+    )
+    fx_rates_arr: np.ndarray | None = None
+    tax_fx_rates_arr: np.ndarray | None = None
+    margin_fx_rates_arr: np.ndarray | None = None
+
+    if need_fx or need_tax_fx or need_margin_fx:
+        fx_extra = freeze_store.read_extra(freeze_id, "fx")
+        fx_by_pair = (fx_extra or {}).get("byInstrument") or {}
+        open_ms_vec = open_ns // 1_000_000
+
+        def _usd_per_unit(code_raw: str, *, required_mask: np.ndarray | None = None) -> np.ndarray:
+            code = money(code_raw)
+            if not code or code == "USD":
+                return np.ones(n_bars, dtype=np.float64)
+            codes_to_try = [code]
+            if code == "CNH":
+                codes_to_try.append("CNY")
+            elif code == "CNY":
+                codes_to_try.append("CNH")
+            for cand in codes_to_try:
+                entry = fx_by_pair.get(f"FX:{cand}_USD")
+                if entry and entry.get("rows"):
+                    rows = entry["rows"]
+                    known_arr = np.array([int(r["knownAt"]) for r in rows], dtype=np.int64)
+                    closes_arr = np.array([float(r["close"]) for r in rows], dtype=np.float64)
+                    # Strictly causal at bar opening (no same-bar close peeking and no future closes_arr[0] backfill)
+                    pos = released_indices(known_arr, open_ms_vec)
+                    if required_mask is not None and ((pos < 0) & required_mask).any():
+                        raise ContractError(
+                            "no_data",
+                            t("No exchange rate is available before the first trading bar for {code} and {base}.", code=code, base=acct_ccy),
+                        )
+                    raw_rate = np.where(pos >= 0, closes_arr[np.maximum(pos, 0)], np.nan)
+                    return (1.0 / raw_rate) if entry.get("invert") else raw_rate
+            # Derive causally from an FX pair already inside this universe (opening price at bar open or prior bar close, never .bfill())
+            for cand in codes_to_try:
+                for idx_s, sp_s in enumerate(specs):
+                    if sp_s.market == "FX":
+                        pair_s = sp_s.symbol.split(":")[-1].replace("/", "").replace("_", "").replace("-", "").upper()
+                        if pair_s not in (f"{cand}USD", f"USD{cand}"):
+                            continue
+                        prev_close = pd.Series(rc[:, idx_s]).shift(1).ffill().to_numpy(dtype=np.float64)
+                        open_ok = np.isfinite(ro[:, idx_s]) & (ro[:, idx_s] > 0)
+                        if bar_open_2d is not None:
+                            open_ok &= (bar_open_2d[:, idx_s] > 0) & (bar_open_2d[:, idx_s] <= open_ns)
+                        series = np.where(open_ok, ro[:, idx_s], prev_close)
+                        need = required_mask if required_mask is not None else np.ones(n_bars, dtype=np.bool_)
+                        if np.all(np.isfinite(series[need]) & (series[need] > 0)):
+                            return series if pair_s == f"{cand}USD" else (1.0 / series)
+            raise ContractError("no_data", t("No exchange rate is available for {code} and {base}.", code=code, base=acct_ccy))
+
+        valid_any = np.any(np.isfinite(rc) & (rc > 0), axis=1) if n_syms > 0 else np.zeros(n_bars, dtype=np.bool_)
+        usd_per_base = _usd_per_unit(acct_ccy, required_mask=valid_any if acct_ccy != "USD" else None)
+        fx_rates_arr = np.ones((n_bars, n_syms), dtype=np.float64)
+        for s, sp in enumerate(specs):
+            if money(sp.currency) != acct_ccy:
+                sym_valid = np.isfinite(rc[:, s]) & (rc[:, s] > 0)
+                fx_rates_arr[:, s] = _usd_per_unit(sp.currency, required_mask=sym_valid) / usd_per_base
+        if need_tax_fx:
+            tax_fx_rates_arr = fx_rates_arr.copy()
+            for s, sp in enumerate(specs):
+                if sp.tax_currency and money(sp.tax_currency) != money(sp.currency):
+                    sym_valid = np.isfinite(rc[:, s]) & (rc[:, s] > 0)
+                    tax_fx_rates_arr[:, s] = _usd_per_unit(sp.tax_currency, required_mask=sym_valid) / usd_per_base
+        if need_margin_fx:
+            margin_fx_rates_arr = fx_rates_arr.copy()
+            for s, sp in enumerate(specs):
+                if sp.market != "MT5_CFD" or not sp.cfd_currency_margin:
+                    continue
+                m_ccy = money(sp.cfd_currency_margin)
+                if m_ccy == acct_ccy:
+                    margin_fx_rates_arr[:, s] = 1.0
+                elif m_ccy != money(sp.currency):
+                    sym_valid = np.isfinite(rc[:, s]) & (rc[:, s] > 0)
+                    try:
+                        margin_fx_rates_arr[:, s] = _usd_per_unit(m_ccy, required_mask=sym_valid) / usd_per_base
+                    except ContractError:
+                        if sp.cfd_currency_base and m_ccy == money(sp.cfd_currency_base):
+                            prev_c = pd.Series(rc[:, s]).shift(1).ffill().to_numpy(dtype=np.float64)
+                            open_ok = np.isfinite(ro[:, s]) & (ro[:, s] > 0)
+                            px_causal = np.where(open_ok, ro[:, s], prev_c)
+                            margin_fx_rates_arr[:, s] = px_causal * fx_rates_arr[:, s]
+                        else:
+                            raise
+
     # Exchange-local session IDs for exact CA ex-date matching, limits lookup, and date-only signal alignment
-    session_ids = compute_session_ids(open_ns, specs)
+    session_ids = compute_session_ids(bar_open_2d if is_multi_cal and bar_open_2d is not None else open_ns, specs)
 
     # Parse corporate actions (incl. Baostock ETF 4-branch for factor-only rows)
     ca_by_sym: list[list[CorporateAction]] = [[] for _ in range(n_syms)]
@@ -485,6 +664,12 @@ def load_market_data_from_freeze(
         corporate_actions=ca_by_sym,
         funding_events=fe_by_sym,
         signals=signals_dict,
+        bar_open_times_ns=bar_open_2d,
+        bar_close_times_ns=bar_close_2d,
+        bar_known_times_ns=bar_known_2d,
+        fx_rates=fx_rates_arr,
+        tax_fx_rates=tax_fx_rates_arr,
+        margin_fx_rates=margin_fx_rates_arr,
     )
 
     md.known_times_ns = known_ns
@@ -504,12 +689,24 @@ def load_market_data_from_freeze(
         md.bwd_close = md.raw_close * md.mp
         md.bwd_volume = md.raw_volume / md.mv
     if "isMember" in df:
-        md.membership = df.pivot(index="openAt", columns="column", values="isMember").reindex(
-            index=unique_times_ms, columns=[sp.symbol for sp in specs]
+        idx_col = "closeAt" if is_multi_cal else "openAt"
+        idx_vals = (close_ns // 1_000_000) if is_multi_cal else unique_times_ms
+        md.membership = df.pivot(index=idx_col, columns="column", values="isMember").reindex(
+            index=idx_vals, columns=[sp.symbol for sp in specs]
         ).eq(True).to_numpy(dtype=bool)
 
-    # E1: ClockEngine.daily_equity is ALWAYS daily; NEVER use intraday bar annualization (6552 / 8760)!
-    daily_ann = int(info["dailyAnnualization"] if "dailyAnnualization" in info else info["annualization"])
+    # Compute annualization from actual active trading-day density for multi-calendar unions;
+    # keep exact calendar dailyAnnualization for single-calendar runs.
+    if is_multi_cal and n_bars >= 2:
+        union_days = np.unique((close_ns - 1) // 86_400_000_000_000 + 719163)
+        span_days = max(1, int(union_days[-1] - union_days[0]) + 1)
+        if len(union_days) >= 30 and span_days >= 45:
+            density = round(len(union_days) * 365.25 / span_days)
+            daily_ann = int(max(250, min(365, density)))
+        else:
+            daily_ann = 365 if any(sp.calendar_id in ("24_7", "CRYPTO", "UTC") for sp in specs) else 252
+    else:
+        daily_ann = int(info["dailyAnnualization"] if "dailyAnnualization" in info else info["annualization"])
 
     rf_spec = eff_run.get("riskFree") or {"basis": "zero"}
     rf_per_day = (
@@ -525,6 +722,7 @@ def load_market_data_from_freeze(
         shorting=str(eff_run["shorting"]),
         max_position=float(eff_run["maxPosition"]),
         funding_enabled=bool((eff_run.get("costs") or {}).get("funding", True)),
+        swap_enabled=bool((eff_run.get("costs") or {}).get("swap", True)),
         liquidation_enabled=bool((eff_run.get("exchange") or {}).get("liquidation", True)),
         annualization=daily_ann,
         default_trigger_basis=TriggerBasis.parse((eff_run.get("exchange") or {}).get("stopTrigger")),
@@ -622,8 +820,7 @@ async def resolve_risk_free_for_run(store, rf_spec, md, annualization, freeze_id
     if material is None:
         raise ContractError("no_data", t("The freeze has no Treasury bill rates."))
     rows = material["byInstrument"]["^IRX"]["rows"]
-    sessions = md.session_ids[:, 0]
-    ends = np.r_[sessions[:-1] != sessions[1:], True]
+    ends = md.session_ends
     pos = released_indices([r["knownAt"] for r in rows], md.close_times_ns[ends] // 1_000_000)
     if np.any(pos < 0):
         raise ContractError("no_data", t("No Treasury bill rate was known at the first close."))
@@ -644,8 +841,8 @@ async def resolve_benchmark_for_run(store, bench_spec, md, freeze_id):
     if not data or not data["rows"]:
         return None, symbol, "symbol"
     rows = data["rows"]
-    sessions = md.session_ids[:, 0]
-    ends = np.r_[sessions[:-1] != sessions[1:], True]
+    sessions = md.daily_day_ids
+    ends = md.session_ends
     pos = released_indices([r["knownAt"] for r in rows], md.close_times_ns[ends] // 1_000_000)
     if np.any(pos < 0):
         return None, symbol, mode

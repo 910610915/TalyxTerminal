@@ -62,6 +62,7 @@ class TalyxFeedConfig(LiveProviderConfig):
     directory: str = ""
     history_through: int = 0  # close of the chart's last historical bar, ms
     replay: bool = False  # replay mode never leaks future closed or live developing bars
+    scope: str = ""  # non-empty isolates historical/replay secondary feeds per window
 
 
 class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
@@ -85,7 +86,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
     # ── reading the worker's file ──
 
     def read(self) -> None:
-        path = feed_file(self.config.directory, self.symbol, self.timeframe)
+        path = feed_file(self.config.directory, self.symbol, self.timeframe, self.config.scope)
         prev_sent_time: int | None = None
         try:
             with _open_shared_retry(path, "rb") as stream:
@@ -125,7 +126,7 @@ class TalyxFeed(LiveProviderPlugin[TalyxFeedConfig]):
         if prev_sent_time is not None:
             while self.sent < len(self.closed) and self.closed[self.sent][1] <= prev_sent_time:
                 self.sent += 1
-        fpath = forming_file(self.config.directory, self.symbol, self.timeframe)
+        fpath = forming_file(self.config.directory, self.symbol, self.timeframe, self.config.scope)
         raw = b""
         try:
             with _open_shared_retry(fpath, "rb", attempts=6) as stream:

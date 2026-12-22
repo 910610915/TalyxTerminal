@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ModuleContext } from "@talyx/sdk";
-import { buildEquityFigure, normalizeRunRow, normalizeRunSummary, normalizeWork, strategyApi, type RunSettings, type RunSettingsView } from "./api";
+import { ContractError, type ModuleContext } from "@talyx/sdk";
+import { buildEquityFigure, normalizeRunRow, normalizeRunSummary, normalizeWork, strategyApi, usable, type RunSettings, type RunSettingsView } from "./api";
 import { STATS, work } from "./fixtures";
 import { paramsLine, settingName } from "./names";
-import { dataToText } from "./Results";
+import { dataToText, formatOrderPrice, instrumentCostColumns } from "./Results";
+import { rebalanceRowStatus } from "./Holdings";
 import { runNoteSummary } from "./RunsDock";
 import { exitLabel } from "./TradesTable";
-import { differing } from "./Settings";
-import { mergeRun, stored_of } from "./StrategyPage";
+import { differing, leveragePatch, showsCostField } from "./Settings";
+import { mergeRun, pruneRunForView, stored_of } from "./StrategyPage";
 import { costsText, keyNumbers, lookaheadText } from "./Work";
 
 describe("Strategy pure logic", () => {
@@ -226,5 +227,99 @@ describe("Strategy pure logic", () => {
     expect(cellSummary.settings.data.since).toBe("2024-01-01");
     expect(cellSummary.settings.data.until).toBe("2025-01-01");
     expect(cellSummary.cellLabel).toBe("Fast 12 · Slow 40");
+  });
+
+  it("handles capability-driven Strategy settings, leverage maxPosition sync, reportProjection, and negative funding sign", async () => {
+    // Negative cost (net received funding) displays as +X% without double minus
+    expect(costsText(-0.015)).toBe("+1.5%");
+    expect(costsText(0.015)).toBe("−1.5%");
+    expect(costsText(0)).toBe("0.0%");
+
+    // Adaptive order price precision handles 5-decimal FX and low-price crypto
+    expect(formatOrderPrice(1.08425)).toBe("1.08425");
+    expect(formatOrderPrice(0.004125)).toBe("0.004125");
+    expect(formatOrderPrice(470.5)).toBe("470.50");
+
+    // Raising leverage syncs maxPosition unless explicitly pinned
+    expect(leveragePatch({ maxPosition: 1, exchange: { leverage: 1, liquidation: true, maintenancePct: 25, stopTrigger: "last" } }, undefined, 3))
+      .toEqual({ exchange: { leverage: 3 }, maxPosition: 3 });
+    expect(leveragePatch({ maxPosition: 0.5, exchange: { leverage: 1, liquidation: true, maintenancePct: 25, stopTrigger: "last" } }, 0.5, 3))
+      .toEqual({ exchange: { leverage: 3 } });
+
+    // Capability-driven cost gating & cross-market pruning
+    const cfdView = {
+      kind: "cfd",
+      effective: { costs: { commissionPerLot: 7, swap: true } },
+      applicable: { exchange: ["leverage", "liquidation", "maintenancePct"], benchmark: ["hold", "none"], shorting: true, costs: ["commissionPerLot", "halfSpreadBps", "halfSpreadAbs", "swap"] },
+    } as unknown as RunSettingsView;
+    expect(showsCostField(cfdView, "commissionPerLot")).toBe(true);
+    expect(showsCostField(cfdView, "swap")).toBe(true);
+    expect(showsCostField(cfdView, "funding")).toBe(false);
+    expect(showsCostField(cfdView, "feePct")).toBe(false);
+    expect(pruneRunForView({ costs: { funding: true, commissionPerLot: 5, slippageBps: 1 }, exchange: { leverage: 10, stopTrigger: "mark" } }, cfdView))
+      .toEqual({ costs: { commissionPerLot: 5, slippageBps: 1 }, exchange: { leverage: 10 } });
+
+    // reportProjection controls instrument columns cleanly
+    expect(instrumentCostColumns([], { hasTax: true, hasFunding: false, instrumentColumns: ["fees", "tax", "spread", "impact"] }).map(c => c.key))
+      .toEqual(["fees", "tax", "spread", "impact"]);
+    expect(instrumentCostColumns([], { hasSwap: true, hasFunding: false }).map(c => c.key))
+      .toEqual(["fees", "spread", "impact", "swap"]);
+
+    // Truthful RebalanceTable statuses + legacy target-only degradation
+    expect(rebalanceRowStatus(0.5, 0.5, true, undefined, null)).toBe("Filled");
+    expect(rebalanceRowStatus(0.5, 0.25, true, undefined, null)).toBe("Partial");
+    expect(rebalanceRowStatus(0.5, 0, true, undefined, null)).toBe("Unfilled");
+    expect(rebalanceRowStatus(0.5, 0, true, { name: "SPY", reason: "halted" }, null)).toBe("Not filled: halted");
+    expect(rebalanceRowStatus(0.5, 0.25, true, { name: "SPY", reason: "volume cap" }, null)).toBe("Partial: volume cap");
+    expect(rebalanceRowStatus(0.5, 0, true, undefined, "Holiday")).toBe("Holiday");
+    expect(rebalanceRowStatus(0.5, null, false, undefined, null)).toBe("—");
+
+    // Walk-forward usable() & legacy 404 graceful degradation in sapi.work()
+    expect(usable({ id: "w1", number: 1, kind: "walk_forward", state: "completed", reportBuilt: true } as never)).toBe(true);
+    expect(usable({ id: "w0", number: 1, kind: "walk_forward", state: "completed", reportBuilt: false } as never)).toBe(false);
+
+    const legacyCtx = {
+      routes: {
+        fetch: vi.fn(async () => {
+          throw new ContractError({ code: "not_found", message: "missing report" });
+        }),
+      },
+    } as unknown as ModuleContext;
+    const legacyWork = await strategyApi(legacyCtx).work("wf_legacy");
+    expect(legacyWork.reportBuilt).toBe(false);
+
+    // Intraday metrics & short sample notice normalization (including raw ClockEngine backend keys)
+    const intra = normalizeWork({
+      kind: "multi",
+      currency: "USD",
+      capital: 10000,
+      shortSample: true,
+      shortSampleNotice: "Short intraday sample (14 days).",
+      intradayMetrics: {
+        maxDrawdown: -0.045,
+        peakGrossExposure: 1.5,
+        peakNetExposureAbs: 0.5,
+        peakMarginUsed: 2500,
+        peakMaintMargin: 1200,
+        barCount: 336,
+      },
+      byInstrument: [
+        { instrument: "MT5:EURJPY", instrumentId: "MT5:EURJPY", pnl: 120, fees: 5, swap: 12, costs: 17, gross: 137, trades: 2 },
+      ],
+      reportProjection: { hasFunding: true, fxNoOvernightSwap: false },
+    });
+    expect(intra.shortSample).toBe(true);
+    expect(intra.shortSampleNotice).toBe("Short intraday sample (14 days).");
+    expect(intra.intradayMetrics).toEqual({
+      peakDrawdown: -0.045,
+      peakGrossExposure: 1.5,
+      peakNetExposure: 0.5,
+      peakMarginUsed: 2500,
+      peakMaintenanceMargin: 1200,
+      barCount: 336,
+    });
+    expect(intra.multi?.byInstrument[0].costs).toBe(17);
+    expect(intra.reportProjection?.hasFunding).toBe(true);
+    expect(settingName("costs.slippageBps")).toBe("Slippage, bps");
   });
 });

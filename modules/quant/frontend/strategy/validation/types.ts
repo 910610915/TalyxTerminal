@@ -60,12 +60,19 @@ export interface WalkWindow {
   failed?: string;
 }
 
+export type WalkUnit = "day" | "week" | "month";
+
 export interface Walk {
   windowType: "anchored" | "rolling";
+  unit?: WalkUnit;
   pickOn: number;
   trade: number;
+  trainLength?: number;
+  testLength?: number;
   warmupBars?: number;
   pickBy: string;
+  handoff?: string;
+  reportBuilt?: boolean;
   windows: WalkWindow[];
   stitched: [number, number][];
   stitchedStats?: Record<string, number | null>;

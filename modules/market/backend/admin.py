@@ -567,10 +567,27 @@ class SourceAdmin:
         entry = self.registry.entry(source_id)
         declared = entry.descriptor.get("settings") or []
         secret = {item["name"] for item in declared if item.get("secret")}
-        settings = {"schema": declared,
-                    "values": {k: v for k, v in entry.source.settings.items() if k not in secret}}
+        values: dict[str, Any] = {
+            item["name"]: item["default"]
+            for item in declared
+            if not item.get("secret") and item.get("default") is not None
+        }
+        values.update({
+            k: v for k, v in entry.source.settings.items()
+            if k not in secret and v is not None
+        })
         if isinstance(entry.source, MeteredSource):
-            settings["values"]["requestsPerMinute"] = entry.source.rpm
+            values["requestsPerMinute"] = entry.source.rpm
+        configured_set = getattr(entry.source, "configured_secrets", None)
+        if isinstance(configured_set, set) and entry.source.secret_settings:
+            configured_secrets = [item["name"] for item in declared if item.get("secret") and item["name"] in configured_set]
+        elif isinstance(configured_set, set) and configured_set:
+            configured_secrets = [item["name"] for item in declared if item.get("secret") and item["name"] in configured_set]
+        elif entry.source.key_configured:
+            configured_secrets = [item["name"] for item in declared if item.get("secret")]
+        else:
+            configured_secrets = []
+        settings = {"schema": declared, "values": values, "configuredSecrets": configured_secrets}
         coverage = entry.coverage or entry.descriptor.get("withKey") or {
             "rows": [], "concurrency": 1, "requestsPerMinute": None, "plan": None, "requestsPerDay": None,
             "subscriptionsPerConnection": None}

@@ -407,6 +407,8 @@ class Setting(Model):
     choices: list[str] | None = None
     secret: bool
     required: bool
+    multiline: bool = False
+    default: str | int | bool | None = None
 
 
 class SourceScope(Model):

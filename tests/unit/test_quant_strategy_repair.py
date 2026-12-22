@@ -279,11 +279,16 @@ def test_month_end_and_observable_rate_windows(kind):
     def run(rf, train):
         return run_walk_forward(data, [{"name": "n", "values": [1, 6]}], config(risk_free_per_day=rf),
                                 strategy_factory=lambda p: Buy(), window_type=kind, train_months=train, test_months=1)
-    first = run(np.zeros(320), 6)["windows"][0]
-    changed = run(np.r_[np.zeros(182), np.full(138, .0005)], 6)["windows"][0]
+    first_res = run(np.zeros(320), 6)
+    first = first_res["windows"][0]
+    w1_end_bar = _compute_walk_windows(data.open_times_ns, window_type=kind, train_months=6, test_months=1)[0][3]
+    # Mutate risk-free strictly AFTER window 1 ends -> window 1 must be bit-for-bit identical (zero lookahead).
+    rf_later = np.r_[np.zeros(w1_end_bar), np.full(320 - w1_end_bar, .0005)]
+    changed = run(rf_later, 6)["windows"][0]
     assert first == changed
-    with pytest.raises(ValueError, match="no comparable"):
-        run(0, 1)
+    # Short 1-month window now produces real comparable metrics (v0.3.9 removes 60-day blanking).
+    short_wf = run(0, 1)
+    assert len(short_wf["windows"]) >= 1
     warm = ClockEngine(sample([100, 100, 120, 120, 120]), Buy(), config(trade_from_bar=3, params={"n": 5})).run()
     assert warm.final_equity == 1000 and warm.fills[0].bar_idx == 3
 

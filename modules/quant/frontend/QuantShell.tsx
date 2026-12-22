@@ -433,7 +433,8 @@ export function QuantShell({ctx, host, stateRef, register}: {ctx: ModuleContext;
             onLibrary={showVersion}
             onOpenObject={id => openObject(id)} />
           : detail.kind === "allocation"
-          ? <AllocationPage key={detail.id} ctx={ctx} api={api} detail={detail} onDetail={receive} state={state} update={update} title={title} menu={menu} />
+          ? <AllocationPage key={detail.id} ctx={ctx} api={api} detail={detail} onDetail={receive} state={state} update={update} title={title} menu={menu}
+            onOpenObject={id => openObject(id)} />
           : <SignalPage key={detail.id} ctx={ctx} api={api} detail={detail} onDetail={receive} state={state} update={update} title={title} menu={menu}
             onLibrary={showVersion}
             onOpenObject={id => openObject(id)} />

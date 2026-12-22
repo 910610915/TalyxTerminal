@@ -2,14 +2,14 @@
 import { Fragment, useContext, useEffect, useState, type MutableRefObject } from "react";
 import {
   ModuleContextProvider, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput,
-  TxSegmented, TxSelect, TxSwitch, TxTooltip,
+  TxSegmented, TxSelect, TxSwitch, TxTextarea, TxTooltip, type Json,
 } from "@talyx/sdk";
 import { createClient, type ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
-import { errorText, marketCall, panelCall } from "../panel/data";
+import { errorText, marketCall, panelCall, type SettingSpec } from "../panel/data";
 import {
   basisLabel, datasetKindLabel, liveModeLabel, marketLabel,
-  type LiveCoverageRow, type LiveSourceRow, type Mt5CachedStatus, type SourceNetworkConfig,
+  type LiveSourceRow, type Mt5CachedStatus, type Mt5TerminalInfo, type SourceNetworkConfig,
 } from "./dataPanelShared";
 import { num } from "./format";
 import { QuoteTable, type Column } from "./QuoteTable";
@@ -19,6 +19,88 @@ import {
 
 const TZ_OFFSETS = Array.from({ length: 27 }, (_, i) => i - 12);
 const formatUtc = (h: number) => h === 0 ? "UTC" : `UTC${h > 0 ? "+" : "−"}${Math.abs(h)}`;
+
+const REFERENCE_COVERAGE_KINDS = new Set([
+  "directory",
+  "listings",
+  "constituents",
+  "reference",
+  "members",
+  "classification",
+  "categories",
+  "code_history",
+  "index_weights",
+]);
+
+export function parseMt5TimezoneRule(effectiveRule: string): { rule: string; offset: number } {
+  if (effectiveRule.startsWith("fixed:")) {
+    const parsed = Number(effectiveRule.slice(6));
+    return { rule: "fixed", offset: Number.isFinite(parsed) ? parsed : 0 };
+  }
+  return { rule: effectiveRule || "ny17", offset: 3 };
+}
+
+export function canApplyMt5Timezone(
+  rule: string,
+  offset: number,
+  effectiveRule: string,
+  needsTimezoneSelection: boolean,
+): boolean {
+  if (!rule) return false;
+  if (needsTimezoneSelection) return true;
+  const nextValue = rule === "fixed" ? `fixed:${offset}` : rule;
+  return nextValue !== effectiveRule;
+}
+
+export function mt5TerminalOptionLabel(
+  term: Mt5TerminalInfo,
+  allTerminals: ReadonlyArray<Mt5TerminalInfo>,
+): string {
+  const base = term.server || term.folder || term.label || term.path;
+  const label = term.account ? `${base} (${term.account})` : base;
+  const dupCount = allTerminals.filter(other => {
+    const otherBase = other.server || other.folder || other.label || other.path;
+    const otherLabel = other.account ? `${otherBase} (${other.account})` : otherBase;
+    return otherLabel === label;
+  }).length;
+  return dupCount > 1 && base !== term.path ? `${label} — ${term.path}` : label;
+}
+
+export function buildSourceGivesRows(
+  source: Pick<LiveSourceRow, "source" | "coverage">,
+): Array<{ left: string; right: string }> {
+  const ownNames = new Set(
+    [source.source.name, t(source.source.name)]
+      .map(name => name.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const seen = new Set<string>();
+  const rows: Array<{ left: string; right: string }> = [];
+  for (const c of source.coverage) {
+    const rawNames = [...new Set([...(c.scope.markets ?? []), ...(c.scope.venues ?? [])].map(marketLabel))];
+    let scopePrefix = "";
+    if (rawNames.length === 0) {
+      scopePrefix = t("All markets");
+    } else {
+      const kept = rawNames.filter(name => !ownNames.has(name.trim().toLowerCase()));
+      if (kept.length > 0) {
+        scopePrefix = kept.length > 4 ? `${kept.slice(0, 4).join(", ")} +${kept.length - 4}` : kept.join(", ");
+      }
+    }
+    const tfs = c.periods && c.periods.length ? ` · ${c.periods.map(p => p.timeframe).join(", ")}` : "";
+    const bases = c.priceBases && c.priceBases.length > 1
+      ? ` (${c.priceBases.map(b => basisLabel(b) || b).join(", ")})` : "";
+    const kindText = `${datasetKindLabel(c.kind, null)}${tfs}${bases}`;
+    const left = scopePrefix ? `${scopePrefix} · ${kindText}` : kindText;
+    const isRef = REFERENCE_COVERAGE_KINDS.has(c.kind);
+    const right = isRef && (!c.live || c.live === "none") ? "—" : liveModeLabel(c.live);
+    const key = `${left}\0${right}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ left, right });
+  }
+  return rows;
+}
 
 function LiveMt5Detail({
   mt5, onConfigure, onLaunch, busy, launching,
@@ -31,16 +113,20 @@ function LiveMt5Detail({
 }) {
   const terminals = mt5.terminals ?? [];
   const effectiveRule = mt5.effectiveTimezoneRule || (mt5.timezoneRule && mt5.timezoneRule !== "auto" ? mt5.timezoneRule : "");
+  const initialTz = parseMt5TimezoneRule(effectiveRule);
   const [editingTz, setEditingTz] = useState(Boolean(mt5.needsTimezoneSelection));
-  const [rule, setRule] = useState<string>(effectiveRule.startsWith("fixed:") ? "fixed" : (effectiveRule || "ny17"));
-  const [offset, setOffset] = useState<number>(() => {
-    if (effectiveRule.startsWith("fixed:")) return Number(effectiveRule.slice(6)) || 0;
-    return 3;
-  });
+  const [rule, setRule] = useState<string>(initialTz.rule);
+  const [offset, setOffset] = useState<number>(initialTz.offset);
 
   useEffect(() => {
     if (mt5.needsTimezoneSelection) setEditingTz(true);
   }, [mt5.needsTimezoneSelection]);
+
+  useEffect(() => {
+    const parsed = parseMt5TimezoneRule(effectiveRule);
+    setRule(parsed.rule);
+    if (effectiveRule.startsWith("fixed:")) setOffset(parsed.offset);
+  }, [effectiveRule]);
 
   const tzOptions = [
     { id: "ny17", label: t("UTC+2, +3 in summer — New York close") },
@@ -49,50 +135,70 @@ function LiveMt5Detail({
     { id: "fixed", label: t("Fixed offset…") },
   ];
 
+  const openTzEditor = () => {
+    const parsed = parseMt5TimezoneRule(effectiveRule);
+    setRule(parsed.rule);
+    if (effectiveRule.startsWith("fixed:")) setOffset(parsed.offset);
+    setEditingTz(true);
+  };
+
   const applyClock = () => {
     const value = rule === "fixed" ? `fixed:${offset}` : rule;
     void onConfigure({ timezoneRule: value }).then(() => setEditingTz(false)).catch(() => undefined);
   };
 
+  const canApplyTz = canApplyMt5Timezone(rule, offset, effectiveRule, Boolean(mt5.needsTimezoneSelection));
+  const selectedTerm = terminals.length > 0
+    ? (terminals.find(term => isSelectedMt5Terminal(term.path, mt5.selectedPath, mt5.path)) ?? terminals[0]!)
+    : null;
+
   return <>
-    {!mt5.running && <div className="mkb-f-sec">
-      <h3>
-        {t("Status")}
-        <span>{launching ? t("Connecting") : t("Not running")}</span>
-      </h3>
-      <div className="mkb-dp-acts">
-        <TxButton size="sm" variant="primary" loading={launching} disabled={busy || launching} onClick={onLaunch}>
-          <TxIcon name="play" /><span>{t("Start MT5")}</span>
-        </TxButton>
+    {!mt5.running && <div className="mkb-f-sec mkb-dp-mt5-status">
+      <div className="mkb-dp-mt5-status-copy">
+        <span className="mkb-dp-mt5-status-label">{t("Status")}</span>
+        <span className="mkb-dp-mt5-status-val">{launching ? t("Connecting") : t("Not running")}</span>
+      </div>
+      <TxButton size="sm" variant="primary" loading={launching} disabled={busy || launching} onClick={onLaunch}>
+        <TxIcon name="play" /><span>{t("Start MT5")}</span>
+      </TxButton>
+    </div>}
+    {terminals.length === 1 && selectedTerm && <div className="mkb-f-sec">
+      <h3>{t("Terminal")}</h3>
+      <div className="mkb-dp-term-info" title={selectedTerm.path}>
+        <div className="mkb-dp-term-top">
+          <span className="mkb-dp-term-name">{selectedTerm.server || selectedTerm.folder || selectedTerm.label || selectedTerm.path}</span>
+          {selectedTerm.account && <span className="mkb-dp-term-acct mkb-num">{selectedTerm.account}</span>}
+        </div>
+        <span className="mkb-dp-term-path mkb-num" title={selectedTerm.path}>{selectedTerm.path}</span>
       </div>
     </div>}
-    {terminals.length > 0 && <div className="mkb-f-sec">
+    {terminals.length > 1 && selectedTerm && <div className="mkb-f-sec">
       <h3>{t("Terminal")}</h3>
-      <div className="mkb-dp-terms" role="listbox" aria-label={t("Terminal")}>
-        {terminals.map(term => {
-          const selected = isSelectedMt5Terminal(term.path, mt5.selectedPath, mt5.path);
-          return <div
-            key={term.path}
-            className="mkb-dp-pick mkb-dp-term-item"
-            role="option"
-            aria-selected={selected}
-            data-on={selected ? "" : undefined}
-            title={term.path}
-            onClick={() => void onConfigure({ terminalPath: term.path })}
-          >
-            <div className="mkb-dp-term-main">
-              <span className="mkb-dp-term-name">{term.server || term.folder || term.label || term.path}</span>
-              <span className="mkb-dp-term-path mkb-num" title={term.path}>{term.path}</span>
-            </div>
-            {term.account && <span className="mkb-num">{term.account}</span>}
-          </div>;
-        })}
+      <div className="mkb-dp-term-select">
+        <TxSelect
+          aria-label={t("Terminal")}
+          value={selectedTerm.path}
+          disabled={busy}
+          onChange={e => void onConfigure({ terminalPath: e.target.value })}
+        >
+          {terminals.map(term => (
+            <option key={term.path} value={term.path}>
+              {mt5TerminalOptionLabel(term, terminals)}
+            </option>
+          ))}
+        </TxSelect>
+        <span className="mkb-dp-term-path mkb-num" title={selectedTerm.path}>{selectedTerm.path}</span>
       </div>
     </div>}
     <div className="mkb-f-sec">
-      <h3>
+      <h3 className="mkb-dp-tz-head">
         {t("Server time")}
-        <span>{mt5.timezoneInferred ? t("inferred from its bars") : (effectiveRule ? t("chosen") : t("not set"))}</span>
+        <TxTooltip label={t("Its bars do not show which clock this server keeps. Pick the one it uses:")}>
+          <span className="mkb-dp-info-tip" tabIndex={0} aria-label={t("Server time")}>
+            <TxIcon name="info" />
+          </span>
+        </TxTooltip>
+        <span className="mkb-dp-tz-state">{mt5.timezoneInferred ? t("inferred from its bars") : (effectiveRule ? t("chosen") : t("not set"))}</span>
       </h3>
       {!editingTz && effectiveRule ? <>
         <div className="mkb-dp-clock">
@@ -101,24 +207,49 @@ function LiveMt5Detail({
           {mt5.maxbars != null && <><span>{t("Max bars")}</span><span className="mkb-num">{mt5.maxbars > 0 ? num(mt5.maxbars, 0) : t("Unlimited")}</span></>}
         </div>
         <div className="mkb-dp-acts">
-          <TxButton size="sm" variant="quiet" onClick={() => setEditingTz(true)}><span>{t("Change")}</span></TxButton>
+          <TxButton size="sm" onClick={openTzEditor}><span>{t("Change")}</span></TxButton>
         </div>
-      </> : <>
-        <p className="mkb-dp-say">{t("Its bars do not show which clock this server keeps. Pick the one it uses:")}</p>
-        <div className="mkb-dp-rules" role="radiogroup" aria-label={t("Server time")}>
-          {tzOptions.map(opt => <div key={opt.id} className="mkb-dp-pick" role="radio" aria-checked={rule === opt.id}
-            data-on={rule === opt.id ? "" : undefined} onClick={() => setRule(opt.id)}>
-            <span>{opt.label}</span>
-            {opt.id === "fixed" && rule === "fixed" && <TxSelect aria-label={t("Offset")} value={String(offset)}
-              onChange={e => setOffset(Number(e.target.value))} onClick={e => e.stopPropagation()}>
-              {TZ_OFFSETS.map(h => <option key={h} value={h}>{formatUtc(h)}</option>)}
-            </TxSelect>}
-          </div>)}
+      </> : (
+        <div className="mkb-dp-tz-form">
+          <div className="mkb-dp-tz-row">
+            <TxSelect
+              aria-label={t("Server time")}
+              className="mkb-dp-tz-select"
+              value={rule}
+              disabled={busy}
+              onChange={e => setRule(e.target.value)}
+            >
+              {tzOptions.map(opt => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+            </TxSelect>
+            {rule === "fixed" && (
+              <TxSelect
+                aria-label={t("Offset")}
+                className="mkb-dp-tz-offset"
+                value={String(offset)}
+                disabled={busy}
+                onChange={e => setOffset(Number(e.target.value))}
+              >
+                {TZ_OFFSETS.map(h => <option key={h} value={h}>{formatUtc(h)}</option>)}
+              </TxSelect>
+            )}
+          </div>
+          <div className="mkb-dp-acts mkb-dp-tz-acts">
+            <TxButton
+              size="sm"
+              variant={mt5.running ? "primary" : "default"}
+              disabled={!canApplyTz || busy}
+              onClick={applyClock}
+            >
+              <span>{t("Use this clock")}</span>
+            </TxButton>
+            {editingTz && effectiveRule && !mt5.needsTimezoneSelection && (
+              <TxButton size="sm" variant="quiet" disabled={busy} onClick={() => setEditingTz(false)}>
+                <span>{t("Cancel")}</span>
+              </TxButton>
+            )}
+          </div>
         </div>
-        <div className="mkb-dp-acts">
-          <TxButton size="sm" variant="primary" disabled={!rule || busy} onClick={applyClock}><span>{t("Use this clock")}</span></TxButton>
-        </div>
-      </>}
+      )}
     </div>
   </>;
 }
@@ -296,6 +427,274 @@ function LiveSourceNetworkSection({
   </div>;
 }
 
+export function isSecretFieldConfigured(
+  itemName: string,
+  configuredSecrets: string[] | undefined,
+  keyConfigured: boolean | null | undefined,
+  secretCount: number,
+): boolean {
+  if (Array.isArray(configuredSecrets)) return configuredSecrets.includes(itemName);
+  return Boolean(keyConfigured) && secretCount === 1;
+}
+
+export function visibleSourceSettings(sourceId: string, schema: SettingSpec[]): SettingSpec[] {
+  if (sourceId === "mt5") {
+    return schema.filter(item => item.name !== "terminalPath" && item.name !== "timezoneRule");
+  }
+  return schema;
+}
+
+export function buildSourceConfigurePayload(
+  schema: SettingSpec[],
+  initialValues: Record<string, Json>,
+  draft: Record<string, string | boolean>,
+  options?: { includeRequiredDefaults?: boolean },
+): { values: Record<string, string | number | boolean | null>; error: string | null } {
+  const values: Record<string, string | number | boolean | null> = {};
+  for (const item of schema) {
+    if (item.secret) {
+      // IRON RULE: never submit untouched or empty secret fields (prevents clearing stored secrets).
+      const raw = draft[item.name];
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        values[item.name] = raw.trim();
+      }
+      continue;
+    }
+
+    const baseVal = initialValues[item.name] ?? item.default ?? null;
+    const hasDraft = Object.prototype.hasOwnProperty.call(draft, item.name);
+    if (item.type === "boolean") {
+      const nextBool = hasDraft ? Boolean(draft[item.name]) : Boolean(baseVal);
+      if (hasDraft && nextBool !== Boolean(baseVal)) {
+        values[item.name] = nextBool;
+      } else if (!hasDraft && options?.includeRequiredDefaults && item.required && baseVal !== null) {
+        values[item.name] = Boolean(baseVal);
+      }
+      continue;
+    }
+
+    const rawText = hasDraft
+      ? String(draft[item.name] ?? "")
+      : (baseVal !== null && baseVal !== undefined ? String(baseVal) : "");
+    const baseText = baseVal !== null && baseVal !== undefined ? String(baseVal) : "";
+
+    if (item.type === "integer") {
+      const trimmed = rawText.trim();
+      if (!hasDraft) {
+        if (options?.includeRequiredDefaults && item.required && trimmed !== "") {
+          const parsed = Number(trimmed);
+          if (Number.isInteger(parsed)) values[item.name] = parsed;
+        }
+        continue;
+      }
+      if (trimmed === "") {
+        if (item.required) {
+          return { values: {}, error: t("{label} must be an integer.", { label: t(item.label) }) };
+        }
+        if (baseText !== "") values[item.name] = null;
+        continue;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isInteger(parsed)) {
+        return { values: {}, error: t("{label} must be an integer.", { label: t(item.label) }) };
+      }
+      if (item.name === "requestsPerMinute" && parsed < 1) {
+        return { values: {}, error: t("Requests per minute must be a positive integer") };
+      }
+      const changed = baseVal === null || baseVal === undefined || parsed !== Number(baseVal);
+      if (changed || (options?.includeRequiredDefaults && item.required)) {
+        values[item.name] = parsed;
+      }
+      continue;
+    }
+
+    const trimmed = item.type === "choice" ? rawText : rawText.trim();
+    if (!hasDraft) {
+      if (options?.includeRequiredDefaults && item.required && trimmed !== "") {
+        values[item.name] = trimmed;
+      }
+      continue;
+    }
+    if (trimmed !== baseText || (options?.includeRequiredDefaults && item.required && trimmed !== "")) {
+      values[item.name] = trimmed || null;
+    }
+  }
+  return { values, error: null };
+}
+
+export function sourceSettingsResetKey(
+  source: Pick<LiveSourceRow, "source" | "settings">,
+): string {
+  const entries = Object.entries(source.settings.values ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  const secrets = [...(source.settings.configuredSecrets ?? [])].sort();
+  return JSON.stringify([source.source.sourceId, entries, secrets]);
+}
+
+function LiveSourceSettingsForm({
+  source,
+  busy,
+  onSave,
+  onClearSecret,
+}: {
+  source: LiveSourceRow;
+  busy: boolean;
+  onSave: (settings: Record<string, string | number | boolean | null>) => Promise<void>;
+  onClearSecret: (fieldName: string) => Promise<void>;
+}) {
+  const fields = visibleSourceSettings(source.source.sourceId, source.settings.schema);
+  const secrets = fields.filter(item => item.secret);
+  const plain = fields.filter(item => !item.secret);
+  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
+  const [validationErr, setValidationErr] = useState<string | null>(null);
+  const resetKey = sourceSettingsResetKey(source);
+
+  useEffect(() => {
+    setDraft({});
+    setValidationErr(null);
+  }, [resetKey]);
+
+  if (fields.length === 0) return null;
+
+  const includeRequiredDefaults = source.state === "not_configured" && plain.some(item => item.required);
+  const preview = buildSourceConfigurePayload(fields, source.settings.values, draft, { includeRequiredDefaults });
+  const canSave = !preview.error && Object.keys(preview.values).length > 0;
+
+  const submit = () => {
+    const built = buildSourceConfigurePayload(fields, source.settings.values, draft, { includeRequiredDefaults });
+    if (built.error) {
+      setValidationErr(built.error);
+      return;
+    }
+    if (Object.keys(built.values).length === 0) return;
+    setValidationErr(null);
+    void onSave(built.values).then(() => setDraft({}));
+  };
+
+  const title = secrets.length > 0 && plain.length === 0
+    ? t("Key")
+    : secrets.length === 0
+      ? t("Settings")
+      : t("Configuration");
+
+  const headerMeta = source.credentials !== "none"
+    ? (source.keyConfigured ? t("Set") : t("Not set"))
+    : null;
+
+  return <div className="mkb-f-sec">
+    <h3>
+      {title}
+      {headerMeta && <span>{headerMeta}</span>}
+    </h3>
+    <div className="mkb-dp-cfg">
+      {secrets.map(item => {
+        const configured = isSecretFieldConfigured(
+          item.name,
+          source.settings.configuredSecrets,
+          source.keyConfigured,
+          secrets.length,
+        );
+        const val = typeof draft[item.name] === "string" ? String(draft[item.name]) : "";
+        return <div key={item.name} className="mkb-dp-cfg-field">
+          <div className="mkb-dp-cfg-head">
+            <label className="mkb-dp-cfg-label" htmlFor={`src-${source.source.sourceId}-${item.name}`}>
+              {t(item.label)}
+            </label>
+            {configured && <span className="mkb-dp-cfg-meta">
+              <span>{t("Set")}</span>
+              <TxButton
+                size="sm"
+                variant="quiet"
+                disabled={busy}
+                aria-label={t("Clear {label}", { label: t(item.label) })}
+                onClick={() => void onClearSecret(item.name)}
+              >
+                <span>{t("Clear")}</span>
+              </TxButton>
+            </span>}
+          </div>
+          {item.multiline ? (
+            <TxTextarea
+              id={`src-${source.source.sourceId}-${item.name}`}
+              aria-label={t(item.label)}
+              className="mkb-dp-secret-area"
+              rows={4}
+              value={val}
+              placeholder={configured ? t("Stored — paste to replace") : t("Paste PEM private key")}
+              onChange={e => { setValidationErr(null); setDraft(prev => ({ ...prev, [item.name]: e.target.value })); }}
+            />
+          ) : (
+            <TxInput
+              id={`src-${source.source.sourceId}-${item.name}`}
+              type="password"
+              autoComplete="new-password"
+              aria-label={t(item.label)}
+              value={val}
+              placeholder={configured ? "••••••••••••••••" : t("Paste {label}", { label: t(item.label) })}
+              onChange={e => { setValidationErr(null); setDraft(prev => ({ ...prev, [item.name]: e.target.value })); }}
+            />
+          )}
+        </div>;
+      })}
+
+      {plain.map(item => {
+        const baseVal = source.settings.values[item.name] ?? item.default ?? "";
+        if (item.type === "boolean") {
+          const checked = Object.prototype.hasOwnProperty.call(draft, item.name)
+            ? Boolean(draft[item.name])
+            : Boolean(baseVal);
+          return <div key={item.name} className="mkb-dp-cfg-row">
+            <span className="mkb-dp-cfg-label">{t(item.label)}</span>
+            <TxSwitch
+              hideLabel
+              label={t(item.label)}
+              checked={checked}
+              disabled={busy}
+              onCheckedChange={next => { setValidationErr(null); setDraft(prev => ({ ...prev, [item.name]: next })); }}
+            />
+          </div>;
+        }
+        const curVal = Object.prototype.hasOwnProperty.call(draft, item.name)
+          ? String(draft[item.name] ?? "")
+          : (baseVal !== null && baseVal !== undefined ? String(baseVal) : "");
+        return <div key={item.name} className="mkb-dp-cfg-field">
+          <div className="mkb-dp-cfg-head">
+            <label className="mkb-dp-cfg-label" htmlFor={`src-${source.source.sourceId}-${item.name}`}>
+              {t(item.label)}
+            </label>
+          </div>
+          {item.type === "choice" && item.choices ? (
+            <TxSelect
+              id={`src-${source.source.sourceId}-${item.name}`}
+              aria-label={t(item.label)}
+              value={curVal || (item.choices[0] ?? "")}
+              onChange={e => { setValidationErr(null); setDraft(prev => ({ ...prev, [item.name]: e.target.value })); }}
+            >
+              {item.choices.map(choice => <option key={choice} value={choice}>{choice}</option>)}
+            </TxSelect>
+          ) : (
+            <TxInput
+              id={`src-${source.source.sourceId}-${item.name}`}
+              aria-label={t(item.label)}
+              type={item.type === "integer" ? "number" : "text"}
+              numeric={item.type === "integer"}
+              value={curVal}
+              placeholder={item.name === "contactEmail" ? "name@example.com" : undefined /* i18n-ignore */}
+              onChange={e => { setValidationErr(null); setDraft(prev => ({ ...prev, [item.name]: e.target.value })); }}
+            />
+          )}
+        </div>;
+      })}
+
+      {validationErr && <span className="mkb-fixing">{validationErr}</span>}
+      <div className="mkb-dp-acts">
+        <TxButton size="sm" variant="primary" disabled={busy || !canSave} onClick={submit}>
+          <span>{t("Save")}</span>
+        </TxButton>
+      </div>
+    </div>
+  </div>;
+}
+
 export function DataSourcesTab({
   sources, loaded, loadError, initialSourceId, narrow, onRefresh, onEscapeRef,
 }: {
@@ -312,7 +711,6 @@ export function DataSourcesTab({
   const [drawerOpen, setDrawerOpen] = useState<boolean>(Boolean(initialSourceId));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const [secretDraft, setSecretDraft] = useState("");
   const [launching, setLaunching] = useState(false);
   const [confirmDeleteSource, setConfirmDeleteSource] = useState<LiveSourceRow | null>(null);
 
@@ -349,7 +747,7 @@ export function DataSourcesTab({
   const s = effectiveId ? sources.find(x => x.source.sourceId === effectiveId) ?? null : null;
   const showSide = !narrow || (drawerOpen && Boolean(s));
 
-  useEffect(() => { setSecretDraft(""); setProblem(null); }, [s?.source.sourceId]);
+  useEffect(() => { setProblem(null); }, [s?.source.sourceId]);
 
   const writeSource = async (operation: ContractTypes["write_source"]["input"]["operation"]) => {
     if (s) setChosenId(s.source.sourceId);
@@ -377,20 +775,23 @@ export function DataSourcesTab({
     }
   };
 
-  const saveSecret = async () => {
-    if (!s || !secretDraft.trim()) return;
+  const configureSource = async (settings: Record<string, string | number | boolean | null>) => {
+    if (!s || Object.keys(settings).length === 0) return;
     setChosenId(s.source.sourceId);
-    const secretField = s.settings.schema.find(item => item.secret)?.name || "api_key";
     setBusy(true); setProblem(null);
     try {
-      await panelCall(ctx, "configure", { source: s.source.sourceId, settings: { [secretField]: secretDraft.trim() } });
-      setSecretDraft("");
+      await panelCall(ctx, "configure", { source: s.source.sourceId, settings });
       onRefresh();
     } catch (err) {
       setProblem(errorText(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  const clearSecretField = async (fieldName: string) => {
+    if (!s) return;
+    await configureSource({ [fieldName]: null });
   };
 
   const deleteSourceData = async (sourceId: string) => {
@@ -405,12 +806,6 @@ export function DataSourcesTab({
     } finally {
       setBusy(false);
     }
-  };
-
-  const coverageScopeLabel = (c: LiveCoverageRow) => {
-    const names = [...new Set([...(c.scope.markets ?? []), ...(c.scope.venues ?? [])].map(marketLabel))];
-    if (!names.length) return t("All markets");
-    return names.length > 4 ? `${names.slice(0, 4).join(", ")} +${names.length - 4}` : names.join(", ");
   };
 
   const givesSummary = (x: LiveSourceRow) => {
@@ -442,7 +837,7 @@ export function DataSourcesTab({
     {
       key: "key", label: t("Key"), w: narrow ? 116 : 132,
       cell: x => x.credentials === "none" ? t("None needed") : x.keyConfigured ? t("Set") : t("Not set"),
-      cls: x => x.credentials !== "none" && !x.keyConfigured ? "txt q3t" : "txt", thCls: "txt",
+      cls: x => x.credentials === "none" ? "txt q3t" : "txt", thCls: "txt",
     },
     ...(narrow ? [] : [{ key: "series", label: t("In use by"), w: 84, numeric: true, cell: (x: LiveSourceRow) => x.held ? num(x.held, 0) : "–", cls: "q" }]),
     { key: "state", label: "", w: narrow ? 140 : 180, cell: stateCell, cls: "txt", thCls: "txt" },
@@ -496,16 +891,12 @@ export function DataSourcesTab({
           {s.source.sourceId === "mt5" && s.mt5 && <LiveMt5Detail mt5={s.mt5} busy={busy} launching={launching}
             onLaunch={() => void launchSource("mt5")}
             onConfigure={settings => writeSource({ op: "configure", source: "mt5", settings })} />}
-          {s.credentials !== "none" && <div className="mkb-f-sec">
-            <h3>{t("Key")}<span>{s.keyConfigured ? t("Set") : t("Not set")}</span></h3>
-            <div className="mkb-dp-key">
-              <TxInput type="password" value={secretDraft} onChange={e => setSecretDraft(e.target.value)}
-                placeholder={s.keyConfigured ? "••••••••••••••••" : t("Paste key")} aria-label={t("Key")} />
-              <TxButton size="sm" variant="primary" disabled={busy || !secretDraft.trim()} onClick={() => void saveSecret()}>
-                <span>{s.keyConfigured ? t("Replace key") : t("Save key")}</span>
-              </TxButton>
-            </div>
-          </div>}
+          <LiveSourceSettingsForm
+            source={s}
+            busy={busy}
+            onSave={configureSource}
+            onClearSecret={clearSecretField}
+          />
           {!s.localGateway && s.network && (
             <LiveSourceNetworkSection
               sourceId={s.source.sourceId}
@@ -517,31 +908,16 @@ export function DataSourcesTab({
           <div className="mkb-f-sec">
             <h3>{t("Gives")}</h3>
             <div className="mkb-dp-gives-grid">
-              {(() => {
-                const seen = new Set<string>();
-                const rows: { left: string; right: string }[] = [];
-                for (const c of s.coverage) {
-                  const tfs = c.periods && c.periods.length ? ` · ${c.periods.map(p => p.timeframe).join("/")}` : "";
-                  const bases = c.priceBases && c.priceBases.length > 1
-                    ? ` (${c.priceBases.map(b => basisLabel(b) || b).join(", ")})` : "";
-                  const left = `${coverageScopeLabel(c)} · ${datasetKindLabel(c.kind, null)}${tfs}${bases}`;
-                  const right = liveModeLabel(c.live);
-                  const key = `${left}\0${right}`;
-                  if (seen.has(key)) continue;
-                  seen.add(key);
-                  rows.push({ left, right });
-                }
-                return rows.map((row, idx) => <Fragment key={idx}>
-                  <span>{row.left}</span>
-                  <span>{row.right}</span>
-                </Fragment>);
-              })()}
+              {buildSourceGivesRows(s).map((row, idx) => <Fragment key={idx}>
+                <span>{row.left}</span>
+                <span>{row.right}</span>
+              </Fragment>)}
             </div>
           </div>
           <div className="mkb-f-sec">
             <h3>{t("Series using it now")}<span className="mkb-num">{num(s.held ?? 0, 0)}</span></h3>
             <div className="mkb-dp-acts">
-              <TxButton size="sm" variant="quiet" disabled={busy || !s.held} onClick={() => setConfirmDeleteSource(s)}>
+              <TxButton size="sm" disabled={busy || !s.held} onClick={() => setConfirmDeleteSource(s)}>
                 <span>{t("Delete this source's local data")}</span>
               </TxButton>
             </div>

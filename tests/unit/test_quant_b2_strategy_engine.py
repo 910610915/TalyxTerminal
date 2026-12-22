@@ -390,13 +390,13 @@ def test_c3_cn_mainboard_star_bse_lots_fees_zero_spread_and_odd_lot_full_close()
     assert len(res.fills) == 2
     buy_f, sell_f = res.fills
     assert buy_f.qty == 100.0
-    assert abs(buy_f.price - 10.0) < 1e-12  # zero spread!
+    assert abs(buy_f.price - 10.0 * (1.0 + 5.0 / 10_000.0)) < 1e-12  # explicit 5 bps half-spread applies
     assert abs(buy_f.fee - 5.0) < 1e-12     # min 5 CNY (100*10*0.0003 = 0.30 < 5.0)
     assert buy_f.tax == 0.0                 # no stamp duty on buy
     assert sell_f.qty == 100.0
-    assert abs(sell_f.price - 10.0) < 1e-12
+    assert abs(sell_f.price - 10.0 * (1.0 - 5.0 / 10_000.0)) < 1e-12
     assert abs(sell_f.fee - 5.0) < 1e-12
-    assert abs(sell_f.tax - (100.0 * 10.0 * 0.0005)) < 1e-12  # 0.05% sell stamp = 0.50 CNY
+    assert abs(sell_f.tax - (100.0 * sell_f.price * 0.0005)) < 1e-12  # 0.05% sell stamp
     assert any("below_min_lot" in line["text"] for line in res.logs)
 
     # 2) STAR (200/1) and BSE (100/1)

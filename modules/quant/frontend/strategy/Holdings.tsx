@@ -6,6 +6,28 @@ import { TxButton, TxIcon, TxIconButton } from "@talyx/sdk";
 import { mdy, nf, pct, toneClass } from "../shared/format";
 import type { ContributionRow, Rebalance, StrategyApi, StrategyWork } from "./api";
 
+export function rebalanceRowStatus(
+  target: number,
+  actual: number | null,
+  hasActual: boolean,
+  miss: {name: string; reason: string} | undefined,
+  skipped: string | null,
+): string {
+  if (skipped) return skipped;
+  if (miss) {
+    if (hasActual && actual !== null && Math.abs(actual) > 1e-6 && Math.abs(target - actual) > 1e-4) {
+      return t("Partial: {reason}", { reason: miss.reason });
+    }
+    return t("Not filled: {reason}", { reason: miss.reason });
+  }
+  if (!hasActual) return target ? "—" : "";
+  const held = actual ?? 0;
+  if (Math.abs(target - held) > 1e-4) {
+    return Math.abs(target) > 1e-4 && Math.abs(held) <= 1e-6 ? t("Unfilled") : t("Partial");
+  }
+  return Math.abs(target) > 1e-6 || Math.abs(held) > 1e-6 ? t("Filled") : "";
+}
+
 export function RebalanceTable({
   api,
   runId,
@@ -57,7 +79,8 @@ export function RebalanceTable({
   const weight = (name: string) => Math.abs(row?.targets[name] || row?.actual[name] || 0);
   names.sort((a, b) => weight(b) - weight(a) || (row?.ranks?.[a] ?? Infinity) - (row?.ranks?.[b] ?? Infinity));
   const hasRank = Boolean(row && Object.keys(row.ranks ?? {}).length);
-  const hasActual = Boolean(row && Object.keys(row.actual).length > 0);
+  const hasActual = Boolean(row && Object.keys(row.actual ?? {}).length > 0);
+  const signedWeight = (value: number) => (value < 0 ? "−" : "") + pct(Math.abs(value), 2);
 
   return <div className="qx-rebalances">
     <div className="qx-tfilters">
@@ -85,21 +108,25 @@ export function RebalanceTable({
             <th className="l">{t("Name")}</th>
             <th className="l">{t("Side")}</th>
             {hasRank && <><th>{t("Rank")}</th><th>{t.c("portfolio", "Signal")}</th></>}
-            <th>{hasActual ? t("After") : t("Target")}</th>
+            <th>{t("Target")}</th>
+            {hasActual && <th>{t("Actual")}</th>}
             <th className="l">{t.c("execution", "Fill")}</th>
           </tr>
         </thead>
         <tbody>
           {names.map(name => {
             const target = row.targets[name] ?? 0;
-            const held = hasActual ? (row.actual[name] ?? 0) : target;
+            const held = hasActual ? (row.actual[name] ?? 0) : null;
+            const sideVal = target || held || 0;
             const miss = row.unfilled.find(item => item.name === name);
+            const status = rebalanceRowStatus(target, held, hasActual, miss, row.skipped);
             return <tr key={name}>
               <td className="l">{name}</td>
-              <td className="l fx-t2">{(target || held) < 0 ? t.c("position side", "Short") : (target || held) > 0 ? t.c("position side", "Long") : t("Not held")}</td>
+              <td className="l fx-t2">{sideVal < 0 ? t.c("position side", "Short") : sideVal > 0 ? t.c("position side", "Long") : t("Not held")}</td>
               {hasRank && <><td>{row.ranks?.[name] ?? ""}</td><td className={toneClass(row.values?.[name] ?? null)}>{row.values?.[name] == null ? "" : signed(row.values[name])}</td></>}
-              <td className={toneClass(held)}>{(held < 0 ? "−" : "") + pct(Math.abs(held), 2)}</td>
-              <td className="l fx-t2">{miss ? t("Not filled: {reason}", { reason: miss.reason }) : row.skipped ?? (target || held ? t("Filled") : "")}</td>
+              <td className={toneClass(target)}>{signedWeight(target)}</td>
+              {hasActual && <td className={toneClass(held ?? 0)}>{signedWeight(held ?? 0)}</td>}
+              <td className="l fx-t2">{status}</td>
             </tr>;
           })}
         </tbody>
@@ -150,7 +177,7 @@ export function Contributions({rows, currency, onPickSymbol}: {rows: Contributio
           <tr key={row.name} className={onPickSymbol ? "qx-click" : undefined} onClick={() => onPickSymbol?.(row.instrumentId ?? row.nativeInstrument)}>
             <td className="l">{row.name}</td>
             <td className={toneClass(row.pnl)}>{row.pnl === null ? "" : nf(row.pnl, 2)}</td>
-            <td>{nf(row.fees ?? 0, 2)}</td>
+            <td>{nf(row.costs ?? row.fees ?? 0, 2)}</td>
             <td>{row.trades}</td>
           </tr>
         ))}

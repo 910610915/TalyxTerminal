@@ -22,7 +22,7 @@ import {
 } from "../drawings/interactionGeometry";
 import { overlayInteraction, type OverlayType } from "../drawings/registry";
 import { POSITION_TOOLS } from "../drawings/defaults";
-import { regressionValueAt } from "../drawings/statisticalOverlays";
+import { regressionValueAt, type AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
 import { volumeProfilePocPrice } from "../drawings/volumeProfile";
 import type { Drawing, GeometryBar, OverlaySettings, Point } from "../drawings/types";
 import { logicalToX, type TimeMap } from "./timeMap";
@@ -50,6 +50,8 @@ export interface DrawingLayerContext {
   colors: ChartColors;
   /** Position size readouts: the value of one price unit, when the instrument says it. */
   pointValue: number | null;
+  /** Optional pre-window VWAP accumulator prefix when an Anchored VWAP anchor precedes bars[0]. */
+  avwapPrefix?(drawing: Drawing): AnchoredVwapPrefix | null;
 }
 
 interface Surface {
@@ -69,11 +71,13 @@ interface CachedRuntime {
   pointValue: number | null;
   barsRef: readonly GeometryBar[] | null;
   barsLength: number;
+  barsFirstTime: number;
   barsLastTime: number;
   barsLastHigh: number;
   barsLastLow: number;
   barsLastClose: number;
   barsLastVolume: number | null;
+  avwapPrefix: AnchoredVwapPrefix | null;
   signature: string | null;
   base: OverlayRuntimeData;
 }
@@ -324,7 +328,15 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
         exactMask = exactPixels.map(() => true);
       } else {
         const anyExact = exactPixels.some(pixel => pixel !== null);
-        if (!anyExact && drawing.tool !== "hline") continue;
+        const bars = drawing.tool === "anchored_vwap" ? this.context.geometryBars() : null;
+        const preWindowAvwap = Boolean(
+          drawing.tool === "anchored_vwap"
+          && bars
+          && bars.length > 0
+          && drawing.points.length > 0
+          && drawing.points[0].time < bars[0].time,
+        );
+        if (!anyExact && drawing.tool !== "hline" && !preWindowAvwap) continue;
         const resolved: OverlayPixelPoint[] = [];
         exactMask = [];
         let ok = true;
@@ -337,9 +349,10 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
           }
           const projected = this.toPixelProjected(drawing.points[index]);
           if (projected === null) {
-            if (drawing.tool === "hline") {
+            if (drawing.tool === "hline" || preWindowAvwap) {
               const y = this.series.priceToCoordinate(drawing.points[index].price);
               if (y !== null) { resolved.push({ x: 0, y }); exactMask.push(false); continue; }
+              if (preWindowAvwap) { resolved.push({ x: 0, y: 0 }); exactMask.push(false); continue; }
             }
             ok = false;
             break;
@@ -367,23 +380,28 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
 
   private baseRuntime(drawing: Drawing, bars: readonly GeometryBar[], readsBars: boolean): OverlayRuntimeData {
     const pointValue = this.context.pointValue;
+    const firstBar = readsBars && bars.length > 0 ? bars[0] : null;
     const lastBar = readsBars && bars.length > 0 ? bars[bars.length - 1] : null;
     const barsLength = readsBars ? bars.length : 0;
+    const barsFirstTime = firstBar ? firstBar.time : Number.NaN;
     const barsLastTime = lastBar ? lastBar.time : Number.NaN;
     const barsLastHigh = lastBar ? lastBar.high : Number.NaN;
     const barsLastLow = lastBar ? lastBar.low : Number.NaN;
     const barsLastClose = lastBar ? lastBar.close : Number.NaN;
     const barsLastVolume = lastBar ? lastBar.volume : null;
+    const avwapPrefix = drawing.tool === "anchored_vwap" ? (this.context.avwapPrefix?.(drawing) ?? null) : null;
     const cached = this.runtimeCache.get(drawing.id);
     const sameBars = !readsBars || (
       cached !== undefined
       && cached.barsRef === bars
       && cached.barsLength === barsLength
+      && Object.is(cached.barsFirstTime, barsFirstTime)
       && Object.is(cached.barsLastTime, barsLastTime)
       && Object.is(cached.barsLastHigh, barsLastHigh)
       && Object.is(cached.barsLastLow, barsLastLow)
       && Object.is(cached.barsLastClose, barsLastClose)
       && Object.is(cached.barsLastVolume, barsLastVolume)
+      && cached.avwapPrefix === avwapPrefix
     );
     if (
       cached
@@ -405,7 +423,9 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       return cached.base;
     }
     const points = drawing.points.map(point => ({ timestamp: point.time, value: point.price }));
-    const base = buildOverlayRuntimeData(drawing.tool, points, bars, drawing.text ?? undefined, drawing.settings, pointValue);
+    const base = buildOverlayRuntimeData(
+      drawing.tool, points, bars, drawing.text ?? undefined, drawing.settings, pointValue, avwapPrefix,
+    );
     this.runtimeCache.set(drawing.id, {
       tool: drawing.tool,
       pointsRef: drawing.points,
@@ -414,11 +434,13 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
       pointValue,
       barsRef: readsBars ? bars : null,
       barsLength,
+      barsFirstTime,
       barsLastTime,
       barsLastHigh,
       barsLastLow,
       barsLastClose,
       barsLastVolume,
+      avwapPrefix,
       signature,
       base,
     });

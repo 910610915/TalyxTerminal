@@ -149,6 +149,8 @@ def parse_typed(text: str) -> tuple[str | None, str]:
             return prefix, _normalize_for_market(prefix, rest.strip())
     if value in ("XAUUSD", "XAGUSD"):
         return "FX", value
+    if value == "DX-Y.NYB":
+        return "FX", "DX-Y.NYB"
     if value.endswith("=X"):
         return "FX", fx_canonical(value)
     match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ|SS)", value)

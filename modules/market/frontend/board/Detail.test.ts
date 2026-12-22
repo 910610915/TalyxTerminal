@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
-import { scheduleBoardDetailFetch } from "./Detail";
+import { intradaySparkPointsOf, intradayXFractions } from "./charts";
+import { BoardDetailModeContext, resolveDetailQuote, scheduleBoardDetailFetch } from "./Detail";
 
-describe("board Detail rapid-switch debounce and AbortSignal cancellation", () => {
+describe("board Detail rapid-switch debounce, AbortSignal cancellation, and quote coherence", () => {
   it("panelCall forwards AbortSignal and rejects immediately when aborted mid-flight", async () => {
     let seenSignal: AbortSignal | null | undefined;
     const ctx = {
@@ -94,5 +95,53 @@ describe("board Detail rapid-switch debounce and AbortSignal cancellation", () =
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("resolves (last, prev, chg, pct) as a single coherent tuple on CN ex-dividend days (600519.SH)", () => {
+    // Map click stub carries pct=2.02 with last=null, prev=undefined; loadedInst carries authoritative ex-div quote.
+    const mapStub = { last: null, prev: undefined, chg: undefined, pct: 2.02 };
+    const loadedExDiv = { last: 1516.44, prev: 1486.4, chg: 30.04, pct: 2.02 };
+    const q1 = resolveDetailQuote(mapStub, loadedExDiv);
+    expect(q1.last).toBe(1516.44);
+    expect(q1.prev).toBe(1486.4);
+    expect(q1.chg).toBeCloseTo(30.04, 4);
+    expect(q1.pct).toBeCloseTo(2.02, 2);
+
+    // Partial row stub with last + pct from Source A vs mismatched prev from Source B must NEVER mix (+4.44 with +2.02%).
+    const partialRow = { last: 1516.44, prev: undefined, chg: undefined, pct: 2.02 };
+    const loadedUnadj = { last: 1516.44, prev: 1512.0, chg: 4.44, pct: 0.29 };
+    const q2 = resolveDetailQuote(partialRow, loadedUnadj);
+    expect(q2.prev).toBe(1512.0);
+    expect(q2.chg).toBeCloseTo(4.44, 4);
+    expect(q2.pct).toBeCloseTo(0.29, 2);
+
+    // Consistent live streaming tick without prev reuses loadedInst.prev and recomputes coherent chg/pct.
+    const liveTick = { last: 1520.0, prev: undefined, chg: undefined, pct: 2.26 };
+    const q3 = resolveDetailQuote(liveTick, loadedExDiv);
+    expect(q3.last).toBe(1520.0);
+    expect(q3.prev).toBe(1486.4);
+    expect(q3.chg).toBeCloseTo(33.6, 4);
+    expect(q3.pct).toBeCloseTo(((1520.0 / 1486.4) - 1) * 100, 4);
+
+    // Complete live row with both last and prev takes precedence cleanly.
+    const fullLive = { last: 105.0, prev: 100.0, chg: 5.0, pct: 5.0 };
+    const q4 = resolveDetailQuote(fullLive, { last: 101.0, prev: 100.0, chg: 1.0, pct: 1.0 });
+    expect(q4).toEqual({ last: 105.0, prev: 100.0, chg: 5.0, pct: 5.0 });
+  });
+
+  it("never falls back to daily sparklines when real intraday points are absent", () => {
+    expect(intradaySparkPointsOf({ intradaySpark: undefined })).toEqual([]);
+    expect(intradaySparkPointsOf({ intradaySpark: [] })).toEqual([]);
+    const mapped = intradayXFractions([], "US", {
+      tz: "America/New_York",
+      open: 570,
+      close: 960,
+      ticks: ["09:30", "12:00", "16:00"],
+      live: true,
+    });
+    expect(mapped.points).toHaveLength(0);
+    expect(mapped.fracs).toHaveLength(0);
+    // BoardDetailModeContext defaults to null (panel-scoped, no shared module-global lastMode).
+    expect(BoardDetailModeContext).toBeDefined();
   });
 });

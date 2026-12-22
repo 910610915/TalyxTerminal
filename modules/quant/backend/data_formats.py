@@ -532,3 +532,147 @@ async def snapshot_sequences(ctx) -> None:
                             "AND json_extract(value,'$.payload.version') IS NOT NULL GROUP BY 1"
                         ):
                             db.execute("UPDATE items SET last_version=max(last_version, coalesce(?, 0)) WHERE id=?", (number, item_id))
+
+
+# ── Step 6 (v0.3.90 non-destructive in-place compatibility normalization) ──────
+
+def _infer_strategy_markets_from_symbols(symbols: list) -> list[str]:
+    from ..native import capabilities as CAP
+
+    markets: list[str] = []
+    for item in symbols:
+        if isinstance(item, dict) and isinstance(item.get("instrument"), dict):
+            rec = item["instrument"]
+        elif isinstance(item, dict):
+            rec = item
+        else:
+            rec = {"symbol": str(item)}
+        try:
+            cap = CAP.classify_instrument(rec)
+            if cap.market and cap.market != "OTHER":
+                markets.append(cap.market)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return markets
+
+
+def _normalize_v039_settings(kind: str, settings: dict) -> bool:
+    """Normalize deprecated v0.3.81 fields in-place; return True if modified."""
+    from ..native import capabilities as CAP
+
+    changed = False
+    if not isinstance(settings, dict):
+        return False
+    if kind == "allocation":
+        data = settings.get("data")
+        if isinstance(data, dict) and "adjustment" in data:
+            del data["adjustment"]
+            changed = True
+    elif kind == "strategy":
+        data = settings.get("data")
+        run_cfg = settings.get("run")
+        if isinstance(data, dict) and isinstance(run_cfg, dict):
+            syms = data.get("symbols") or []
+            if isinstance(syms, list) and syms:
+                markets = _infer_strategy_markets_from_symbols(syms)
+                if markets:
+                    pruned, removed = CAP.prune_run_settings_for_markets(run_cfg, markets)
+                    if removed:
+                        settings["run"] = pruned
+                        changed = True
+    return changed
+
+
+def run_v039_compat_upgrade(data_dir: Path) -> dict:
+    """v6 non-destructive in-place compatibility upgrade from v0.3.81 (format_version=5).
+
+    HARD RED LINE: NEVER opens or writes ``data-freeze/freeze.sqlite3`` or any frozen ``info.json``
+    so every existing freeze SHA-256 ``keyHash`` remains bit-for-bit intact.
+    """
+    data = Path(data_dir).resolve()
+    normalized_objects = 0
+    normalized_runs = 0
+    normalized_versions = 0
+
+    records_path = data / "work-records.sqlite3"
+    if records_path.is_file():
+        with contextlib.closing(sqlite3.connect(records_path)) as db, db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "records" in tables:
+                updates: list[tuple[str, str, str]] = []
+                for rec_kind, rec_id, raw in db.execute(
+                    "SELECT kind, id, content FROM records WHERE kind IN ('qobject', 'qrun')"
+                ).fetchall():
+                    try:
+                        record = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    obj_kind = str(record.get("kind") or record.get("objectKind") or "")
+                    dirty = False
+                    if isinstance(record.get("settings"), dict):
+                        dirty |= _normalize_v039_settings(obj_kind, record["settings"])
+                    if isinstance(record.get("effectiveSettings"), dict):
+                        dirty |= _normalize_v039_settings(obj_kind, record["effectiveSettings"])
+                    if rec_kind == "qrun" and obj_kind == "allocation":
+                        dr = record.get("dataRequest")
+                        if isinstance(dr, dict) and "adjustment" in dr:
+                            del dr["adjustment"]
+                            dirty = True
+                    if dirty:
+                        updates.append((json.dumps(record, sort_keys=True, ensure_ascii=False), rec_kind, rec_id))
+                        if rec_kind == "qobject":
+                            normalized_objects += 1
+                        else:
+                            normalized_runs += 1
+                if updates:
+                    db.executemany("UPDATE records SET content=? WHERE kind=? AND id=?", updates)
+
+    lib_path = data / "library" / "library.sqlite3"
+    if lib_path.is_file():
+        with contextlib.closing(sqlite3.connect(lib_path)) as db, db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"items", "versions"} <= tables:
+                ver_updates: list[tuple[str, str]] = []
+                for ver_id, item_kind, meta_raw in db.execute(
+                    "SELECT v.id, i.kind, v.meta FROM versions v JOIN items i ON i.id = v.item_id"
+                ).fetchall():
+                    if not meta_raw:
+                        continue
+                    try:
+                        meta = json.loads(meta_raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(meta, dict):
+                        continue
+                    dirty = False
+                    if item_kind == "allocation":
+                        if isinstance(meta.get("settings"), dict):
+                            dirty |= _normalize_v039_settings("allocation", meta["settings"])
+                        exec_meta = meta.get("execution")
+                        if isinstance(exec_meta, dict) and isinstance(exec_meta.get("dataRequest"), dict):
+                            if "adjustment" in exec_meta["dataRequest"]:
+                                del exec_meta["dataRequest"]["adjustment"]
+                                dirty = True
+                    elif item_kind == "strategy_returns":
+                        if isinstance(meta.get("settings"), dict):
+                            dirty |= _normalize_v039_settings("strategy", meta["settings"])
+                    if dirty:
+                        ver_updates.append((json.dumps(meta, sort_keys=True, ensure_ascii=False), ver_id))
+                        normalized_versions += 1
+                if ver_updates:
+                    db.executemany("UPDATE versions SET meta=? WHERE id=?", ver_updates)
+
+    return {
+        "formatVersion": 6,
+        "normalizedObjects": normalized_objects,
+        "normalizedRuns": normalized_runs,
+        "normalizedVersions": normalized_versions,
+    }
+
+
+async def upgrade_v039_compat(ctx) -> dict:
+    """v6 non-destructive upgrade hook registered on ``Module.data_format(6)``."""
+    dirs = await ctx.platform.storage()
+    return run_v039_compat_upgrade(Path(dirs["dataDir"]))

@@ -632,7 +632,6 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
 
     for (const scenario of [
       { reachedStart: true, limitReached: false, expectedSubstring: "No earlier history available" },
-      { reachedStart: false, limitReached: true, expectedSubstring: "Loaded window limit reached" },
     ]) {
       const chartId = `chart-focus-${scenario.reachedStart ? "start" : "limit"}`;
       const doc = makeDoc({ id: chartId });

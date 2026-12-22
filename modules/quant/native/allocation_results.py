@@ -72,6 +72,7 @@ def brinson(
     costs_series=None,
     benchmark_costs=None,
     net_daily=None,
+    cash_rate=0.0,
 ):
     """Net-of-cost Brinson-Fachler three-term attribution chained via Cariño linking, preserving Day-0 buy-in cost (A9 / C9).
 
@@ -89,7 +90,11 @@ def brinson(
         return None
     held = held.reindex(columns=list(returns.columns)).fillna(0.0)
     r_pool = returns.reindex(held.index).fillna(0.0)
-    gross_daily = (held * r_pool).sum(axis=1)
+    from .allocation_holdings import _cash_rate_array
+
+    cash_rf_all = _cash_rate_array(cash_rate, held.index, len(held))
+    p_cash_all = 1.0 - held.sum(axis=1).to_numpy(dtype=np.float64)
+    gross_daily = (held * r_pool).sum(axis=1) + pd.Series(p_cash_all * cash_rf_all, index=held.index)
 
     if costs_series is not None:
         c_series = pd.Series(costs_series, dtype=float).reindex(held.index).fillna(0.0)
@@ -183,10 +188,15 @@ def brinson(
     rp_g = np.zeros((n_days, n_groups), dtype=np.float64)
     rb_g = np.zeros((n_days, n_groups), dtype=np.float64)
 
+    cash_rf_common = _cash_rate_array(cash_rate, common, n_days)
     for j, (g, is_uninvested_cash) in enumerate(all_entries):
         if is_uninvested_cash:
             wp[:, j] = p_cash
             wb[:, j] = b_cash
+            rp_g[:, j] = cash_rf_common
+            rb_g[:, j] = cash_rf_common
+            p_contrib[:, j] = p_cash * cash_rf_common
+            b_contrib[:, j] = b_cash * cash_rf_common
             continue
         members = [a for a in returns.columns if groups.get(a, "Other") == g]
         wp_m = wp_assets[members].to_numpy(dtype=np.float64)
@@ -293,12 +303,17 @@ class PoolPanel:
 
 
 def style_exposures(returns, held, groups=None, amount=None, annual=252, daily=None):
-    """The portfolio's exposure to the price styles ``styles.py`` defines over the pool's stocks."""
+    """The portfolio's exposure to the price styles ``styles.py`` defines over the pool's non-strategy market assets."""
     from . import styles
 
-    stocks = [a for a in returns.columns if (groups or {}).get(a, "Other") == "Stocks"]
-    if len(stocks) < 3:
+    grp_map = groups or {}
+    # Prefer non-strategy market assets (Stocks / Funds / ETFs / custom group names) rather than hardcoding "Stocks".
+    eligible = [a for a in returns.columns if grp_map.get(a, "Other") not in {"Strategies", "Cash"}]
+    if len(eligible) < 3:
+        eligible = list(returns.columns)
+    if len(eligible) < 3:
         return []
+    stocks = eligible
     r = returns[stocks]
     amt_sub = amount[stocks].reindex(r.index) if amount is not None and all(s in amount.columns for s in stocks) else None
     values = styles.price_styles(PoolPanel(r, amt_sub))
@@ -331,7 +346,7 @@ def style_exposures(returns, held, groups=None, amount=None, annual=252, daily=N
     return rows
 
 
-PERIOD_OF = {12: i18n.mark("Monthly"), 52: i18n.mark("Weekly")}
+PERIOD_OF = {12: i18n.mark("Monthly"), 52: i18n.mark("Weekly"), 252: i18n.mark("Daily")}
 
 
 def risk_measures(daily, benchmark=None, annual=None, vol_figure=None, benchmark_label=None):

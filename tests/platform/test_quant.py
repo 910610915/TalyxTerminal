@@ -42,6 +42,7 @@ def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(t
                 "strategy_momentum",
                 "strategy_mean_reversion",
                 "strategy_signal_long_only",
+                "strategy_allocation_rebalance",
                 "strategy_funding_carry",
             ]
 

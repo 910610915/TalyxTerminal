@@ -286,6 +286,12 @@ class MarketData:
     total_return_close: np.ndarray | None = None
     industry: np.ndarray | None = None
     known_times_ns: np.ndarray | None = None
+    bar_open_times_ns: np.ndarray | None = None  # (T, S) int64 per-symbol bar open (for union staggered calendars)
+    bar_close_times_ns: np.ndarray | None = None  # (T, S) int64 per-symbol bar close
+    bar_known_times_ns: np.ndarray | None = None  # (T, S) int64 per-symbol bar knownAt
+    fx_rates: np.ndarray | None = None  # (T, S) float64 causal instrument-currency -> account-currency rate
+    tax_fx_rates: np.ndarray | None = None  # (T, S) float64 causal tax-currency -> account-currency rate
+    margin_fx_rates: np.ndarray | None = None  # (T, S) float64 causal CFD margin-currency -> account-currency rate
     session_ends: np.ndarray | None = None
     interest_days: dict[int, int] = field(default_factory=dict)  # exchange session ordinal -> days to next session
     membership: np.ndarray | None = None  # (T, S) id mask at decision time
@@ -302,6 +308,7 @@ class MarketData:
     signals: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # Cached metadata & hot-path fast-check flags
+    daily_day_ids: np.ndarray = field(init=False)
     last_valid_bar: np.ndarray = field(init=False)
     symbol_to_idx: dict[str, int] = field(init=False)
     _n_bars: int = field(init=False)
@@ -314,9 +321,18 @@ class MarketData:
         n_bars, n_syms = self.raw_close.shape
         if self.known_times_ns is None:
             self.known_times_ns = self.close_times_ns
+        is_multi_cal = (self.bar_open_times_ns is not None) or (
+            len({(s.calendar_id, s.timezone, s.day_start) for s in self.specs}) > 1
+        )
+        self.daily_day_ids = (
+            ((self.close_times_ns - 1) // NS_PER_DAY + 719163).astype(np.int32)
+            if is_multi_cal and n_bars > 0
+            else (self.session_ids[:, 0] if n_bars > 0 else np.empty(0, dtype=np.int32))
+        )
         if self.session_ends is None:
             self.session_ends = np.ones(n_bars, dtype=bool)
-            self.session_ends[:-1] = self.session_ids[1:, 0] != self.session_ids[:-1, 0]
+            if n_bars > 1:
+                self.session_ends[:-1] = self.daily_day_ids[1:] != self.daily_day_ids[:-1]
         for table in self.signals.values():
             if "available" not in table:
                 table["available"] = {
@@ -362,21 +378,31 @@ def compute_session_ids(
 ) -> np.ndarray:
     """Precompute ``(T, S)`` int32 trading-day ordinals using ``vocabulary.trading_day``.
 
-    Groups symbols sharing the same ``(timezone, day_start)`` so 50-symbol datasets
-    only convert timestamps once per unique calendar timezone.
+    Accepts either 1D ``(T,)`` shared open timestamps or 2D ``(T, S)`` per-symbol open timestamps.
     """
-    n_bars = len(open_times_ns)
+    is_2d = open_times_ns.ndim == 2
+    n_bars = open_times_ns.shape[0]
     n_syms = len(specs)
     session_ids = np.empty((n_bars, n_syms), dtype=np.int32)
     cache: dict[tuple[str, str], np.ndarray] = {}
-    times_list = open_times_ns.tolist()
+    times_list = None if is_2d else open_times_ns.tolist()
     for s, spec in enumerate(specs):
-        key = (spec.timezone or "UTC", spec.day_start or "00:00")
+        tz = spec.timezone or "UTC"
+        ds = spec.day_start or "00:00"
+        if is_2d:
+            col = open_times_ns[:, s]
+            if tz == "UTC" and ds in ("00:00", "00:00:00", ""):
+                session_ids[:, s] = (col // NS_PER_DAY + 719163).astype(np.int32)
+            else:
+                session_ids[:, s] = np.array(
+                    [trading_day(t_ns, timezone=tz, day_start=ds, unit="ns").toordinal() for t_ns in col.tolist()],
+                    dtype=np.int32,
+                )
+            continue
+        key = (tz, ds)
         cached = cache.get(key)
         if cached is None:
-            tz, ds = key
             if tz == "UTC" and ds in ("00:00", "00:00:00", ""):
-                # Fast vectorized UTC midnight ordinal (1970-01-01 ordinal == 719163).
                 cached = (open_times_ns // NS_PER_DAY + 719163).astype(np.int32)
             else:
                 cached = np.array(
@@ -394,37 +420,72 @@ def _compute_impact_stats(
     raw_volume: np.ndarray,
     valid: np.ndarray,
     open_times_ns: np.ndarray,
+    *,
+    raw_turnover: np.ndarray | None = None,
+    specs: list[InstrumentSpec] | None = None,
+    session_ids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Causal 20-day rolling volatility & ADV (shifted by 1 bar) for square-root market impact."""
+    """Causal 20-day rolling volatility & ADV (shifted by 1 bar) for square-root market impact.
+
+    - Uses actual per-symbol bars-per-trading-day from ``session_ids`` (e.g., CN 1m = 240, US 1m = 390,
+      Crypto 1m = 1440, daily = 1) rather than dividing 24h by bar step.
+    - Prefers real ``raw_turnover`` when finite and positive; falls back to
+      ``raw_close * raw_volume * contract_multiplier``.
+    """
     n_bars, n_syms = raw_close.shape
     vol_out = np.zeros((n_bars, n_syms), dtype=np.float64)
     adv_out = np.zeros((n_bars, n_syms), dtype=np.float64)
     if n_bars < 2:
         return vol_out, adv_out
     step = int(np.median(np.diff(open_times_ns))) if n_bars > 1 else NS_PER_DAY
-    bars_per_day = max(1.0, NS_PER_DAY / float(step)) if 0 < step < NS_PER_DAY else 1.0
-    win = max(20, int(round(20 * bars_per_day)))
-    scale = math.sqrt(bars_per_day)
+    fallback_bpd = max(1.0, NS_PER_DAY / float(step)) if 0 < step < NS_PER_DAY else 1.0
 
     for s in range(n_syms):
+        bars_per_day = fallback_bpd
+        if session_ids is not None:
+            valid_sess = session_ids[valid[:, s], s]
+            if len(valid_sess) > 0:
+                _, counts = np.unique(valid_sess, return_counts=True)
+                if len(counts) > 0:
+                    bars_per_day = max(1.0, float(np.median(counts)))
+        win = max(20, int(round(20.0 * bars_per_day)))
+        scale = math.sqrt(bars_per_day)
+
         c = bwd_close[:, s]
         v = raw_volume[:, s]
         rc = raw_close[:, s]
-        dv = np.where(valid[:, s] & np.isfinite(v) & np.isfinite(rc), rc * v, 0.0)
+        mult = float(specs[s].contract_multiplier) if specs and s < len(specs) else 1.0
+        dv_fallback = np.where(valid[:, s] & np.isfinite(v) & np.isfinite(rc), rc * v * mult, 0.0)
+        if raw_turnover is not None:
+            rt = raw_turnover[:, s]
+            use_rt = valid[:, s] & np.isfinite(rt) & (rt > 0.0)
+            dv = np.where(use_rt, rt, dv_fallback)
+        else:
+            dv = dv_fallback
+
         log_ret = np.zeros(n_bars, dtype=np.float64)
-        for t in range(1, n_bars):
-            if valid[t, s] and valid[t - 1, s] and c[t] > 0.0 and c[t - 1] > 0.0:
-                log_ret[t] = math.log(c[t] / c[t - 1])
-        # Causal rolling std (Welford / running window, shifted by 1 bar so bar t uses [t-win .. t-1])
+        prev_valid_c = 0.0
+        for t in range(n_bars):
+            if valid[t, s] and c[t] > 0.0:
+                if prev_valid_c > 0.0:
+                    log_ret[t] = math.log(c[t] / prev_valid_c)
+                prev_valid_c = float(c[t])
+
+        # Causal rolling std & ADV (shifted by 1 bar so bar t uses [t-win .. t-1] valid bars)
+        valid_f = valid[:, s].astype(np.float64)
         csum_dv = np.cumsum(dv)
+        csum_cnt = np.cumsum(valid_f)
         for t in range(1, n_bars):
             lo = max(0, t - win)
-            cnt = t - lo
-            adv_out[t, s] = ((csum_dv[t - 1] - (csum_dv[lo - 1] if lo > 0 else 0.0)) / cnt) * bars_per_day
-            if cnt >= 2:
-                seg = log_ret[lo:t]
+            v_cnt = csum_cnt[t - 1] - (csum_cnt[lo - 1] if lo > 0 else 0.0)
+            if v_cnt > 0.0:
+                adv_out[t, s] = ((csum_dv[t - 1] - (csum_dv[lo - 1] if lo > 0 else 0.0)) / v_cnt) * bars_per_day
+            seg_mask = valid[lo:t, s]
+            seg_cnt = int(seg_mask.sum())
+            if seg_cnt >= 2:
+                seg = log_ret[lo:t][seg_mask]
                 m = float(seg.mean())
-                var = float(((seg - m) ** 2).sum()) / (cnt - 1)
+                var = float(((seg - m) ** 2).sum()) / (seg_cnt - 1)
                 vol_out[t, s] = math.sqrt(max(0.0, var)) * scale
     return vol_out, adv_out
 
@@ -451,6 +512,12 @@ def build_market_data(
     signals: dict[str, dict[str, Any]] | None = None,
     compute_impact: bool = False,
     session_calendar: list[int] | None = None,
+    bar_open_times_ns: np.ndarray | None = None,
+    bar_close_times_ns: np.ndarray | None = None,
+    bar_known_times_ns: np.ndarray | None = None,
+    fx_rates: np.ndarray | None = None,
+    tax_fx_rates: np.ndarray | None = None,
+    margin_fx_rates: np.ndarray | None = None,
 ) -> MarketData:
     """Build a contiguous ``MarketData`` object ready for ``ClockEngine`` or ``shared_memory`` sweeps."""
     o_ns = np.ascontiguousarray(open_times_ns, dtype=np.int64)
@@ -495,7 +562,13 @@ def build_market_data(
             if spec.market == "CRYPTO_PERP":
                 funding_warnings.extend(detect_funding_gaps(fe_list[s], spec.symbol, start_ns, end_ns))
 
-    session_ids = compute_session_ids(o_ns, specs)
+    b_open_2d = (
+        np.ascontiguousarray(np.asarray(bar_open_times_ns, dtype=np.int64).reshape(n_bars, n_syms), dtype=np.int64)
+        if bar_open_times_ns is not None
+        else None
+    )
+    eff_open_2d = np.where(b_open_2d > 0, b_open_2d, o_ns[:, None]) if b_open_2d is not None else o_ns
+    session_ids = compute_session_ids(eff_open_2d, specs)
 
     if mp is not None and mv is not None:
         mp_arr = np.ascontiguousarray(mp.reshape(n_bars, n_syms), dtype=np.float64)
@@ -512,12 +585,20 @@ def build_market_data(
 
     impact_vol = impact_adv = None
     if compute_impact or any(sp.impact_coeff > 0.0 for sp in specs):
-        impact_vol, impact_adv = _compute_impact_stats(bwd_close, rc, rv, valid, o_ns)
+        impact_vol, impact_adv = _compute_impact_stats(
+            bwd_close, rc, rv, valid, o_ns,
+            raw_turnover=rt, specs=specs, session_ids=session_ids,
+        )
 
     def _opt_2d(arr: np.ndarray | None) -> np.ndarray | None:
         if arr is None:
             return None
         return np.ascontiguousarray(np.asarray(arr, dtype=np.float64).reshape(n_bars, n_syms), dtype=np.float64)
+
+    def _opt_2d_i64(arr: np.ndarray | None) -> np.ndarray | None:
+        if arr is None:
+            return None
+        return np.ascontiguousarray(np.asarray(arr, dtype=np.int64).reshape(n_bars, n_syms), dtype=np.int64)
 
     mo = mh = ml = mc = None
     if mark_ohlc is not None:
@@ -530,6 +611,12 @@ def build_market_data(
         specs=list(specs),
         open_times_ns=o_ns,
         close_times_ns=c_ns,
+        bar_open_times_ns=_opt_2d_i64(bar_open_times_ns),
+        bar_close_times_ns=_opt_2d_i64(bar_close_times_ns),
+        bar_known_times_ns=_opt_2d_i64(bar_known_times_ns),
+        fx_rates=_opt_2d(fx_rates),
+        tax_fx_rates=_opt_2d(tax_fx_rates),
+        margin_fx_rates=_opt_2d(margin_fx_rates),
         session_ids=session_ids,
         interest_days={day: following - day for day, following in pairwise(sorted(session_calendar or []))},
         raw_open=ro,
@@ -599,6 +686,12 @@ _SHM_ARRAY_FIELDS = (
     "impact_vol",
     "impact_adv",
     "known_times_ns",
+    "bar_open_times_ns",
+    "bar_close_times_ns",
+    "bar_known_times_ns",
+    "fx_rates",
+    "tax_fx_rates",
+    "margin_fx_rates",
     "session_ends",
     "membership",
 )

@@ -22,7 +22,7 @@ from talyx_sdk.i18n import mark, t
 from .. import bars, calendars
 from ..common import DAY_NS, NS, MarketError, now_ns
 from .baostock import day_ns
-from .base import RPM_SETTING, History, MeteredSource, coverage, empty_history, row
+from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 from .indices import CN_INDICES
 
 URL = "https://api.tushare.pro"
@@ -37,7 +37,7 @@ class TushareSource(MeteredSource):
     descriptor = {"name": "Tushare Pro", "sourceIds": ["tushare"], "kinds": ["bars", "weights", "shares"],
                   "assetClasses": ["equity", "index"], "credentials": "required", "paid": True,
                   "supports": ["history", "bulk", "research"],
-                  "settings": [RPM_SETTING, {"name": "token", "label": mark("Tushare token"), "type": "string", "secret": True,
+                  "settings": [rpm_setting(50), {"name": "token", "label": mark("Tushare token"), "type": "string", "secret": True,
                                 "required": True}]}
     secret_settings = ("token",)
 

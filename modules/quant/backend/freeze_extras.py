@@ -114,9 +114,18 @@ async def _daily(ctx, symbol, start, end, *, adjusted):
 async def _fx(ctx, codes, start, end):
     result = {}
     for code in sorted(codes - {"USD", ""}):
-        # Public FX listings follow the provider's pair spelling. A three-letter
-        # ticker (CNY=X, JPY=X) has USD as the base and quotes local units per USD.
-        for symbol, invert in ((f"FX:{code}=X", True), (f"FX:{code}USD=X", False), (f"FX:USD{code}=X", True)):
+        # Prefer Dukascopy canonical FX symbols when available, then Yahoo =X conventions.
+        # For CNH, fall back to CNY if no CNH pair exists in Market.
+        candidates: list[tuple[str, bool]] = [
+            (f"FX:{code}USD", False),
+            (f"FX:USD{code}", True),
+            (f"FX:{code}=X", True),
+            (f"FX:{code}USD=X", False),
+            (f"FX:USD{code}=X", True),
+        ]
+        if code == "CNH":
+            candidates.extend([("FX:CNY=X", True), ("FX:USDCNY=X", True)])
+        for symbol, invert in candidates:
             try:
                 data = await _daily(ctx, symbol, start, end, adjusted=False)
             except ContractError as err:
@@ -125,7 +134,7 @@ async def _fx(ctx, codes, start, end):
                 continue
             if not data["rows"]:
                 continue
-            if data["instrument"]["assetClass"] != "fx":
+            if data["instrument"]["assetClass"] not in ("fx", "forex"):
                 raise ContractError("conflict", t("Expected a currency pair for {symbol}.", symbol=symbol))
             if any(not np.isfinite(r["close"]) or r["close"] <= 0 for r in data["rows"]):
                 raise ContractError("invalid_input", t("Invalid exchange rate for {symbol}.", symbol=symbol))
@@ -161,17 +170,40 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
                 extras[kind].setdefault(row["instrumentId"], []).append(row)
     trigger = None
     benchmark, irx = [], False
+    strategy_fx_codes: set[str] = set()
     if strategy is not None:
         market, run = strategy_settings.resolve(instruments, strategy)
+        inst_markets = {strategy_settings.infer_market(inst) for inst in instruments}
         trigger = run["exchange"]["stopTrigger"]
         if run["benchmark"]["kind"] == "symbol":
             benchmark = [run["benchmark"]["symbol"]]
         irx = run["riskFree"]["basis"] == "irx"
-        if market == "CRYPTO_PERP":
-            if not run["costs"]["funding"]:
+        if "CRYPTO_PERP" in inst_markets:
+            if not run["costs"].get("funding", True):
                 extras.pop("funding", None)
             if run["exchange"]["liquidation"]:
                 extras["mark"] = {}
+        acct_ccy = money(run.get("currency"))
+        inst_ccys = {money(inst.get("currency") or inst.get("quote")) for inst in instruments}
+        tax_ccys = {
+            money(row.get("taxCurrency"))
+            for item in (extras.get("limits") or {}).values()
+            for row in ((item.get("stock") or {}).get("taxes") or [])
+            if row.get("taxCurrency")
+        }
+        cfd_ccys = {
+            money(val)
+            for item in (extras.get("limits") or {}).values()
+            for val in (
+                (item.get("cfd") or {}).get("currencyMargin"),
+                (item.get("cfd") or {}).get("currencyProfit"),
+                (item.get("cfd") or {}).get("tickValueCurrency"),
+            )
+            if val
+        }
+        all_ccys = (inst_ccys | tax_ccys | cfd_ccys | ({acct_ccy} if acct_ccy else set())) - {""}
+        if len(all_ccys) > 1:
+            strategy_fx_codes = all_ccys
     for inst in instruments:
         if inst["marketType"] == "swap" and ("funding" in extras or "mark" in extras or trigger in ("mark", "index")):
             bounds = research_calendar.window_ns(info["calendars"][inst["calendarId"]], window["start"], window.get("end"))
@@ -202,8 +234,15 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
                     raise
                 data = {"rows": [], "problem": str(exc)}
             extras["benchmark"][symbol] = data
-    if "fx" in extras or allocation is not None:
-        currencies = {money(inst["currency"]) for inst in instruments}
+    inst_fx_codes = {money(inst.get("currency") or inst.get("quote")) for inst in instruments} - {""}
+    need_fx = (
+        "fx" in extras
+        or allocation is not None
+        or bool(strategy_fx_codes)
+        or (strategy is not None and len(inst_fx_codes) > 1)
+    )
+    if need_fx:
+        currencies = inst_fx_codes | strategy_fx_codes
         if allocation is not None:
             currencies.update(allocation["currencies"])
             currencies.discard("")
@@ -211,10 +250,13 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
                 currencies.clear()
             elif currencies:
                 currencies.add(allocation["base"])
+        elif strategy is not None and len(currencies) == 1 and not strategy_fx_codes:
+            currencies.clear()
         for data in extras.get("benchmark", {}).values():
             if data["rows"] and allocation is not None:
                 ccy = money(data["instrument"].get("currency"))
                 if ccy and ccy != allocation["base"]:
                     currencies.update((ccy, allocation["base"]))
-        extras["fx"] = await _fx(ctx, currencies, prior, last)
+        if currencies:
+            extras["fx"] = await _fx(ctx, currencies, prior, last)
     return {kind: {"kind": kind, "byInstrument": values} for kind, values in extras.items()}
