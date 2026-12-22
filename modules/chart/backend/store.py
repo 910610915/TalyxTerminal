@@ -43,6 +43,8 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")  # WAL stays consistent; a write no longer waits for the disk
+        # Allow alert bursts to commit without checkpointing every few hundred events.
+        self.db.execute("PRAGMA wal_autocheckpoint=4096")
         self.db.executescript(SCHEMA)
         changes.install(self.db)
         with self.transaction():
@@ -158,8 +160,16 @@ class Store:
         with self.transaction():
             if call := changes.current_call():
                 self.recorded(call, kind, record["id"], workspace or call.workspace_id, self.object(kind, record["id"]), record)
+            payload = dumps(record)
+            # A burst of alert firings changes only payloads. Avoid deleting/reinserting
+            # the rows and rewriting both indexes on every tick, within the same savepoint.
+            if kind in ("alert", "alert_fired_bar") and self.write(
+                "UPDATE objects SET record = ? WHERE kind = ? AND id = ? AND workspace IS ?",
+                (payload, kind, record["id"], workspace),
+            ):
+                return
             self.write("INSERT OR REPLACE INTO objects (kind, id, workspace, record) VALUES (?, ?, ?, ?)",
-                       (kind, record["id"], workspace, dumps(record)))
+                       (kind, record["id"], workspace, payload))
 
     def delete_object(self, kind: str, object_id: str) -> None:
         with self.transaction():

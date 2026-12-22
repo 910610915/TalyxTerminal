@@ -10,7 +10,8 @@ from modules.quant.quant_api.strategy import Strategy
 
 def test_cn_local_costs_preserve_explicit_zero_and_non_cn_defaults():
     assert effective("CN", None)["costs"] == dict(
-        commissionBps=3, halfSpreadBps=0, slippageBps=2, impact=.3, volumeCapPct=None)
+        commissionBps=3, halfSpreadBps=0, slippageBps=2, impact=.3, volumeCapPct=None,
+        borrowPct=0.3, marginInterestPct=8.0)
     explicit = {"costs": {"slippageBps": 0, "impact": 0}}
     assert effective("CN", explicit)["costs"]["slippageBps"] == 0
     assert effective("CN", explicit)["costs"]["impact"] == 0
@@ -22,7 +23,9 @@ def test_cn_cash_only_full_target_respects_lots_fees_and_gap(cash, open_price, e
     costs = effective("CN", None)["costs"]
     spec = InstrumentSpec(symbol="000425.SZ", market="CN", currency="CNY", timezone="Asia/Shanghai",
                           calendar_id="SSE", min_qty=100, qty_step=100, commission_rate=.0003,
-                          commission_min=5, slippage_bps=costs["slippageBps"], impact_coeff=costs["impact"])
+                          commission_min=5, slippage_bps=costs["slippageBps"], impact_coeff=costs["impact"],
+                          borrow_rate_annual=costs["borrowPct"] / 100,
+                          margin_interest_rate_annual=costs["marginInterestPct"] / 100)
     starts = np.array([1704159000, 1704245400, 1704331800], dtype=np.int64)*10**9
     px = np.array([[10.], [open_price], [open_price]])
     md = build_market_data(specs=[spec], open_times_ns=starts, close_times_ns=starts+19800*10**9,
@@ -36,6 +39,7 @@ def test_cn_cash_only_full_target_respects_lots_fees_and_gap(cash, open_price, e
     eng = ClockEngine(md, Full(), EngineConfig(initial_capital=cash, currency="CNY", shorting="off", fill_mode="nextOpen"))
     result = eng.run()
     assert eng.cash >= 0
+    assert eng.total_borrow == eng.total_margin_interest == 0
     assert sum(f.qty for f in result.fills) == expected
     if expected:
         fill = result.fills[0]
