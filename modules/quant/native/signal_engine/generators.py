@@ -459,6 +459,12 @@ def _fit_tabular_estimator(
             "n_jobs": int(hp.get("n_jobs", 4)),
             "verbose": -1,
         }
+        if hp.get("max_depth") is not None:
+            params["max_depth"] = int(hp["max_depth"])
+        if hp.get("reg_alpha") is not None:
+            params["reg_alpha"] = float(hp["reg_alpha"])
+        if hp.get("reg_lambda") is not None:
+            params["reg_lambda"] = float(hp["reg_lambda"])
         model = lgb.LGBMRegressor(**params)
         if x_val is not None and y_val is not None and len(x_val):
             model.fit(x_train, y_train, eval_X=x_val, eval_y=y_val, callbacks=[lgb.early_stopping(15, verbose=False)])
