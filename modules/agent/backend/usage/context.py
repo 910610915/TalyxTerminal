@@ -9,7 +9,6 @@ class UsageContext:
     workspace_id: str | None = None
     conversation_id: str | None = None
     group_id: str | None = None
-    member_id: str | None = None
     work_run_id: str | None = None
     child_run_id: str | None = None
     unattended: bool = False

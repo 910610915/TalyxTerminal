@@ -7,9 +7,18 @@ import { compact, dir, fmtPrice, num, pct } from "./format";
 import type { ScreenMode } from "./nav";
 import { QuoteTable, type Column, type Group, type Sort } from "./QuoteTable";
 import {
-  resolveScreenerEmptyKind, toBoardInst,
-  type MissingHistory, type ScreenOutput, type ScreenRowObj,
+  COND_FIELDS_BY_KEY, resolveScreenerEmptyKind, toBoardInst,
+  type MetricFormatKind, type MissingHistory, type ScreenOutput, type ScreenRowObj,
 } from "./screenerModel";
+
+function formatMetricCell(raw: unknown, fmt?: MetricFormatKind): string {
+  if (raw == null || typeof raw !== "number" || !Number.isFinite(raw)) return "—";
+  if (fmt === "ratio") return `${(raw * 100).toFixed(2)}%`;
+  if (fmt === "percent") return `${raw.toFixed(2)}%`;
+  if (fmt === "multiple") return `${raw.toFixed(2)}x`;
+  if (fmt === "price") return fmtPrice(raw, 2);
+  return compact(raw);
+}
 
 export function ScreenerResults({
   result, rows, groupBy, sort, openRow, mode,
@@ -58,6 +67,22 @@ export function ScreenerResults({
     }
     if (result?.columns.some(c => c.name === "delta")) {
       base.push({ key: "delta", label: t("Delta"), w: 96, numeric: true, cell: r => compact(r.delta), cls: r => dir(r.delta), sort: r => r.delta ?? 0 });
+    }
+    const existingKeys = new Set(base.map(c => c.key));
+    for (const col of result?.columns ?? []) {
+      if (existingKeys.has(col.name)) continue;
+      const spec = COND_FIELDS_BY_KEY.get(col.name);
+      if (!spec || !spec.format) continue;
+      existingKeys.add(col.name);
+      base.push({
+        key: col.name,
+        label: spec.label(),
+        w: 108,
+        numeric: true,
+        cell: r => formatMetricCell(r[col.name], spec.format),
+        cls: "q",
+        sort: r => (typeof r[col.name] === "number" ? (r[col.name] as number) : -Infinity),
+      });
     }
     return base;
   }, [result]);

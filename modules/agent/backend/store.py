@@ -77,7 +77,6 @@ class ConversationStore:
           CREATE TABLE IF NOT EXISTS runtime_defaults (id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS scoped_defaults (workspace TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
             PRIMARY KEY(workspace,kind));
-          CREATE TABLE IF NOT EXISTS conversation_runtime (conversation TEXT PRIMARY KEY,value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS child_runs (
             id TEXT PRIMARY KEY, conversation TEXT NOT NULL, turn_id TEXT NOT NULL, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS child_details (
@@ -135,6 +134,8 @@ class ConversationStore:
         if workspace:
             base.update(self.overrides(workspace, "general"))
             base.update(self.overrides(workspace, "chat" if kind == "chat" else "bot"))
+        if kind in {"group", "bot"}:
+            base["childrenEnabled"] = False
         return base
 
     def configure_defaults(self, changes, workspace=None, *, kind="chat", reset=None):
@@ -147,6 +148,8 @@ class ConversationStore:
                 raise ContractError("invalid_input", t("The bot limit must be a positive integer"))
         if any(type(changes[x]) is not int or changes[x] < 0 for x in {"botRunMinutes", "botFailureLimit"} & changes.keys()):
             raise ContractError("invalid_input", t("Choose a nonnegative duration"))
+        if kind == "bot" and "childrenEnabled" in changes:
+            raise ContractError("invalid_input", t("Bots do not support subagents"))
         if any(type(changes[key]) is not bool for key in {"childrenEnabled", "memoryEnabled", "notifyNeedsYou", "notifyResults"} & changes.keys()):
             raise ContractError("invalid_input", t("This setting requires a boolean"))
         if "chatNotification" in changes and changes["chatNotification"] not in {"background","never","always"}:
@@ -167,6 +170,8 @@ class ConversationStore:
             if reset:
                 selected.pop(reset, None)
             selected.update(changes)
+            if kind == "bot":
+                selected.pop("childrenEnabled", None)
             with self.transaction():
                 self.db.execute("INSERT OR REPLACE INTO scoped_defaults VALUES (?,?,?)", (workspace or "", kind, encode(selected)))
             return self.defaults(workspace, kind=kind)
@@ -195,16 +200,23 @@ class ConversationStore:
                 self.db.execute("UPDATE scoped_defaults SET value=? WHERE workspace=? AND kind=?",
                                 (clear(json.loads(raw), True), workspace, kind))
 
+    def _runtime_settings_for(self, owner):
+        is_bot = owner.get("kind") in {"bot", "group"} or bool(owner.get("botId"))
+        defaults = None
+        value = {}
+        for key in ("childrenEnabled", "memoryEnabled"):
+            if key in owner and type(owner[key]) is bool:
+                value[key] = owner[key]
+            else:
+                if defaults is None:
+                    defaults = self.defaults(owner["workspaceId"], kind=owner.get("kind", "chat"))
+                value[key] = defaults[key]
+        if is_bot:
+            value["childrenEnabled"] = False
+        return value
+
     def runtime_settings(self, conversation):
-        owner = self.conversation(conversation)
-        row = self.db.execute("SELECT value FROM conversation_runtime WHERE conversation=?", (conversation,)).fetchone()
-        if row is None:
-            defaults = self.defaults(owner["workspaceId"], kind=owner.get("kind", "chat"))
-            value = {key: defaults[key] for key in ("childrenEnabled", "memoryEnabled")}
-            with self.transaction():
-                self.db.execute("INSERT INTO conversation_runtime VALUES (?,?)", (conversation, encode(value)))
-            return value
-        return json.loads(row[0])
+        return self._runtime_settings_for(self.conversation(conversation))
 
     @staticmethod
     def permission(value):
@@ -226,12 +238,15 @@ class ConversationStore:
     def create(self, workspace, *, title="New conversation", model=None, kind="chat", bot_id=None, line_id=None):
         now = time.time()
         defaults = self.defaults(workspace, kind=kind)
+        is_bot = kind in {"bot", "group"} or bool(bot_id)
         selected = model if model is not None else defaults["modelId"]
         effort = defaults["modelThinking"].get(selected)
         value = {"id": uuid4().hex, "workspaceId": workspace, "title": title,
                  "modelId": selected, "thinking": {"effort": effort} if effort else None, "permission": defaults["defaultPermission"],
                  "createdAt": now, "updatedAt": now, "context": None, "kind": kind, "botId": bot_id,
-                   "lineId": line_id, "pinned": False, "archived": False, "planMode": False}
+                 "lineId": line_id, "pinned": False, "archived": False, "planMode": False,
+                 "childrenEnabled": False if is_bot else defaults["childrenEnabled"],
+                 "memoryEnabled": defaults["memoryEnabled"]}
         with self.transaction():
             value = self.save_conversation(value)
             self.event(value["id"], None, "conversation", value)
@@ -250,14 +265,13 @@ class ConversationStore:
             raise ContractError("invalid_input", t("Conversation title must contain 1–160 characters"))
         with self.transaction():
             previous = self.conversation(conversation_id, workspace)
-            runtime = self.runtime_settings(conversation_id)
             runtime_changes = {key: changes[key] for key in ("childrenEnabled", "memoryEnabled") if key in changes}
             if any(type(value) is not bool for value in runtime_changes.values()):
                 raise ContractError("invalid_input", t("Runtime switches must be booleans"))
-            runtime.update(runtime_changes)
-            self.db.execute("UPDATE conversation_runtime SET value=? WHERE conversation=?", (encode(runtime), conversation_id))
-            changes = {key: value for key, value in changes.items() if key not in runtime_changes}
-            value = self.save_conversation({**previous, **changes})
+            merged = {**previous, **self._runtime_settings_for(previous), **changes}
+            if previous.get("kind") in {"bot", "group"} or previous.get("botId"):
+                merged["childrenEnabled"] = False
+            value = self.save_conversation(merged)
             self.event(conversation_id, None, "conversation", value)
         return self.describe(value)
 
@@ -302,7 +316,7 @@ class ConversationStore:
         return row[0] if row else None
 
     def describe(self, conversation):
-        return {**conversation, **self.runtime_settings(conversation["id"]), "activity": self.activity(conversation["id"])}
+        return {**conversation, **self._runtime_settings_for(conversation), "activity": self.activity(conversation["id"])}
 
     def event(self, conversation_id, turn_id, kind, payload):
         if kind == "conversation":
@@ -620,6 +634,5 @@ class ConversationStore:
             for table in ("turns", "cards", "events", "approvals", "calls", "send_requests", "attachments", "references_data"):
                 self.db.execute(f"DELETE FROM {table} WHERE conversation=?", (conversation_id,))
             self.db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
-            self.db.execute("DELETE FROM conversation_runtime WHERE conversation=?", (conversation_id,))
             self.db.execute("DELETE FROM conversation_seen WHERE conversation=?", (conversation_id,))
             self.db.execute("DELETE FROM context_trim_boundaries WHERE conversation=?", (conversation_id,))

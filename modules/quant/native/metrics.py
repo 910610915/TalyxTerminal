@@ -588,7 +588,14 @@ def cagr(per_bar, annualization):
         return None
     if growth <= 0.0:
         return -1.0
-    return finite(growth ** (annualization / len(series)) - 1.0)
+    exp = float(annualization) / float(len(series))
+    try:
+        log_val = math.log(growth) * exp
+        if log_val > 709.0:
+            return None
+        return finite(math.exp(log_val) - 1.0)
+    except OverflowError:
+        return None
 
 
 def equity_drawdown(equity):

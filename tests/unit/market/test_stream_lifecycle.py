@@ -636,8 +636,10 @@ def test_series_replaced_schedules_attach_without_unawaited_warning(tmp_path, mo
             s = await market.sessions._session({"instrument": btc, "series": series, "start": str(T0)})
             c = s.add()
             old_up = s.upstream
+            from dataclasses import replace as dc_replace
+
             # Pretend the session previously came from another source so series_replaced rebinds upstream.
-            s.plan.source_id = "other_source"
+            s.plan = dc_replace(s.plan, source_id="other_source")
 
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", RuntimeWarning)

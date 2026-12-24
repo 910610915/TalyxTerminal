@@ -20,6 +20,7 @@ from .board_services import (
     InstrumentDetailService,
     ScreenerLiveService,
     SingleflightCache,
+    TwEquitiesService,
     UsEquitiesService,
     WatchlistEnrichmentService,
     WatchlistMetricsService,
@@ -33,6 +34,7 @@ from .board_services.common import (
     compute_adjusted_metrics,
     compute_breadth_buckets,
     filter_liquid_hk_movers,
+    filter_liquid_tw_movers,
     filter_liquid_us_movers,
     is_market_closed,
     is_non_theme_concept,
@@ -99,6 +101,7 @@ __all__ = [
     "compute_breadth_buckets",
     "crypto_sector_for",
     "filter_liquid_hk_movers",
+    "filter_liquid_tw_movers",
     "filter_liquid_us_movers",
     "is_excluded_crypto_base",
     "is_non_theme_concept",
@@ -168,6 +171,18 @@ class BoardService:
         self._us_breadth_pcts: list[float] = []
         self._us_breadth_turnover: float | None = None
         self._hk_snapshot: dict[str, Any] = {"total": 0, "rows": [], "mapGroups": []}
+        self._tw_snapshot: dict[str, Any] = {
+            "total": 0, "rows": [], "mapGroups": [], "snapshotMode": None,
+            "tradeDate": None, "settledExchanges": [], "indices": {}, "marketTurnover": None,
+        }
+        self._tw_eod_snapshot: dict[str, Any] = {
+            "total": 0, "rows": [], "mapGroups": [], "snapshotMode": None,
+            "tradeDate": None, "settledExchanges": [], "indices": {}, "marketTurnover": None,
+        }
+        self._tw_insti_flow: dict[str, Any] | None = None
+        self._tw_valuations: dict[str, dict[str, float | None]] = {}
+        self._tw_company_meta: dict[str, dict[str, Any]] = {}
+        self._tpex_intraday_samples: dict[str, Any] = {"date": None, "prev": None, "points": []}
         self._crypto_snapshots: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._crypto_sparks: dict[str, dict[str, Any]] = _BoundedDict(512)
         self._cn_lhb: list[dict[str, Any]] = []
@@ -203,6 +218,7 @@ class BoardService:
         self._cn = CnEquitiesService(self)
         self._cn_flow = CnFlowService(self)
         self._hk = HkEquitiesService(self)
+        self._tw = TwEquitiesService(self)
         self._us = UsEquitiesService(self)
         self._overview = BoardOverviewService(self)
         self._global = GlobalBoardService(self)
@@ -365,6 +381,15 @@ class BoardService:
 
     async def refresh_hk_snapshot_if_stale(self, **kwargs: Any) -> bool:
         return await self._hk.refresh_hk_snapshot_if_stale(**kwargs)
+
+    async def refresh_tw_snapshot_if_stale(self, **kwargs: Any) -> bool:
+        return await self._tw.refresh_tw_snapshot_if_stale(**kwargs)
+
+    async def refresh_tw_screener_snapshot_if_stale(self, **kwargs: Any) -> bool:
+        return await self._tw.refresh_tw_screener_snapshot_if_stale(**kwargs)
+
+    async def refresh_tw_institutional_if_stale(self, **kwargs: Any) -> bool:
+        return await self._tw.refresh_tw_institutional_if_stale(**kwargs)
 
     async def refresh_us_top_if_stale(self, **kwargs: Any) -> bool:
         return await self._us.refresh_us_top_if_stale(**kwargs)

@@ -1,5 +1,5 @@
 """The real Quant on the platform, with the test Market and without Developer: it starts in its own process,
-its 25 public actions reach the AI catalog, its private routes serve the panel, and it keeps answering
+its 26 public actions reach the AI catalog, its private routes serve the panel, and it keeps answering
 while Market is down."""
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(t
 
             tools = {tool["name"] for tool in await platform.ai_tools("quant")}
             assert {"quant." + name for name in CONTRACT["actions"]} <= tools
-            assert len(CONTRACT["actions"]) == 25
+            assert len(CONTRACT["actions"]) == 26
             assert "quant.navigate_object" not in tools
 
             signal = await platform.host.ai.invoke(
@@ -44,6 +44,8 @@ def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(t
                 "strategy_signal_long_only",
                 "strategy_allocation_rebalance",
                 "strategy_funding_carry",
+                "strategy_quote_spread_scalper",
+                "strategy_trade_flow_momentum",
             ]
 
             created = await route(

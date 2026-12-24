@@ -311,4 +311,124 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
     expect(centerOn).toHaveBeenCalledWith(15_000, false);
     expect(keepCenterAt).toBeNull();
   });
+
+  it("immediately triggers jump_to backfill on 0-bar initial 1s replace instead of stalling for a live bar", () => {
+    const feed = new ChartFeed();
+    feed.takeBars({
+      type: "bars", op: "replace",
+      time: [], closeTime: [],
+      open: [], high: [], low: [], close: [], volume: [],
+      hasMoreBefore: true, limitReached: false, windowRows: 0,
+    });
+    store.setState({
+      charts: {
+        c1: {
+          chart: null, feed, status: null, indicatorErrors: {}, replay: null, error: null,
+          hover: null, pricePointer: null, selectedDrawing: null, focus: null, exchangeZone: "UTC",
+          atStart: false, autoScale: true, footprintDegraded: null, heatmapState: null, domBook: null,
+        } as ChartEntry,
+      },
+    });
+
+    const fetchOlder = vi.fn();
+    const resetView = vi.fn();
+    let keepCenterAt: number | null = 1_700_000_000_000;
+    const host: FeedFlushHost = {
+      chartId: "c1",
+      view: { setFormat: vi.fn(), setBars: vi.fn(), centerOn: vi.fn(), resetView } as never,
+      document: doc({ timeframe: "1s", keepCenter: true }),
+      futureFor: "binance:BTCUSDT:1s",
+      calendarAnchoredAt: null,
+      barsSeries: "binance:BTCUSDT:1d",
+      barsTimeframe: "1d",
+      barsInstrument: "binance:BTCUSDT",
+      barsBrick: false,
+      backfilling: false,
+      get keepCenterAt() { return keepCenterAt; },
+      setKeepCenter: (value: number | null) => { keepCenterAt = value; },
+      clearKeepCenter: () => { keepCenterAt = null; },
+      fetchOlder,
+      series: { rebuildAllIndicators: vi.fn(), resetAllComparisons: vi.fn(), getIndicator: vi.fn(), getComparison: vi.fn() } as never,
+      documentChanged: vi.fn(),
+      scaleStale: () => false,
+      build: vi.fn(),
+      format: () => ({ precision: 2, minMove: 0.01 }),
+      reloadCalendarAnchored: vi.fn(),
+      syncIndicators: vi.fn(),
+      syncComparisons: vi.fn(),
+      syncResearch: vi.fn(),
+      syncEventMarks: vi.fn(),
+      showFocus: vi.fn(),
+      resendView: vi.fn(),
+      onBarsReplaced: vi.fn(),
+    };
+
+    const batch = createPendingFeedBatch();
+    batch.replace = true;
+    flushFeedBatch(host, batch, null);
+
+    expect(fetchOlder).toHaveBeenCalledWith({ to: 1_700_000_000_000 });
+    expect(keepCenterAt).toBe(1_700_000_000_000);
+    expect(host.barsTimeframe).toBe("1s");
+    expect(resetView).not.toHaveBeenCalled();
+  });
+
+  it("preserves backfilling=true when documentChanged rebuilds on an empty 1s feed and initiates keepCenter jump_to", () => {
+    const feed = new ChartFeed();
+    feed.takeBars({
+      type: "bars", op: "replace",
+      time: [], closeTime: [],
+      open: [], high: [], low: [], close: [], volume: [],
+      hasMoreBefore: true, limitReached: false, windowRows: 0,
+    });
+    store.setState({
+      charts: {
+        c1: {
+          chart: null, feed, status: null, indicatorErrors: {}, replay: null, error: null,
+          hover: null, pricePointer: null, selectedDrawing: null, focus: null, exchangeZone: "UTC",
+          atStart: false, autoScale: true, footprintDegraded: null, heatmapState: null, domBook: null,
+        } as ChartEntry,
+      },
+    });
+
+    const oldView = { setFormat: vi.fn(), setBars: vi.fn(), centerOn: vi.fn(), resetView: vi.fn() };
+    const rebuiltView = { setFormat: vi.fn(), setBars: vi.fn(), centerOn: vi.fn(), resetView: vi.fn() };
+    let currentView = oldView;
+    const host: FeedFlushHost = {
+      chartId: "c1",
+      get view() { return currentView as never; },
+      document: doc({ timeframe: "1s", keepCenter: true }),
+      futureFor: "binance:BTCUSDT:1s",
+      calendarAnchoredAt: null,
+      barsSeries: "binance:BTCUSDT:1d",
+      barsTimeframe: "1d",
+      barsInstrument: "binance:BTCUSDT",
+      barsBrick: false,
+      backfilling: false,
+      keepCenterAt: 1_700_000_000_000,
+      clearKeepCenter: vi.fn(),
+      series: { rebuildAllIndicators: vi.fn(), resetAllComparisons: vi.fn(), getIndicator: vi.fn(), getComparison: vi.fn() } as never,
+      documentChanged: vi.fn(() => {
+        currentView = rebuiltView;
+        host.backfilling = true; // simulates build() starting jump_to backfill on empty feed
+      }),
+      scaleStale: () => false,
+      build: vi.fn(),
+      format: () => ({ precision: 2, minMove: 0.01 }),
+      reloadCalendarAnchored: vi.fn(),
+      syncIndicators: vi.fn(),
+      syncComparisons: vi.fn(),
+      syncResearch: vi.fn(),
+      syncEventMarks: vi.fn(),
+      showFocus: vi.fn(),
+      resendView: vi.fn(),
+      onBarsReplaced: vi.fn(),
+    };
+
+    const batch = createPendingFeedBatch();
+    batch.replace = true;
+    flushFeedBatch(host, batch, { chartId: "c1", revision: 2, drawingGroup: "g", canUndo: false, canRedo: false, document: doc({ timeframe: "1s", keepCenter: true }) });
+
+    expect(host.backfilling).toBe(true);
+  });
 });

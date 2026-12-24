@@ -206,9 +206,15 @@ class HkEquitiesService:
             for r in self.board._hk_snapshot.get("rows") or []
             if str(r.get("industry") or "").strip() not in ("", "Other")
         }
+        tw_rows = self.board._tw_eod_snapshot.get("rows") or self.board._tw_snapshot.get("rows") or []
+        tw_by_code = {
+            str(r.get("code") or r.get("symbol") or "").upper(): str(r.get("rawIndustry") or r.get("industry") or "").strip()
+            for r in tw_rows
+            if str(r.get("rawIndustry") or r.get("industry") or "").strip() not in ("", "Other")
+        }
         cls_docs = self.board.market.research.documents["classification"]
         doc_ids_set = set(cls_docs.ids())
-        still_missing = self._resolve_direct_industries(missing, found, hk_by_code, cls_docs, doc_ids_set)
+        still_missing = self._resolve_direct_industries(missing, found, hk_by_code, tw_by_code, cls_docs, doc_ids_set)
         if still_missing and doc_ids_set:
             self._resolve_market_doc_industries(still_missing, found, cls_docs, doc_ids_set)
         return found
@@ -218,6 +224,7 @@ class HkEquitiesService:
         missing: list[dict[str, Any]],
         found: dict[str, str],
         hk_by_code: dict[str, str],
+        tw_by_code: dict[str, str],
         cls_docs: Any,
         doc_ids_set: set[str],
     ) -> list[dict[str, Any]]:
@@ -227,6 +234,9 @@ class HkEquitiesService:
             sym = str(rec.get("symbol") or "").upper()
             if rec.get("venueId") == "HK" and sym in hk_by_code:
                 found[iid] = hk_by_code[sym]
+                continue
+            if rec.get("venueId") == "TW" and sym in tw_by_code:
+                found[iid] = tw_by_code[sym]
                 continue
             doc = cls_docs.read(iid) if iid in doc_ids_set else None
             if doc and doc.get("rows"):
@@ -247,7 +257,7 @@ class HkEquitiesService:
         cls_docs: Any,
         doc_ids_set: set[str],
     ) -> None:
-        markets_needed = {str(r.get("venueId") or "") for r in still_missing if r.get("venueId") in ("CN", "US", "HK")}
+        markets_needed = {str(r.get("venueId") or "") for r in still_missing if r.get("venueId") in ("CN", "US", "HK", "TW")}
         if not markets_needed:
             return
         by_mkt_code: dict[tuple[str, str], str] = {}

@@ -1,6 +1,7 @@
 {
   "market.export": {"actions":["market.export"]},
   "market.launch_source": {"userOnly":"Launches a local external terminal application (such as MT5); only the user may trigger it manually."},
+  "panel:ack_startup_launch_failure": {"userOnly":"Acknowledges this boot cycle's local terminal auto-launch failure notice so it does not repeat."},
   "panel:auto_update": {"userOnly":"The Data panel reads the autoUpdate setting to decide whether to show the manual backfill button."},
   "panel:board_detail": {"actions":["market.instruments.get","market.read_data","market.read_quotes","market.read_research","market.read_events"]},
   "panel:board_events": {"actions":["market.read_events","market.read_event_body"]},

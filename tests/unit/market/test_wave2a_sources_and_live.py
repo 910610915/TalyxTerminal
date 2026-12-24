@@ -502,15 +502,24 @@ def test_yahoo_hk_research_delayed_bar_and_tardis_restrictions(tmp_path: Path, f
             assert bar_ev["closed"] is False
             await gen.aclose()
 
-            # Tardis restricts marketTypes (never matches "option") and warns unkeyed estimate.
+            # Tardis restricts marketTypes (never matches "option") and unkeyed Tardis never hijacks auto routing.
             td: TardisSource = market.registry.entry("tardis").source
             td_cov = await td.describe("tardis")
             for r in td_cov["rows"]:
                 assert "marketTypes" in r["scope"]
                 assert "option" not in r["scope"]["marketTypes"]
             assert td.note("tardis", "trades") is not None
-            day2 = int(datetime(2026, 6, 2, tzinfo=UTC).timestamp()) * NS
-            assert td.estimate_hint(day2, day2 + DAY_NS) is not None
+            assert market.registry.is_unkeyed_paid(market.registry.entry("tardis")) is True
+            from vocabulary.instruments import MarketInstrument, market_data_series
+            btc_inst = MarketInstrument(
+                identityVersion=1, venueId="binance", symbol="BTC/USDT", displaySymbol="BTC/USDT",
+                assetClass="crypto", marketType="spot", calendarId="24_7",
+                base="BTC", quote="USDT", contractOrientation="none",
+            ).to_dict()
+            plan = market.data.plan(
+                btc_inst, market_data_series(MarketInstrument.from_wire(btc_inst), "trades"), start=now - 30 * DAY_NS
+            )
+            assert plan.source_id != "tardis"
         finally:
             await market.close()
 
@@ -783,7 +792,7 @@ def test_mt5_defects_timeframes_quotes_chartmode_spread_fold_hotreload_nonfx(tmp
             mt5._state["maxbars"] = 100_000
             mt5._specs["BrokerDemo"] = {
                 "server": "BrokerDemo",
-                "symbols": {"EURUSD": {"name": "EURUSD", "chartMode": 0}},
+                "symbols": {"EURUSD": {"name": "EURUSD", "chartMode": 0, "point": 0.00001, "digits": 5}},
             }
             cov = await mt5.describe("mt5")
             assert not any(r["kind"] == "trades" for r in cov["rows"])
@@ -836,10 +845,10 @@ def test_mt5_defects_timeframes_quotes_chartmode_spread_fold_hotreload_nonfx(tmp
             events = [await anext(gen) for _ in range(7)]
             await gen.aclose()
 
-            # Initial subscribed, startup closed bar b1 (with spread=14), forming b2 (spread=16)
+            # Initial subscribed, startup closed bar b1 (with spread=14*0.00001), forming b2 (spread=16*0.00001)
             assert events[0]["type"] == "subscribed"
-            assert events[1]["type"] == "bar" and events[1]["closed"] is True and events[1]["row"]["spread"] == 14.0
-            assert events[2]["type"] == "bar" and events[2]["closed"] is False and events[2]["row"]["spread"] == 16.0
+            assert events[1]["type"] == "bar" and events[1]["closed"] is True and events[1]["row"]["spread"] == pytest.approx(0.00014)
+            assert events[2]["type"] == "bar" and events[2]["closed"] is False and events[2]["row"]["spread"] == pytest.approx(0.00016)
             # Poll 2 disconnect gap, then Poll 3 reconnect emits ONLY ONE subscribed (no duplicate gap+subscribed!)
             assert events[3]["type"] == "gap"
             assert events[4]["type"] == "subscribed"

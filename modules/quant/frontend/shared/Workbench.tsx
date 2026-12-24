@@ -102,6 +102,8 @@ export function dataChanged(current: DataSettings, source?: DataSettings): boole
       data.timeframe, data.since, data.until, normAdjustment(data.adjustment), data.universe, data.list ?? data.listId,
       data.index?.instrument.instrumentId, data.index?.asOf, data.symbols?.map(symbolEntryId),
       data.candidates && members(data.candidates),
+      data.filingDateMode ?? "strict",
+      data.rawFinancials ?? [],
     ]);
   };
   return key(current) !== key(source);
@@ -135,6 +137,18 @@ export function dataDiffEntries(current: DataSettings, source?: DataSettings, li
   const adjB = normAdjustment(b.adjustment);
   if (adjA !== adjB) {
     out.push({label: t("Adjustment"), before: ADJUSTMENT_LABELS[adjB], after: ADJUSTMENT_LABELS[adjA]});
+  }
+  const filingA = a.filingDateMode ?? "strict";
+  const filingB = b.filingDateMode ?? "strict";
+  if (filingA !== filingB) {
+    const labelOf = (m: string) => (m === "statutory_lag" ? t("Statutory deadline when unavailable") : t("Actual filing date only"));
+    out.push({label: t("Filing dates"), before: labelOf(filingB), after: labelOf(filingA)});
+  }
+  const rawA = a.rawFinancials ?? [];
+  const rawB = b.rawFinancials ?? [];
+  if (JSON.stringify(rawA) !== JSON.stringify(rawB)) {
+    const countLabel = (list: unknown[]) => (list.length === 0 ? t("None") : t("{count} items", {count: list.length}));
+    out.push({label: t("Raw financial fields"), before: countLabel(rawB), after: countLabel(rawA)});
   }
   return out;
 }

@@ -314,7 +314,7 @@ export class FrontendKernel {
     const active = signalValue(false), visible = signalValue(true);
     this.presentations.set(panelId, { ref, scope, active, visible });
     scope.track(() => { if (this.presentations.get(panelId)?.ref.mountId === ref.mountId) this.presentations.delete(panelId); });
-    const { container, overlay } = this.container(root, live.definition.source === "installed");
+    const { container, overlay, panelOverlay } = this.container(root, live.definition.source === "installed", { panelOverlay: true });
     let instance: Instance | undefined;
     // Coalesced state changes stay derived only while every one of them is.
     let pendingTitle: string | undefined, pendingState = false, pendingDerived = true, queued = false;
@@ -345,6 +345,7 @@ export class FrontendKernel {
     const reportRenderFault = (message: string) => ctx.reportFault({ phase: "render", message });
     registerFaultTarget(container, reportRenderFault);
     registerFaultTarget(overlay, reportRenderFault);
+    if (panelOverlay) registerFaultTarget(panelOverlay, reportRenderFault);
     if (typeof window !== "undefined" && typeof window.addEventListener === "function" && live.definition.assetBase) {
       // Catch uncaught script errors explicitly originating from this module's asset URL without touching co-tenant panels.
       let baseHref = "";
@@ -388,14 +389,14 @@ export class FrontendKernel {
       if (scope.disposed) throw failure("unavailable", t("Panel reported a render fault while mounting"));
     } catch (error) {
       this.reportFault?.(owner, error);
-      try { instance?.dispose(); } finally { this.disposeScope(scope, owner); container.remove(); overlay.remove(); }
+      try { instance?.dispose(); } finally { this.disposeScope(scope, owner); container.remove(); overlay.remove(); panelOverlay?.remove(); }
       throw error;
     }
     const panel: LivePanel = { type, ref, scope, ctx, instance, prepareDispose, focusedAt: 0, active, visible };
     this.panels.set(panelId, panel);
     scope.track(() => {
       prepareDispose();
-      try { instance!.dispose(); } finally { container.remove(); overlay.remove(); }
+      try { instance!.dispose(); } finally { container.remove(); overlay.remove(); panelOverlay?.remove(); }
     });
     this.changed();
     return { ref, instance: { ...instance, dispose: () => { prepareDispose(); this.disposeScope(scope, owner); } }, setPresentation: (a, v) => {
@@ -409,7 +410,7 @@ export class FrontendKernel {
     } };
   }
   /** Where a module draws: a third-party module's in its own shadow root, with the design system installed there. */
-  private container(root: HTMLElement, shadow: boolean): { container: HTMLElement; overlay: HTMLElement } {
+  private container(root: HTMLElement, shadow: boolean, options?: { panelOverlay?: boolean }): { container: HTMLElement; overlay: HTMLElement; panelOverlay?: HTMLElement } {
     const parent = shadow ? root.shadowRoot ?? root.attachShadow({ mode: "open" }) : root;
     const container = document.createElement("div"), overlay = document.createElement("div");
     // The overlay root is a design-system root: popups portalled into it get the base type, colour and focus rules.
@@ -419,8 +420,15 @@ export class FrontendKernel {
     // Official styles live in the document: their overlay sits outside panes whose glass or overflow would contain
     // fixed popups. A third-party module's overlay stays inside its own shadow stylesheet.
     (shadow ? parent : document.body).append(overlay);
+    let panelOverlay: HTMLElement | undefined;
+    if (options?.panelOverlay) {
+      panelOverlay = document.createElement("div");
+      panelOverlay.className = TX_ROOT_CLASS;
+      panelOverlay.setAttribute("data-talyx-panel-overlays", "");
+      parent.append(panelOverlay);
+    }
     if (shadow) installUiStyles(parent as ShadowRoot);
-    return { container, overlay };
+    return { container, overlay, panelOverlay };
   }
 
   /* ── views ──────────────────────────────────────────────────────────────────────────────────────────────── */

@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { TxButton, TxIcon, TxMenu, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { chartEntry, commit, effectiveCutoff, focusChart, openOverlay, shownZone, timeZoneSyncPeersOf, useStore } from "../store";
 import { matchesLayer } from "../engine/researchLayer";
-import { timeframeMs } from "../chart/timeframes";
+import { sameTimeframe, timeframeMs } from "../chart/timeframes";
 import type { ChartDocument } from "../wire";
 import { clockText, zoneLabel } from "../engine/timeZone";
 import { setTimeframe } from "./TimeframeMenu";
@@ -24,7 +24,7 @@ const RANGES: { label: string; title: string; timeframe: string; from: (now: num
   { label: "YTD", title: t("Year to day in 1 day intervals"), timeframe: "1d", from: now => Date.UTC(new Date(now).getUTCFullYear(), 0, 1) },
   { label: "1Y", title: t("1 year in 1 day intervals"), timeframe: "1d", from: now => now - 365 * DAY },
   { label: "5Y", title: t("5 years in 1 week intervals"), timeframe: "1w", from: now => now - 5 * 365 * DAY },
-  { label: t("All"), title: t("All data in 1 month intervals"), timeframe: "1M", from: () => null },
+  { label: t("All"), title: t("All data in 1 month intervals"), timeframe: "1mo", from: () => null },
 ];
 export const ZONES = ["UTC", "America/New_York", "America/Chicago", "America/Los_Angeles", "Europe/London", "Europe/Berlin", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Singapore", "Australia/Sydney"];
 
@@ -66,7 +66,7 @@ export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext;
     const anchor = cutoff ?? Date.now();
     const from = item.from(anchor) ?? 0;
     const targetTf = resolveRangeTimeframe(document, item.timeframe);
-    if (document.series.timeframe !== targetTf && !await setTimeframe(ctx, panelId, targetTf)) return;
+    if (!sameTimeframe(document.series.timeframe, targetTf) && !await setTimeframe(ctx, panelId, targetTf)) return;
     const updated = chartEntry(chartId).chart!.document;
     focusChart(chartId, {
       from,

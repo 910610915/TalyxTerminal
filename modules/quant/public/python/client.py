@@ -15,7 +15,7 @@ class QuantClient:
         self.ctx = ctx
 
     async def analyze_run(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, or sweep expand_cell) with neutral reporting. Returns a task id."""
+        """Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, sweep expand_cell, or verify_on_ticks) with neutral reporting. Returns a task id."""
         return await self.ctx.call("quant.analyze_run", input, workspace=workspace)
 
     async def control_notebook_kernel(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -29,6 +29,10 @@ class QuantClient:
     async def delete_object(self, input: dict, *, workspace: str | None = None) -> Any:
         """Delete a Quant object, backing up its source directory for undo and releasing its snapshot library refs. Fails with busy while a run is active. Returns the result."""
         return await self.ctx.call("quant.delete_object", input, workspace=workspace)
+
+    async def evaluate_formulas(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read-only batch formula screener and library correlation check (creates no objects, runs, or persisted reports). Returns a task id."""
+        return await self.ctx.call("quant.evaluate_formulas", input, workspace=workspace)
 
     async def freeze_research_bars(self, input: dict, *, workspace: str | None = None) -> Any:
         """Freeze raw unadjusted OHLCV bars, real turnover, exact adjustment multipliers (mp/mv), and optional extras into the global read-only freeze layer. Returns a task id."""
@@ -87,7 +91,7 @@ class QuantClient:
         return await self.ctx.call("quant.read_run", input, workspace=workspace)
 
     async def read_run_table(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Read a paginated or Parquet-exported table of a run (trades, orders, rebalances, daily, log, crossSection, values, windows, periods, cells). Returns the result."""
+        """Read a paginated or Parquet-exported table of a run (trades, orders, fills, ledger, rebalances, daily, log, crossSection, values, windows, periods, cells). Returns the result."""
         return await self.ctx.call("quant.read_run_table", input, workspace=workspace)
 
     async def run_cell(self, input: dict, *, workspace: str | None = None) -> Any:

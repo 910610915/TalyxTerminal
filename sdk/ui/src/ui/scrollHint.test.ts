@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   computeScrollClipRect,
   computeScrollHintGeometry,
+  computeScrollTrackInsets,
   documentZoomScale,
   scaleRect,
   type ScrollClipElement,
@@ -204,5 +205,66 @@ describe("scroll hint clipping and geometry", () => {
       "vertical",
       { thickness: 3, minLength: 24 },
     )).toEqual({ x: 10, y: 20, width: 3, height: 100 });
+  });
+
+  it("insets scroll-hint track inside rounded corners of self and clipping ancestors", () => {
+    // Self-rounded menu (.tx-menu / .tx-popover / .bot-pick-drop with 10px border-radius)
+    const menu = makeNode(
+      { left: 100, top: 100, right: 320, bottom: 300 },
+      { overflow: "auto", borderTopRightRadius: "10px", borderBottomRightRadius: "10px" },
+    );
+    const menuInsets = computeScrollTrackInsets(menu, menu.rect, "vertical", 1, getStyle);
+    expect(menuInsets).toEqual({ start: 10, end: 10 });
+
+    const atTop = computeScrollHintGeometry(
+      menu.rect,
+      viewport,
+      { scrollTop: 0, scrollLeft: 0, scrollHeight: 600, scrollWidth: 220, clientHeight: 200, clientWidth: 220 },
+      "vertical",
+      { thickness: 3, minLength: 24, trackStartInset: menuInsets.start, trackEndInset: menuInsets.end },
+    );
+    const atBottom = computeScrollHintGeometry(
+      menu.rect,
+      viewport,
+      { scrollTop: 400, scrollLeft: 0, scrollHeight: 600, scrollWidth: 220, clientHeight: 200, clientWidth: 220 },
+      "vertical",
+      { thickness: 3, minLength: 24, trackStartInset: menuInsets.start, trackEndInset: menuInsets.end },
+    );
+    // Track spans [110, 290] (180px), thumb height = 180 * 200 / 600 = 60px
+    expect(atTop).toEqual({ x: 315, y: 110, width: 3, height: 60 });
+    expect(atBottom).toEqual({ x: 315, y: 230, width: 3, height: 60 });
+
+    // Flush popover with pinned footer: top touches rounded popover (10px), bottom sits 64px above bottom (base 2px).
+    const popover = makeNode(
+      { left: 100, top: 100, right: 348, bottom: 420 },
+      { overflow: "hidden", borderTopRightRadius: "10px", borderBottomRightRadius: "10px" },
+    );
+    const list = makeNode({ left: 100, top: 100, right: 348, bottom: 356 }, { overflowY: "auto" }, popover);
+    expect(computeScrollTrackInsets(list, list.rect, "vertical", 1, getStyle)).toEqual({ start: 10, end: 2 });
+
+    // Sheet with header (48px) and no footer: top sits 48px below sheet top (base 2px), bottom touches 14px corner.
+    const sheet = makeNode(
+      { left: 500, top: 48, right: 920, bottom: 792 },
+      { overflow: "hidden", position: "absolute", borderTopRightRadius: "14px", borderBottomRightRadius: "14px" },
+    );
+    const sheetBody = makeNode({ left: 500, top: 96, right: 920, bottom: 792 }, { overflowY: "auto" }, sheet);
+    expect(computeScrollTrackInsets(sheetBody, sheetBody.rect, "vertical", 1, getStyle)).toEqual({ start: 2, end: 14 });
+
+    // Horizontal scroller inside a rounded container respects bottom-left and bottom-right radii.
+    const horiz = makeNode(
+      { left: 50, top: 200, right: 250, bottom: 260 },
+      { overflowX: "auto", borderBottomLeftRadius: "12px", borderBottomRightRadius: "12px" },
+    );
+    expect(computeScrollTrackInsets(horiz, horiz.rect, "horizontal", 1, getStyle)).toEqual({ start: 12, end: 12 });
+
+    // Tiny container gracefully scales insets down so thumb stays valid inside box without inverting.
+    const tiny = computeScrollHintGeometry(
+      { left: 10, top: 20, right: 110, bottom: 48 }, // 28px tall
+      viewport,
+      { scrollTop: 100, scrollLeft: 0, scrollHeight: 200, scrollWidth: 100, clientHeight: 28, clientWidth: 100 },
+      "vertical",
+      { thickness: 3, minLength: 24, trackStartInset: 14, trackEndInset: 14 },
+    );
+    expect(tiny).toEqual({ x: 105, y: 22, width: 3, height: 24 });
   });
 });

@@ -1,8 +1,8 @@
 /* Volume Footprint session, progressive range loading, live stream, and price-step management. */
-import type { Json, ModuleContext, Subscription } from "@talyx/sdk";
+import type { Json, ModuleContext } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { createClient as marketClient, type ContractTypes as MarketTypes } from "../../../market/public/ts/types";
-import { onPageVisible, reconnectDelay } from "../api";
+import { ManagedStream } from "../managedStream";
 import { footprintInitialSpacing, type ChartView } from "../engine/ChartView";
 import {
   FootprintPrimitive, MAX_FOOTPRINT_BARS, hasBarTradeData, isPartialHistoricalFootprintBar,
@@ -29,22 +29,36 @@ export interface TimeSpan {
   endMs: number;
 }
 
-/** Whether Volume Footprint is supported for this instrument (disabled on HK equities lacking tick/1m orderflow). */
+const FOOTPRINT_TERMINAL_STREAM_CODES: ReadonlySet<string> = new Set([
+  "unsupported",
+  "not_found",
+  "invalid_input",
+]);
+
+/** Whether Volume Footprint is supported for this instrument per Market capability summary (safe fallback when absent). */
 export function isFootprintSupportedForInstrument(
-  instrument: Pick<Instrument, "venueId" | "calendarId">,
-  caps?: Pick<InstrumentCapabilities, "trades" | "loaded"> | null,
+  _instrument?: Pick<Instrument, "venueId" | "calendarId"> | null,
+  caps?: Pick<InstrumentCapabilities, "trades" | "supportsFootprint" | "loaded"> | null,
 ): boolean {
-  const venue = (instrument.venueId ?? "").toUpperCase();
-  const cal = (instrument.calendarId ?? "").toUpperCase();
-  if (venue === "HK" || cal === "XHKG") {
-    return Boolean(caps?.loaded && caps.trades);
-  }
+  if (!caps?.loaded) return true;
+  if (typeof caps.supportsFootprint === "boolean") return caps.supportsFootprint;
   return true;
+}
+
+/** Whether a timeframe supports Volume Footprint (1m through 1D; disabled on sub-minute < 1m). */
+export function isFootprintSupportedForTimeframe(timeframe: string | null | undefined): boolean {
+  if (!timeframe) return false;
+  try {
+    const ms = timeframeMs(timeframe);
+    return Number.isFinite(ms) && ms >= 60_000 && ms <= MAX_FOOTPRINT_TF_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** Per-timeframe single-gap fetch budget for footprint history (progressive 1-2 day high-TF chunks, covering 1m..1D). */
 export function footprintWindowBudget(tfMs: number): FootprintWindowBudget | null {
-  if (!Number.isFinite(tfMs) || tfMs <= 0 || tfMs > MAX_FOOTPRINT_TF_MS) return null;
+  if (!Number.isFinite(tfMs) || tfMs < 60_000 || tfMs > MAX_FOOTPRINT_TF_MS) return null;
   if (tfMs <= 5 * 60_000) return { maxSpanMs: DAY_MS, maxBars: 300 };
   if (tfMs <= 3_600_000) return { maxSpanMs: 3 * DAY_MS, maxBars: 180 };
   return { maxSpanMs: 2 * DAY_MS, maxBars: 30 };
@@ -226,12 +240,7 @@ export class FootprintController {
   private effectiveCutoff: number | null = null;
   private fpSpacedKey = "";
   private revertedUnsupportedKey = "";
-  private fpSub: Promise<Subscription | null> | null = null;
-  private fpSubSeq = 0;
-  private fpSubAttempt = 0;
-  private fpSubReconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private fpSubStopVisible: (() => void) | null = null;
-  private fpSubDisconnected = false;
+  private fpStream: ManagedStream<unknown> | null = null;
   private fpTimer: ReturnType<typeof setTimeout> | null = null;
   private fpRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private fpLiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -304,6 +313,30 @@ export class FootprintController {
     setFootprintDegraded(this.chartId, isFp ? reason : null);
   }
 
+  private revertUnsupported(document: ChartDocument, colors: ChartColors): void {
+    this.primitive.configure({ enabled: false, colors });
+    this.view.setFootprintCanvasMode(false);
+    setFootprintDegraded(this.chartId, null);
+    this.stop();
+    const revertKey = `${document.id}|${document.instrument.instrumentId}|${document.series.timeframe ?? ""}`;
+    if (this.revertedUnsupportedKey !== revertKey && chartEntry(this.chartId)?.chart) {
+      this.revertedUnsupportedKey = revertKey;
+      void commit(this.ctx, this.chartId, [{ type: "chart_type.set", chartType: "candles" }]);
+    }
+  }
+
+  private syncLiveStream(document: ChartDocument, fpSettings: FootprintSettings, allowed: boolean): void {
+    if (allowed) {
+      if (this.fpSubKey !== this.fpKey) {
+        this.closeStream();
+        this.fpSubKey = this.fpKey;
+        this.startStream(document, fpSettings);
+      }
+    } else if (this.fpStream || this.fpSubKey) {
+      this.closeStream();
+    }
+  }
+
   sync(
     document: ChartDocument,
     colors: ChartColors,
@@ -315,48 +348,37 @@ export class FootprintController {
     const prevCutoff = this.effectiveCutoff;
     this.effectiveCutoff = effectiveCutoff;
     const cutoffChanged = prevCutoff !== effectiveCutoff;
-    const capsLoaded = Boolean(caps?.loaded);
     const wantFootprint = document.chartType === "footprint";
+    const fpTfMs = timeframeMs(document.series.timeframe ?? "1m");
+    const tfUnsupported = !Number.isFinite(fpTfMs) || fpTfMs < 60_000 || fpTfMs > DAY_MS;
 
-    // Auto-revert to regular candles if user switched to an instrument without footprint support (e.g. HK stocks).
-    if (wantFootprint && !isFootprintSupportedForInstrument(document.instrument, caps)) {
-      this.primitive.configure({ enabled: false, colors });
-      this.view.setFootprintCanvasMode(false);
-      setFootprintDegraded(this.chartId, null);
-      this.stop();
-      const revertKey = `${document.id}|${document.instrument.instrumentId}`;
-      if (this.revertedUnsupportedKey !== revertKey && chartEntry(this.chartId)?.chart) {
-        this.revertedUnsupportedKey = revertKey;
-        void commit(this.ctx, this.chartId, [{ type: "chart_type.set", chartType: "candles" }]);
-      }
+    // Auto-revert to regular candles if coverage declares footprint unsupported or timeframe is outside 1m..1d.
+    if (wantFootprint && (!isFootprintSupportedForInstrument(document.instrument, caps) || tfUnsupported)) {
+      this.revertUnsupported(document, colors);
       return;
     }
     this.revertedUnsupportedKey = "";
 
-    const fpOn = wantFootprint;
     const fpSettings: FootprintSettings = document.display.footprint ?? {};
     const fpMode = fpSettings.mode ?? "auto";
-    const fpTfMs = timeframeMs(document.series.timeframe ?? "1m");
     // In trades mode allow live updates up to 1d (4h/1d included); block all live pushes during replay.
     const liveTradesAllowed = effectiveCutoff === null
-      && capsLoaded
-      && Boolean(caps?.trades)
+      && Boolean(caps?.loaded && caps.trades)
       && (fpMode === "trades" ? fpTfMs <= DAY_MS : fpTfMs <= 15 * 60_000);
 
-    this.primitive.configure({ enabled: fpOn, settings: fpSettings, colors });
-    const seriesSpaceKey = `${document.instrument.instrumentId}|${document.series.timeframe ?? "1m"}`;
-    if (fpOn && this.fpSpacedKey !== seriesSpaceKey) {
-      this.fpSpacedKey = seriesSpaceKey;
-      this.view.ensureMinBarSpacing(footprintInitialSpacing(this.view.viewportWidth?.() ?? 800));
-    } else if (!fpOn) {
+    this.primitive.configure({ enabled: wantFootprint, settings: fpSettings, colors });
+    if (!wantFootprint) {
       this.fpSpacedKey = "";
-    }
-
-    if (!fpOn) {
       this.view.setFootprintCanvasMode(false);
       setFootprintDegraded(this.chartId, null);
       this.stop();
       return;
+    }
+
+    const seriesSpaceKey = `${document.instrument.instrumentId}|${document.series.timeframe ?? "1m"}`;
+    if (this.fpSpacedKey !== seriesSpaceKey) {
+      this.fpSpacedKey = seriesSpaceKey;
+      this.view.ensureMinBarSpacing(footprintInitialSpacing(this.view.viewportWidth?.() ?? 800));
     }
 
     this.view.setFootprintCanvasMode(true);
@@ -380,15 +402,7 @@ export class FootprintController {
       this.clearEmptyRanges();
       void this.loadFootprintRange(document, fpSettings);
     }
-    if (liveTradesAllowed) {
-      if (this.fpSubKey !== this.fpKey) {
-        this.closeStream();
-        this.fpSubKey = this.fpKey;
-        this.startStream(document, fpSettings);
-      }
-    } else if (this.fpSub || this.fpSubKey) {
-      this.closeStream();
-    }
+    this.syncLiveStream(document, fpSettings, liveTradesAllowed);
   }
 
   /** Exclusive cutoff before any synthesized developing replay bar so read_footprint never fetches future trades in an unclosed bar. */
@@ -461,7 +475,7 @@ export class FootprintController {
 
   /** On non-trade instruments (e.g. US equities in auto mode >= 5m), refresh the latest bars when a new bar opens/closes. */
   onLiveBarUpdate(): void {
-    if (this.disposed || !this.document || !this.fpKey || this.fpSub || this.fpSubKey || this.effectiveCutoff !== null) return;
+    if (this.disposed || !this.document || !this.fpKey || this.fpStream || this.fpSubKey || this.effectiveCutoff !== null) return;
     const settings = this.document.display.footprint ?? {};
     if ((settings.mode ?? "auto") !== "auto") return;
     const tf = this.document.series.timeframe ?? "1m";
@@ -481,7 +495,7 @@ export class FootprintController {
     const doc = this.document;
     this.fpLiveRefreshTimer = setTimeout(() => {
       this.fpLiveRefreshTimer = null;
-      if (this.disposed || this.fpKey !== key || this.fpSub) return;
+      if (this.disposed || this.fpKey !== key || this.fpStream) return;
       const curBars = chartEntry(this.chartId)?.feed.bars;
       if (!curBars || !curBars.time.length) return;
       const endIdx = curBars.time.length - 1;
@@ -492,44 +506,11 @@ export class FootprintController {
     }, 400);
   }
 
-  private clearStreamReconnect(): void {
-    if (this.fpSubReconnectTimer) {
-      clearTimeout(this.fpSubReconnectTimer);
-      this.fpSubReconnectTimer = null;
-    }
-    this.fpSubStopVisible?.();
-    this.fpSubStopVisible = null;
-  }
-
-  private scheduleStreamReconnect(document: ChartDocument, settings: FootprintSettings, subSeq: number, key: string): void {
-    if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key) return;
-    this.fpSubDisconnected = true;
-    this.clearStreamReconnect();
-    const delay = reconnectDelay(this.fpSubAttempt++);
-    this.fpSubReconnectTimer = setTimeout(() => {
-      this.fpSubReconnectTimer = null;
-      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key) return;
-      this.startStream(document, settings);
-    }, delay);
-    this.fpSubStopVisible = onPageVisible(() => {
-      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq || this.fpSubKey !== key || !this.fpSubDisconnected) return;
-      this.fpSubAttempt = 0;
-      this.clearStreamReconnect();
-      this.startStream(document, settings);
-    });
-  }
-
   private closeStream(): void {
-    this.fpSubSeq += 1;
     this.fpSubKey = "";
-    this.fpSubAttempt = 0;
-    this.fpSubDisconnected = false;
-    this.clearStreamReconnect();
-    if (this.fpSub) {
-      const sub = this.fpSub;
-      this.fpSub = null;
-      void sub.then(s => s?.close()).catch(() => undefined);
-    }
+    const stream = this.fpStream;
+    this.fpStream = null;
+    stream?.close();
   }
 
   stop(): void {
@@ -563,9 +544,6 @@ export class FootprintController {
   private startStream(document: ChartDocument, settings: FootprintSettings): void {
     if (this.effectiveCutoff !== null) return;
     const key = this.fpKey;
-    const subSeq = ++this.fpSubSeq;
-    this.fpSubDisconnected = false;
-    this.clearStreamReconnect();
     const fpMode = settings.mode ?? "auto";
     const params: MarketTypes["stream:footprint_session"]["params"] = {
       instrument: document.instrument as unknown as MarketTypes["stream:footprint_session"]["params"]["instrument"],
@@ -583,53 +561,36 @@ export class FootprintController {
       if (existing && existing.volume > bar.volume * 2.5) return false;
       return true;
     };
-    const permanent = (err: unknown) => {
-      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-      return code === "unsupported" || code === "not_found" || code === "invalid_input";
-    };
-    this.fpSub = this.ctx.streams.subscribe("market.footprint_session", params as unknown as Json, raw => {
-      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) return;
-      const item = raw as unknown as MarketTypes["stream:footprint_session"]["item"] & { priceStep?: number | null };
-      const streamStep = typeof item.priceStep === "number" && item.priceStep > 0 ? item.priceStep : undefined;
-      if (item.type === "snapshot" && Array.isArray(item.bars)) {
-        this.fpSubAttempt = 0;
-        const parsed = item.bars.map(b => normalizeFootprintBar(b)).filter((b): b is FootprintBarData => b !== null);
-        if (parsed.length) {
-          const step = settings.step ?? streamStep ?? inferFootprintPriceStep(parsed[0], this.minMove());
-          for (const bar of parsed) {
-            if (acceptStreamBar(bar)) this.primitive.upsertBar(bar, step);
+    const stream = new ManagedStream<unknown>({
+      connect: (onItem, onEnd) => this.ctx.streams.subscribe("market.footprint_session", params as unknown as Json, onItem, { onEnd }),
+      terminalCodes: FOOTPRINT_TERMINAL_STREAM_CODES,
+      reconnectOnCleanEnd: true,
+      onItem: raw => {
+        if (this.disposed || this.fpKey !== key || this.fpStream !== stream) return;
+        const item = raw as unknown as MarketTypes["stream:footprint_session"]["item"] & { priceStep?: number | null };
+        const streamStep = typeof item.priceStep === "number" && item.priceStep > 0 ? item.priceStep : undefined;
+        if (item.type === "snapshot" && Array.isArray(item.bars)) {
+          const parsed = item.bars.map(b => normalizeFootprintBar(b)).filter((b): b is FootprintBarData => b !== null);
+          if (parsed.length) {
+            const step = settings.step ?? streamStep ?? inferFootprintPriceStep(parsed[0], this.minMove());
+            for (const bar of parsed) {
+              if (acceptStreamBar(bar)) this.primitive.upsertBar(bar, step);
+            }
+          }
+        } else if (item.type === "bar" && item.bar) {
+          const parsed = normalizeFootprintBar(item.bar);
+          if (parsed && acceptStreamBar(parsed)) {
+            const barStep = typeof (item.bar as Record<string, unknown>).priceStep === "number"
+              ? Number((item.bar as Record<string, unknown>).priceStep)
+              : undefined;
+            const step = settings.step ?? streamStep ?? (barStep && barStep > 0 ? barStep : undefined) ?? inferFootprintPriceStep(parsed, this.minMove());
+            this.primitive.upsertBar(parsed, step);
           }
         }
-      } else if (item.type === "bar" && item.bar) {
-        this.fpSubAttempt = 0;
-        const parsed = normalizeFootprintBar(item.bar);
-        if (parsed && acceptStreamBar(parsed)) {
-          const barStep = typeof (item.bar as Record<string, unknown>).priceStep === "number"
-            ? Number((item.bar as Record<string, unknown>).priceStep)
-            : undefined;
-          const step = settings.step ?? streamStep ?? (barStep && barStep > 0 ? barStep : undefined) ?? inferFootprintPriceStep(parsed, this.minMove());
-          this.primitive.upsertBar(parsed, step);
-        }
-      }
-    }, {
-      onEnd: error => {
-        if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) return;
-        this.fpSub = null;
-        if (!permanent(error)) this.scheduleStreamReconnect(document, settings, subSeq, key);
       },
-    }).then(sub => {
-      if (this.disposed || this.fpKey !== key || subSeq !== this.fpSubSeq) {
-        sub.close();
-        return null;
-      }
-      return sub;
-    }, err => {
-      if (!this.disposed && this.fpKey === key && subSeq === this.fpSubSeq) {
-        this.fpSub = null;
-        if (!permanent(err)) this.scheduleStreamReconnect(document, settings, subSeq, key);
-      }
-      return null;
     });
+    this.fpStream = stream;
+    stream.start();
   }
 
   private hasFootprintBar(timeMs: number, checkCompleteness = false, mode: "auto" | "trades" = "auto"): boolean {

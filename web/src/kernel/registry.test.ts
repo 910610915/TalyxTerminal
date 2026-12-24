@@ -314,3 +314,25 @@ describe("platform files.pickPath and community.open", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("panel-local overlay root", () => {
+  it("creates [data-talyx-panel-overlays] inside panel roots and removes it on dispose, but not for views", async () => {
+    const { kernel, contexts } = await running(definition("notes", { panels: { main: { title: "Notes" } }, views: { card: {} } }));
+    const panelRoot = element();
+    const mounted = kernel.mountPanel("notes.main", "p1", panelRoot, null, () => undefined, () => undefined, { onTitleChange() {}, onStateChange() {} });
+    const appendedToPanel = (panelRoot.append as ReturnType<typeof vi.fn>).mock.calls.map(args => args[0]);
+    expect(appendedToPanel).toHaveLength(2);
+    const panelOverlay = appendedToPanel[1];
+    expect((panelOverlay.setAttribute as ReturnType<typeof vi.fn>).mock.calls).toContainEqual(["data-talyx-panel-overlays", ""]);
+
+    const viewRoot = element();
+    const view = contexts.get("notes")!.views.mount("notes.card", viewRoot, {});
+    const appendedToView = (viewRoot.append as ReturnType<typeof vi.fn>).mock.calls.map(args => args[0]);
+    expect(appendedToView).toHaveLength(1);
+    view.dispose();
+
+    mounted.instance.dispose();
+    await Promise.resolve();
+    expect(panelOverlay.remove).toHaveBeenCalledOnce();
+  });
+});

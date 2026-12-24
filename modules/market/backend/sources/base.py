@@ -41,6 +41,10 @@ class History:
     # ``fetched_start`` is the earliest instant completely covered so callers commit ``[fetched_start, end)``
     # and continue backward up to ``fetched_start``.
     fetched_start: int | None = None
+    # When True alongside ``fetched_start``, commit ``[fetched_start, end)`` and stop the current fill step
+    # cleanly instead of looping backward in the same call, leaving ``[start, fetched_start)`` fetchable
+    # on the next interactive scroll-back without poisoning it as ``unavailable``.
+    stop_after_chunk: bool = False
     # Trading spans absent from a lazy-syncing source's answer (e.g. MT5 copy_rates_range): not marked
     # "have" immediately; rechecked with short cooldown up to a strict cap, then confirmed "none".
     partial_holes: list[tuple[int, int]] = field(default_factory=list)
@@ -101,6 +105,14 @@ class Target:
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class SettleRule:
+    """Declarative rule describing when live-synthesized provisional bars settle against official history."""
+
+    always_provisional: bool = False
+    settle_delay_after_utc_day_ns: int | None = None
+
+
 class Source:
     """Base for official sources. Subclasses set ``id``, ``descriptor`` and implement methods."""
 
@@ -108,6 +120,12 @@ class Source:
     catalog_family = "listings"
     descriptor: dict[str, Any] = {}
     secret_settings: tuple[str, ...] = ()
+    usage_billed: bool = False
+    accepts_billing_policy: bool = False
+    estimated_rows_per_sec: float = 10_000.0
+    status_detail_key: str | None = None
+    # Declarative PIT flags per multi-source research kind: {kind: (point_in_time, statutory_lag)}.
+    research_pit_flags: dict[str, tuple[bool, bool]] = {}
 
     def __init__(self, market):
         self.market = market
@@ -192,8 +210,8 @@ class Source:
             self.key_configured = all(name in configured for name in self.secret_settings)
             self.secret_digest = await self._compute_secret_digest(source_id)
 
-    async def research(self, source_id: str, target: Target, kind: str) -> list[dict]:
-        """Research rows of one instrument (or, for members, one index); every row carries knownAt."""
+    async def research(self, source_id: str, target: Target, kind: str) -> list[dict] | Any:
+        """Research rows (or ``ResearchPayload``) of one instrument (or, for members, one index); every row carries knownAt."""
         raise MarketError("unsupported", t("{Source} doesn't provide {kind}", Source=self.descriptor["name"], kind=t(kind.replace("_", " "))), source_id=source_id)
 
     def note(self, source_id: str, kind: str) -> str | None:
@@ -203,6 +221,42 @@ class Source:
     def indices(self, source_id: str) -> list[dict]:
         """Indices whose member history this source gives: index record, start, end, pointInTime,
         survivorshipBias, note."""
+        return []
+
+    def rate_limit_scope(self, source_id: str, instrument: dict[str, Any]) -> str:
+        """Partition HTTP 451/403 API refusal cooldowns within a source (e.g. spot vs futures)."""
+        return "default"
+
+    def gap_calendar(self, source_id: str, instrument: dict[str, Any]) -> str | None:
+        """Calendar ID used for live gap detection; return ``None`` when the source lacks a reliable gap calendar."""
+        return instrument.get("calendarId")
+
+    def archive_settle_rules(self, source_id: str, timeframe: str | None) -> SettleRule:
+        """Provisional settlement policy for live-synthesized bars."""
+        return SettleRule()
+
+    def status_detail(self, source_id: str) -> dict[str, Any] | None:
+        """Optional offline-friendly status payload exposed in source views (e.g. local terminal state)."""
+        return None
+
+    def supports_historical_download(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        """True when historical download of ``kind`` is genuinely supported for ``instrument``."""
+        return True
+
+    def covers_instrument(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        """True when this source covers ``instrument`` for ``kind`` (declarative per-instrument filter)."""
+        return True
+
+    def supports_live_recording(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        """True when live recording of ``kind`` is genuinely supported for ``instrument``."""
+        return True
+
+    def depth_label_override(self, source_id: str, kind: str) -> str | None:
+        """Optional custom depth label for capability UI (e.g. unkeyed partial access)."""
+        return None
+
+    def extra_capability_probes(self, source_id: str) -> list[tuple[str, list[tuple[dict[str, Any], str]]]]:
+        """Optional extra capability buckets (e.g. connected local broker server) for capability discovery."""
         return []
 
     async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
@@ -264,14 +318,17 @@ def coverage(rows: list[dict], *, concurrency: int, rpm: int | None, plan: str |
 
 def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none",
         live_limit: int | None = None, publish_delay: str | None = None, history_role: str = "bulk",
-        delisted: bool = False, point_in_time: bool = False, live_periods: list[str] | None = None,
+        delisted: bool = False, point_in_time: bool = False, statutory_lag: bool = False,
+        completeness: str | None = None, live_periods: list[str] | None = None,
         price_bases: list[str] | None = None, metrics: list[dict] | None = None) -> dict:
     """A coverage row; each period is (timeframe, depth, request rows[, more period fields: archives, basisRows])."""
     value = {"scope": scope, "kind": kind,
              "periods": [{"timeframe": tf, "depth": depth, **({"requestRows": rows} if rows else {}), **dict(*more)}
                          for tf, depth, rows, *more in periods],
              "live": live, "liveLimit": live_limit, "publishDelay": publish_delay, "historyRole": history_role,
-             "delisted": delisted, "pointInTime": point_in_time}
+             "delisted": delisted, "pointInTime": point_in_time, "statutoryLag": statutory_lag}
+    if completeness is not None:
+        value["completeness"] = completeness
     if live_periods is not None:
         value["livePeriods"] = list(live_periods)
     if price_bases is not None:

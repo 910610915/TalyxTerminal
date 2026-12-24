@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -81,7 +82,7 @@ WORKSPACE_LIGHT_PATHS = (
 # Tables cleared from the exported copy of conversations.sqlite when chat_history is unselected.
 # Preserved tables: runtime_defaults, scoped_defaults, agent_memories, agent_memory_search*,
 # knowledge_folders, bot_entries, bot_sections, bot_routines, bot_lines, plus bot/group/routine
-# skeleton rows in conversations, conversation_runtime, and conversation_allowances.
+# skeleton rows in conversations and conversation_allowances.
 _HISTORY_CLEAR_TABLES = (
     "turns",
     "cards",
@@ -133,6 +134,82 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _EXPERIENCE_SKIP_FILES = frozenset({".lock"})
 _existing_tables = sqlite_tables
 _remap_path_prefix = remap_path_prefix
+
+
+LOG = logging.getLogger("talyx.agent.migration")
+
+
+def migrate_v1_to_v2(data_dir: Path) -> None:
+    """Data format v1 -> v2 in-place migration:
+    1. Merge ``conversation_runtime`` rows into ``conversations.value`` JSON and drop ``conversation_runtime``.
+    2. Idempotently drop unused ``member_id`` column from ``usage.sqlite:request_context``.
+    """
+    conv_db = data_dir / "conversations.sqlite"
+    if conv_db.is_file() and not is_symlink_or_junction(conv_db):
+        with contextlib.closing(sqlite3.connect(str(conv_db), timeout=30.0, isolation_level=None)) as conn:
+            tables = _existing_tables(conn)
+            if "conversation_runtime" in tables:
+                conn.execute("BEGIN")
+                try:
+                    if "conversations" in tables:
+                        runtime_rows = conn.execute(
+                            "SELECT conversation, value FROM conversation_runtime"
+                        ).fetchall()
+                        for cid, raw_rt in runtime_rows:
+                            if not isinstance(raw_rt, str):
+                                LOG.warning("Skipping non-string conversation_runtime row for %s", cid)
+                                continue
+                            try:
+                                rt_val = json.loads(raw_rt)
+                            except json.JSONDecodeError:
+                                LOG.warning("Skipping corrupt JSON in conversation_runtime for %s", cid)
+                                continue
+                            if not isinstance(rt_val, dict):
+                                continue
+                            conv_row = conn.execute(
+                                "SELECT value FROM conversations WHERE id=?", (cid,)
+                            ).fetchone()
+                            if conv_row is None or not isinstance(conv_row[0], str):
+                                continue
+                            try:
+                                conv_val = json.loads(conv_row[0])
+                            except json.JSONDecodeError:
+                                LOG.warning("Skipping corrupt JSON in conversations for %s", cid)
+                                continue
+                            if not isinstance(conv_val, dict):
+                                continue
+                            merged = {
+                                **conv_val,
+                                **{k: v for k, v in rt_val.items() if k not in {"id", "workspaceId"}},
+                            }
+                            if merged.get("kind") in {"bot", "group"} or merged.get("botId"):
+                                merged["childrenEnabled"] = False
+                            conn.execute(
+                                "UPDATE conversations SET value=? WHERE id=?",
+                                (encode(merged), cid),
+                            )
+                    conn.execute("DROP TABLE conversation_runtime")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+
+    usage_db = data_dir / "usage.sqlite"
+    if usage_db.is_file() and not is_symlink_or_junction(usage_db):
+        with contextlib.closing(sqlite3.connect(str(usage_db), timeout=30.0, isolation_level=None)) as conn:
+            tables = _existing_tables(conn)
+            if "request_context" in tables:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(request_context)")}
+                if "member_id" in cols:
+                    conn.execute("BEGIN")
+                    try:
+                        conn.execute("ALTER TABLE request_context DROP COLUMN member_id")
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
 
 
 def _count_agent_items(data_dir: Path) -> dict[str, int]:
@@ -220,15 +297,13 @@ def _prune_conversations_sqlite(db_path: Path) -> None:
             else:
                 conn.execute("DELETE FROM conversations")
 
-        for scoped_table in ("conversation_runtime", "conversation_allowances"):
-            if scoped_table not in tables:
-                continue
+        if "conversation_allowances" in tables:
             if preserved_conversations:
-                for (cid,) in conn.execute(f"SELECT DISTINCT conversation FROM {scoped_table}").fetchall():
+                for (cid,) in conn.execute("SELECT DISTINCT conversation FROM conversation_allowances").fetchall():
                     if cid not in preserved_conversations:
-                        conn.execute(f"DELETE FROM {scoped_table} WHERE conversation=?", (cid,))
+                        conn.execute("DELETE FROM conversation_allowances WHERE conversation=?", (cid,))
             else:
-                conn.execute(f"DELETE FROM {scoped_table}")
+                conn.execute("DELETE FROM conversation_allowances")
 
         if "bot_entries" in tables:
             for row in conn.execute("SELECT id, kind, value FROM bot_entries").fetchall():
@@ -757,6 +832,8 @@ def make_migration_handlers(
             if cancelled_tasks:
                 await asyncio.gather(*cancelled_tasks, return_exceptions=True)
         else:
+            if context.archiveFormatVersion < context.currentFormatVersion:
+                await asyncio.to_thread(migrate_v1_to_v2, data_dir)
             conv_db = data_dir / "conversations.sqlite"
             if conv_db.is_file() and not is_symlink_or_junction(conv_db):
                 def _apply_offline():

@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -39,7 +40,7 @@ UV_WHEEL = (
 )
 FULL = "TALYX-Setup-x64.exe"
 UPDATE = "TALYX-Update-x64-{}.exe"   # the first 16 digits of the dependencies' fingerprint (host/updates.py)
-# Tracked paths included in the installed program payload.
+# Tracked paths included in the installed program payload (Rust crate sources stay build-only).
 ARCHIVE_PATHS = (
     "host",
     "kernel",
@@ -118,6 +119,62 @@ def dependencies(app: Path) -> dict:
     return {"fingerprint": hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest(), "python": python, "parts": parts}
 
 
+def build_quant_engine(
+    app: Path,
+    python: Path,
+    *,
+    repo_root: Path = ROOT,
+    commit: str | None = None,
+    work: Path | None = None,
+) -> Path:
+    """Compile and copy the sanitized Quant Rust engine ``.pyd`` into ``app/modules/quant/native/strategy_engine/``.
+
+    When ``commit`` is supplied (as in ``stage()``), the Rust crate and build script are exported from that
+    exact commit via ``git archive`` so the compiled native binary can never drift from the packaged Python.
+    """
+    eff_repo = repo_root
+    if commit is not None:
+        stage_base = work if work is not None else app.parent
+        crate_archive = stage_base / "quant-engine-src.tar"
+        eff_repo = stage_base / "quant-engine-src"
+        if eff_repo.exists():
+            shutil.rmtree(eff_repo)
+        eff_repo.mkdir(parents=True)
+        run(
+            "git",
+            "archive",
+            "-o",
+            crate_archive,
+            commit,
+            "--",
+            "crates/talyx_quant_engine",
+            "scripts/build_quant_engine.py",
+            cwd=repo_root,
+        )
+        with tarfile.open(crate_archive) as source:
+            source.extractall(eff_repo, filter="data")
+
+    script = eff_repo / "scripts/build_quant_engine.py"
+    dest = app / "modules/quant/native/strategy_engine"
+    target_dir = repo_root / "output/cargo-target"
+    run(
+        sys.executable,
+        "-B",
+        str(script),
+        "--build",
+        "--repo-root",
+        str(eff_repo),
+        "--python",
+        str(python),
+        "--dest",
+        str(dest),
+        "--target-dir",
+        str(target_dir),
+        cwd=eff_repo,
+    )
+    return dest
+
+
 def stage(work: Path) -> Path:
     """The installed program and its dependencies, built from the committed checkout."""
     app = work / "app"
@@ -141,6 +198,7 @@ def stage(work: Path) -> Path:
     run(python, "-I", "-c", "import pathlib, sys; assert pathlib.Path(sys.base_prefix).samefile(sys.argv[1])",
         app / "python", cwd=app)
     run("uv", "pip", "install", "--no-deps", "--python", python, UV_WHEEL, env=env, cwd=app)
+    build_quant_engine(app, python, commit=commit, work=work)
     # basedpyright's locked runtime already contains Node and its licenses.
     node = app / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
 

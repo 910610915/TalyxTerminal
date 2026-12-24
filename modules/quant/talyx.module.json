@@ -10,9 +10,19 @@
         "file": "docs/strategy.md"
       },
       {
+        "topic": "market-rules",
+        "title": "Market rules, capital models, margin, cost units, Sweep & Walk-Forward reference",
+        "file": "docs/market_rules.md"
+      },
+      {
         "topic": "research",
         "title": "Write signal, allocation or notebook code (talyx_quant)",
         "file": "docs/research.md"
+      },
+      {
+        "topic": "migration",
+        "title": "Migrate Pine Script strategies and MQL5 EAs to TALYX Quant",
+        "file": "docs/migration_pine_mql5.md"
       }
     ]
   },
@@ -62,6 +72,16 @@
     }
   },
   "provides": {
+    "developer.document_source": [
+      {
+        "id": "quant-docs",
+        "descriptor": {
+          "name": "Quant reference documentation",
+          "readOnly": true,
+          "watch": false
+        }
+      }
+    ],
     "developer.development_support": [
       {
         "id": "source_language",
@@ -93,6 +113,40 @@
               "help": "Write Signal, Allocation, Strategy, or Notebook Python code in Quant.",
               "category": "strategy",
               "icon": "flask"
+            }
+          ],
+          "documentation": [
+            {
+              "name": "Strategy authoring guide",
+              "source": {
+                "kind": "contribution",
+                "providerId": "quant:quant-docs",
+                "sourceKey": "strategy"
+              }
+            },
+            {
+              "name": "Market rules, margin, costs & Walk-Forward",
+              "source": {
+                "kind": "contribution",
+                "providerId": "quant:quant-docs",
+                "sourceKey": "market-rules"
+              }
+            },
+            {
+              "name": "Signal, allocation & notebook SDK",
+              "source": {
+                "kind": "contribution",
+                "providerId": "quant:quant-docs",
+                "sourceKey": "research"
+              }
+            },
+            {
+              "name": "Pine Script & MQL5 EA migration guide",
+              "source": {
+                "kind": "contribution",
+                "providerId": "quant:quant-docs",
+                "sourceKey": "migration"
+              }
             }
           ]
         }

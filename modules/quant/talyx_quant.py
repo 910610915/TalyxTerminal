@@ -39,8 +39,11 @@ if __package__:
         PositionSide,
         SeriesUnavailable,
         SignalsView,
+        Strategy,
         StrategyContext,
+        TickView,
         TimeInForce,
+        TradeTickView,
         TriggerBasis,
         fit_size,
         rebalance_period_key,
@@ -77,14 +80,19 @@ else:
         PositionSide,
         SeriesUnavailable,
         SignalsView,
+        Strategy,
         StrategyContext,
+        TickView,
         TimeInForce,
+        TradeTickView,
         TriggerBasis,
         fit_size,
         rebalance_period_key,
         risk_size,
         trading_day,
     )
+
+OrderView = Order
 
 # Keep completion and signatures available to static tooling. At runtime
 # the notebook client subclasses pandas.DataFrame and the signal engine
@@ -129,6 +137,7 @@ __all__ = [
     "OrderSide",
     "OrderStatus",
     "OrderType",
+    "OrderView",
     "PortfolioView",
     "Position",
     "PositionSide",
@@ -137,8 +146,11 @@ __all__ = [
     "SeriesUnavailable",
     "SignalEvaluation",
     "SignalsView",
+    "Strategy",
     "StrategyContext",
+    "TickView",
     "TimeInForce",
+    "TradeTickView",
     "TriggerBasis",
     "_bind_parameters",
     "allocate",

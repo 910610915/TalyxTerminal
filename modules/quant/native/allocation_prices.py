@@ -52,6 +52,8 @@ def _calendar_family(cal: str | None) -> str:
         return "CN"
     if c in ("XHKG", "HKEX", "HK", "ASIA/HONG_KONG"):
         return "HK"
+    if c in ("XTAI", "ROCO", "TWSE", "TPEX", "TW", "ASIA/TAIPEI"):
+        return "TW"
     if c in ("XNYS", "XNAS", "NASDAQ", "NYSE", "US", "AMERICA/NEW_YORK"):
         return "US"
     if c in ("FX_24_5", "FX"):
@@ -302,7 +304,7 @@ def build_pool_panel(
         fx_columns = {}
         for row in settings.get("pool") or []:
             ticker = row.get("ticker")
-            code = money(row.get("currency"))
+            code = money(row.get("currency") or row.get("quote"))
             if ticker in present_pool and code and code != base:
                 code_alts = [code, "CNY"] if code == "CNH" else ([code, "CNH"] if code == "CNY" else [code])
                 base_alts = [base, "CNY"] if base == "CNH" else ([base, "CNH"] if base == "CNY" else [base])
@@ -330,31 +332,36 @@ def build_pool_panel(
                     fx_columns[ticker] = found_rate
     for row in settings.get("pool") or []:
         ticker = row.get("ticker")
-        code = money(row.get("currency"))
+        code = money(row.get("currency") or row.get("quote"))
         if ticker in present_pool and code and code != base:
             rate = (fx_columns or {}).get(ticker)
             if not rate or rate.get("column") not in all_closes.columns or all_closes[rate["column"]].dropna().empty:
                 raise ValueError(f"Missing FX rate for {ticker} ({code} to {base})")
 
-    # Keep original tradability. FX moves also revalue existing positions on local holidays.
-    primary = all_closes[present_pool]
+    # Keep original tradability and active-life bounds. FX moves revalue live positions on local
+    # holidays, but never manufacture phantom FX returns after an asset's final traded bar.
+    primary = all_closes[present_pool].copy()
     traded = primary.notna()
     calendars = {name: calendars[name] for name in present_pool} if calendars else {}
     union_days = primary_dates(primary.dropna(how="all").index, calendars, sessions)
     all_amounts = pd.DataFrame(amount_parts).reindex(all_closes.index) if amount_parts else None
     for name, rate in (fx_columns or {}).items():
         if name in present_pool and rate["column"] in all_closes.columns:
+            raw_series = all_closes[name]
+            last_valid = raw_series.last_valid_index()
             factor = all_closes[rate["column"]].ffill()
             fx_mult = 1.0 / factor if rate.get("invert") else factor
-            if (all_closes[name].notna() & (~np.isfinite(fx_mult) | (fx_mult <= 0))).any():
+            if (raw_series.notna() & (~np.isfinite(fx_mult) | (fx_mult <= 0))).any():
                 raise ValueError(f"Missing FX rate for {name} ({rate['column']})")
-            all_closes[name] = all_closes[name].ffill() * fx_mult
+            converted = raw_series.ffill() * fx_mult
+            all_closes[name] = converted.where(all_closes.index <= last_valid) if last_valid is not None else converted
             if all_amounts is not None and name in all_amounts.columns:
                 all_amounts[name] = all_amounts[name] * fx_mult
 
+    raw_pool_closes = primary.reindex(union_days)
     pool_closes = all_closes[present_pool].reindex(union_days)
-    first = {name: pool_closes[name].first_valid_index() for name in present_pool}
-    last = {name: pool_closes[name].last_valid_index() for name in present_pool}
+    first = {name: raw_pool_closes[name].first_valid_index() for name in present_pool}
+    last = {name: raw_pool_closes[name].last_valid_index() for name in present_pool}
     start = min(first.values())
     earliest = min(first.values())
     cut_short = [

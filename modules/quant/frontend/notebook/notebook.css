@@ -448,6 +448,7 @@
 
 .qv-notebook-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--tx-space-2);
   width: 100%;
@@ -565,6 +566,14 @@
 
 .qx-nb-jkids {
   padding-left: var(--tx-space-3);
+}
+
+.qv-notebook-toolbar {
+  height: auto;
+  min-height: 42px;
+  flex-wrap: wrap;
+  row-gap: var(--tx-space-1);
+  padding-block: var(--tx-space-1);
 }
 
 .qv-notebook-toolbar .qx-title {

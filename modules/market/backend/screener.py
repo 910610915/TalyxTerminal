@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import date
 from typing import Any
 
 import duckdb
@@ -20,11 +21,12 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
 from .common import NS, now_ns
+from .financials_norm import local_day_end_ns, market_timezone
 from .public_identity import instant, offset
 from .routing import in_worker
 from .screener_formula import (
-    FINANCIAL_ALIASES,
     INDICATOR_FUNCS,
+    LIVE_QUOTE_ONLY_FIELDS,
     OFFICIAL_PRESETS,
     PRESETS,
     PRESETS_BY_ID,
@@ -32,6 +34,7 @@ from .screener_formula import (
     SCRIPT_SIGNATURE_HINT,
     SERIES_FIELDS,
     SNAPSHOT_ONLY_FIELDS,
+    STANDARD_FINANCIAL_SET,
     _eval_formula_ast,
     _EvalContext,
     _FormulaRequirements,
@@ -156,13 +159,15 @@ class Screener:
         timeframe: str = "1d", needs_history: bool, needs_orderflow: bool, needs_poc: bool,
         needed_bar_cols: frozenset[str] | None = None, financial_metrics: set[str],
         pool_name: str | None = None, live_quotes: dict[str, dict[str, Any]] | None = None,
-        is_historical: bool = False,
+        is_historical: bool = False, pit_mode: str | None = None,
+        as_of_by_idx: list[int] | None = None,
     ) -> _EvalContext:
         return load_columnar_data(
             self, records, lookback_bars=lookback_bars, as_of_ns=as_of_ns, timeframe=timeframe,
             needs_history=needs_history, needs_orderflow=needs_orderflow, needs_poc=needs_poc,
             needed_bar_cols=needed_bar_cols, financial_metrics=financial_metrics,
-            pool_name=pool_name, live_quotes=live_quotes, is_historical=is_historical,
+            pool_name=pool_name, live_quotes=live_quotes, is_historical=is_historical, pit_mode=pit_mode,
+            as_of_by_idx=as_of_by_idx,
         )
 
     def _select_daily_files(self, as_of_ns: int, lookback_bars: int) -> list[str]:
@@ -174,29 +179,34 @@ class Screener:
     def _load_intraday_bars(
         self, records: list[dict[str, Any]], inst_ids: list[str], id_to_idx: dict[str, int],
         adj_modes: list[str], timeframe: str, lookback_bars: int, as_of_ns: int, needs_orderflow: bool,
+        *, as_of_by_idx: list[int] | None = None,
     ) -> _BarPack:
         return load_intraday_bars(
             self, records, inst_ids, id_to_idx, adj_modes, timeframe, lookback_bars, as_of_ns, needs_orderflow,
+            as_of_by_idx=as_of_by_idx,
         )
 
     def _load_bars_duckdb(
         self, daily_files: list[str], inst_ids: list[str], id_to_idx: dict[str, int],
         adj_modes: list[str], lookback_bars: int, as_of_ns: int, needs_orderflow: bool,
         needs_poc: bool = False, proj_cols: frozenset[str] = _DEFAULT_PROJ_COLS,
+        *, as_of_by_idx: list[int] | None = None,
     ) -> _BarPack:
         return load_bars_duckdb(
             self, daily_files, inst_ids, id_to_idx, adj_modes, lookback_bars,
-            as_of_ns, needs_orderflow, needs_poc, proj_cols,
+            as_of_ns, needs_orderflow, needs_poc, proj_cols, as_of_by_idx=as_of_by_idx,
         )
 
     def _apply_factors(
         self, raw_cols: dict[str, np.ndarray], t_arr: np.ndarray, row_inst: np.ndarray,
         change_idx: np.ndarray, run_ends: np.ndarray, run_insts: np.ndarray, run_lens: np.ndarray,
         max_len: int, inst_ids: list[str], id_to_idx: dict[str, int], adj_modes: list[str], as_of_ns: int,
+        *, as_of_by_idx: list[int] | None = None,
     ) -> dict[str, np.ndarray]:
         return apply_factors(
             self.market.merged.factors_path, raw_cols, t_arr, row_inst, change_idx,
             run_ends, run_insts, run_lens, max_len, inst_ids, id_to_idx, adj_modes, as_of_ns,
+            as_of_by_idx=as_of_by_idx,
         )
 
     def _stitch_live_quotes(
@@ -206,9 +216,19 @@ class Screener:
         return stitch_live_quotes(records, raw_cols, adj_cols, lengths, last_times, live_quotes)
 
     def _load_financials_duckdb(
-        self, inst_ids: list[str], id_to_idx: dict[str, int], requested_metrics: set[str], as_of_ns: int,
+        self, records: list[dict[str, Any]], raw_close_1d: np.ndarray, requested_metrics: set[str], as_of_ns: int,
+        *, pit_mode: str = "strict", allow_non_pit_shares: bool = False, as_of_by_idx: list[int] | None = None,
     ) -> dict[str, np.ndarray]:
-        return load_financials_duckdb(self, inst_ids, id_to_idx, requested_metrics, as_of_ns)
+        return load_financials_duckdb(
+            self,
+            records,
+            raw_close_1d,
+            requested_metrics,
+            as_of_ns,
+            pit_mode=pit_mode,
+            allow_non_pit_shares=allow_non_pit_shares,
+            as_of_by_idx=as_of_by_idx,
+        )
 
     def _build_snapshots(
         self, records: list[dict[str, Any]], symbols: list[str], names: list[str],
@@ -291,7 +311,8 @@ class Screener:
     async def _prepare_context(
         self, records: list[dict[str, Any]], compiled: CompiledScreen, scope: dict[str, Any],
         pool_name: str | None, live_quotes: dict[str, dict[str, Any]], *,
-        timeframe: str, as_of_str: Any, as_of_ns: int, fill_mode: str, workspace_id: str | None,
+        timeframe: str, as_of_str: Any, as_of_ns: int, as_of_by_idx: list[int] | None = None,
+        fill_mode: str, workspace_id: str | None, pit_mode: str | None = None,
     ) -> tuple[_EvalContext, dict[str, Any] | None]:
         snapshot_error: str | None = None
         snapshot_source_id: str | None = None
@@ -299,6 +320,7 @@ class Screener:
             records, snapshot_error, snapshot_source_id = await fetch_live_snapshot(
                 self, scope, pool_name, records, live_quotes,
             )
+            as_of_by_idx = None
         missing_history = (
             await self._check_missing_history(
                 records, compiled.lookback_days, timeframe, as_of_ns, fill=fill_mode, workspace_id=workspace_id,
@@ -311,10 +333,57 @@ class Screener:
             timeframe=timeframe, needs_history=compiled.needs_history, needs_orderflow=compiled.needs_orderflow,
             needs_poc=compiled.needs_poc, needed_bar_cols=compiled.needed_bar_cols,
             financial_metrics=compiled.fin_metrics, pool_name=pool_name,
-            live_quotes=live_quotes, is_historical=bool(as_of_str),
+            live_quotes=live_quotes, is_historical=bool(as_of_str), pit_mode=pit_mode,
+            as_of_by_idx=as_of_by_idx,
         )
         check_snapshot_failure(self, ctx, pool_name, live_quotes, snapshot_error, snapshot_source_id)
         return ctx, missing_history
+
+    @staticmethod
+    def _resolve_as_of(
+        as_of_str: str | None, scope: dict[str, Any], records: list[dict[str, Any]]
+    ) -> tuple[int, list[int] | None]:
+        """Resolve ``(scalar_as_of_ns, per_record_as_of_ns)``.
+
+        For date-only ``YYYY-MM-DD`` screens spanning multiple markets (e.g. a US + CN watchlist),
+        returns per-instrument exchange-local end-of-day cutoffs (``23:59:59.999999998`` local time)
+        so CN after-hours filings on day D never leak under UTC cutoff.
+        """
+        if not as_of_str:
+            return ((now_ns() // (60 * NS)) + 1) * (60 * NS) - 1, None
+        text = str(as_of_str).strip()
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            try:
+                day = date.fromisoformat(text)
+            except ValueError:
+                parsed_bad = instant(text, "24_7", inclusive_end=False)
+                assert parsed_bad is not None
+                return parsed_bad, None
+            mkt = str(scope.get("market") or "").upper()
+            if mkt in ("US", "CN", "HK", "TW"):
+                return local_day_end_ns(day, market_timezone(mkt)) - 1, None
+            if records:
+                tz_cutoffs: dict[str, int] = {}
+                per_rec: list[int] = []
+                for rec in records:
+                    v = "" if rec.get("identityVersion") == 1 else str(rec.get("venueId") or "").upper()
+                    tz_name = market_timezone(v)
+                    c_ns = tz_cutoffs.get(tz_name)
+                    if c_ns is None:
+                        c_ns = local_day_end_ns(day, tz_name) - 1
+                        tz_cutoffs[tz_name] = c_ns
+                    per_rec.append(c_ns)
+                if len(tz_cutoffs) == 1:
+                    return next(iter(tz_cutoffs.values())), None
+                return max(tz_cutoffs.values()), per_rec
+            return local_day_end_ns(day, "UTC") - 1, None
+        parsed = instant(text, "24_7", inclusive_end=False)
+        assert parsed is not None
+        return parsed, None
+
+    @staticmethod
+    def _resolve_as_of_ns(as_of_str: str | None, scope: dict[str, Any], records: list[dict[str, Any]]) -> int:
+        return Screener._resolve_as_of(as_of_str, scope, records)[0]
 
     async def run(self, request: dict[str, Any], workspace_id: str | None = None) -> dict[str, Any]:
         """Execute a conditions, formula, or Python script screen (backing ``market.screen``)."""
@@ -327,23 +396,21 @@ class Screener:
         scope = request.get("scope") or loaded_spec.get("scope") or {"kind": "market", "market": "CN"}
         timeframe = str(request.get("timeframe") or loaded_spec.get("timeframe") or "1d")
         as_of_str = request.get("asOf")
-        as_of_ns = (
-            instant(as_of_str, "24_7", inclusive_end=True)
-            if as_of_str
-            else ((now_ns() // (60 * NS)) + 1) * (60 * NS) - 1
-        )
         fill_mode, fmt = str(request.get("fill") or "none"), str(request.get("format") or "rows")
         sort_by = request.get("sortBy") or loaded_spec.get("sortBy")
         sort_dir = str(request.get("sortDir") or loaded_spec.get("sortDir") or "desc").lower()
         group_by = request.get("groupBy") or loaded_spec.get("groupBy")
         extra_columns, live_quotes, pool_name = list(request.get("columns") or []), self._collect_live_quotes(request), scope.get("pool")
 
-        # Stage 1 & 2: resolve scope, compile requirements, and load columnar context
+        # Stage 1 & 2: resolve scope, compute PIT cutoff, compile requirements, and load columnar context
         records = await self._resolve_scope(scope, workspace_id)
+        as_of_ns, as_of_by_idx = self._resolve_as_of(as_of_str, scope, records)
         compiled = compile_screen_request(request, loaded_spec, mode, extra_columns, sort_by)
+        pit_mode = request.get("pitMode")
         ctx, missing_history = await self._prepare_context(
             records, compiled, scope, pool_name, live_quotes,
-            timeframe=timeframe, as_of_str=as_of_str, as_of_ns=as_of_ns, fill_mode=fill_mode, workspace_id=workspace_id,
+            timeframe=timeframe, as_of_str=as_of_str, as_of_ns=as_of_ns, as_of_by_idx=as_of_by_idx,
+            fill_mode=fill_mode, workspace_id=workspace_id, pit_mode=pit_mode,
         )
 
         # Stage 3: evaluate screen rule & any computed extra columns
@@ -358,7 +425,8 @@ class Screener:
         # Stage 4: sort, materialize, and emit rows or Parquet export
         out_cols = select_output_columns(
             needs_orderflow=compiled.needs_orderflow, needs_poc=compiled.needs_poc,
-            fin_metrics=compiled.fin_metrics, pool_name=pool_name, scope=scope,
+            fin_metrics=compiled.fin_metrics, live_quote_cols=compiled.live_quote_cols,
+            pool_name=pool_name, scope=scope,
             extra_columns=extra_columns, script_extra=script_extra,
         )
         start, limit = offset(request), min(int(request.get("limit") or 100), 1000)
@@ -375,9 +443,9 @@ class Screener:
 
 
 __all__ = [
-    "AUTO_FILL_MAX_SECONDS", "DEFAULT_SCRIPT_TIMEOUT_SECONDS", "FINANCIAL_ALIASES", "INDICATOR_FUNCS",
+    "AUTO_FILL_MAX_SECONDS", "DEFAULT_SCRIPT_TIMEOUT_SECONDS", "INDICATOR_FUNCS", "LIVE_QUOTE_ONLY_FIELDS",
     "OFFICIAL_PRESETS", "PRESETS", "PRESETS_BY_ID", "PRICE_FIELDS", "ROOT", "SCRIPT_SIGNATURE_HINT",
-    "SERIES_FIELDS", "SNAPSHOT_ONLY_FIELDS", "Screener", "ScreenerWorkerPool", "_EvalContext",
+    "SERIES_FIELDS", "SNAPSHOT_ONLY_FIELDS", "STANDARD_FINANCIAL_SET", "Screener", "ScreenerWorkerPool", "_EvalContext",
     "_FormulaRequirements", "_ST_NAME_RE", "_TOKENIZED_EQUITY_CLASSES", "_clean_num", "_eval_formula_ast",
     "_looks_like_text_field", "_record_asset_class", "_sql_quote_path", "_to_bool_mask",
     "analyze_formula", "condition_to_formula", "conditions_to_formula",

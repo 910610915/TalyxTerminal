@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useRef, type ReactNode } from "react";
 import { TxButton, TxIcon, TxIconButton } from "@talyx/sdk";
 import { subagentSummary, type ItemActions, type PaneSection } from "./Items";
+import { changeKindLabel } from "./live";
 import { DragEdge, useDragWidth } from "./resize";
 import type { Chat, SubAgent, Task } from "./model";
 
@@ -65,7 +66,7 @@ export function SidePane({ chat, focus, actions, agent, onAgent, onClose }: {
         {changes.map(change => <TxButton key={change.id} variant="row" className="chat-rail-row" onClick={() => actions.open(change)}>
           <TxIcon name={change.path ? "file" : "box"} className="chat-rail-icon" />
           <span className="chat-rail-title chat-rail-name">{change.label}</span>
-          <span className="chat-rail-what">{change.what}</span>
+          <span className="chat-rail-what">{changeKindLabel(change.what)}</span>
         </TxButton>)}
       </Section>}
       {files.length > 0 && <Section title={t("Attached")}>

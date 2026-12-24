@@ -8,14 +8,14 @@ guess perpetuals by list-name regex, or fabricate a blind 5-market union for mix
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from talyx_sdk.i18n import mark, t
+from talyx_sdk.i18n import mark, t, tc
 
-from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.identity import is_sub_minute_timeframe, timeframe_nanoseconds
 
 from . import bars, calendars
-from .common import DAY_NS, NS, now_ns
+from .common import DAY_NS, NS, MarketError, now_ns
 from .routing import _in_scope, period_start
 
 _CRYPTO_MT_ALIASES: dict[str, tuple[str, ...]] = {
@@ -57,7 +57,13 @@ COMMON_BAR_TIMEFRAMES: tuple[tuple[str, str], ...] = (
     ("15m", mark("15 minutes")),
     ("5m", mark("5 minutes")),
     ("1m", mark("1 minute")),
+    ("30s", mark("30 seconds")),
+    ("15s", mark("15 seconds")),
+    ("5s", mark("5 seconds")),
+    ("1s", mark("1 second")),
 )
+
+_SUB_MINUTE_TFS: frozenset[str] = frozenset({"30s", "15s", "5s", "1s"})
 
 GROUP_ORDER: tuple[tuple[str, str], ...] = (
     ("bars", mark("Market bars")),
@@ -142,37 +148,14 @@ def depth_info(period: dict | None, now: int, *, price_basis: str = "last") -> t
     return t("since {year}", year=year), None, earliest
 
 
-def _mt5_allows_real_trades(market, instrument: dict[str, Any]) -> bool:
-    """True only when MT5 symbol spec indicates real exchange trades (``chartMode == 1``)."""
-    venue = str(instrument.get("venueId") or "")
-    if not venue.lower().startswith("mt5:"):
-        return True
-    entry = market.registry.entries.get("mt5")
-    if entry is None:
-        return False
-    source = entry.source
-    fn = getattr(source, "supports_real_trades", None)
-    if not callable(fn):
-        return False
-    server = venue.split(":", 1)[1] if ":" in venue else None
-    if server == "*":
-        server = None
-    symbol = str(instrument.get("nativeId") or instrument.get("symbol") or "").strip()
-    if symbol:
-        return bool(fn(server, symbol))
-    # Whole-server probe: prefer cached_specs() so disk-cached specs load offline before describe() runs.
-    target_srv = server or (getattr(source, "_state", None) or {}).get("server")
-    if not target_srv:
-        return False
-    cached_fn = getattr(source, "cached_specs", None)
-    if callable(cached_fn):
-        doc = cached_fn(target_srv)
-    else:
-        specs_map = getattr(source, "_specs", None) or {}
-        doc = specs_map.get(target_srv)
-    if not isinstance(doc, dict):
-        return False
-    return any(int((sym_spec or {}).get("chartMode") or 0) == 1 for sym_spec in (doc.get("symbols") or {}).values())
+def _source_allows_historical(market, sid: str, instrument: dict[str, Any], kind: str) -> bool:
+    entry = market.registry.entries.get(sid)
+    return entry is None or entry.source.supports_historical_download(sid, instrument, kind)
+
+
+def _source_allows_live_recording(market, sid: str, instrument: dict[str, Any], kind: str) -> bool:
+    entry = market.registry.entries.get(sid)
+    return entry is None or entry.source.supports_live_recording(sid, instrument, kind)
 
 
 def supports_delisted(market, probes: list[dict[str, Any]]) -> bool:
@@ -201,37 +184,8 @@ def probe_bars_capability(
     *,
     price_basis: str = "last",
 ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
-    """Mirror ``Data.plan`` so we only advertise bar timeframes an enabled source can actually serve."""
-    registry = market.registry
-    intraday = bars.is_intraday(tf)
-    if not intraday:
-        ranked = registry.rank(probe, "bars", "1d", history=True)
-        for sid, cov_row in ranked:
-            bases = cov_row.get("priceBases") or ["last"]
-            if price_basis not in bases:
-                continue
-            period = next(
-                (p for p in registry.periods(sid, probe, "bars") if p["timeframe"] == "1d"),
-                None,
-            )
-            if period is not None:
-                return sid, period, cov_row
-        if calendars.canonical(cal_id) != calendars.CONTINUOUS:
-            return None
-    ranked = registry.rank(probe, "bars", tf if intraday else "1m", history=True)
-    for sid, cov_row in ranked:
-        bases = cov_row.get("priceBases") or ["last"]
-        if price_basis not in bases:
-            continue
-        dividing = [
-            p for p in registry.periods(sid, probe, "bars")
-            if bars.is_intraday(p["timeframe"]) and bars.divides(p["timeframe"], tf, cal_id)
-        ]
-        if not dividing:
-            continue
-        best = min(dividing, key=lambda p: period_start(p, price_basis, now))
-        return sid, best, cov_row
-    return None
+    """Delegate bar-timeframe probing to ``Planner`` so capability discovery matches ``Data.plan`` identically."""
+    return market.data.planner.probe_bars(probe, tf, cal_id, now, price_basis=price_basis)
 
 
 def annotate_fine_coverage(
@@ -259,10 +213,12 @@ def annotate_fine_coverage(
         required_start = start_ns if start_ns is not None else earliest_ns
         covered_by: str | None = None
         if bars.is_intraday(tf) and required_start is not None:
+            is_sub_minute = step_ns < 60 * NS
             covering_finer = [
                 (fine_step, fine_tf)
                 for _f_item, fine_tf, fine_step, fine_earliest in parsed
                 if bars.is_intraday(fine_tf)
+                and (fine_step < 60 * NS) == is_sub_minute
                 and fine_step < step_ns
                 and fine_earliest is not None
                 and fine_earliest <= required_start
@@ -312,6 +268,257 @@ def _extra_kind_allowed(probe: dict[str, Any], kind_name: str, group: str) -> bo
     return True
 
 
+def _probe_bar_capabilities(
+    market,
+    probes: list[tuple[dict[str, Any], str]],
+    price_bases: list[str],
+    now: int,
+    primary_cal: str,
+    start_ns: int | None,
+) -> list[dict[str, Any]]:
+    registry = market.registry
+    bar_items: list[dict[str, Any]] = []
+    for tf, label_key in COMMON_BAR_TIMEFRAMES:
+        matched_basis = "last"
+        matched = next(
+            (m for probe, cal_id in probes if (m := probe_bars_capability(market, probe, tf, cal_id, now)) is not None),
+            None,
+        )
+        if matched is None:
+            for basis in price_bases:
+                if basis == "last":
+                    continue
+                matched = next(
+                    (
+                        m
+                        for probe, cal_id in probes
+                        if (m := probe_bars_capability(market, probe, tf, cal_id, now, price_basis=basis)) is not None
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    matched_basis = basis
+                    break
+        if matched is None:
+            continue
+        sid, period, _cov_row = matched
+        supported_bases = [
+            b for b in price_bases
+            if any(probe_bars_capability(market, p, tf, c_id, now, price_basis=b) is not None for p, c_id in probes)
+        ] or ["last"]
+        entry = registry.entries.get(sid)
+        depth_label, max_days, earliest_ns = depth_info(period, now, price_basis=matched_basis)
+        published_through = _archive_only_published_through(period, matched_basis, now)
+        if published_through is not None and depth_label:
+            pub_date = datetime.fromtimestamp(max(published_through - 1, 0) // NS, UTC).strftime("%Y-%m")
+            depth_label = t("{depth} (monthly archive through {month})", depth=depth_label, month=pub_date)
+        bar_entry: dict[str, Any] = {
+            "id": f"bars:{tf}",
+            "group": "bars",
+            "fetchKind": {"kind": "bars", "timeframe": tf},
+            "label": t(label_key),
+            "sourceId": sid,
+            "sourceName": _source_label(market, sid),
+            "depthLabel": depth_label or "",
+            "maxDays": max_days,
+            "earliestNs": earliest_ns,
+            "paid": bool(entry and entry.descriptor.get("paid")),
+            "usageBilled": bool(entry and registry.is_usage_billed(entry)),
+            "priceBases": supported_bases,
+        }
+        if published_through is not None:
+            bar_entry["publishedThrough"] = str(published_through)
+        for meta_key in ("synthesizedFrom", "downloadBytesPerDay", "diskBytesPerDay"):
+            if period.get(meta_key) is not None:
+                bar_entry[meta_key] = period[meta_key]
+        bar_items.append(bar_entry)
+    return annotate_fine_coverage(bar_items, primary_cal, start_ns=start_ns)
+
+
+def _match_extra_kind(
+    market,
+    probes: list[tuple[dict[str, Any], str]],
+    kind_name: str,
+    group: str,
+    require_periods: bool,
+    history_only: bool,
+) -> tuple[str, dict[str, Any]] | None:
+    registry = market.registry
+    for probe, _cal_id in probes:
+        if not _extra_kind_allowed(probe, kind_name, group):
+            continue
+        if kind_name in ("financials", "shares"):
+            # Match default fetch routing (strict PIT first, then statutory_lag, then non-PIT shares fallback for HK).
+            ranked = registry.rank(probe, kind_name, None, history=history_only, pit_mode="strict")
+            if not ranked:
+                ranked = registry.rank(probe, kind_name, None, history=history_only, pit_mode="statutory_lag")
+            if not ranked and kind_name == "shares":
+                ranked = registry.rank(probe, kind_name, None, history=history_only, pit_mode=None)
+        else:
+            ranked = registry.rank(
+                probe,
+                kind_name,
+                "1m" if kind_name == "order_book" else None,
+                history=history_only,
+            )
+        for sid, cov_row in ranked:
+            if not _source_allows_historical(market, sid, probe, kind_name):
+                continue
+            periods = cov_row.get("periods") or []
+            if require_periods and not periods:
+                continue
+            if kind_name == "trades" and periods:
+                first_depth = str(periods[0].get("depth") or "")
+                if first_depth == "P1D" and not periods[0].get("archives"):
+                    continue
+            return sid, cov_row
+    if kind_name == "financials":
+        # Surface keyless free financials sources (e.g. SEC EDGAR awaiting contactEmail) so DataGet can
+        # show the Fundamentals option alongside a quiet inline settings link.
+        for probe, _cal_id in probes:
+            if not _extra_kind_allowed(probe, kind_name, group):
+                continue
+            candidates = registry.rank(
+                probe,
+                kind_name,
+                None,
+                history=False,
+                include_unusable=True,
+                pit_mode="strict",
+            )
+            for sid, cov_row in candidates:
+                entry = registry.entries.get(sid)
+                if (
+                    entry is not None
+                    and registry.enabled(sid)
+                    and entry.rejected is None
+                    and entry.descriptor.get("credentials") == "none"
+                    and not entry.descriptor.get("paid")
+                ):
+                    return sid, cov_row
+    return None
+
+
+def _probe_extra_capabilities(
+    market,
+    probes: list[tuple[dict[str, Any], str]],
+    probe_dicts: list[dict[str, Any]],
+    now: int,
+) -> list[dict[str, Any]]:
+    registry = market.registry
+    candidate_specs: list[tuple[str, str, str, bool, bool]] = [
+        *((k, lbl, "orderflow", True, True) for k, lbl in ORDERFLOW_SPECS),
+        *((k, lbl, "derivatives", True, True) for k, lbl, _mts in DERIVATIVE_SPECS),
+        *((k, lbl, "fundamentals", False, False) for k, lbl in FUNDAMENTAL_SPECS),
+    ]
+    extra_items: list[dict[str, Any]] = []
+    for kind_name, label_key, group, require_periods, history_only in candidate_specs:
+        if not any(_extra_kind_allowed(p, kind_name, group) for p in probe_dicts):
+            continue
+        chosen = _match_extra_kind(market, probes, kind_name, group, require_periods, history_only)
+        if chosen is None:
+            continue
+        sid, cov_row = chosen
+        entry = registry.entries.get(sid)
+        periods = cov_row.get("periods") or []
+        best_period = min(periods, key=lambda p: period_start(p, "last", now)) if periods else None
+        depth_override = entry.source.depth_label_override(sid, kind_name) if entry is not None else None
+        if depth_override is not None:
+            depth_label, max_days, earliest_ns = depth_override, None, None
+        else:
+            depth_label, max_days, earliest_ns = depth_info(best_period, now)
+        extra_entry: dict[str, Any] = {
+            "id": kind_name,
+            "group": group,
+            "fetchKind": {"kind": kind_name},
+            "label": tc("download", "Financials") if kind_name == "financials" else t(label_key),
+            "sourceId": sid,
+            "sourceName": _source_label(market, sid),
+            "depthLabel": depth_label or "",
+            "maxDays": max_days,
+            "earliestNs": earliest_ns,
+            "paid": bool(entry and entry.descriptor.get("paid")),
+            "usageBilled": bool(entry and registry.is_usage_billed(entry)),
+        }
+        if best_period is not None:
+            for meta_key in ("synthesizedFrom", "downloadBytesPerDay", "diskBytesPerDay"):
+                if best_period.get(meta_key) is not None:
+                    extra_entry[meta_key] = best_period[meta_key]
+        extra_items.append(extra_entry)
+    return extra_items
+
+
+def _probe_record_kinds(
+    market,
+    probes: list[tuple[dict[str, Any], str]],
+    allow_order_book_record: bool,
+    venue_id: str,
+) -> list[dict[str, Any]]:
+    registry = market.registry
+    record_kinds: list[dict[str, Any]] = []
+    for rec_kind, label_key in (("trades", mark("Trades")), ("order_book", mark("Order-book snapshots"))):
+        if rec_kind == "order_book" and (not allow_order_book_record or venue_id.upper() == "CN"):
+            continue
+        rec_sid: str | None = None
+        for probe, _cal_id in probes:
+            for sid, cov_row in registry.rank(probe, rec_kind, None, history=False):
+                if cov_row.get("live") in ("realtime", "delayed") and _source_allows_live_recording(
+                    market, sid, probe, rec_kind
+                ):
+                    rec_sid = sid
+                    break
+            if rec_sid is not None:
+                break
+        if rec_sid is None:
+            continue
+        src_name = _source_label(market, rec_sid)
+        note = f"{t('once a minute')} · {src_name}" if rec_kind == "order_book" else src_name
+        record_kinds.append({
+            "id": rec_kind,
+            "label": t(label_key),
+            "sourceId": rec_sid,
+            "sourceName": src_name,
+            "note": note,
+        })
+    return record_kinds
+
+
+def _explain_missing_capability(
+    market, probe_dicts: list[dict[str, Any]], primary_cal: str, kind_name: str, tf: str | None
+) -> str:
+    registry = market.registry
+    disabled_names: list[str] = []
+    unconfigured_names: list[str] = []
+    for sid, entry in registry.entries.items():
+        cov = entry.coverage or entry.descriptor.get("withKey") or {}
+        covers = False
+        for cov_row in (cov.get("rows") or ()):
+            if cov_row.get("kind") != kind_name:
+                continue
+            scope = cov_row.get("scope") or {}
+            if not any(_in_scope(scope, p) for p in probe_dicts):
+                continue
+            if tf is not None and not any(
+                bars.is_intraday(p.get("timeframe", "")) and bars.divides(p["timeframe"], tf, primary_cal)
+                for p in (cov_row.get("periods") or ())
+            ):
+                continue
+            covers = True
+            break
+        if not covers:
+            continue
+        name = _source_label(market, sid)
+        if registry.role(sid) == "disabled":
+            disabled_names.append(name)
+        elif not registry.configured(entry):
+            unconfigured_names.append(name)
+    if disabled_names:
+        return t("Available via disabled source: {sources}", sources=", ".join(sorted(set(disabled_names))))
+    if unconfigured_names:
+        return t("Requires API key for {sources}", sources=", ".join(sorted(set(unconfigured_names))))
+    return t("No enabled source provides this data for this market")
+
+
 def capabilities_for_probes(
     market,
     probes: list[tuple[dict[str, Any], str]],
@@ -330,7 +537,6 @@ def capabilities_for_probes(
             "supportsDelisted": False,
         }
     now = now_ns() if now is None else now
-    registry = market.registry
     primary_probe, primary_cal = probes[0]
     probe_dicts = [p for p, _ in probes]
     is_crypto = primary_probe.get("identityVersion") == 1 or str(primary_probe.get("assetClass") or "").lower() == "crypto"
@@ -339,117 +545,10 @@ def capabilities_for_probes(
         allow_order_book_record = bool(is_crypto) and venue_id.upper() != "CN"
 
     price_bases = _collect_bar_price_bases(market, probe_dicts)
-
-    # 1. Market bars across all 7 common timeframes
-    bar_items: list[dict[str, Any]] = []
-    for tf, label_key in COMMON_BAR_TIMEFRAMES:
-        matched: tuple[str, dict[str, Any], dict[str, Any]] | None = None
-        for probe, cal_id in probes:
-            matched = probe_bars_capability(market, probe, tf, cal_id, now)
-            if matched is not None:
-                break
-        if matched is None:
-            for basis in price_bases:
-                if basis == "last":
-                    continue
-                for probe, cal_id in probes:
-                    matched = probe_bars_capability(market, probe, tf, cal_id, now, price_basis=basis)
-                    if matched is not None:
-                        break
-                if matched is not None:
-                    break
-        if matched is None:
-            continue
-        sid, period, _cov_row = matched
-        supported_bases = [
-            b for b in price_bases
-            if any(probe_bars_capability(market, p, tf, c_id, now, price_basis=b) is not None for p, c_id in probes)
-        ] or ["last"]
-        entry = registry.entries.get(sid)
-        depth_label, max_days, earliest_ns = depth_info(period, now)
-        bar_items.append({
-            "id": f"bars:{tf}",
-            "group": "bars",
-            "fetchKind": {"kind": "bars", "timeframe": tf},
-            "label": t(label_key),
-            "sourceId": sid,
-            "sourceName": _source_label(market, sid),
-            "depthLabel": depth_label or "",
-            "maxDays": max_days,
-            "earliestNs": earliest_ns,
-            "paid": bool(entry and entry.descriptor.get("paid")),
-            "usageBilled": bool(entry and getattr(entry.source, "usage_billed", False)),
-            "priceBases": supported_bases,
-        })
-    bar_items = annotate_fine_coverage(bar_items, primary_cal, start_ns=start_ns)
-
-    # 2. Orderflow, derivatives, fundamentals
-    extra_items: list[dict[str, Any]] = []
-    candidate_specs: list[tuple[str, str, str, bool, bool]] = []
-    for k, lbl in ORDERFLOW_SPECS:
-        candidate_specs.append((k, lbl, "orderflow", True, True))
-    for k, lbl, _mts in DERIVATIVE_SPECS:
-        candidate_specs.append((k, lbl, "derivatives", True, True))
-    for k, lbl in FUNDAMENTAL_SPECS:
-        candidate_specs.append((k, lbl, "fundamentals", False, False))
-
-    for kind_name, label_key, group, require_periods, history_only in candidate_specs:
-        if not any(_extra_kind_allowed(p, kind_name, group) for p in probe_dicts):
-            continue
-        chosen: tuple[str, dict[str, Any]] | None = None
-        for probe, _cal_id in probes:
-            if not _extra_kind_allowed(probe, kind_name, group):
-                continue
-            if kind_name == "trades" and not _mt5_allows_real_trades(market, probe):
-                continue
-            ranked = registry.rank(
-                probe,
-                kind_name,
-                "1m" if kind_name == "order_book" else None,
-                history=history_only,
-            )
-            for sid, cov_row in ranked:
-                # CN Tencent intraday trades are live/same-day only — NEVER offer in historical downloads!
-                if kind_name == "trades" and sid == "tencent":
-                    continue
-                periods = cov_row.get("periods") or []
-                if require_periods and not periods:
-                    continue
-                if kind_name == "trades" and periods:
-                    first_depth = str(periods[0].get("depth") or "")
-                    if first_depth == "P1D" and not periods[0].get("archives"):
-                        continue
-                chosen = (sid, cov_row)
-                break
-            if chosen is not None:
-                break
-        if chosen is None:
-            continue
-        sid, cov_row = chosen
-        entry = registry.entries.get(sid)
-        periods = cov_row.get("periods") or []
-        best_period = min(periods, key=lambda p: period_start(p, "last", now)) if periods else None
-        if sid == "tardis" and entry is not None and not getattr(entry.source, "key_configured", False):
-            depth_label, max_days, earliest_ns = t("1st of month"), None, None
-        else:
-            depth_label, max_days, earliest_ns = depth_info(best_period, now)
-        extra_items.append({
-            "id": kind_name,
-            "group": group,
-            "fetchKind": {"kind": kind_name},
-            "label": t(label_key),
-            "sourceId": sid,
-            "sourceName": _source_label(market, sid),
-            "depthLabel": depth_label or "",
-            "maxDays": max_days,
-            "earliestNs": earliest_ns,
-            "paid": bool(entry and entry.descriptor.get("paid")),
-            "usageBilled": bool(entry and getattr(entry.source, "usage_billed", False)),
-        })
-
+    bar_items = _probe_bar_capabilities(market, probes, price_bases, now, primary_cal, start_ns)
+    extra_items = _probe_extra_capabilities(market, probes, probe_dicts, now)
     download_kinds = [*bar_items, *extra_items]
 
-    # Build the 4 grouped blocks (hide empty groups)
     groups: list[dict[str, Any]] = []
     for gid, g_label in GROUP_ORDER:
         items = [item for item in download_kinds if item["group"] == gid]
@@ -459,33 +558,18 @@ def capabilities_for_probes(
                 group_obj["priceBases"] = price_bases
             groups.append(group_obj)
 
-    # 3. Live recording kinds (Trades, and Order-book snapshots where supported — NEVER for CN!)
-    record_kinds: list[dict[str, Any]] = []
-    for rec_kind, label_key in (("trades", mark("Trades")), ("order_book", mark("Order-book snapshots"))):
-        if rec_kind == "order_book" and (not allow_order_book_record or venue_id.upper() == "CN"):
-            continue
-        rec_sid: str | None = None
-        for probe, _cal_id in probes:
-            if rec_kind == "trades" and not _mt5_allows_real_trades(market, probe):
-                continue
-            ranked = registry.rank(probe, rec_kind, None, history=False)
-            for sid, cov_row in ranked:
-                if cov_row.get("live") in ("realtime", "delayed"):
-                    rec_sid = sid
-                    break
-            if rec_sid is not None:
-                break
-        if rec_sid is None:
-            continue
-        src_name = _source_label(market, rec_sid)
-        note = f"{t('once a minute')} · {src_name}" if rec_kind == "order_book" else src_name
-        record_kinds.append({
-            "id": rec_kind,
-            "label": t(label_key),
-            "sourceId": rec_sid,
-            "sourceName": src_name,
-            "note": note,
-        })
+    record_kinds = _probe_record_kinds(market, probes, allow_order_book_record, venue_id)
+    available_ids = {item["id"] for item in download_kinds}
+    unavailable_reasons: dict[str, str] = {}
+    for tf in ("1s", "5s", "15s", "30s"):
+        cap_id = f"bars:{tf}"
+        if cap_id not in available_ids:
+            unavailable_reasons[cap_id] = _explain_missing_capability(market, probe_dicts, primary_cal, "bars", tf)
+    for kind_name in ("quotes", "trades"):
+        if kind_name not in available_ids and any(_extra_kind_allowed(p, kind_name, "orderflow") for p in probe_dicts):
+            unavailable_reasons[kind_name] = _explain_missing_capability(
+                market, probe_dicts, primary_cal, kind_name, None
+            )
 
     return {
         "downloadKinds": download_kinds,
@@ -493,6 +577,7 @@ def capabilities_for_probes(
         "recordKinds": record_kinds,
         "priceBases": price_bases,
         "supportsDelisted": supports_delisted(market, probe_dicts),
+        "unavailableReasons": unavailable_reasons,
     }
 
 
@@ -528,6 +613,19 @@ def capabilities_for_instrument(
     )
 
 
+def _trades_capability_tag(market, inst: dict[str, Any]) -> tuple[bool, bool]:
+    registry = market.registry
+    hist = any(
+        _source_allows_historical(market, sid, inst, "trades")
+        for sid, _row in registry.rank(inst, "trades", None, history=True)
+    )
+    live = any(
+        _source_allows_live_recording(market, sid, inst, "trades")
+        for sid, _row in registry.rank(inst, "trades", None, history=False)
+    )
+    return hist, live
+
+
 def _bucket_key(market, inst: dict[str, Any]) -> tuple[Any, ...]:
     venue = str(inst.get("venueId") or "")
     mt = str(inst.get("marketType") or "").lower()
@@ -536,8 +634,7 @@ def _bucket_key(market, inst: dict[str, Any]) -> tuple[Any, ...]:
     ac = str(inst.get("assetClass") or "").lower()
     cal = _instrument_calendar(inst)
     is_delisted = bool(inst.get("delistedAt") or inst.get("active") is False)
-    mt5_trades = _mt5_allows_real_trades(market, inst) if venue.lower().startswith("mt5:") else None
-    return (inst.get("identityVersion"), venue, ac, mt, cal, is_delisted, mt5_trades)
+    return (inst.get("identityVersion"), venue, ac, mt, cal, is_delisted, _trades_capability_tag(market, inst))
 
 
 def _bucket_scope_tag(instruments: list[dict[str, Any]]) -> str:
@@ -744,24 +841,121 @@ def _instrument_supports_kind(caps: dict[str, Any], kind_ref: dict[str, Any]) ->
     return _matching_kind_item(caps, kind_ref) is not None
 
 
+def _archive_only_published_through(period: dict | None, price_basis: str, now: int) -> int | None:
+    """For monthly-archive-only periods (no day archive and short/zero API depth), return the latest published archive end."""
+    if not period:
+        return None
+    archives = [
+        item for item in (period.get("archives") or ())
+        if price_basis in (item.get("priceBases") or ())
+    ]
+    if not archives or any(item.get("unit") == "day" for item in archives):
+        return None
+    from .planner import Layers
+
+    api_from = Layers(period, price_basis, now, 1, lambda _a, _b: 0, None).api_from
+    if now - api_from >= DAY_NS and not period.get("synthesizedFrom"):
+        return None
+    return Layers.latest_archive_published_end(period, price_basis, now)
+
+
+def _is_billed_for_plan(
+    market,
+    inst: dict[str, Any],
+    kind_ref: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    start: int | None = None,
+    source_override: str | None = None,
+) -> bool:
+    """Resolve exact usage-billed status for ``(inst, kind_ref)`` at ``start`` / ``source_override``."""
+    from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
+
+    from .data_plan import SERIES_CAPABILITIES
+
+    registry = market.registry
+    if source_override:
+        entry = registry.entries.get(source_override)
+        if entry is not None:
+            return registry.is_usage_billed(entry)
+    kind = str(kind_ref.get("kind") or "")
+    if kind == "bars" or kind in SERIES_CAPABILITIES:
+        try:
+            model = MarketInstrument.from_wire(inst)
+            basis = str(kind_ref.get("priceBasis") or "last")
+            if kind == "bars":
+                tf = str(kind_ref.get("timeframe") or "1d")
+                series = ohlcv_series(model, tf, price_basis=cast(Any, basis), adjustment="raw")
+            else:
+                tf = kind_ref.get("timeframe")
+                series = market_data_series(model, cast(Any, kind), timeframe=tf, price_basis=cast(Any, basis))
+            plan = market.data.planner.plan(
+                inst,
+                series,
+                start,
+                source_override=source_override,
+                conflict_policy="keep_preferred",
+            )
+            if plan.source_id is not None:
+                entry = registry.entries.get(plan.source_id)
+                return bool(entry is not None and registry.is_usage_billed(entry))
+        except (MarketError, KeyError, ValueError, TypeError):
+            return bool(item.get("usageBilled"))
+    return bool(item.get("usageBilled"))
+
+
+def _source_override_covers(
+    market,
+    source_override: str,
+    inst: dict[str, Any],
+    kind_ref: dict[str, Any],
+) -> bool:
+    """Return True when ``source_override`` declares coverage for ``(inst, kind_ref)``."""
+    registry = market.registry
+    if source_override not in registry.entries:
+        return False
+    raw_kind = str(kind_ref.get("kind") or "")
+    lookup_kind = "bars" if raw_kind == "ohlcv" else raw_kind
+    tf = kind_ref.get("timeframe") if lookup_kind == "bars" else None
+    cov_row = registry.row(source_override, inst, lookup_kind, timeframe=tf)
+    if cov_row is not None:
+        return True
+    if lookup_kind == "bars" and tf:
+        # Allow bar timeframes synthesized/resampled from a finer declared base period on the same source.
+        from vocabulary.identity import timeframe_nanoseconds
+
+        target_ns = timeframe_nanoseconds(str(tf))
+        if target_ns is not None:
+            for period in registry.periods(source_override, inst, "bars"):
+                p_tf = period.get("timeframe")
+                p_ns = timeframe_nanoseconds(str(p_tf)) if p_tf else None
+                if p_ns is not None and p_ns <= target_ns and target_ns % p_ns == 0:
+                    return True
+    return False
+
+
 def split_fetch_batches(
     market,
     instruments: list[dict[str, Any]],
     requested_kinds: list[dict[str, Any]],
     *,
     now: int | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    source_override: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Split a mixed-market fetch selection into crosstalk-free ``{instruments, kinds}`` batches.
+    """Split a mixed-market fetch selection into crosstalk-free ``{instruments, kinds, billing}`` batches.
 
     Guarantees that e.g. US stocks never receive ``funding_rate``/``open_interest``/``ohlcv.mark``,
     crypto perpetuals never receive ``actions``/``financials``, MT5 FX CFDs never receive ``trades``,
-    and usage-billed vs free series never conflate billing modes.
+    explicit ``source_override`` only receives instruments that source actually covers, and
+    usage-billed vs free series never conflate billing modes.
     """
     if not instruments or not requested_kinds:
         return []
     now = now_ns() if now is None else now
     caps_by_bucket: dict[tuple[Any, ...], dict[str, Any]] = {}
-    grouped: dict[tuple[str, ...], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    grouped: dict[tuple[str, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], str]] = {}
 
     for inst in instruments:
         bk = _bucket_key(market, inst)
@@ -773,23 +967,27 @@ def split_fetch_batches(
             (k, item)
             for k in requested_kinds
             if (item := _matching_kind_item(caps, k)) is not None
+            and (source_override is None or _source_override_covers(market, source_override, inst, k))
         ]
         if not matched_items:
             continue
+        billed_pairs = [
+            (k, 1 if _is_billed_for_plan(market, inst, k, item, start=start, source_override=source_override) else 0)
+            for k, item in matched_items
+        ]
         for billed_flag in (0, 1):
-            tier_items = [(k, item) for k, item in matched_items if (1 if item.get("usageBilled") else 0) == billed_flag]
-            if not tier_items:
+            tier_kinds = [k for k, bf in billed_pairs if bf == billed_flag]
+            if not tier_kinds:
                 continue
-            tier_kinds = [k for k, _item in tier_items]
             sig = tuple(
                 f"{k.get('kind')}:{k.get('timeframe') or ''}:{k.get('priceBasis') or 'last'}:{billed_flag}"
                 for k in tier_kinds
             )
             if sig not in grouped:
-                grouped[sig] = ([], tier_kinds)
+                grouped[sig] = ([], tier_kinds, "paid" if billed_flag else "free")
             grouped[sig][0].append(inst)
 
-    return [{"instruments": insts, "kinds": kinds} for insts, kinds in grouped.values()]
+    return [{"instruments": insts, "kinds": kinds, "billing": billing} for insts, kinds, billing in grouped.values()]
 
 
 def build_market_capabilities(
@@ -839,16 +1037,11 @@ def build_market_capabilities(
         ),
     }
 
-    # Include any connected or discovered MT5 broker server specifically.
-    mt5_entry = market.registry.entries.get("mt5")
-    if mt5_entry is not None:
-        server = (getattr(mt5_entry.source, "_state", None) or {}).get("server")
-        if server:
-            srv_key = f"mt5:{server}"
-            caps[srv_key] = capabilities_for_probes(
-                market,
-                [({"identityVersion": 2, "venueId": srv_key, "assetClass": "fx", "marketType": "cfd"}, calendars.FX_24_5)],
-                now=now, start_ns=start_ns, allow_order_book_record=False,
+    # Include any extra source-declared capability buckets (e.g. connected local broker servers).
+    for sid, entry in market.registry.entries.items():
+        for bucket_key, extra_probes in entry.source.extra_capability_probes(sid):
+            caps[bucket_key] = capabilities_for_probes(
+                market, extra_probes, now=now, start_ns=start_ns, allow_order_book_record=False,
             )
 
     enabled_venues = [v for v in sorted(VENUES) if market.registry.enabled(v)]
@@ -883,3 +1076,106 @@ def build_market_capabilities(
         caps["crypto:future"] = dict(empty_cap)
 
     return caps
+
+
+_SUMMARY_BAR_TIMEFRAMES: tuple[str, ...] = (
+    "1s", "5s", "15s", "30s", "1m", "5m", "15m", "30m", "1h", "4h", "1d",
+)
+
+
+def _historical_trades_row_ok(market, sid: str, record: dict[str, Any], cov_row: dict[str, Any]) -> bool:
+    if not _source_allows_historical(market, sid, record, "trades"):
+        return False
+    periods = cov_row.get("periods") or []
+    if not periods:
+        return False
+    first_depth = str(periods[0].get("depth") or "")
+    return not (first_depth == "P1D" and not periods[0].get("archives"))
+
+
+def _local_series_summary(
+    market, instrument_id: str, *, environment: str = "production"
+) -> tuple[set[str], bool, bool]:
+    local_bar_tfs: set[str] = set()
+    local_quotes = False
+    local_trades = False
+    for key in market.store.keys(instrument_id, environment=environment):
+        pointer = market.store.pointer(key)
+        if not pointer or not pointer.get("rows"):
+            continue
+        if key.capability == "ohlcv" and key.timeframe:
+            local_bar_tfs.add(key.timeframe)
+        elif key.capability == "quotes":
+            local_quotes = True
+        elif key.capability == "trades":
+            local_trades = True
+    return local_bar_tfs, local_quotes, local_trades
+
+
+def instrument_coverage_summary(
+    market,
+    record: dict[str, Any],
+    *,
+    environment: str = "production",
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Compute structured capability summary for one instrument from real source declarations and local store."""
+    now = now_ns() if now is None else now
+    registry = market.registry
+    inst_id = record["instrumentId"]
+    venue_id = str(record.get("venueId") or "")
+    cal_id = str(record.get("calendarId") or _MARKET_DEFAULT_CALENDARS.get(venue_id.upper(), "24_7"))
+    local_bar_tfs, local_quotes, local_trades = _local_series_summary(market, inst_id, environment=environment)
+
+    bar_timeframes: list[str] = []
+    for tf in _SUMMARY_BAR_TIMEFRAMES:
+        supported = probe_bars_capability(market, record, tf, cal_id, now) is not None or any(
+            bars.divides(stored_tf, tf, cal_id) for stored_tf in local_bar_tfs
+        )
+        if supported:
+            bar_timeframes.append(tf)
+    extra_local_tfs = sorted(
+        (tf for tf in local_bar_tfs if tf not in bar_timeframes),
+        key=lambda tf: timeframe_nanoseconds(tf) or 0,
+    )
+    bar_timeframes.extend(extra_local_tfs)
+    sub_minute_timeframes = [tf for tf in bar_timeframes if is_sub_minute_timeframe(tf)]
+
+    supports_quotes_history = local_quotes or any(
+        bool(cov_row.get("periods"))
+        for _sid, cov_row in registry.rank(record, "quotes", None, history=True)
+    )
+
+    supports_trades_history = local_trades or any(
+        _historical_trades_row_ok(market, sid, record, cov_row)
+        for sid, cov_row in registry.rank(record, "trades", None, history=True)
+    )
+    has_live_trades = any(
+        cov_row.get("live") in ("realtime", "delayed") and _source_allows_live_recording(market, sid, record, "trades")
+        for sid, cov_row in registry.rank(record, "trades", None, history=False)
+    )
+    is_hk = venue_id.upper() == "HK" or cal_id.upper() == "XHKG"
+    has_minute_bars = any(tf in ("1m", "5m") for tf in bar_timeframes)
+    supports_footprint = bool(supports_trades_history or has_live_trades) if is_hk else bool(
+        supports_trades_history or has_live_trades or has_minute_bars
+    )
+    return {
+        "supportsSubMinute": bool(sub_minute_timeframes),
+        "supportsQuotesHistory": supports_quotes_history,
+        "supportsTradesHistory": supports_trades_history,
+        "supportsFootprint": supports_footprint,
+        "barTimeframes": bar_timeframes,
+        "subMinuteTimeframes": sub_minute_timeframes,
+    }
+
+
+def eligible_sources_for_dataset(
+    market,
+    sample_record: dict[str, Any] | None,
+    kind: str,
+    timeframe: str | None,
+    *,
+    price_basis: str = "last",
+) -> list[dict[str, Any]]:
+    """Delegate dataset source eligibility to ``Planner`` so rules stay single-sourced."""
+    return market.data.planner.eligible_sources(sample_record, kind, timeframe, price_basis=price_basis)

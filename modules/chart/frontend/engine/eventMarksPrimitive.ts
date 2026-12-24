@@ -321,6 +321,7 @@ function normalizeEconomy(raw: unknown): string | null {
   if (upper === "US" || upper === "USA" || upper === "USD" || text === "美国") return "US";
   if (upper === "CN" || upper === "CHN" || upper === "CNY" || upper === "RMB" || text === "中国") return "CN";
   if (upper === "HK" || upper === "HKG" || upper === "HKD" || text === "香港" || text === "中国香港") return "HK";
+  if (upper === "TW" || upper === "TWN" || upper === "TWD" || text === "台湾" || text === "中国台湾") return "TW";
   if (EUROZONE_ECONOMIES.has(upper) || EUROZONE_ZH.has(text)) return "EU";
   if (upper === "GB" || upper === "UK" || upper === "GBP" || text === "英国") return "GB";
   if (upper === "JP" || upper === "JPN" || upper === "JPY" || text === "日本") return "JP";
@@ -347,6 +348,7 @@ export function relevantEconomiesForInstrument(ctx?: EventBucketContext): Set<st
   const ccy = normalizeEconomy(ctx.currency);
   if (venue === "CN" || cal === "XSHG" || cal === "XSHE" || ccy === "CN") return new Set(["CN", "US"]);
   if (venue === "HK" || cal === "XHKG" || ccy === "HK") return new Set(["HK", "CN", "US"]);
+  if (venue === "TW" || cal === "XTAI" || cal === "ROCO" || ccy === "TW") return new Set(["TW", "US"]);
   if (venue === "JP" || cal === "XTKS" || ccy === "JP") return new Set(["JP", "US"]);
   if (venue === "EU" || ccy === "EU") return new Set(["EU", "US"]);
   if (venue === "GB" || venue === "UK" || ccy === "GB") return new Set(["GB", "US"]);

@@ -128,7 +128,7 @@ export function RegisteredPanelHost(props: RegisteredPanelHostProps) {
   };
   const content = <div data-talyx-module={props.owner} data-talyx-panel={props.id} onMouseDown={props.onActivate}
     style={{ height: "100%", minHeight: 0, overflow: "hidden" }}>
-    <div ref={root} style={{ height: "100%", minHeight: 0, display: error || missing || notStarted || starting ? "none" : undefined }} />
+    <div ref={root} style={{ position: "relative", height: "100%", minHeight: 0, display: error || missing || notStarted || starting ? "none" : undefined }} />
     {missing ? <ModuleMissing title={props.title ?? title} />
       : notStarted ? <PanelFailure owner={props.owner} state={disabled ? "disabled" : "failed"} reason={runtime.faults.get(props.owner) ?? installed.problem} onRetry={() => runtime.retry(props.owner).then(() => setAttempt(value => value + 1))} />
       : error ? <PanelFailure owner={props.owner} state="frontend" reason={error} onRetry={retryFrontend} />

@@ -59,6 +59,82 @@ export function wheelZoomFactor(deltaY: number, deltaMode: number, sensitivity =
   return Math.exp(-deltaY * (deltaMode === 1 ? 0.05 : 0.0015) * clampWheelZoom(sensitivity));
 }
 
+/** Lightweight Charts 5.3.0 internal logarithmic coordinate transform parameters. */
+export interface LogFormula {
+  logicalOffset: number;
+  coordOffset: number;
+}
+
+export const DEF_LOG_FORMULA: LogFormula = { logicalOffset: 4, coordOffset: 0.0001 };
+
+/** Exact mirror of Lightweight Charts 5.3.0 `logFormulaForPriceRange`. */
+export function logFormulaForPriceRange(from: number, to: number): LogFormula {
+  const diff = Math.abs(to - from);
+  if (!Number.isFinite(diff) || diff >= 1 || diff < 1e-15) return DEF_LOG_FORMULA;
+  const digits = Math.ceil(Math.abs(Math.log10(diff)));
+  const logicalOffset = DEF_LOG_FORMULA.logicalOffset + digits;
+  return { logicalOffset, coordOffset: 1 / Math.pow(10, logicalOffset) };
+}
+
+/** Exact mirror of Lightweight Charts 5.3.0 `toLog`. */
+export function toLogPrice(price: number, formula: LogFormula): number {
+  const m = Math.abs(price);
+  if (m < 1e-15) return 0;
+  const res = Math.log10(m + formula.coordOffset) + formula.logicalOffset;
+  return price < 0 ? -res : res;
+}
+
+/** Exact mirror of Lightweight Charts 5.3.0 `fromLog`. */
+export function fromLogPrice(logical: number, formula: LogFormula): number {
+  const m = Math.abs(logical);
+  if (m < 1e-15) return 0;
+  const res = Math.pow(10, m - formula.logicalOffset) - formula.coordOffset;
+  return logical < 0 ? -res : res;
+}
+
+/** Vertical span multiplier for a price-axis wheel event: scroll up (`deltaY < 0`) shrinks price span (< 1,
+    taller candles); scroll down (`deltaY > 0`) expands price span (> 1, shorter candles). */
+export function priceWheelSpanFactor(deltaY: number, deltaMode: number, sensitivity = DEFAULT_WHEEL_ZOOM): number {
+  const factor = 1 / wheelZoomFactor(deltaY, deltaMode, sensitivity);
+  return Math.max(0.2, Math.min(5, factor));
+}
+
+/** Scale a normal-mode price range around its midpoint, preserving finite bounds and strictly positive span. */
+export function computeScaledPriceRange(
+  range: { from: number; to: number },
+  spanFactor: number,
+): { from: number; to: number } | null {
+  if (!Number.isFinite(range.from) || !Number.isFinite(range.to) || range.to <= range.from) return null;
+  const center = (range.from + range.to) / 2;
+  const half = (range.to - range.from) / 2;
+  const minHalf = Math.max(Math.abs(center) * 1e-9, 1e-12);
+  const maxHalf = Math.max(Math.abs(center) * 1e6, 1e12);
+  const nextHalf = Math.max(minHalf, Math.min(maxHalf, half * spanFactor));
+  const from = center - nextHalf;
+  const to = center + nextHalf;
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return null;
+  return { from, to };
+}
+
+/** Scale a logarithmic-mode range in LWC's internal log space so passing `{ from, to }` to LWC 5.3.0's
+    `setVisibleRange` (which skips `toLog`) is strictly monotonic and jump-free. */
+export function computeScaledLogRange(
+  logRange: { from: number; to: number },
+  spanFactor: number,
+  formula: LogFormula,
+): { from: number; to: number } | null {
+  if (!Number.isFinite(logRange.from) || !Number.isFinite(logRange.to) || logRange.to <= logRange.from) return null;
+  const center = (logRange.from + logRange.to) / 2;
+  const half = (logRange.to - logRange.from) / 2;
+  const nextHalf = Math.max(1e-7, Math.min(15, half * spanFactor));
+  const from = center - nextHalf;
+  const to = center + nextHalf;
+  const rawFrom = fromLogPrice(from, formula);
+  const rawTo = fromLogPrice(to, formula);
+  if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo) || rawTo <= rawFrom) return null;
+  return { from, to };
+}
+
 /** Future whitespace kept ahead of the newest bar so the crosshair and ticks reach into the future. */
 export const FUTURE_AHEAD = 500;
 /** Empty bars right of the newest one (TradingView's right margin). */
@@ -143,8 +219,9 @@ export function computeWheelRange({
   if (Math.abs(deltaX) > Math.abs(deltaY)) {
     const shift = deltaX / safeSpacing;
     const span = Math.max(0, range.to - range.from);
+    const minFrom = Math.min(0, appliedBars - 1 + RIGHT_MARGIN - span);
     const maxFrom = appliedBars >= 2 ? appliedBars - 2 : Math.max(0, range.from);
-    const from = Math.max(0, Math.min(Math.max(range.from, maxFrom), range.from + shift));
+    const from = Math.max(minFrom, Math.min(Math.max(range.from, maxFrom), range.from + shift));
     return { from, to: from + span, spacing: safeSpacing };
   }
   if (deltaY === 0) return { from: range.from, to: range.to, spacing: safeSpacing };
@@ -168,15 +245,38 @@ export function computeWheelRange({
     return { from: range.from, to: range.to, spacing: safeSpacing };
   }
   const span = Math.max(0, safeWidth / targetSpacing - 1);
+  const minFrom = Math.min(0, appliedBars - 1 + RIGHT_MARGIN - span);
   if (anchor !== undefined && anchor !== null && Number.isFinite(anchor) && anchorRatio !== undefined && Number.isFinite(anchorRatio)) {
     // Exact Lightweight Charts coordinate formula: x=0 -> from - 0.5, x=width -> to + 0.5, visibleBars = span + 1.
-    // Clamp from >= 0 so zooming near the left edge never fights fixLeftEdge.
+    // Clamp from >= minFrom (0 when bars fill viewport) so zooming near the left edge never fights fixLeftEdge.
     const ratio = Math.max(0, Math.min(1, anchorRatio));
-    const from = Math.max(0, anchor + 0.5 - ratio * (span + 1));
+    const from = Math.max(minFrom, anchor + 0.5 - ratio * (span + 1));
     return { from, to: from + span, spacing: targetSpacing };
   }
-  const to = Math.max(range.to, span);
+  const to = Math.max(range.to, minFrom + span);
   return { from: to - span, to, spacing: targetSpacing };
+}
+
+/** Whether a wheel event pushes past the left edge (sideways scroll left or zoom out when already at bar 0). */
+export function isLeftEdgeWheelDemand(
+  range: { from: number; to: number },
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  if (range.from > 1) return false;
+  if (Math.abs(deltaX) > Math.abs(deltaY)) return deltaX < 0;
+  return deltaY > 0;
+}
+
+/** Compute the logical start to reveal an intuitive slice of newly prepended bars after a left-edge backfill. */
+export function computeLeftEdgeRevealFrom(
+  oldStartLogical: number,
+  anchorLogical: number,
+  visibleWidth: number,
+): number {
+  const prepended = Math.max(0, oldStartLogical);
+  const reveal = Math.min(prepended, Math.max(8, Math.round(Math.max(visibleWidth, 10) * 0.35)));
+  return Math.max(0, anchorLogical - reveal);
 }
 
 /** Comfortable TradingView-like initial footprint bar spacing (~18–26 columns on screen). */
@@ -185,7 +285,10 @@ export function footprintInitialSpacing(viewportWidth: number): number {
   return Math.max(FOOTPRINT_MIN_INITIAL_SPACING, Math.min(FOOTPRINT_DEFAULT_SPACING, Math.floor(width / 22)));
 }
 
-/** Compute a logical range anchored at the newest real bar with right whitespace capped at <= 15% of viewport width. */
+/** Upper spacing cap for fitting short histories from logical 0; tinier counts (e.g. 1–20 live bars) keep sane spacing with negative `from`. */
+const MAX_SHORT_FIT_SPACING = 36;
+
+/** Compute a logical range anchored at the newest real bar with bounded right whitespace and sane spacing on short counts. */
 export function computeAnchoredRange(
   barCount: number,
   viewportWidth: number,
@@ -197,7 +300,7 @@ export function computeAnchoredRange(
   const width = Math.max(120, Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 800);
   const spacing = Math.max(0.5, Number.isFinite(barSpacing) && barSpacing > 0 ? barSpacing : DEFAULT_BAR_SPACING);
   const visibleBars = Math.max(1, width / spacing);
-  // Keep right margin within 10%-12% of visible width (never scrolling into future whitespace).
+  // Keep right margin within 10%-15% of visible width (never scrolling into future whitespace).
   const targetMargin = Math.min(maxRightMargin, Math.max(1, Math.round(visibleBars * 0.1)));
   const rightMargin = Math.min(targetMargin, Math.max(1, Math.floor(visibleBars * 0.15)));
   const to = last + rightMargin;
@@ -205,15 +308,28 @@ export function computeAnchoredRange(
   const span = Math.max(0, visibleBars - 1);
   const from = to - span;
   if (from < 0) {
-    // When barCount < visibleBars (e.g. 1w/1M or newly listed symbols), clamping from to 0 avoids
-    // fixLeftEdge pushing rightOffset deep into FUTURE_AHEAD whitespace.
+    // Medium short history (e.g. 40 weekly/monthly bars): fit from 0 only when spacing stays comfortable.
+    // Tiny live counts (e.g. 1–20 live 1s bars): keep sane spacing and bounded right margin with negative `from`
+    // so bars sit cleanly on the right instead of pinning left behind 98% future whitespace or giant bricks.
     const clampedMargin = Math.min(rightMargin, Math.max(1, Math.floor(barCount * 0.15)));
-    return { from: 0, to: Math.max(last + clampedMargin, 1), rightMargin: clampedMargin };
+    const fitTotal = Math.max(last + clampedMargin, 1) + 1;
+    const fitSpacing = width / fitTotal;
+    const maxComfortSpacing = Math.max(MAX_SHORT_FIT_SPACING, spacing * 1.5);
+    if (fitSpacing <= maxComfortSpacing) {
+      return { from: 0, to: Math.max(last + clampedMargin, 1), rightMargin: clampedMargin };
+    }
+    return { from, to, rightMargin };
   }
   return { from, to, rightMargin };
 }
 
-/** Build whitespace points covering bars before `firstRow` and future bar slots past the latest bar. */
+/** Cap future whitespace slots for tiny bar counts so a fresh 1s chart doesn't append +8m20s of empty future ticks. */
+export function futureWhitespaceLimit(barCount: number): number {
+  if (barCount <= 0) return 0;
+  return Math.min(FUTURE_AHEAD, Math.max(RIGHT_MARGIN * 2, barCount * 2));
+}
+
+/** Build whitespace points covering bars before `firstRow` and bounded future bar slots past the latest bar. */
 export function computeFutureWhitespaceTimes(
   barTimes: readonly number[],
   firstRow: number,
@@ -225,12 +341,13 @@ export function computeFutureWhitespaceTimes(
   if (last === undefined) return [];
   const times: { time: number }[] = [];
   for (let index = 0; index < firstRow; index++) times.push({ time: barTimes[index] });
-  if (!isSnapshot && !isBrick) {
+  const ahead = futureWhitespaceLimit(barTimes.length);
+  if (!isSnapshot && !isBrick && ahead > 0) {
     if (future.kind === "continuous") {
-      for (let step = 1; step <= FUTURE_AHEAD; step++) times.push({ time: last + step * future.step });
+      for (let step = 1; step <= ahead; step++) times.push({ time: last + step * future.step });
     } else {
       for (
-        let index = upperBound(future.open, last), end = times.length + FUTURE_AHEAD;
+        let index = upperBound(future.open, last), end = times.length + ahead;
         index < future.open.length && times.length < end;
         index++
       ) {
@@ -270,8 +387,10 @@ export function buildChartOptions(
       borderVisible: false,
       rightOffset: options.snapshot ? 0 : RIGHT_MARGIN,
       minBarSpacing: MIN_BAR_SPACING,
-      enableConflation: true,
-      conflationThresholdFactor: 1.0,
+      // Keep LWC 5.3 conflation off: it merges across session/archive gaps into fake giant candles,
+      // colors merged candles from the first raw bar, throws on historicalUpdate=true (IndicatorView/repaintBars),
+      // and throws "Value is null" mid-paint when windowed firstRow > 0 shifts indices.
+      enableConflation: false,
       shiftVisibleRangeOnNewBar: false,
       fixLeftEdge: true,
       fixRightEdge: !!options.snapshot,
@@ -298,11 +417,11 @@ export function buildRestyleOptions(colors: ChartColors): DeepPartial<ChartOptio
   };
 }
 
-/** Half the widest time label ("00:00"): a label whose half would pass an end of the axis is left out. */
-export function measureTimeLabelHalfWidth(colors: ChartColors): number {
+/** Half the widest time label ("00:00" or "00:00:00"): a label whose half would pass an end of the axis is left out. */
+export function measureTimeLabelHalfWidth(colors: ChartColors, showSeconds = false): number {
   const measure = document.createElement("canvas").getContext("2d")!;
   measure.font = `${colors.fontSize}px ${colors.font}`;
-  return measure.measureText("00:00").width / 2;
+  return measure.measureText(showSeconds ? "00:00:00" : "00:00").width / 2;
 }
 
 export interface ScaleControllerHost {

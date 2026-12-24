@@ -36,6 +36,15 @@ const PARAM_TEXT: Record<string, () => string> = {
   "Invested": () => t("Invested"),
   "Weights field": () => t("Weights field"),
   "× equity": () => t("× equity"),
+  "Max spread": () => t("Max spread"),
+  "Min book imbalance": () => t("Min book imbalance"),
+  "Fast EMA": () => t("Fast EMA"),
+  "Slow EMA": () => t("Slow EMA"),
+  "Flow window": () => t("Flow window"),
+  "Flow imbalance threshold": () => t("Flow imbalance threshold"),
+  "bps": () => t("bps"),
+  "ticks": () => t("ticks"),
+  "trades": () => t("trades"),
   "Weekly to yearly count the exchange days of each instrument's own market": () => t("Weekly to yearly count the exchange days of each instrument's own market"),
 };
 export const presetText = (text: string | null | undefined): string => (text && PARAM_TEXT[text]?.()) || text || "";
@@ -84,6 +93,9 @@ const NAMES: Record<string, string> = {
   "costs.feePct": t("Taker fee, %"), "costs.makerPct": t("Maker fee, %"), "costs.feeSource": t("Fees"), "costs.commissionBps": t("Commission, bps"), "costs.commissionPerLot": t("Commission / lot"), "costs.marginInterestPct": t("Margin interest"), "costs.halfSpreadAbs": t("Half spread, price"), "costs.halfSpreadBps": t("Half spread, bps"), "costs.slippageBps": t("Slippage, bps"),
   "costs.impact": t("Impact, σ√q"), "costs.volumeCapPct": t("Volume cap, % ADV"), "costs.funding": t("Funding"), "costs.swap": t("Overnight swap"), "costs.borrowPct": t("Borrow, % a year"),
   executionMode: t("Execution mode"), shorting: t("Shorting"), halted: t("Halted names"), "riskFree.basis": t("Risk-free"), "riskFree.pct": t("Risk-free rate, %"),
+  eventMode: t("Event mode"), intrabar: t("Intrabar precision"), magnifierTimeframe: t("Magnifier interval"), tickKind: t("Tick source"),
+  positionMode: t("Position mode"), hedgedMarginMode: t("Hedged margin"), latencyMs: t("Order latency"), throttleMs: t("Callback throttle"),
+  minPriceDelta: t("Min price delta"), minTradeSize: t("Min trade size"),
   "data.since": t("From"), "data.until": t("To"), "data.timeframe": t("Timeframe"), "data.fillBars": t("Fill bars"), code: t("Code"),
 };
 

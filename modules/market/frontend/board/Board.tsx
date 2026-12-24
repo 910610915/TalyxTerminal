@@ -2,12 +2,12 @@
    Watchlists, Screener, Events, and Data (Library/Sources/Get data & recording). */
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
-  ModuleContextProvider, TxButton, TxIcon, TxIconButton, TxSearch, TxSegmented, TxTabs, type Json,
+  ModuleContextProvider, TxButton, TxIcon, TxIconButton, TxSearch, TxSegmented, TxTabs, useTxToast, type Json,
 } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { createClient } from "../../public/ts/types";
 import { t } from "../i18n";
-import { errorText, panelCall } from "../panel/data";
+import { errorText, panelCall, type StartupLaunchFailure } from "../panel/data";
 import { marketPanelStyles } from "../panel/styles";
 import { routeToBoardPlace, type MarketRoute } from "../panel/targets";
 import { hasBrokenEnabledSource, type SourceHealthRow } from "./sourceHealth";
@@ -26,6 +26,7 @@ import type {
 } from "./nav";
 import { Overview, type OverviewStart } from "./Overview";
 import { Screener } from "./Screener";
+import { TwPage } from "./TwPage";
 import { UsPage } from "./UsPage";
 import { Watchlists } from "./Watchlists";
 
@@ -51,7 +52,7 @@ export function boardStart(state: Json): BoardStart {
   const one = <T extends string>(k: string, values: readonly T[]) => values.find(v => v === s[k]);
   return {
     area: one("area", ["markets", "watchlists", "screener", "events", "data"] as const),
-    market: one("market", ["global", "a-shares", "us", "hk", "crypto"] as const),
+    market: one("market", ["global", "a-shares", "us", "hk", "tw", "crypto"] as const),
     page: one("page", ["overview", "sectors", "dragon-tiger"] as const),
     list: one("list", ["mine", "limit", "yest", "margin"] as const),
     mode: one("mode", ["conditions", "formula", "script"] as const),
@@ -217,15 +218,42 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     });
   }, [registerRoute]);
 
+  const showToast = useTxToast();
+  const shownLaunchFailureRef = useRef<string | null>(null);
+  const currentLocationRef = useRef({ area: place.area, data: place.data, sourceId: selectedSourceId });
+  currentLocationRef.current = { area: place.area, data: place.data, sourceId: selectedSourceId };
+
   useEffect(() => {
     let alive = true;
-    void panelCall<{ sources: SourceHealthRow[] }>(ctx, "sources")
+    void panelCall<{ sources: SourceHealthRow[]; startupLaunchFailure?: StartupLaunchFailure | null }>(ctx, "sources")
       .then(res => {
         if (!alive) return;
         setSourceFailed(hasBrokenEnabledSource(res.sources ?? []));
+        const failure = res.startupLaunchFailure;
+        if (failure && failure.id && shownLaunchFailureRef.current !== failure.id) {
+          shownLaunchFailureRef.current = failure.id;
+          void panelCall(ctx, "ack_startup_launch_failure", { id: failure.id }).catch(() => undefined);
+          const loc = currentLocationRef.current;
+          // If the user already arrived directly at this source's settings (e.g., via platform notification banner), acknowledge quietly.
+          if (loc.area === "data" && loc.data === "sources" && loc.sourceId === failure.source) return;
+          showToast({
+            id: failure.id,
+            tone: "failed",
+            duration: 10000,
+            title: t("Could not start {source}", { source: t(failure.sourceName) }),
+            detail: failure.message,
+            action: {
+              label: t("Open settings"),
+              onClick: () => {
+                setSelectedSourceId(failure.source);
+                goRef.current({ area: "data", data: "sources" });
+              },
+            },
+          });
+        }
       }).catch(() => undefined);
     return () => { alive = false; };
-  }, [ctx]);
+  }, [ctx, showToast]);
 
   useLayoutEffect(() => {
     const element = root.current!;
@@ -286,6 +314,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     { value: "a-shares" as const, label: t("A-shares") },
     { value: "us" as const, label: t("US") },
     { value: "hk" as const, label: t("HK") },
+    { value: "tw" as const, label: t("Taiwan") },
     { value: "crypto" as const, label: t.c("market", "Crypto") },
   ];
   const pages = [
@@ -304,6 +333,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     else if (market === "global") content = <GlobalPage width={width} keys={keys} editing={editingGlobal} editRef={globalEditRef} onCancelEdit={() => setEditingGlobal(false)} />;
     else if (market === "us") content = <UsPage keys={keys} go={go} start={begin} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
     else if (market === "hk") content = <HkPage keys={keys} go={go} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
+    else if (market === "tw") content = <TwPage keys={keys} go={go} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
     else if (market === "crypto") content = <CryptoPage keys={keys} go={go} start={begin} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
     else if (page === "sectors") content = <CnSectors keys={keys} go={go} />;
     else if (page === "dragon-tiger") content = <CnLhb keys={keys} />;

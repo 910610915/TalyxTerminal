@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Platform,
   TxAlert,
@@ -26,19 +26,17 @@ import { privateRequest } from "../api";
 import { documents, type DocumentSource } from "../documents/service";
 import { t } from "../i18n";
 import { openInVsCode, reloadLocalModule } from "./api";
+import { ReferenceDocReader } from "./DocMarkdown";
 import { message } from "./errors";
 import { ModuleLogsDialog } from "./ModuleLogsDialog";
-
-interface HelpSupport {
-  moduleId: string;
-  name: string;
-  documentation: { name: string; source: DocumentSource }[];
-}
-
-interface GuideDocSheet {
-  title: string;
-  text: string;
-}
+import {
+  buildReferenceDocGroups,
+  loadDocumentSource,
+  loadModuleGuide,
+  type HelpSupport,
+  type LoadedReferenceDoc,
+  type ReferenceDocItem,
+} from "./referenceDocs";
 
 const iconSet = new Set<string>(txIconNames);
 function resolveIcon(name: string | null | undefined, fallback: IconName): IconName {
@@ -88,7 +86,9 @@ export function DeveloperHome({
   const [docsOpen, setDocsOpen] = useState(false);
   const [docsTab, setDocsTab] = useState<"docs" | "api">("docs");
   const [projectTab, setProjectTab] = useState<"local" | "external">("local");
-  const [guideSheet, setGuideSheet] = useState<GuideDocSheet | null>(null);
+  const [activeDoc, setActiveDoc] = useState<LoadedReferenceDoc | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
+  const docReqRef = useRef(0);
 
   const loadAll = useCallback(async () => {
     setError(null);
@@ -251,26 +251,40 @@ export function DeveloperHome({
     });
   });
 
-  const openHelpSource = (source: DocumentSource) => void runAction(`doc:${JSON.stringify(source)}`, async () => {
+  const openSourceInEditor = (source: DocumentSource) => void runAction(`doc-edit:${JSON.stringify(source)}`, async () => {
+    docReqRef.current += 1;
     setDocsOpen(false);
+    setActiveDoc(null);
     await documents.open(source);
     onEnterEditor();
   });
 
-  const openModuleGuide = (modId: string, title: string, topic?: string) => void runAction(`guide:${modId}:${topic ?? ""}`, async () => {
-    const plat = Platform.createClient(ctx);
-    let cursor = 0;
-    const chunks: string[] = [];
-    for (let i = 0; i < 8; i++) {
-      const page = await plat["ai.guide"]({ module: modId, ...(topic ? { topic } : {}), cursor });
-      chunks.push(page.text);
-      if (page.nextCursor == null) break;
-      cursor = page.nextCursor;
+  const openReferenceItem = (item: ReferenceDocItem) => void runAction(`doc:${item.key}`, async () => {
+    const seq = ++docReqRef.current;
+    setDocError(null);
+    try {
+      const loaded = item.kind === "source"
+        ? await loadDocumentSource(ctx, item.source, item.title)
+        : await loadModuleGuide(ctx, item.moduleId, item.title, item.topic);
+      if (docReqRef.current === seq) setActiveDoc(loaded);
+    } catch (reason) {
+      if (docReqRef.current === seq) setDocError(message(reason));
     }
-    setGuideSheet({ title, text: chunks.join("") });
+  });
+
+  const openModuleGuide = (modId: string, title: string, topic?: string) => void runAction(`guide:${modId}:${topic ?? ""}`, async () => {
+    const seq = ++docReqRef.current;
+    setDocError(null);
+    try {
+      const loaded = await loadModuleGuide(ctx, modId, title, topic);
+      if (docReqRef.current === seq) setActiveDoc(loaded);
+    } catch (reason) {
+      if (docReqRef.current === seq) setDocError(message(reason));
+    }
   });
 
   const aiByModule = new Map(aiModules.map(item => [item.module, item]));
+  const docGroups = buildReferenceDocGroups(supports, definitions, aiModules);
   const defById = new Map(definitions.map(item => [item.id, item]));
   const templates = portal?.templates ?? [];
   const entries = portal?.entries ?? [];
@@ -510,111 +524,140 @@ export function DeveloperHome({
         </div>
       </div>
 
-      {/* Reference & Capabilities Slide-Over Sheet (on-demand only, keeps Home clean) */}
+      {/* Panel-scoped Reference & Capabilities Slide-Over Sheet */}
       <TxSheet
         open={docsOpen}
-        onOpenChange={setDocsOpen}
-        title={t("Reference")}
+        onOpenChange={open => {
+          setDocsOpen(open);
+          if (!open) {
+            docReqRef.current += 1;
+            setActiveDoc(null);
+            setDocError(null);
+          }
+        }}
+        title={activeDoc ? activeDoc.title : t("Reference")}
+        style={{ "--tx-sheet-w": activeDoc ? "560px" : "460px" } as CSSProperties}
       >
-        <div className="developer-ref-sheet">
-          <TxSegmented
-            label={t("Reference")}
-            size="sm"
-            value={docsTab}
-            onChange={setDocsTab}
-            options={[
-              { value: "docs", label: t("Documentation") },
-              { value: "api", label: t("Module API") },
-            ]}
+        {activeDoc ? (
+          <ReferenceDocReader
+            doc={activeDoc}
+            busy={busyKey !== null}
+            onBack={() => { docReqRef.current += 1; setActiveDoc(null); setDocError(null); }}
+            onOpenInEditor={openSourceInEditor}
           />
+        ) : (
+          <div className="developer-ref-sheet">
+            <TxSegmented
+              label={t("Reference")}
+              size="sm"
+              value={docsTab}
+              onChange={setDocsTab}
+              options={[
+                { value: "docs", label: t("Documentation") },
+                { value: "api", label: t("Module API") },
+              ]}
+            />
 
-          {docsTab === "docs" ? (
-            <div className="developer-ref-body">
-              {supports.map(support => (
-                <div key={`${support.moduleId}:${support.name}`} className="developer-ref-group">
-                  <h3>{translator(support.moduleId)(support.name)}</h3>
-                  <div className="developer-doc-list">
-                    {support.documentation.map(item => (
-                      <TxRow key={item.name} title={translator(support.moduleId)(item.name)}>
-                        <TxButton size="sm" variant="quiet" disabled={busyKey !== null} onClick={() => openHelpSource(item.source)}>
-                          {t("Open")}
-                        </TxButton>
-                      </TxRow>
-                    ))}
+            {docError && (
+              <TxAlert
+                title={t("Reference could not be opened")}
+                actions={<TxButton size="sm" variant="quiet" onClick={() => setDocError(null)}>{t("Dismiss")}</TxButton>}
+              >
+                {docError}
+              </TxAlert>
+            )}
+
+            {docsTab === "docs" ? (
+              <div className="developer-ref-body">
+                {docGroups.map(group => (
+                  <div key={group.key} className="developer-ref-group">
+                    <h3>{group.title}</h3>
+                    <div className="developer-doc-list">
+                      {group.items.map(item => (
+                        <TxRow key={item.key} title={item.title}>
+                          <TxButton size="sm" variant="quiet" disabled={busyKey !== null} onClick={() => openReferenceItem(item)}>
+                            {t("Open")}
+                          </TxButton>
+                        </TxRow>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="developer-ref-body">
-              <div className="developer-capabilities-list">
-                {definitions.map(def => {
-                  const aiMod = aiByModule.get(def.id);
-                  const contract = (def.contract ?? {}) as {
-                    actions?: Record<string, { description?: string }>;
-                    extensionPoints?: Record<string, { description?: string }>;
-                  };
-                  const extPoints = Object.entries(contract.extensionPoints ?? {});
-                  const actions = Object.entries(contract.actions ?? {});
-                  const modTitle = translator(def.id)(def.name);
-                  return (
-                    <TxDetails key={def.id} label={`${modTitle} (${def.id} ${def.version})`}>
-                      <div className="developer-cap-detail">
-                        {def.description && <p className="developer-muted">{translator(def.id)(def.description)}</p>}
-                        {(aiMod?.guide || (aiMod?.docs && aiMod.docs.length > 0)) && (
-                          <div className="developer-cap-links">
-                            {aiMod?.guide && (
-                              <TxButton size="sm" variant="quiet" disabled={busyKey !== null} onClick={() => openModuleGuide(def.id, `${modTitle} · ${t("Guide")}`)}>
-                                {t("Read guide")}
-                              </TxButton>
-                            )}
-                            {(aiMod?.docs ?? []).map(doc => (
-                              <TxButton
-                                key={doc.topic}
-                                size="sm"
-                                variant="quiet"
-                                disabled={busyKey !== null}
-                                onClick={() => openModuleGuide(def.id, `${modTitle} · ${doc.topic}`, doc.topic)}
-                              >
-                                {doc.topic}
-                              </TxButton>
-                            ))}
-                          </div>
-                        )}
-                        {extPoints.length > 0 && (
-                          <div className="developer-cap-group">
-                            <span className="developer-cap-label">{t("Extension points")}</span>
-                            <ul className="developer-cap-items">
-                              {extPoints.map(([name, info]) => (
-                                <li key={name}>
-                                  <code>{def.id}.{name}</code>
-                                  {info?.description && <span className="developer-muted"> — {info.description.slice(0, 140)}</span>}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {actions.length > 0 && (
-                          <div className="developer-cap-group">
-                            <span className="developer-cap-label">{t("Public actions ({count})", { count: actions.length })}</span>
-                            <div className="developer-cap-action-list">
-                              {actions.slice(0, 24).map(([name]) => (
-                                <code key={name}>{def.id}.{name}</code>
-                              ))}
-                              {actions.length > 24 && (
-                                <span className="developer-muted">{t("+{count} more", { count: actions.length - 24 })}</span>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </TxDetails>
-                  );
-                })}
+                ))}
               </div>
-            </div>
-          )}
-        </div>
+            ) : (
+              <div className="developer-ref-body">
+                <div className="developer-capabilities-list">
+                  {definitions.map(def => {
+                    const aiMod = aiByModule.get(def.id);
+                    const contract = (def.contract ?? {}) as {
+                      actions?: Record<string, { description?: string }>;
+                      extensionPoints?: Record<string, { description?: string }>;
+                    };
+                    const extPoints = Object.entries(contract.extensionPoints ?? {});
+                    const actions = Object.entries(contract.actions ?? {});
+                    const modTitle = translator(def.id)(def.name);
+                    return (
+                      <TxDetails key={def.id} label={`${modTitle} (${def.id} ${def.version})`}>
+                        <div className="developer-cap-detail">
+                          {def.description && <p className="developer-muted">{translator(def.id)(def.description)}</p>}
+                          {(aiMod?.guide || (aiMod?.docs && aiMod.docs.length > 0)) && (
+                            <div className="developer-cap-links">
+                              {aiMod?.guide && (
+                                <TxButton size="sm" variant="quiet" disabled={busyKey !== null} onClick={() => openModuleGuide(def.id, `${modTitle} · ${t("Guide")}`)}>
+                                  {t("Read guide")}
+                                </TxButton>
+                              )}
+                              {(aiMod?.docs ?? []).map(doc => {
+                                const docLabel = translator(def.id)(doc.title?.trim() || doc.topic);
+                                return (
+                                  <TxButton
+                                    key={doc.topic}
+                                    size="sm"
+                                    variant="quiet"
+                                    disabled={busyKey !== null}
+                                    onClick={() => openModuleGuide(def.id, `${modTitle} · ${docLabel}`, doc.topic)}
+                                  >
+                                    {docLabel}
+                                  </TxButton>
+                                );
+                              })}
+                            </div>
+                          )}
+                          {extPoints.length > 0 && (
+                            <div className="developer-cap-group">
+                              <span className="developer-cap-label">{t("Extension points")}</span>
+                              <ul className="developer-cap-items">
+                                {extPoints.map(([name, info]) => (
+                                  <li key={name}>
+                                    <code>{def.id}.{name}</code>
+                                    {info?.description && <span className="developer-muted"> — {info.description.slice(0, 140)}</span>}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {actions.length > 0 && (
+                            <div className="developer-cap-group">
+                              <span className="developer-cap-label">{t("Public actions ({count})", { count: actions.length })}</span>
+                              <div className="developer-cap-action-list">
+                                {actions.slice(0, 24).map(([name]) => (
+                                  <code key={name}>{def.id}.{name}</code>
+                                ))}
+                                {actions.length > 24 && (
+                                  <span className="developer-muted">{t("+{count} more", { count: actions.length - 24 })}</span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </TxDetails>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </TxSheet>
 
       {logsTarget && (
@@ -625,14 +668,6 @@ export function DeveloperHome({
           onClose={() => setLogsTarget(null)}
         />
       )}
-
-      <TxSheet
-        open={!!guideSheet}
-        onOpenChange={open => { if (!open) setGuideSheet(null); }}
-        title={guideSheet?.title ?? ""}
-      >
-        <pre className="developer-guide-pre">{guideSheet?.text ?? ""}</pre>
-      </TxSheet>
     </div>
   );
 }

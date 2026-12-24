@@ -73,13 +73,16 @@
 .qx-desk > [hidden] { display: none; }
 .qx-desk { position: relative; }
 .qx-desk[data-overlay] > :is(.qx-setup-pane,.qx-code-pane) {
-  position: absolute;
-  z-index: 5;
-  inset-block: 0;
-  box-shadow: var(--tx-glass-shadow);
+  position: static;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  box-shadow: none;
 }
-.qx-desk[data-overlay] > .qx-setup-pane { inset-inline-start: 0; max-width: 100%; }
-.qx-desk[data-overlay] > .qx-code-pane { inset-inline-end: 0; width: 100%; min-width: 0; max-width: none; }
+.qx-desk[data-overlay]:has(> .qx-setup-pane:not([hidden]), > .qx-code-pane:not([hidden])) > .qx-center {
+  display: none;
+}
 .qx-desk[data-overlay] > .fx-vsplit { display: none; }
 @container qx (max-width: 1080px) {
   .qw-modes { display: none; }

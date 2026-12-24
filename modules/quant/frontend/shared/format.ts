@@ -39,13 +39,24 @@ export const pct = (value: number | null | undefined, digits = 1): string =>
 export const pp = (value: number, digits = 1): string =>
   t("{value} pt", { value: sgn(value * 100, digits) });
 
+/** True when a formatted numeric/percent string displays zero ("0", "0.0", "0.0%", "0.00"). */
+export const isZeroText = (text: string): boolean => /^0(\.0+)?%?$/.test(text.trim());
+
 /** Direction token for TxKeyNumber (`"up" | "down" | undefined`). */
 export const tone = (value: number | null | undefined): "up" | "down" | undefined =>
   value == null || Number.isNaN(value) ? undefined : value > 0 ? "up" : value < 0 ? "down" : undefined;
 
+/** Direction token suppressed to neutral when the formatted text rounds to zero. */
+export const toneFor = (value: number | null | undefined, text: string): "up" | "down" | undefined =>
+  isZeroText(text) ? undefined : tone(value);
+
 /** CSS class name for directional up/down coloring (`"tx-up" | "tx-down" | undefined`). */
 export const toneClass = (value: number | null | undefined): "tx-up" | "tx-down" | undefined =>
   value == null || Number.isNaN(value) ? undefined : value > 0 ? "tx-up" : value < 0 ? "tx-down" : undefined;
+
+/** CSS class name suppressed to neutral when the formatted text rounds to zero. */
+export const toneClassFor = (value: number | null | undefined, text: string): "tx-up" | "tx-down" | undefined =>
+  isZeroText(text) ? undefined : toneClass(value);
 
 /** A UTC day: "Oct 30, 2026". */
 export const mdy = (value: Date | number): string =>

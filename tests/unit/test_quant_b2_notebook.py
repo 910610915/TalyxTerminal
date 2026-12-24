@@ -39,9 +39,14 @@ QUANT_ROOT = Path(__file__).resolve().parents[2] / "modules" / "quant"
 # ── 1. q.* Notebook SDK: obsolete APIs gone, zero mutable global state ────────
 
 def test_obsolete_apis_removed_and_zero_module_global_state():
-    for banned in ("qlib", "Strategy", "fit_network", "model", "publish_model", "library_data_type", "_loaded", "_Run"):
+    from modules.quant.quant_api.strategy import Strategy as NativeStrategyProtocol
+
+    for banned in ("qlib", "fit_network", "model", "publish_model", "library_data_type", "_loaded", "_Run"):
         assert not hasattr(q, banned), f"Obsolete API {banned!r} still exposed on talyx_quant"
         assert not hasattr(nb_api, banned), f"Obsolete API {banned!r} still exposed on quant_api.notebook"
+    # Native v0.4 Strategy protocol is exported on talyx_quant (not legacy Nautilus Strategy) and never on notebook module.
+    assert q.Strategy is NativeStrategyProtocol
+    assert not hasattr(nb_api, "Strategy")
 
     # q.pick drops pinned="run" and defaults to unified signal kind.
     import inspect
@@ -734,8 +739,7 @@ BANNED_DOC_TOKENS = (
     "quantlib",
     "pyscipopt",
     "heldoutfrom",
-    "mql5",
-    "mt5:",
+    "docs/mql5.md",
     "trial_allocation",
     "q.fit_network",
     "q.model(",
@@ -758,36 +762,49 @@ def test_ai_docs_manifest_and_zero_banned_legacy_references():
 
     manifest = json.loads((QUANT_ROOT / "talyx.module.json").read_text(encoding="utf-8"))
     assert manifest["ai"]["guide"] == "GUIDE.md"
-    assert [d["topic"] for d in manifest["ai"]["docs"]] == ["strategy", "research"]
+    assert [d["topic"] for d in manifest["ai"]["docs"]] == ["strategy", "market-rules", "research", "migration"]
 
     guide_text = (QUANT_ROOT / "GUIDE.md").read_text(encoding="utf-8")
     strategy_text = (QUANT_ROOT / "docs" / "strategy.md").read_text(encoding="utf-8")
+    market_rules_text = (QUANT_ROOT / "docs" / "market_rules.md").read_text(encoding="utf-8")
     research_text = (QUANT_ROOT / "docs" / "research.md").read_text(encoding="utf-8")
+    migration_text = (QUANT_ROOT / "docs" / "migration_pine_mql5.md").read_text(encoding="utf-8")
 
-    for doc_name, content in (("GUIDE.md", guide_text), ("strategy.md", strategy_text), ("research.md", research_text)):
+    for doc_name, content in (
+        ("GUIDE.md", guide_text),
+        ("strategy.md", strategy_text),
+        ("market_rules.md", market_rules_text),
+        ("research.md", research_text),
+        ("migration_pine_mql5.md", migration_text),
+    ):
         lower = content.lower()
         for token in BANNED_DOC_TOKENS:
             assert token not in lower, f"Banned legacy token {token!r} found in {doc_name}"
 
-    # All 25 public actions must appear in GUIDE.md.
-    actions_25 = (
+    # All 26 public actions must appear in GUIDE.md.
+    actions_26 = (
         "list_objects", "read_object", "create_object", "update_object", "delete_object", "validate_object",
         "start_run", "analyze_run", "list_runs", "read_run", "read_run_table", "manage_run",
         "read_library", "read_library_values", "preview_snapshot_import", "publish_snapshot", "manage_library",
         "write_cell", "run_cell", "control_notebook_kernel",
         "freeze_research_bars", "write_research_list", "manage_folders", "read_resources", "install_packages",
+        "evaluate_formulas",
     )
-    for action in actions_25:
+    for action in actions_26:
         assert action in guide_text, f"Action {action!r} missing from GUIDE.md"
     assert "chart.write_chart" in guide_text
+    guide_body = guide_text.split("---", 2)[2].strip()
+    assert len(guide_body) <= 2500, f"GUIDE.md body too long ({len(guide_body)} > 2500)"
 
-    # Strategy doc must cover native protocol hooks, ctx.*, 4-phase clock, 6 market rules, 3 capital models.
+    # Strategy + market-rules docs must cover native protocol hooks, ctx.*, 4-phase clock, 7 market rules, 3 capital models.
+    strategy_combined = strategy_text + "\n" + market_rules_text
     for required in (
-        "on_start", "on_bars", "on_bar", "on_fill", "on_order_status", "on_order_rejected", "on_corporate_action",
+        "on_start", "on_bars", "on_bar", "on_tick", "on_trade", "on_timer",
+        "on_fill", "on_order_status", "on_order_rejected", "on_corporate_action",
         "ctx.broker", "ctx.portfolio", "ctx.history", "ctx.signals", "ctx.plot", "ctx.stat", "ctx.log",
-        "Phase 1", "Phase 2", "Phase 3", "Phase 4", "Full Cash", "Margin Wallet", "Stock Margin",
+        "Phase 1", "Phase 2", "Phase 3", "Phase 4", "cash", "margin_wallet", "stock_margin",
     ):
-        assert required in strategy_text, f"{required!r} missing from docs/strategy.md"
+        assert required in strategy_combined, f"{required!r} missing from docs/strategy.md + docs/market_rules.md"
 
     # Research doc must cover Py3.13, 47 ops, Alpha158 157 cols, real $vwap, weights(...), and q.* notebook SDK.
     for required in (

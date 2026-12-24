@@ -284,6 +284,8 @@ def macro_countries_for_records(records: list[dict[str, Any]]) -> set[str] | Non
             allowed.update(("CN", "US"))
         elif venue == "HK" or cc == "HK" or ccy == "HKD" or sym.endswith(".HK"):
             allowed.update(("CN", "HK", "US"))
+        elif venue == "TW" or cc == "TW" or ccy == "TWD" or sym.endswith((".TW", ".TWO")):
+            allowed.update(("TW", "US"))
         elif (
             asset in ("crypto", "precious_metal")
             or rec.get("identityVersion") == 1
@@ -329,5 +331,7 @@ def event_matches_countries(ev: dict[str, Any], allowed_countries: set[str] | No
         if "CN" in allowed_countries and re.search(r"\b(?:CN|China|PBOC)\b|中国|央行", title, re.IGNORECASE):
             return True
         if "HK" in allowed_countries and re.search(r"\b(?:HK|Hong\s+Kong)\b|香港", title, re.IGNORECASE):
+            return True
+        if "TW" in allowed_countries and re.search(r"\b(?:TW|Taiwan|CBC)\b|台湾|台灣", title, re.IGNORECASE):
             return True
     return False

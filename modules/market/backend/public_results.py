@@ -50,6 +50,21 @@ class MarketTable(TablePage):
     meta: list[dict[str, Any]]
 
 
+class InstrumentCoverageSummary(Model):
+    """Structured per-instrument capability summary computed once by Market from real source coverage and local data."""
+
+    supportsSubMinute: bool
+    supportsQuotesHistory: bool
+    supportsTradesHistory: bool
+    supportsFootprint: bool
+    barTimeframes: list[str]
+    subMinuteTimeframes: list[str]
+
+
+class CoverageResult(MarketTable):
+    capabilities: dict[str, InstrumentCoverageSummary] | None = None
+
+
 class SeriesMeta(Model):
     instrumentId: str
     symbol: str
@@ -65,6 +80,7 @@ class SeriesMeta(Model):
     first: str | None
     last: str | None
     gaps: list[dict[str, Any]]
+    sourceReason: str | None = None
 
 
 class MissingListing(Model):
@@ -153,6 +169,15 @@ class Research(MarketTable):
     note: str | None
 
 
+class ResearchFile(TableFile):
+    """Full research selection as one Parquet file; per-instrument coverage metadata is stored in
+    Parquet schema KV metadata under ``talyx.research.meta``."""
+
+    data: str
+    unmapped: int
+    note: str | None = None
+
+
 class SessionBreak(Model):
     start: str
     end: str
@@ -173,6 +198,7 @@ class Sessions(m.CalendarSessionsOutput):
 
 class FetchEstimate(Model):
     estimatedBytes: int
+    estimatedDownloadBytes: int | None = None
     freeBytes: int
     folder: str
     items: int
@@ -181,6 +207,9 @@ class FetchEstimate(Model):
     estimatedSeconds: float | None = None
     estimatedCostUsd: float | None = None
     paidRequired: bool = False
+    paidSources: list[str] | None = None
+    conflicts: list[dict[str, Any]] | None = None
+    remedy: m.Remedy | None = None
 
 
 class LaunchSourceResult(Model):
@@ -259,6 +288,25 @@ class Downloads(Model):
     nextCursor: str | None
 
 
+class DownloadResumeInspection(Model):
+    """Real remaining workload and live upstream cost estimate for resuming an interrupted download job."""
+
+    jobId: str
+    state: str
+    billing: Literal["free", "paid"]
+    done: int
+    total: int
+    remainingSeries: int
+    remainingBytes: int
+    remainingDownloadBytes: int | None = None
+    freeBytes: int
+    estimatedSeconds: float | None = None
+    estimatedCostUsd: float | None = None
+    paidSources: list[str]
+    interruption: str | None = None
+    maxCostUsd: float | None = None
+
+
 # ── watchlists & saved screens ──────────────────────────────────────────────
 
 
@@ -325,6 +373,7 @@ class SavedScreenSummary(Model):
     scriptPath: str | None = None
     scriptMeta: dict[str, Any] | None = None
     draftNote: str | None = None
+    migrationNote: str | None = None
     updatedAt: int | None = None
 
 

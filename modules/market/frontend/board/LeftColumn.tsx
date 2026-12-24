@@ -189,6 +189,9 @@ function benchDisplay(x: BoardInstrument): { label: string; full: string } {
     "^HSI": () => ({ label: t.c("bench", "HSI"), full: t("Hang Seng") }),
     "^HSTECH": () => ({ label: t.c("bench", "HSTECH"), full: t("Hang Seng Tech") }),
     "^HSCE": () => ({ label: t.c("bench", "HSCEI"), full: t("HSCEI") }),
+    "^TWII": () => ({ label: t.c("bench", "TAIEX"), full: t("TAIEX") }),
+    "^TPEX": () => ({ label: t.c("bench", "TPEx"), full: t("TPEx Index") }),
+    "0050.TW": () => ({ label: t.c("bench", "0050"), full: t("Yuanta Taiwan 50") }),
   };
   const mapped = bySym[sym]?.();
   if (x.shortName) return { label: x.shortName, full: mapped?.full ?? x.name };
@@ -200,6 +203,9 @@ function benchDisplay(x: BoardInstrument): { label: string; full: string } {
     "Russell 2000": () => ({ label: t.c("bench", "RUT"), full: t("Russell 2000") }),
     "Hang Seng": () => ({ label: t.c("bench", "HSI"), full: t("Hang Seng") }),
     "Hang Seng Tech": () => ({ label: t.c("bench", "HSTECH"), full: t("Hang Seng Tech") }),
+    "TAIEX": () => ({ label: t.c("bench", "TAIEX"), full: t("TAIEX") }),
+    "TPEx Index": () => ({ label: t.c("bench", "TPEx"), full: t("TPEx Index") }),
+    "Yuanta Taiwan 50": () => ({ label: t.c("bench", "0050"), full: t("Yuanta Taiwan 50") }),
   };
   return byName[x.name]?.() ?? { label: x.name, full: x.name };
 }

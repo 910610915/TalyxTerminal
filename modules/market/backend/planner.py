@@ -47,6 +47,7 @@ class Layers:
         )
         self.rows = (period.get("basisRows") or {}).get(price_basis, period.get("requestRows"))
         self.api_from = depth_start(period["depth"], now)
+        self.prefer_archive = bool(period.get("synthesizedFrom"))
         self.count, self.step, self.now, self.pieces = count, step, now, max(1, pieces)
 
     def reach(self) -> list[tuple[int, int]]:
@@ -95,6 +96,34 @@ class Layers:
         return sum(1 if unit.archive else self._pages(unit.start, unit.end) for unit in units
                    if unit.retry_at is None and not unit.none)
 
+    @staticmethod
+    def latest_archive_published_end(period: dict, price_basis: str, now: int) -> int | None:
+        """Latest exclusive timestamp covered by already-published archive files for ``price_basis``."""
+        archives = [
+            item for item in (period.get("archives") or ())
+            if price_basis in (item.get("priceBases") or ())
+        ]
+        if not archives:
+            return None
+        best: int | None = None
+        for arch in archives:
+            offset = zone_offset(arch["dayZone"])
+            lo = local_date(arch["from"], arch["dayZone"])
+            hi = local_date(arch["until"], arch["dayZone"]) if arch.get("until") else END
+            delay = now - depth_start(arch["publishDelay"], now)
+            cutoff = min(now - delay, hi)
+            if cutoff <= lo:
+                continue
+            first, last = _bounds(arch["unit"], cutoff - 1, offset)
+            if last <= cutoff:
+                cand = last
+            else:
+                _prev_first, prev_last = _bounds(arch["unit"], first - 1, offset)
+                cand = prev_last
+            if cand > lo and (best is None or cand > best):
+                best = cand
+        return best
+
     def _within_publish_grace(self, a: int, b: int) -> bool:
         """True when any covering archive file's publish deadline is still within ``PUBLISH_GRACE`` of ``now``."""
         if b <= a or not self.archives:
@@ -142,7 +171,9 @@ class Layers:
             first, last = _bounds(archive["unit"], moment, offset)
             start, end = max(a, first), min(b, last)
             kept = lo <= first and last <= hi
-            if kept and last + delay <= self.now and (not api or start < self.api_from or self._pages(start, end) > 1):
+            if kept and last + delay <= self.now and (
+                not api or start < self.api_from or self._pages(start, end) > 1 or self.prefer_archive
+            ):
                 out.append(Unit(start, end, (archive["unit"], first)))
             else:
                 coming = last + delay if kept and last + delay > self.now else None

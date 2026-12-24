@@ -1,18 +1,28 @@
 /* Viewport navigation, wheel zoom accumulation, ResizeObserver coordination, crosshair & range events for ChartView. */
-import type { IChartApiBase, LogicalRange, MouseEventParams } from "lightweight-charts";
+import { PriceScaleMode, type IChartApiBase, type LogicalRange, type MouseEventParams } from "lightweight-charts";
 import type { Bars } from "./bars";
 import { upperBound, type TimeMap } from "./timeMap";
 import type { ChartType, MainSeries } from "./mainSeries";
 import {
   DEFAULT_BAR_SPACING,
   DEFAULT_WHEEL_ZOOM,
+  DEF_LOG_FORMULA,
   FOOTPRINT_MIN_INITIAL_SPACING,
   RIGHT_MARGIN,
   clampWheelZoom,
   computeAnchoredRange,
+  computeScaledLogRange,
+  computeScaledPriceRange,
   computeWheelRange,
   footprintInitialSpacing,
+  fromLogPrice,
+  isLeftEdgeWheelDemand,
+  logFormulaForPriceRange,
+  priceWheelSpanFactor,
   shouldRestoreNormalBarSpacing,
+  toLogPrice,
+  type LogFormula,
+  type ScaleSide,
   type TimeWindow,
   type WheelRangeState,
 } from "./chartViewScale";
@@ -104,6 +114,7 @@ export interface NavigationHost {
   getApplied(): number;
   getPricePaneHeight(): number;
   setAutoScale(): void;
+  onPriceScaleWheel?(paneIndex: number, side: ScaleSide): void;
 }
 
 export interface PlacingToken {
@@ -116,6 +127,7 @@ export class ChartNavigationController {
   private readonly crosshairListeners = new Set<(at: CrosshairAt | null) => void>();
   private readonly readoutListeners = new Set<(index: number | null) => void>();
   private readonly rangeListeners = new Set<(range: LogicalRange | null, interactive: boolean) => void>();
+  private readonly leftEdgeDemandListeners = new Set<(range: LogicalRange) => void>();
   /** A new window is being put on the scale. Lightweight Charts moves the scale at its next paint, so until then the
       ranges it reports are old indexes over the new bars: they are not the user's and are not passed on, and a window
       that comes meanwhile takes the place asked for (`keep`, or the newest bar), not the one shown. */
@@ -125,6 +137,12 @@ export class ChartNavigationController {
   private syncSuppressed = false;
   private syncSuppressFrame = 0;
   private userDriven = false;
+  /** True while the user actively holds primary pointer/touch on the chart canvas so live 1s shifts never kill drag intent. */
+  private pointerDragging = false;
+  private dragStartX = 0;
+  private dragLeftEdgeTriggered = false;
+  /** Set when the user actively demands older data while clamped at the left edge; consumed on the next prepending replace. */
+  private pendingLeftEdgeReveal = false;
   /** True when the current viewport was clamped narrow only because a tiny initial/filling page had fewer bars than
       fit on screen; until the user zooms/pans, a subsequent full replace re-anchors at normal spacing instead of
       locking the chart to a 2-candle zoom. */
@@ -137,6 +155,9 @@ export class ChartNavigationController {
   private preFootprintSpacing: number | null = null;
   /** Wheel zoom sensitivity against standard speed (`wheelZoomSensitivity`, default 1.0). */
   private wheelZoom = DEFAULT_WHEEL_ZOOM;
+  /** Per-(pane, side) cached log-space range & formula across consecutive price-axis wheel ticks so LWC 5.3.0
+      `minMove` rounding and frozen `_logFormula` never cause jumps or stalls. */
+  private readonly logScaleCache = new Map<string, { formula: LogFormula; logRange: { from: number; to: number } }>();
   /** True while synced crosshair temporarily hides the horizontal line & price label (non-comparable or off-screen price). */
   private horzLineSuppressed = false;
 
@@ -146,9 +167,16 @@ export class ChartNavigationController {
     chart.timeScale().subscribeVisibleLogicalRangeChange(this.range);
     element.addEventListener("wheel", this.wheel, { capture: true, passive: false });
     element.addEventListener("pointerenter", this.onPointerEnter, { capture: true, passive: true });
-    element.addEventListener("pointerdown", this.onPointerInteraction, { capture: true, passive: true });
-    element.addEventListener("touchstart", this.onPointerInteraction, { capture: true, passive: true });
+    element.addEventListener("pointerdown", this.onPointerDown, { capture: true, passive: true });
+    element.addEventListener("touchstart", this.onTouchStart, { capture: true, passive: true });
     element.addEventListener("dblclick", this.onPointerInteraction, { capture: true, passive: true });
+    const dragTarget: EventTarget = typeof window !== "undefined" ? window : element;
+    dragTarget.addEventListener("pointermove", this.onWindowPointerMove as EventListener, { passive: true });
+    dragTarget.addEventListener("pointerup", this.onWindowPointerEnd as EventListener, { passive: true });
+    dragTarget.addEventListener("pointercancel", this.onWindowPointerEnd as EventListener, { passive: true });
+    dragTarget.addEventListener("touchmove", this.onWindowTouchMove as EventListener, { passive: true });
+    dragTarget.addEventListener("touchend", this.onWindowPointerEnd as EventListener, { passive: true });
+    dragTarget.addEventListener("touchcancel", this.onWindowPointerEnd as EventListener, { passive: true });
   }
 
   dispose(): void {
@@ -158,9 +186,16 @@ export class ChartNavigationController {
     const { chart, element } = this.host;
     element.removeEventListener("wheel", this.wheel, { capture: true });
     element.removeEventListener("pointerenter", this.onPointerEnter, { capture: true });
-    element.removeEventListener("pointerdown", this.onPointerInteraction, { capture: true });
-    element.removeEventListener("touchstart", this.onPointerInteraction, { capture: true });
+    element.removeEventListener("pointerdown", this.onPointerDown, { capture: true });
+    element.removeEventListener("touchstart", this.onTouchStart, { capture: true });
     element.removeEventListener("dblclick", this.onPointerInteraction, { capture: true });
+    const dragTarget: EventTarget = typeof window !== "undefined" ? window : element;
+    dragTarget.removeEventListener("pointermove", this.onWindowPointerMove as EventListener);
+    dragTarget.removeEventListener("pointerup", this.onWindowPointerEnd as EventListener);
+    dragTarget.removeEventListener("pointercancel", this.onWindowPointerEnd as EventListener);
+    dragTarget.removeEventListener("touchmove", this.onWindowTouchMove as EventListener);
+    dragTarget.removeEventListener("touchend", this.onWindowPointerEnd as EventListener);
+    dragTarget.removeEventListener("touchcancel", this.onWindowPointerEnd as EventListener);
     chart.unsubscribeCrosshairMove(this.crosshair);
     chart.timeScale().unsubscribeVisibleLogicalRangeChange(this.range);
   }
@@ -185,6 +220,11 @@ export class ChartNavigationController {
       cancelAnimationFrame(this.wheelFrame);
       this.wheelFrame = 0;
     }
+  }
+
+  /** Clear cached log-space price ranges whenever autoScale, mode, side, or bars change. */
+  resetPriceWheelCache(): void {
+    this.logScaleCache.clear();
   }
 
   beginPlacing(keep: TimeWindow | null): PlacingToken {
@@ -226,17 +266,23 @@ export class ChartNavigationController {
   }
 
   shift(bars: number): void {
-    const base = this.pendingWheelRange ?? this.host.chart.timeScale().getVisibleLogicalRange();
+    const scale = this.host.chart.timeScale();
+    const base = this.pendingWheelRange ?? scale.getVisibleLogicalRange();
     if (!base) return;
+    const nextFrom = base.from + bars;
+    const nextTo = base.to + bars;
     if (this.pendingWheelRange) {
       this.pendingWheelRange = {
-        from: this.pendingWheelRange.from + bars,
-        to: this.pendingWheelRange.to + bars,
+        from: nextFrom,
+        to: nextTo,
         spacing: this.pendingWheelRange.spacing,
       };
     }
-    this.suppressRangeSync();
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: base.from + bars, to: base.to + bars });
+    this.suppressRangeSync(this.pointerDragging);
+    if (base.from < 0 && nextFrom >= 0) {
+      scale.applyOptions({ fixLeftEdge: true });
+    }
+    scale.setVisibleLogicalRange({ from: nextFrom, to: nextTo });
   }
 
   /** Resize called by the shared ResizeObserver; does not broadcast range changes to other charts. */
@@ -246,9 +292,9 @@ export class ChartNavigationController {
     this.host.chart.resize(width, height);
   }
 
-  private suppressRangeSync(): void {
+  private suppressRangeSync(preserveUserDrag = false): void {
     this.syncSuppressed = true;
-    this.userDriven = false;
+    if (!preserveUserDrag) this.userDriven = false;
     if (this.syncSuppressFrame) cancelAnimationFrame(this.syncSuppressFrame);
     // Two rAFs cover both the engine's deferred paint and any fixLeftEdge clamp that follows it.
     this.syncSuppressFrame = requestAnimationFrame(() => {
@@ -261,8 +307,88 @@ export class ChartNavigationController {
 
   private readonly onPointerInteraction = () => {
     this.resetPendingWheel();
+    this.resetPriceWheelCache();
     this.markUserDriven();
   };
+
+  private isInsidePlotArea(clientX: number, clientY: number): boolean {
+    const timeScale = this.host.chart.timeScale();
+    const width = timeScale.width();
+    const rect = this.host.element.getBoundingClientRect();
+    if (width <= 0 || rect.width <= 0 || rect.height <= 0) return false;
+    const left = this.host.chart.priceScale("left").width();
+    const localX = clientX - rect.left - left;
+    if (localX < 0 || localX > width) return false;
+    if (!Number.isFinite(clientY)) return true;
+    const timeHeight = typeof timeScale.height === "function" ? timeScale.height() : 0;
+    const localY = clientY - rect.top;
+    const plotHeight = Math.max(0, rect.height - timeHeight);
+    return localY >= 0 && localY <= plotHeight;
+  }
+
+  private readonly onPointerDown = (event: PointerEvent) => {
+    if (event.button === 0 && this.isInsidePlotArea(event.clientX, event.clientY)) {
+      this.pointerDragging = true;
+      this.dragStartX = event.clientX;
+      this.dragLeftEdgeTriggered = false;
+    } else {
+      this.pointerDragging = false;
+      this.dragLeftEdgeTriggered = false;
+    }
+    this.onPointerInteraction();
+  };
+
+  private readonly onTouchStart = (event: TouchEvent) => {
+    const touch = event.touches[0];
+    if (touch && this.isInsidePlotArea(touch.clientX, touch.clientY)) {
+      this.pointerDragging = true;
+      this.dragStartX = touch.clientX;
+      this.dragLeftEdgeTriggered = false;
+    } else {
+      this.pointerDragging = false;
+      this.dragLeftEdgeTriggered = false;
+    }
+    this.onPointerInteraction();
+  };
+
+  private handleDragMove(clientX: number): void {
+    if (!this.pointerDragging) return;
+    // Active drag always remains user-driven even if a live 1s bar tick fired shift(1) mid-drag.
+    this.markUserDriven();
+    if (this.dragLeftEdgeTriggered) return;
+    if (clientX - this.dragStartX < 12) return;
+    const range = this.host.chart.timeScale().getVisibleLogicalRange();
+    if (range && range.from <= 1) {
+      this.dragLeftEdgeTriggered = true;
+      this.emitLeftEdgeDemand(range);
+    }
+  }
+
+  private readonly onWindowPointerMove = (event: PointerEvent) => {
+    this.handleDragMove(event.clientX);
+  };
+
+  private readonly onWindowTouchMove = (event: TouchEvent) => {
+    const touch = event.touches[0];
+    if (touch) this.handleDragMove(touch.clientX);
+  };
+
+  private readonly onWindowPointerEnd = () => {
+    this.pointerDragging = false;
+    this.dragLeftEdgeTriggered = false;
+  };
+
+  private emitLeftEdgeDemand(range: LogicalRange): void {
+    for (const listener of this.leftEdgeDemandListeners) listener(range);
+  }
+
+  markLeftEdgeBackfill(): void { this.pendingLeftEdgeReveal = true; }
+  clearLeftEdgeReveal(): void { this.pendingLeftEdgeReveal = false; }
+  consumeLeftEdgeReveal(): boolean {
+    const had = this.pendingLeftEdgeReveal;
+    this.pendingLeftEdgeReveal = false;
+    return had;
+  }
 
   private readonly markUserDriven = () => {
     this.userDriven = true;
@@ -288,14 +414,16 @@ export class ChartNavigationController {
     return { following: this.isFollowing(), right, width: range.to - range.from, from: this.host.getTimeMap().toTime(range.from) };
   }
 
-  restoreWindow(keep: TimeWindow): void {
+  restoreWindow(keep: TimeWindow, overrideFrom?: number | null): void {
     this.resetPendingWheel();
     this.anchoredShort = false;
     this.preShortSpacing = null;
     const last = this.host.getBars().time.length - 1;
-    const from = keep.following || keep.from === null
-      ? last - keep.right - keep.width
-      : this.host.getTimeMap().toLogical(keep.from);
+    const from = overrideFrom !== undefined && overrideFrom !== null
+      ? overrideFrom
+      : keep.following || keep.from === null
+        ? last - keep.right - keep.width
+        : this.host.getTimeMap().toLogical(keep.from);
     if (from === null) return;
     this.suppressRangeSync();
     this.host.chart.timeScale().setVisibleLogicalRange({ from, to: from + keep.width });
@@ -326,7 +454,7 @@ export class ChartNavigationController {
       scale.applyOptions({ barSpacing: targetSpacing, rightOffset: RIGHT_MARGIN });
       return;
     }
-    const short = !interactive && anchored.from === 0 && barCount <= Math.max(1, width / Math.max(0.5, targetSpacing));
+    const short = !interactive && anchored.from <= 0 && barCount <= Math.max(1, width / Math.max(0.5, targetSpacing));
     this.anchoredShort = short;
     this.preShortSpacing = short ? (this.preShortSpacing ?? targetSpacing) : null;
     if (interactive) {
@@ -336,7 +464,7 @@ export class ChartNavigationController {
       if (this.placing) this.placing.interactive = false;
       this.suppressRangeSync();
     }
-    scale.applyOptions({ rightOffset: anchored.rightMargin });
+    scale.applyOptions({ fixLeftEdge: anchored.from >= 0, rightOffset: anchored.rightMargin });
     scale.setVisibleLogicalRange({ from: anchored.from, to: anchored.to });
   }
 
@@ -412,13 +540,151 @@ export class ChartNavigationController {
     return { anchor: (range.from - 0.5) + ratio * (range.to - range.from + 1), anchorRatio: ratio };
   }
 
+  /** Hit-test the left or right price axis of any pane, strictly excluding the bottom time axis. */
+  hitPriceAxis(clientX: number, clientY: number): { paneIndex: number; side: ScaleSide } | null {
+    const rect = this.host.element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const timeScale = this.host.chart.timeScale();
+    const timeHeight = typeof timeScale.height === "function" ? timeScale.height() : 0;
+    if (clientY < rect.top || clientY > rect.bottom - timeHeight) return null;
+
+    const panes = typeof this.host.chart.panes === "function" ? this.host.chart.panes() : [];
+    let paneIndex = -1;
+    let cursorTop = rect.top;
+    for (let index = 0; index < panes.length; index++) {
+      const paneEl = panes[index].getHTMLElement?.();
+      const paneRect = paneEl ? paneEl.getBoundingClientRect() : null;
+      if (paneRect && paneRect.height > 0) {
+        if (clientY >= paneRect.top && clientY <= paneRect.bottom) {
+          paneIndex = index;
+          break;
+        }
+      } else {
+        const height = panes[index].getHeight();
+        if (height > 0 && clientY >= cursorTop && clientY <= cursorTop + height) {
+          paneIndex = index;
+          break;
+        }
+        cursorTop += height;
+      }
+    }
+    if (paneIndex < 0) return null;
+
+    const leftScale = this.host.chart.priceScale("left", paneIndex);
+    const leftWidth = leftScale.width();
+    if (leftWidth > 0 && leftScale.options().visible !== false && clientX >= rect.left && clientX <= rect.left + leftWidth) {
+      return { paneIndex, side: "left" };
+    }
+    const rightScale = this.host.chart.priceScale("right", paneIndex);
+    const rightWidth = rightScale.width();
+    if (rightWidth > 0 && rightScale.options().visible !== false && clientX >= rect.right - rightWidth && clientX <= rect.right) {
+      return { paneIndex, side: "right" };
+    }
+    return null;
+  }
+
+  /** Vertically zoom a pane's price scale on wheel events over its axis.
+      Handles Normal, Logarithmic (working around LWC 5.3.0's `setVisibleRange` skipping `toLog`),
+      and Percentage / IndexedTo100 (consume and no-op so the event never leaks to time-axis zoom). */
+  private handlePriceAxisWheel(hit: { paneIndex: number; side: ScaleSide }, event: WheelEvent): void {
+    if (event.deltaY === 0) return;
+    const scale = this.host.chart.priceScale(hit.side, hit.paneIndex);
+    const opts = scale.options();
+    const mode = opts.mode;
+    if (mode === PriceScaleMode.Percentage || mode === PriceScaleMode.IndexedTo100) return;
+    if (typeof scale.getVisibleRange !== "function" || typeof scale.setVisibleRange !== "function") return;
+
+    const spanFactor = priceWheelSpanFactor(event.deltaY, event.deltaMode, this.wheelZoom);
+    const cacheKey = `${hit.paneIndex}:${hit.side}`;
+    if (mode === PriceScaleMode.Logarithmic) {
+      const wasAuto = opts.autoScale !== false;
+      const cached = wasAuto ? undefined : this.logScaleCache.get(cacheKey);
+      if (!cached) {
+        const raw = scale.getVisibleRange();
+        if (!raw || !Number.isFinite(raw.from) || !Number.isFinite(raw.to) || raw.to <= raw.from) return;
+        let formula = logFormulaForPriceRange(raw.from, raw.to);
+        let logRange = { from: toLogPrice(raw.from, formula), to: toLogPrice(raw.to, formula) };
+        const nextLog = computeScaledLogRange(logRange, spanFactor, formula);
+        if (!nextLog) return;
+        scale.setVisibleRange(nextLog);
+        const check = scale.getVisibleRange();
+        if (check) {
+          const expectedFrom = fromLogPrice(nextLog.from, formula);
+          const expectedTo = fromLogPrice(nextLog.to, formula);
+          const useTo = Math.abs(expectedTo) >= Math.abs(expectedFrom);
+          const expectedRef = useTo ? expectedTo : expectedFrom;
+          const actualRef = useTo ? check.to : check.from;
+          if (Math.abs(expectedRef) > 1e-12) {
+            let correctedOffset: number | null = null;
+            if (Math.abs(actualRef) > 1e-12 && Math.sign(actualRef) === Math.sign(expectedRef)) {
+              const ratioLog = Math.log10(Math.abs(actualRef) / Math.abs(expectedRef));
+              if (Math.abs(ratioLog) > 0.5) {
+                correctedOffset = Math.max(DEF_LOG_FORMULA.logicalOffset, formula.logicalOffset - Math.round(ratioLog));
+              }
+            } else if (actualRef === 0) {
+              // LWC's frozen logicalOffset exceeded our guess enough that fromLog rounded to 0; probe upward to recover it.
+              for (let delta = 1; delta <= 12; delta++) {
+                const probeOffset = formula.logicalOffset + delta;
+                const probeFormula: LogFormula = { logicalOffset: probeOffset, coordOffset: 1 / Math.pow(10, probeOffset) };
+                const probeLog = computeScaledLogRange(
+                  { from: toLogPrice(raw.from, probeFormula), to: toLogPrice(raw.to, probeFormula) },
+                  spanFactor,
+                  probeFormula,
+                );
+                if (!probeLog) break;
+                scale.setVisibleRange(probeLog);
+                const probeCheck = scale.getVisibleRange();
+                const probeActual = useTo ? (probeCheck?.to ?? 0) : (probeCheck?.from ?? 0);
+                if (Math.abs(probeActual) > 1e-12 && Math.sign(probeActual) === Math.sign(expectedRef)) {
+                  const probeRatio = Math.log10(Math.abs(probeActual) / Math.abs(expectedRef));
+                  correctedOffset = Math.max(DEF_LOG_FORMULA.logicalOffset, probeOffset - Math.round(probeRatio));
+                  break;
+                }
+              }
+            }
+            if (correctedOffset !== null && correctedOffset !== formula.logicalOffset) {
+              formula = { logicalOffset: correctedOffset, coordOffset: 1 / Math.pow(10, correctedOffset) };
+              logRange = { from: toLogPrice(raw.from, formula), to: toLogPrice(raw.to, formula) };
+              const fixed = computeScaledLogRange(logRange, spanFactor, formula);
+              if (!fixed) return;
+              scale.setVisibleRange(fixed);
+              this.logScaleCache.set(cacheKey, { formula, logRange: fixed });
+              this.host.onPriceScaleWheel?.(hit.paneIndex, hit.side);
+              return;
+            }
+          }
+        }
+        this.logScaleCache.set(cacheKey, { formula, logRange: nextLog });
+      } else {
+        const nextLog = computeScaledLogRange(cached.logRange, spanFactor, cached.formula);
+        if (!nextLog) return;
+        scale.setVisibleRange(nextLog);
+        this.logScaleCache.set(cacheKey, { formula: cached.formula, logRange: nextLog });
+      }
+    } else {
+      this.logScaleCache.delete(cacheKey);
+      const range = scale.getVisibleRange();
+      if (!range) return;
+      const next = computeScaledPriceRange(range, spanFactor);
+      if (!next) return;
+      scale.setVisibleRange(next);
+    }
+    this.host.onPriceScaleWheel?.(hit.paneIndex, hit.side);
+  }
+
   /** Wheel zoom keeps the bar under the pointer where it is on the plot (falling back to the right edge outside the
-      plot); sideways wheel scrolls. Multiple wheel events in the same animation frame accumulate against
-      `pendingWheelRange` before Lightweight Charts applies its deferred paint. */
+      plot); sideways wheel scrolls. Wheel events over a pane's price axis vertically zoom that price scale instead.
+      Multiple time-axis wheel events in the same animation frame accumulate against `pendingWheelRange` before
+      Lightweight Charts applies its deferred paint. */
   private readonly wheel = (event: WheelEvent) => {
     event.preventDefault();
     event.stopPropagation();
     if (event.deltaX === 0 && event.deltaY === 0) return;
+    const axisHit = this.hitPriceAxis(event.clientX, event.clientY);
+    if (axisHit !== null) {
+      this.handlePriceAxisWheel(axisHit, event);
+      return;
+    }
     this.markUserDriven();
     const time = this.host.chart.timeScale();
     const baseRange = this.pendingWheelRange ?? time.getVisibleLogicalRange();
@@ -435,7 +701,12 @@ export class ChartNavigationController {
       appliedBars: this.host.getApplied(), deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode,
       sensitivity: this.wheelZoom, ...this.pointerAnchor(event, baseRange),
     });
-    if (Math.abs(next.from - baseRange.from) < 1e-7 && Math.abs(next.to - baseRange.to) < 1e-7) return;
+    if (Math.abs(next.from - baseRange.from) < 1e-7 && Math.abs(next.to - baseRange.to) < 1e-7) {
+      if (isLeftEdgeWheelDemand(baseRange, event.deltaX, event.deltaY)) {
+        this.emitLeftEdgeDemand({ from: baseRange.from, to: baseRange.to } as LogicalRange);
+      }
+      return;
+    }
     this.pendingWheelRange = next;
     time.setVisibleLogicalRange({ from: next.from, to: next.to });
     // Schedule AFTER setVisibleLogicalRange so FIFO rAF ordering guarantees LWC paints first.
@@ -483,6 +754,11 @@ export class ChartNavigationController {
   onVisibleRange(listener: (range: LogicalRange | null, interactive: boolean) => void): () => void {
     this.rangeListeners.add(listener);
     return () => this.rangeListeners.delete(listener);
+  }
+
+  onLeftEdgeDemand(listener: (range: LogicalRange) => void): () => void {
+    this.leftEdgeDemandListeners.add(listener);
+    return () => this.leftEdgeDemandListeners.delete(listener);
   }
 
   /** Another chart's crosshair, matched by time to the last bar at or before it (hidden when outside bar span or viewport). */

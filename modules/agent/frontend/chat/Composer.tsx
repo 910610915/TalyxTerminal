@@ -209,7 +209,7 @@ export function PermissionButton({ value, onChange, allowed }: { value: Permissi
 }
 
 /** Model and thinking in one button "GPT-5.6 Sol Medium ⌄": the models by connection, the levels, the
-    subagent switch (left out where subagents are set elsewhere: a bot's settings) and the way to add models. */
+    subagent switch (omitted for bots, which do not use subagents) and the way to add models. */
 export function ModelButton({ models, choices, onChoices, onManageModels, subagents = true, align = "end" }: {
   models: ModelChoice[]; choices: Pick<Choices, "model" | "thinking" | "subagents">; onChoices(changes: Partial<Choices>): void; onManageModels(): void;
   subagents?: boolean; align?: "start" | "end";

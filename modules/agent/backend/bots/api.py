@@ -15,6 +15,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn_detached
 
+from ..changes import humanize_action, is_raw_action_label
 from ..skills import SkillsService
 from .records import decode_rows, humanize_source, stamp
 
@@ -162,21 +163,37 @@ def project_bot(bots, ws, bot, ws_path=None, *, experience_summary=None):
     turn_ids = [row["turn_id"] for row in rows if row["turn_id"]]
     if turn_ids:
         placeholders = ",".join("?" for _ in turn_ids)
-        for turn_id, raw, undone in bots.db.execute(
-            f"SELECT ch.turn_id,ch.item,ch.undone FROM turn_changes ch "
+        change_rows = bots.db.execute(
+            f"SELECT ch.turn_id,ch.owner,ch.object_id,ch.item,ch.undone FROM turn_changes ch "
             f"WHERE ch.turn_id IN ({placeholders}) ORDER BY ch.rowid",
             turn_ids,
-        ):
-            item = json.loads(raw)
-            effects_by_turn[turn_id].append(
-                {
-                    "id": item["callId"],
-                    "kind": "memory" if item.get("memory") else "change",
-                    "label": item["label"],
-                    "undone": bool(undone),
-                    "reversible": item["reversible"],
-                }
+        ).fetchall()
+        parsed_rows = [(turn_id, owner, object_id, json.loads(raw), undone) for turn_id, owner, object_id, raw, undone in change_rows]
+        irreversible_objects = {
+            (turn_id, owner, object_id)
+            for turn_id, owner, object_id, item, _undone in parsed_rows
+            if object_id is not None and not item["reversible"]
+        }
+        for turn_id, owner, object_id, item, undone in parsed_rows:
+            label = item["label"]
+            raw_action = item.get("action")
+            if raw_action is None and item.get("objectId") is None and item.get("openTarget") is None and isinstance(label, str) and is_raw_action_label(label):
+                raw_action = label
+                label = humanize_action(label)
+            reversible = bool(item["reversible"]) and (
+                object_id is None or (turn_id, owner, object_id) not in irreversible_objects
             )
+            effect = {
+                "id": item["callId"],
+                "kind": "memory" if item.get("memory") else "change",
+                "label": label,
+                "what": item.get("kind"),
+                "undone": bool(undone),
+                "reversible": reversible,
+            }
+            if raw_action is not None:
+                effect["action"] = raw_action
+            effects_by_turn[turn_id].append(effect)
     month, totals, unpriced_extra = _aggregate_monthly_spend(bots, ws, key, budget, costs, time_zone)
     runs = []
     for row in rows:
@@ -314,7 +331,7 @@ def project_bot(bots, ws, bot, ws_path=None, *, experience_summary=None):
     for (line,) in bots.db.execute("SELECT conversation FROM bot_lines WHERE bot=?", (key,)):
         rules.update(r["action"] for r in bots.agent.permissions.list(line))
     return {
-        **bot,
+        **{k: v for k, v in bot.items() if k != "subagents"},
         "experienceMode": bots.experience.mode(bot),
         "experienceFolder": bots.experience.folder_virtual(bot),
         "experience": experience_summary if experience_summary is not None else bots.experience.summary_sync(ws, bot, ws_path),
@@ -626,6 +643,7 @@ async def dispatch(bots, ws, operation, args):
                             "AND json_extract(cause,'$.routineId')=?", (ws, args["id"]))
         bots.worker.cancel_routine_subscription(ws, args["id"])
         bots.worker.signal(ws)
+        bots.changed(ws)
         return None
     if operation == "retry":
         row = bots.db.execute(
@@ -638,6 +656,7 @@ async def dispatch(bots, ws, operation, args):
         with bots.store.transaction():
             bots.db.execute("UPDATE bot_wakes SET result=NULL WHERE id=?", (args["id"],))
         bots.worker.ensure(ws)
+        bots.changed(ws)
         return None
     if operation == "revert_run":
         row = bots.db.execute(
@@ -646,7 +665,10 @@ async def dispatch(bots, ws, operation, args):
         ).fetchone()
         if not row or not row["turn_id"]:
             raise ContractError("not_found", t("This run's changes are unavailable"))
-        return await bots.agent.changes.revert(ws, row[0], row[1], args["direction"])
+        try:
+            return await bots.agent.changes.revert(ws, row[0], row[1], args["direction"])
+        finally:
+            bots.changed(ws)
     if operation == "experience_read":
         return await bots.experience.read(ws, args["id"])
     if operation == "experience_save_file":

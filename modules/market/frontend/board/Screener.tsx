@@ -67,6 +67,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
   const [fillProgress, setFillProgress] = useState(0);
   const [problem, setProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
   const [sort, setSort] = useState<Sort | null>({ key: "pct", dir: -1 });
   const [openRow, setOpenRow] = useState<ScreenRowObj | null>(null);
   const [menu, setMenu] = useState(false);
@@ -229,6 +230,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     setFilling(false);
     setProblem(null);
     setNotice(null);
+    setMigrationNotice(null);
     setOpenRow(null);
   }, []);
 
@@ -258,6 +260,9 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
             script: sc.script,
             scriptPath: sc.scriptPath,
           });
+          if (sc.migrationNote) {
+            setMigrationNotice(sc.migrationNote);
+          }
         }
       }).catch(err => {
         if (mountedRef.current && loadDefReqId.current === defSeq) {
@@ -575,6 +580,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         setTitle(res.screen.name);
         setScriptPath(res.screen.scriptPath ?? null);
         setSaveDialog(prev => ({ ...prev, open: false }));
+        setMigrationNotice(null);
         const msg = mode === "script" ? t("Saved script") : t("Saved screen");
         setNotice(msg);
         flashSavedFeedback(t("Saved"));
@@ -695,7 +701,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       filling={filling}
       fillProgress={fillProgress}
       problem={problem}
-      notice={notice}
+      notice={notice ?? migrationNotice}
       menu={menu}
       menuQuery={menuQuery}
       menuSections={menuSections}
@@ -724,10 +730,11 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         setPendingRun(true);
         setProblem(null);
         setNotice(null);
+        setMigrationNotice(null);
       }}
       onScopeChange={handleScopeChange}
       onModeChange={handleModeChange}
-      onFormulaChange={val => { dirtyRef.current = true; setFormula(val); }}
+      onFormulaChange={val => { dirtyRef.current = true; setMigrationNotice(null); setFormula(val); }}
       onScriptChange={val => { dirtyRef.current = true; setScript(val); }}
       onUpdateCondition={updateCondition}
       onRemoveCondition={removeCondition}

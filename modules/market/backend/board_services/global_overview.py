@@ -235,13 +235,14 @@ class GlobalBoardService:
         force = bool((value or {}).get("force", False))
         groups = await in_worker(b.get_global_groups, workspace_id)
         targets = self._collect_global_targets(groups)
-        live_tc, live_tc_min = await self._refresh_global_targets(targets, force=force)
-        return await in_worker(self._build_global_payload, groups, targets, live_tc, live_tc_min)
+        live_tc, live_tc_min, live_tw_mis = await self._refresh_global_targets(targets, force=force)
+        return await in_worker(self._build_global_payload, groups, targets, live_tc, live_tc_min, live_tw_mis)
 
     @staticmethod
     def _collect_global_targets(groups: list[dict[str, Any]]) -> dict[str, Any]:
         y_syms: list[str] = []
         tc_pairs: list[tuple[str, str]] = []
+        tw_syms: list[str] = []
         precious_codes: list[str] = []
         crypto_venues: set[str] = set()
         crypto_pairs: list[tuple[str, str]] = []
@@ -260,6 +261,8 @@ class GlobalBoardService:
                 else:
                     if mkt_hint in ("CN", "HK"):
                         tc_pairs.append((mkt_hint, sym))
+                    elif mkt_hint == "TW" or sym.upper() in ("^TWII", "^TPEX") or sym.upper().endswith((".TW", ".TWO")):
+                        tw_syms.append(sym)
                     ys = _to_yahoo_symbol(sym, item.get("market"))
                     if ys:
                         y_syms.append(ys)
@@ -268,6 +271,7 @@ class GlobalBoardService:
             "y_syms": y_unique,
             "spark_err_key": f"yahoo_spark:{','.join(sorted(y_unique))}" if y_unique else "",
             "tc_pairs": tc_pairs,
+            "tw_syms": list(dict.fromkeys(tw_syms)),
             "precious": list(dict.fromkeys(precious_codes)),
             "crypto_venues": crypto_venues,
             "crypto_pairs": crypto_pairs,
@@ -275,7 +279,7 @@ class GlobalBoardService:
 
     async def _refresh_global_targets(
         self, targets: dict[str, Any], *, force: bool
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         b = self.board
         tasks: list[Any] = []
         if targets["y_syms"]:
@@ -291,12 +295,25 @@ class GlobalBoardService:
             await asyncio.gather(*tasks, return_exceptions=True)
         live_tc: dict[str, dict[str, Any]] = {}
         live_tc_min: dict[str, dict[str, Any]] = {}
+        live_tw_mis: dict[str, dict[str, Any]] = {}
+        coros: list[Any] = []
         if targets["tc_pairs"]:
-            live_tc, live_tc_min = await asyncio.gather(
-                b._fetch_tencent_batch(targets["tc_pairs"]),
-                b._fetch_tencent_minute_batch(targets["tc_pairs"], force=force),
-            )
-        return live_tc, live_tc_min
+            coros.append(b._fetch_tencent_batch(targets["tc_pairs"]))
+            coros.append(b._fetch_tencent_minute_batch(targets["tc_pairs"], force=force))
+        if targets.get("tw_syms"):
+            coros.append(b._tw.fetch_mis_quotes_safe(targets["tw_syms"]))
+        if coros:
+            res = await asyncio.gather(*coros, return_exceptions=True)
+            idx = 0
+            if targets["tc_pairs"]:
+                if isinstance(res[idx], dict):
+                    live_tc = res[idx]
+                if isinstance(res[idx + 1], dict):
+                    live_tc_min = res[idx + 1]
+                idx += 2
+            if targets.get("tw_syms") and isinstance(res[idx], dict):
+                live_tw_mis = res[idx]
+        return live_tc, live_tc_min, live_tw_mis
 
     def _build_global_payload(
         self,
@@ -304,9 +321,11 @@ class GlobalBoardService:
         targets: dict[str, Any],
         live_tc: dict[str, dict[str, Any]],
         live_tc_min: dict[str, dict[str, Any]] | None = None,
+        live_tw_mis: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         b = self.board
         tc_min = live_tc_min or {}
+        tw_mis = live_tw_mis or {}
         crypto_by_sym = {
             r["symbol"]: r
             for rows_c in b._crypto_snapshots.values()
@@ -316,7 +335,7 @@ class GlobalBoardService:
             {
                 "name": grp["name"],
                 "table": grp.get("table", 0),
-                "rows": [self._build_global_row(item, crypto_by_sym, live_tc, tc_min) for item in grp.get("items") or []],
+                "rows": [self._build_global_row(item, crypto_by_sym, live_tc, tc_min, tw_mis) for item in grp.get("items") or []],
             }
             for grp in groups
         ]
@@ -328,7 +347,7 @@ class GlobalBoardService:
         for cven in targets["crypto_venues"]:
             allowed_keys.add(f"crypto:{cven}:spot")
         scoped_errors = {k: msg for k in allowed_keys if (msg := b._localized_error(k))}
-        any_open = any(b._market_is_open(m) for m in ("a-shares", "us", "hk", "crypto"))
+        any_open = any(b._market_is_open(m) for m in ("a-shares", "us", "hk", "tw", "crypto"))
         return {"groups": out_groups, "marketOpen": any_open, "refreshedAt": iso_of_ns(now_ns()), "errors": scoped_errors}
 
     def _build_global_row(
@@ -337,6 +356,7 @@ class GlobalBoardService:
         crypto_by_sym: dict[str, dict[str, Any]],
         live_tc: dict[str, dict[str, Any]],
         live_tc_min: dict[str, dict[str, Any]] | None = None,
+        live_tw_mis: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         b = self.board
         sym = item["symbol"]
@@ -353,7 +373,7 @@ class GlobalBoardService:
         elif sym in crypto_by_sym or sym in b._crypto_sparks:
             self._overlay_global_crypto(base, sym, crypto_by_sym)
         else:
-            self._overlay_global_yahoo_tencent(base, sym, item.get("market"), live_tc, live_tc_min or {})
+            self._overlay_global_yahoo_tencent(base, sym, item.get("market"), live_tc, live_tc_min or {}, live_tw_mis or {})
 
         bp_v = None
         if item.get("isYield") and base.get("last") is not None and base.get("prev") is not None:
@@ -371,7 +391,7 @@ class GlobalBoardService:
             v, _, c = sym.partition(":")
             iid = ident.find_code(v, c)
             return ident.record(iid) if iid else None
-        for cand_m in (market_hint or "US", "CN", "HK", "FX", "US"):
+        for cand_m in (market_hint or "US", "CN", "HK", "TW", "FX", "US"):
             iid = ident.find_code(cand_m, sym)
             if iid:
                 return ident.record(iid)
@@ -420,6 +440,7 @@ class GlobalBoardService:
         market_hint: str | None,
         live_tc: dict[str, dict[str, Any]],
         live_tc_min: dict[str, dict[str, Any]] | None = None,
+        live_tw_mis: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         ys = _to_yahoo_symbol(sym, market_hint)
         if ys and ys in self.board._live_spark:
@@ -432,6 +453,13 @@ class GlobalBoardService:
                 base["intradaySpark"] = sp.get("intradaySpark") or sp["spark"]
         if sym in live_tc:
             overlay_tencent_with_spark_guard(base, live_tc[sym])
+        mis_q = (live_tw_mis or {}).get(sym.upper())
+        if mis_q:
+            overlay_tencent_with_spark_guard(base, {
+                "last": mis_q.get("last"),
+                "prevClose": mis_q.get("prevClose"),
+                "changePct": round(float(mis_q["changePercent"]), 2) if mis_q.get("changePercent") is not None else None,
+            })
         tc_min = (live_tc_min or {}).get(sym)
         if tc_min and tc_min.get("spark"):
             base["spark"] = tc_min["spark"]

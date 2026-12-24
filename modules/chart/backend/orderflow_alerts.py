@@ -14,6 +14,9 @@ from datetime import UTC, datetime
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from vocabulary.identity import is_sub_minute_timeframe
+from vocabulary.identity import timeframe_ms as _vocab_timeframe_ms
+
 from .feeds import Feed, ProjectedFeed
 
 LOG = logging.getLogger(__name__)
@@ -22,34 +25,27 @@ MAX_FP_BARS = 5_000
 MAX_DEDUP_CLOSED = 2_048
 
 _DAY_MS = 86_400_000
-_UNIT_MS = {
-    "s": 1_000,
-    "m": 60_000,
-    "h": 3_600_000,
-    "d": _DAY_MS,
-    "w": 7 * _DAY_MS,
-    "mo": 30 * _DAY_MS,
-    "y": 365 * _DAY_MS,
-}
 
 
 def timeframe_ms(timeframe: str | None) -> int | None:
     if not timeframe:
         return None
-    text = timeframe.strip()
-    digits = "".join(ch for ch in text if ch.isdigit())
-    unit = text[len(digits):]
-    if not digits:
+    try:
+        return _vocab_timeframe_ms(timeframe, approximate_calendar=True)
+    except ValueError:
         return None
-    count = int(digits)
-    unit_key = "mo" if unit == "M" else unit.lower()
-    base = _UNIT_MS.get(unit_key)
-    return count * base if base is not None and count > 0 else None
 
 
 def supports_footprint_timeframe(timeframe: str | None) -> bool:
-    ms = timeframe_ms(timeframe)
-    return ms is not None and ms <= _DAY_MS
+    if not timeframe:
+        return False
+    try:
+        if is_sub_minute_timeframe(timeframe):
+            return False
+        ms = _vocab_timeframe_ms(timeframe, approximate_calendar=True)
+    except ValueError:
+        return False
+    return ms is not None and 60_000 <= ms <= _DAY_MS
 
 
 def bar_time_ms(raw) -> int:

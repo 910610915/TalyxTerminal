@@ -9,6 +9,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from talyx_sdk import ContractError
@@ -70,7 +71,7 @@ def _memory(run, manifest):
     if run["objectKind"] == "strategy":
         from .strategy_settings import memory_bytes
 
-        return memory_bytes(settings, count, manifest.get("panelRows", rows))
+        return memory_bytes(settings, count, manifest.get("panelRows", rows), manifest=manifest)
     return 256 * 1024**2 + cells * 8 * 64
 
 
@@ -78,6 +79,63 @@ def _progress(call, record, stage, **values):
     if call is not None:
         call.progress(compact_progress({"runId": record["id"], "number": record["number"],
                                         "stage": stage, **values}))
+
+
+class _PrepareStageCall:
+    """Wrap ``call`` during prepare so fine-grained stages persist to ``run['stage']`` and emit run events."""
+
+    def __init__(
+        self,
+        call: Any,
+        store: Any,
+        services: Any,
+        run: dict[str, Any],
+        *,
+        min_progress_interval: float = 0.2,
+    ):
+        self._call = call
+        self._store = store
+        self._services = services
+        self._run_id = run["id"]
+        self._number = run["number"]
+        self._last_stage: str | None = run.get("stage")
+        self._min_progress_interval = float(min_progress_interval)
+        self._last_progress_emit: float = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        if self._call is None:
+            raise AttributeError(name)
+        return getattr(self._call, name)
+
+    def progress(self, payload: dict[str, Any]) -> None:
+        if isinstance(payload, dict):
+            stage = payload.get("stage")
+            stage_changed = isinstance(stage, str) and bool(stage) and stage != self._last_stage
+            if stage_changed:
+                self._last_stage = stage
+                updated = self._store.update(self._run_id, stage=stage)
+                _publish(self._services, updated)
+            if self._call is not None:
+                now = time.monotonic()
+                done = payload.get("done")
+                total = payload.get("total")
+                is_terminal_step = done is None or total is None or (
+                    isinstance(done, (int, float)) and isinstance(total, (int, float)) and done >= total
+                )
+                if (
+                    stage_changed
+                    or is_terminal_step
+                    or self._min_progress_interval <= 0.0
+                    or (now - self._last_progress_emit) >= self._min_progress_interval
+                ):
+                    self._last_progress_emit = now
+                    self._call.progress(compact_progress({
+                        "runId": self._run_id,
+                        "number": self._number,
+                        **payload,
+                    }))
+        elif self._call is not None:
+            self._call.progress(payload)
 
 
 async def _stop_tree(starting):
@@ -147,6 +205,19 @@ async def _stop(task):
         await asyncio.gather(task, return_exceptions=True)
 
 
+def _merge_precheck_args(args: dict[str, Any], precheck_info: dict[str, Any]) -> dict[str, Any]:
+    out = dict(args)
+    if precheck_info.get("depthConflictNote"):
+        out["depthConflictNote"] = precheck_info["depthConflictNote"]
+    if precheck_info.get("resolvedSource"):
+        out["resolvedSource"] = precheck_info["resolvedSource"]
+    if precheck_info.get("tickCoverageChecked"):
+        out["tickCoverageChecked"] = True
+    if precheck_info.get("autoFillFinancialRequests"):
+        out["autoFillFinancialRequests"] = precheck_info["autoFillFinancialRequests"]
+    return out
+
+
 class RunController:
     """A run has one owner from queue admission until workers stop and outputs are committed."""
 
@@ -170,7 +241,17 @@ class RunController:
                     freezes.remove_ref("run", run["id"])
                 self.release_environment(run)
         for path in self.scratch.glob("job-*"):
-            shutil.rmtree(path)
+            shutil.rmtree(path, ignore_errors=True)
+        mmap_root = self.scratch / "mmap"
+        if mmap_root.is_dir():
+            for child in list(mmap_root.iterdir()):
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                except OSError:
+                    continue
 
     def check_environment(self, run):
         environment = run["environment"]
@@ -227,6 +308,15 @@ class RunController:
         source = Path(obj["directory"]) if obj.get("directory") else None
         settings = dict(obj["settings"])
         settings.pop("inactiveParams", None)
+        if saved is None and isinstance(args, dict) and (
+            args.get("filingDateMode") is not None or args.get("rawFinancials") is not None
+        ):
+            eff_data = dict(settings.get("data") or {})
+            if args.get("filingDateMode") is not None:
+                eff_data["filingDateMode"] = args["filingDateMode"]
+            if args.get("rawFinancials") is not None:
+                eff_data["rawFinancials"] = args["rawFinancials"]
+            settings["data"] = eff_data
         if mode == "notebook_backtest":
             settings["params"] = {**settings.get("params", {}), **(args.get("params") or {})}
         if mode in ("sweep", "walk_forward"):
@@ -324,6 +414,11 @@ class RunController:
             obj = {**obj, "directory": str(self.store.run_dir(saved["id"]) / "source"), "entry": saved["entry"],
                    "settings": saved["settings"], "version": saved["objectVersion"]}
             freeze = saved["freezeId"]
+        from . import market_precheck
+
+        # Stage-1 local paid-source, source-depth conflict & real-tick gap precheck strictly BEFORE _admit() creates any qrun record.
+        precheck_info = await market_precheck.precheck_object_run(obj, args, services, call, freeze=freeze)
+        args = _merge_precheck_args(args, precheck_info)
         run = self._admit(adapter, mode, args, obj, services, saved)
         args = run["invocation"]
         run_id = run["id"]
@@ -334,9 +429,22 @@ class RunController:
                 async with self.queue.slot(owner=run_id, label=run["name"], interactive=mode == "single",
                                            memory=_memory(run, {})):
                     run = self.store.update(run_id, state=PREPARING, stage=PREPARING, startedAt=_now())
+                    _publish(services, run)
                     _progress(call, run, PREPARING)
                     prepared = {**run, "settings": {**run["settings"], "data": run["dataRequest"]}}
-                    fid = freeze or await adapter.prepare(prepared, args, services, call)
+                    prepare_call = _PrepareStageCall(call, self.store, services, run)
+                    if (
+                        not freeze
+                        and not args.get("cacheOnly")
+                        and args.get("autoFillFinancials")
+                        and args.get("autoFillFinancialRequests")
+                    ):
+                        await market_precheck.run_auto_fill_financials(
+                            services.ctx,
+                            args["autoFillFinancialRequests"],
+                            call=prepare_call,
+                        )
+                    fid = freeze or await adapter.prepare(prepared, args, services, prepare_call)
                     manifest = services.freeze_store.get(fid) if fid else None
                     if fid and manifest is None:
                         raise ContractError("not_found", t("Freeze {freeze_id} was not found.", freeze_id=fid))
@@ -347,7 +455,7 @@ class RunController:
                             services.freeze_store.add_ref(fid, "run", run_id, run["workspaceId"])
                         run = self.store.update(run_id, freezeId=fid, resolvedUntil=resolved[1],
                                                 inputDigest=manifest["keyHash"] if manifest else None)
-                result = await self._evaluate(run, services, args, call, run_id)
+                result = await self._evaluate(run, services, args, call, run_id, adapter=adapter)
                 run = self._finish(services, run, COMPLETED, **result)
                 if self.notifications is not None:
                     await self.notifications.long_run(run_id, t("Run finished"), run["name"], run["seconds"])
@@ -409,31 +517,43 @@ class RunController:
         self.check_environment(run)
         if run["id"] in self.analyses:
             raise ContractError("busy", t("This run is already being analyzed."))
+        adapter = services.registry.get(run["objectKind"])
         if run["runKind"] == "sweep" and kind != "expand_cell":
             from .run_restore import cell_params
 
             if args.get("cell") is None:
                 raise ContractError("invalid_input", t("Choose a sweep with a saved grid."))
-            adapter = services.registry.get(run["objectKind"])
             selected = cell_params(self.store.run_dir(run["id"]), run, args["cell"], adapter)
             run = {**run, "settings": {**run["settings"], "params": selected}}
+        # Host-side analysis preparation (e.g. paid precheck + tick coverage validation + real tick freeze for verify_on_ticks).
+        prepared_args = await adapter.prepare_analysis(kind, args, run, services, call)
+        verify_freeze_id = prepared_args.get("verifyFreezeId")
         key = "analysis-" + uuid4().hex
         _bind(services.library.store, {**run, "id": key}, "run_pending")
         self.analyses.add(run["id"])
         try:
+            if verify_freeze_id and services.freeze_store is not None:
+                services.freeze_store.add_ref(verify_freeze_id, "analysis", key, run["workspaceId"])
             with self._track(services, run, call, key):
-                result = await self._evaluate(run, services, args, call, key, analysis=kind)
-                if kind == "lookahead" and args.get("cell") is None:
+                result = await self._evaluate(run, services, prepared_args, call, key, analysis=kind, adapter=adapter)
+                if kind == "lookahead" and prepared_args.get("cell") is None:
                     self.store.update(run["id"], lookaheadBadge=result["data"])
                 return result
         finally:
             self.analyses.remove(run["id"])
             services.library.store.delete_owner_refs(key)
+            if verify_freeze_id and services.freeze_store is not None:
+                services.freeze_store.remove_ref("analysis", key)
 
-    async def _evaluate(self, run, services, args, call, key, *, analysis=None):
+    async def _evaluate(self, run, services, args, call, key, *, analysis=None, adapter=None):
         manifest = services.freeze_store.get(run["freezeId"]) if run["freezeId"] else None
         if run["freezeId"] and (not manifest or manifest["keyHash"] != run["inputDigest"]):
             raise ContractError("conflict", t("The frozen input manifest failed verification."))
+        eval_adapter = adapter
+        if eval_adapter is None and getattr(services, "registry", None) is not None:
+            eval_adapter = services.registry.get(run["objectKind"])
+        if eval_adapter is not None and hasattr(eval_adapter, "prepare_evaluation"):
+            args = await eval_adapter.prepare_evaluation(run, args, services, analysis=analysis)
         memory = _memory(run, manifest["meta"] if manifest else {})
         folder = self.store.run_dir(run["id"])
         async with self.queue.slot(owner=key, label=run["name"], interactive=run["runKind"] == "single", memory=memory):
@@ -456,6 +576,14 @@ class RunController:
                            "libraryRoot": str(services.library.root.parent)}
                 executable = run["environment"]["interpreterPath"]
                 if manifest and (manifest["meta"].get("requested") or {}).get("byCode"):
+                    meta = manifest["meta"]
+                    has_bars = bool(meta.get("partitions") or (meta.get("streams") or {}).get("bars"))
+                    if meta.get("eventMode") in ("quotes", "trades") or not has_bars:
+                        raise ContractError(
+                            "unsupported",
+                            t("Code-selected universes (universe='code') are not supported in pure-tick mode; select explicit symbols, a list, or switch eventMode to 'bars'."),
+                            details={"code": "code_universe_unsupported_in_tick_mode"},
+                        )
                     if analysis:
                         shutil.copyfile(folder / "membership.npz", work / "membership.npz")
                     else:

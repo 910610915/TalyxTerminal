@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import { TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, type TxMenuItem } from "@talyx/sdk";
 import { formatNumber } from "./format";
+import { isZeroText, sgn } from "./shared/format";
 import { KINDS, active, percent, type Kind, type ObjectList, type ObjectSummary, type Preset, type RunSummary } from "./objects";
 import type { LibraryRow } from "./library/api";
 
@@ -86,16 +87,19 @@ export function ObjectNavigation({list, all, onAll, query, onQuery, current, wor
   </div>;
 }
 
-/** A signal/factor shows its rank IC, strategies and allocations show total return or Sharpe. */
+/** A signal shows its rank IC, strategies and allocations show total return or Sharpe. */
 function lastNumber(run: RunSummary) {
   const rankIc = run.numbers?.rankIc ?? run.metrics?.rankIc;
   if (typeof rankIc === "number") {
-    return <span className="qx-meta tx-num" data-sign={Math.sign(rankIc)} title={t("Rank IC")}>
-      {rankIc > 0 ? "+" : rankIc < 0 ? "−" : ""}{Math.abs(rankIc).toFixed(4)}
+    const text = sgn(rankIc, 4);
+    return <span className="qx-meta tx-num" data-sign={isZeroText(text) ? 0 : Math.sign(rankIc)} title={t("Rank IC")}>
+      {text}
     </span>;
   }
   const total = run.metrics?.totalReturn ?? (typeof run.numbers?.totalReturn === "number" ? run.numbers.totalReturn : undefined);
-  return typeof total === "number" ? <span className="qx-meta tx-num" data-sign={Math.sign(total)}>{percent(total, 1)}</span> : null;
+  if (typeof total !== "number") return null;
+  const text = percent(total, 1);
+  return <span className="qx-meta tx-num" data-sign={isZeroText(text) ? 0 : Math.sign(total)}>{text}</span>;
 }
 
 function Row({item, nested, current, workspaceId, onOpen, onObject}: {item: ObjectSummary; nested?: boolean; current?: string; workspaceId: string | null;

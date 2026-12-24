@@ -7,6 +7,7 @@ import { SweepView, edgeNote, heatGrid } from "./SweepView";
 import type { SweepCase, SweepDetail, Walk } from "./types";
 import { pickedText, tradedSharpe, valuesText, walkNumbers, walkUnitShort } from "./WalkView";
 import { normalizeWalkDoc, validationApi } from "./api";
+import { buildSweepRequestBody } from "./useValidation";
 
 const axes = [
   { name: "lookback", label: "Lookback", values: [24, 48, 96] },
@@ -185,6 +186,7 @@ describe("Walk-forward helpers", () => {
     expect(continuous.walk?.handoff).toBe("continuous_carry");
     expect(continuous.walk?.reportBuilt).toBe(true);
     expect((continuous.figures.walk as { data: { meta: { role: string } }[] }).data[0].meta.role).toBe("main");
+    expect(walkUnitShort("hour")).toBe("h");
     expect(walkUnitShort("day")).toBe("d");
     expect(walkUnitShort("week")).toBe("wk");
     expect(walkUnitShort("month")).toBe("mo");
@@ -204,13 +206,13 @@ describe("Walk-forward helpers", () => {
     expect(legacy.walk?.trade).toBe(3);
     expect(legacy.walk?.handoff).toBeUndefined();
 
-    // #17: validateWalkForward forwards unit / trainLength / testLength to quant.validate_object
+    // #17: validateWalkForward forwards unit / trainLength / testLength / warmupDuration to quant.validate_object
     const callSpy = vi.fn(async () => ({ mode: "walk_forward", valid: true }));
     const wfCtx = { actions: { call: callSpy } } as unknown as ModuleContext;
     await validationApi(wfCtx).validateWalkForward(
       "obj_wf",
       [{ name: "fast", values: [5, 10] }],
-      { windowType: "rolling", unit: "week", trainLength: 12, testLength: 4 },
+      { windowType: "rolling", unit: "hour", trainLength: 24, testLength: 6, warmupDuration: "12h" },
     );
     expect(callSpy).toHaveBeenCalledWith(
       "quant.validate_object",
@@ -218,7 +220,7 @@ describe("Walk-forward helpers", () => {
         mode: "walk_forward",
         objectId: "obj_wf",
         axes: [{ name: "fast", values: [5, 10] }],
-        window: { windowType: "rolling", unit: "week", trainLength: 12, testLength: 4 },
+        window: { windowType: "rolling", unit: "hour", trainLength: 24, testLength: 6, warmupDuration: "12h" },
       },
       undefined,
     );
@@ -251,5 +253,19 @@ describe("ranges typed into validation settings", () => {
     const swept = planRanges([lookback, shorts, weighting] as never, { lookback: "24, 48", shorts: EVERY, weighting: EVERY });
     expect(swept.axes).toEqual([{ name: "lookback", values: [24, 48] }, { name: "shorts", values: [false, true] }, { name: "weighting", values: ["equal", "rank"] }]);
     expect(runWord(swept)).toBe("Sweep 8");
+  });
+
+  it("omits stale ofRunId when beforeLaunch modifies settings such as tick sweep 500ms throttle (A-M2)", () => {
+    const sampleAxes = [{ name: "fast", values: [5, 10] }];
+    expect(buildSweepRequestBody(sampleAxes, "run-prev-1")).toEqual({
+      axes: sampleAxes,
+      of: "run-prev-1",
+    });
+    expect(buildSweepRequestBody(sampleAxes, "run-prev-1", { omitOfRunId: true })).toEqual({
+      axes: sampleAxes,
+    });
+    expect(buildSweepRequestBody(sampleAxes, undefined)).toEqual({
+      axes: sampleAxes,
+    });
   });
 });

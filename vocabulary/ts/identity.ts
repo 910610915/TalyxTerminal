@@ -18,6 +18,9 @@ async function identity(prefix: string, value: Record<string, unknown>): Promise
   return prefix + [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 const UNIT_NS: Record<string, bigint> = { s: 1_000_000_000n, m: 60_000_000_000n, h: 3_600_000_000_000n, d: 86_400_000_000_000n, w: 604_800_000_000_000n };
+const APPROX_CALENDAR_MS: Record<string, number> = { mo: 30 * 86_400_000, y: 365 * 86_400_000 };
+const MINUTE_NS = 60_000_000_000n;
+const DAY_NS = 86_400_000_000_000n;
 export const ASSIGNED_ID = /^vi2_[a-f0-9]{32}$/;
 export function normalizeTimeframe(value: string): string {
   const trimmed = value.trim();
@@ -29,6 +32,28 @@ export function normalizeTimeframe(value: string): string {
 export function timeframeNanoseconds(value: string): bigint | null {
   const timeframe = normalizeTimeframe(value), count = BigInt(/^[0-9]+/.exec(timeframe)![0]), unit = timeframe.replace(/^[0-9]+/, "");
   return unit === "mo" || unit === "y" ? null : count * UNIT_NS[unit];
+}
+/** Length of a timeframe in milliseconds; preserves case for monthly '1M' vs minute '1m'. */
+export function timeframeMs(value: string, approximateCalendar = false): number | null {
+  const timeframe = normalizeTimeframe(value), count = Number(/^[0-9]+/.exec(timeframe)![0]), unit = timeframe.replace(/^[0-9]+/, "");
+  if (unit in APPROX_CALENDAR_MS) return approximateCalendar ? count * APPROX_CALENDAR_MS[unit] : null;
+  return Number((BigInt(count) * UNIT_NS[unit]) / 1_000_000n);
+}
+/** True when the timeframe is strictly shorter than 1 minute. */
+export function isSubMinuteTimeframe(value: string): boolean {
+  const ns = timeframeNanoseconds(value);
+  return ns !== null && ns < MINUTE_NS;
+}
+/** True when target bars are whole-number groups of base bars; isolates < 1m from >= 1m. */
+export function timeframeDivides(base: string, target: string, continuous = false): boolean {
+  const bTf = normalizeTimeframe(base), tTf = normalizeTimeframe(target);
+  if (bTf === tTf) return true;
+  const bNs = timeframeNanoseconds(bTf), tNs = timeframeNanoseconds(tTf);
+  if (bNs !== null && bNs < MINUTE_NS) return tNs !== null && tNs < MINUTE_NS && bNs < tNs && tNs % bNs === 0n;
+  if (tNs !== null && tNs < MINUTE_NS) return false;
+  const targetIntraday = tNs !== null && tNs < DAY_NS, baseIntraday = bNs !== null && bNs < DAY_NS;
+  if (!targetIntraday) return bTf === "1d" || (continuous && baseIntraday && bNs !== null && DAY_NS % bNs === 0n);
+  return bNs !== null && tNs !== null && bNs < tNs && tNs % bNs === 0n;
 }
 export async function instrumentId(record: Instrument): Promise<string> {
   if (record.identityVersion === 2) throw new Error("identityVersion 2 ids are assigned by Market, not computed");

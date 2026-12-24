@@ -19,8 +19,26 @@ const config = ts.getParsedCommandLineOfConfigFile(join(web, "tsconfig.json"), {
   ...ts.sys, onUnRecoverableConfigFileDiagnostic: diagnostic => { throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")); },
 });
 const files = config.fileNames.filter(file => !unloadable.some(folder => resolve(file).startsWith(folder)));
-const program = ts.createProgram(files, config.options);
-const diagnostics = ts.getPreEmitDiagnostics(program);
+const incrementalIdx = process.argv.indexOf("--incremental");
+const buildInfoPath = incrementalIdx !== -1 ? process.argv[incrementalIdx + 1] : null;
+
+let diagnostics;
+if (buildInfoPath) {
+  const options = { ...config.options, incremental: true, tsBuildInfoFile: resolve(buildInfoPath), noEmit: true };
+  const incHost = ts.createIncrementalCompilerHost(options);
+  const program = ts.createIncrementalProgram({ rootNames: files, options, host: incHost });
+  diagnostics = [
+    ...program.getConfigFileParsingDiagnostics(),
+    ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+    ...program.getSyntacticDiagnostics(),
+    ...program.getSemanticDiagnostics(),
+  ];
+  program.emit();
+} else {
+  const program = ts.createProgram(files, config.options);
+  diagnostics = ts.getPreEmitDiagnostics(program);
+}
 const host = { getCanonicalFileName: name => name, getCurrentDirectory: () => web, getNewLine: () => "\n" };
 if (diagnostics.length) {
   process.stderr.write(ts.formatDiagnostics(diagnostics, host));

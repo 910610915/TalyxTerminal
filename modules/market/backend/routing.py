@@ -24,19 +24,37 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 
 from . import derived
-from .common import DAY_NS, MarketError, now_ns, ns_of_date
-from .source_settings import SourceSettings
+from .common import DAY_NS, NS, MarketError, now_ns, ns_of_date
+from .source_settings import VALID_ROLES, SourceSettings
+from .sources.base import Source
+
+MINUTE_NS = 60 * NS
 
 INTERACTIVE, LIVE, QUOTES, JOBS = range(4)
 PRIORITY: contextvars.ContextVar[int] = contextvars.ContextVar("market_priority", default=INTERACTIVE)
-BILLING: contextvars.ContextVar[str] = contextvars.ContextVar("market_billing", default="free")
+
+
+@dataclass(frozen=True, slots=True)
+class BillingPolicy:
+    """Explicit billing authorization passed through planning, fetching, and source calls."""
+
+    mode: Literal["free", "paid"] = "free"
+    max_cost_usd: float | None = None
+
+    @property
+    def is_paid(self) -> bool:
+        return self.mode == "paid"
+
+
+FREE_BILLING = BillingPolicy("free")
+PAID_BILLING = BillingPolicy("paid")
 LIVE_KINDS = {"quotes", "trades", "order_book"}
 _STREAMABLE_KINDS = frozenset({
     "bars",
@@ -55,6 +73,7 @@ _STREAMABLE_KINDS = frozenset({
 })
 _HISTORY_PERIOD_KINDS = frozenset({
     "bars",
+    "quotes",
     "trades",
     "order_book",
     "funding_rate",
@@ -72,7 +91,7 @@ UNREACHED = {"source_unavailable", "network_unreachable"}
 _JOB_WORKERS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="market-jobs")
 
 
-async def in_worker(func, /, *args, **kwargs):
+async def in_worker(func, /, *args, **kwargs) -> Any:
     """``asyncio.to_thread`` on the workers of the caller's priority: a fetch job's work queues on its own threads,
     so a chart's read or a live session never waits behind a download."""
     pool = _JOB_WORKERS if PRIORITY.get() == JOBS else None
@@ -258,12 +277,70 @@ class Registry:
             raise MarketError("not_found", t("No data source {source_id}", source_id=source_id))
         return entry
 
+    @staticmethod
+    def is_usage_billed(entry: SourceEntry) -> bool:
+        """True when the source charges per request/usage (declared on source or extension descriptor)."""
+        return bool(getattr(entry.source, "usage_billed", False) or entry.descriptor.get("usageBilled"))
+
+    @staticmethod
+    def is_unkeyed_paid(entry: SourceEntry) -> bool:
+        """True for paid sources with optional credentials when no API key is configured (e.g. unkeyed Tardis)."""
+        return bool(
+            entry.descriptor.get("paid")
+            and entry.descriptor.get("credentials") == "optional"
+            and not getattr(entry.source, "key_configured", False)
+        )
+
+    @classmethod
+    def is_paid_tier(cls, entry: SourceEntry) -> bool:
+        """True when the source operates in its paid tier (paid subscription or usage-billed, not unkeyed free mode)."""
+        return bool(entry.descriptor.get("paid") and not cls.is_unkeyed_paid(entry))
+
+    def default_role(self, entry: SourceEntry) -> str:
+        """Derive a source's default role purely from its declared metadata (never hardcoding source IDs).
+
+        - Usage-billed sources default to ``supplement``.
+        - Optional-credential paid sources without a configured key (e.g. unkeyed Tardis) default to ``supplement``.
+        - Third-party extensions may declare ``defaultRole`` in their descriptor.
+        - All other free, free-key, and subscription paid sources default to ``preferred``.
+        """
+        if self.is_usage_billed(entry) or self.is_unkeyed_paid(entry):
+            return "supplement"
+        declared_default = entry.descriptor.get("defaultRole")
+        if declared_default in ("preferred", "supplement"):
+            return str(declared_default)
+        return "preferred"
+
+    def role(self, source_id: str) -> str:
+        """Effective single-source role: ``preferred``, ``supplement``, or ``disabled``."""
+        saved = self.saved.get(source_id, {})
+        explicit = saved.get("role")
+        if explicit in VALID_ROLES:
+            return str(explicit)
+        if saved.get("enabled") is False:
+            return "disabled"
+        entry = self.entries.get(source_id)
+        return self.default_role(entry) if entry is not None else "preferred"
+
+    def set_role(self, source_id: str, role: str, call=None) -> None:
+        self.entry(source_id)
+        if role not in VALID_ROLES:
+            raise MarketError("invalid_input", t("Unknown source role {role}", role=role))
+        self.preferences.write(
+            source_id,
+            "role",
+            {"role", "enabled"},
+            {"role": role, "enabled": role != "disabled"},
+            call,
+        )
+
     def enabled(self, source_id: str) -> bool:
-        return self.saved.get(source_id, {}).get("enabled", True)
+        return self.role(source_id) != "disabled"
 
     def set_enabled(self, source_id: str, value: bool, call=None) -> None:
-        self.entry(source_id)
-        self.preferences.write(source_id, "enabled", {"enabled"}, {"enabled": value}, call)
+        entry = self.entry(source_id)
+        target_role = self.default_role(entry) if value else "disabled"
+        self.set_role(source_id, target_role, call)
 
     def set_settings(self, source_id: str, values: dict, call=None) -> None:
         self.preferences.write(source_id, "settings", values.keys(), values, call)
@@ -396,7 +473,8 @@ class Registry:
         return None
 
     def rank(self, instrument: dict, kind: str, timeframe: str | None = None, *, history: bool = True,
-             include_unusable: bool = False, provider: str | None = None, key: str | None = None) -> list[tuple[str, dict]]:
+             include_unusable: bool = False, provider: str | None = None, key: str | None = None,
+             pit_mode: str | None = None) -> list[tuple[str, dict]]:
         """Sources able to serve this instrument and kind, best first, with the matching coverage row."""
         if kind == "derived_value":
             if not provider or not key:
@@ -410,7 +488,6 @@ class Registry:
         any_intraday = timeframe == "intraday"
         daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
         target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
-        billing_mode = BILLING.get()
         candidates = []
         now = now_ns()
         for source_id, entry in self.entries.items():
@@ -423,8 +500,32 @@ class Registry:
             for item in (coverage.get("rows") or ()):
                 if item["kind"] != kind or not _in_scope(item.get("scope") or {}, instrument):
                     continue
-                if not history and kind in _STREAMABLE_KINDS and item.get("live", "none") == "none":
+                if isinstance(entry.source, Source) and not entry.source.covers_instrument(source_id, instrument, kind):
                     continue
+                if kind == "financials":
+                    is_pit = bool(item.get("pointInTime"))
+                    is_stat = bool(item.get("statutoryLag"))
+                    if pit_mode == "strict":
+                        if not is_pit:
+                            continue
+                    elif pit_mode == "statutory_lag":
+                        if not (is_pit or is_stat):
+                            continue
+                    elif pit_mode is None:
+                        if not (is_pit or is_stat):
+                            continue
+                elif kind == "shares":
+                    is_pit = bool(item.get("pointInTime"))
+                    is_stat = bool(item.get("statutoryLag"))
+                    if pit_mode == "strict":
+                        if not is_pit:
+                            continue
+                    elif pit_mode == "statutory_lag":
+                        if not (is_pit or is_stat):
+                            continue
+                if not history and kind in _STREAMABLE_KINDS and item.get("live", "none") == "none":
+                    if not (kind == "quotes" and "quotes" in (entry.descriptor.get("supports") or ())):
+                        continue
                 item_periods = item.get("periods") or ()
                 if any_intraday:
                     periods = [p for p in item_periods if _intraday(p["timeframe"])]
@@ -442,25 +543,34 @@ class Registry:
                 if kind in entry.denied_kinds:
                     continue
                 first = min((period_start(p, "last", now) for p in periods), default=now)
-                live = {"realtime": 2, "delayed": 1, "none": 0}[item["live"]]
-                is_paid = bool(entry.descriptor.get("paid"))
-                key_configured = bool(getattr(entry.source, "key_configured", False))
-                usage_billed = bool(getattr(entry.source, "usage_billed", False))
-                unkeyed_paid = bool(
-                    is_paid
-                    and entry.descriptor.get("credentials") == "optional"
-                    and not key_configured
-                )
-                defer_usage_billed = bool(usage_billed and billing_mode != "paid")
-                paid_active = bool(is_paid and not unkeyed_paid and not defer_usage_billed)
+                live = {"realtime": 2, "delayed": 1, "none": 0}.get(item.get("live", "none"), 0)
+                role = self.role(source_id)
+                role_rank = 1 if role == "supplement" else 0
+                unkeyed_paid = self.is_unkeyed_paid(entry)
+                # Ranking within usable sources:
+                # 1. preferred (0) strictly before supplement (1)
+                # 2. paid subscription / promoted paid (0) before free tier (1);
+                #    keyless free and free-key share the same free tier (1) ordered by delisted/PIT & depth.
+                # 3. unkeyed optional-paid sources rank behind keyed sources within their role.
+                paid_tier = 0 if self.is_paid_tier(entry) else 1
                 recent_only = bool(history and item.get("historyRole") == "recent_only" and kind not in LIVE_KINDS)
+                if kind in ("financials", "shares") and pit_mode == "statutory_lag":
+                    # In statutory_lag mode: paid full PIT > free full statements (incl. statutory_lag) > free partial PIT.
+                    completeness_rank = 1 if item.get("completeness") == "partial" else 0
+                    pit_pref = (completeness_rank, 0 if item.get("statutoryLag") else 1)
+                elif kind == "financials":
+                    completeness_rank = 1 if item.get("completeness") == "partial" else 0
+                    pit_pref = (completeness_rank, 0 if item.get("pointInTime") else 1)
+                else:
+                    pit_pref = (0 if item.get("delisted") or item.get("pointInTime") else 1, 0)
                 key = (
                     0 if usable else 1,
-                    1 if defer_usage_billed else 0,
+                    role_rank,
                     1 if unkeyed_paid else 0,
                     1 if recent_only else 0,
-                    0 if paid_active else 1,
-                    0 if item.get("delisted") or item.get("pointInTime") else 1,
+                    paid_tier,
+                    pit_pref[0],
+                    pit_pref[1],
                     first,
                     -live if kind in LIVE_KINDS or not history else 0,
                     0 if "bulk" in entry.descriptor["supports"] else 1,
@@ -489,9 +599,38 @@ class Registry:
                 return item
         return None
 
-    async def call(self, source_id: str, method: str, *args, priority: int | None = None):
+    async def call(
+        self,
+        source_id: str,
+        method: str,
+        *args,
+        priority: int | None = None,
+        billing: BillingPolicy | None = None,
+    ):
         """One source request through the source's gate; rate limits close the gate."""
         entry = self.entry(source_id)
+        if self.role(source_id) == "disabled":
+            raise MarketError(
+                "source_unavailable",
+                t("Data source {source} is disabled", source=entry.descriptor.get("name") or source_id),
+                source_id=source_id,
+            )
+        policy = billing or FREE_BILLING
+        if (
+            method == "history"
+            and self.is_usage_billed(entry)
+            and not policy.is_paid
+            and not getattr(entry.source, "accepts_billing_policy", False)
+        ):
+            raise MarketError(
+                "payment_required",
+                t(
+                    "{Source} historical data is billed per request; estimate cost and run fetch with billing='paid'",
+                    Source=entry.descriptor["name"],
+                ),
+                source_id=source_id,
+                status=402,
+            )
         priority = PRIORITY.get() if priority is None else priority
         from talyx_sdk import rest_queue
         token = rest_queue.PRIORITY.set({INTERACTIVE: rest_queue.INTERACTIVE, LIVE: rest_queue.LIVE,
@@ -501,7 +640,11 @@ class Registry:
         if not metered:
             await entry.gate.acquire(priority)
         try:
-            answer = await getattr(entry.source, method)(source_id, *args)
+            fn = getattr(entry.source, method)
+            if method == "history" and getattr(entry.source, "accepts_billing_policy", False):
+                answer = await fn(source_id, *args, billing=policy)
+            else:
+                answer = await fn(source_id, *args)
         except MarketError as exc:
             if exc.code == "rate_limited" or exc.status == 429:
                 entry.gate.cool(exc.retry_at or now_ns() + 60 * 10**9, exc.message)
@@ -534,7 +677,11 @@ def _divides_intraday(base: str, target_ns: int | None) -> bool:
     if target_ns is None:
         return True
     base_ns = timeframe_nanoseconds(base)
-    return base_ns is not None and base_ns <= target_ns and target_ns % base_ns == 0
+    if base_ns is None:
+        return False
+    if (base_ns < MINUTE_NS) != (target_ns < MINUTE_NS):
+        return False
+    return base_ns <= target_ns and target_ns % base_ns == 0
 
 
 def _in_scope(

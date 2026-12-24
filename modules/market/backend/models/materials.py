@@ -341,11 +341,20 @@ class Operation7(Model):
     op: Literal["test_all"]
 
 
+class Operation8(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    op: Literal["set_role"]
+    source: str
+    role: Literal["preferred", "supplement", "disabled"]
+
+
 class WriteSourceInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
-    operation: Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7
+    operation: Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7 | Operation8
 
 
 class WriteSourceOutput(RootModel[WriteSourceResult]):

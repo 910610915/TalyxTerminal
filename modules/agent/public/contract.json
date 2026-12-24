@@ -487,6 +487,12 @@
  },
  "streams": {},
  "events": {
+  "bots_changed": {
+   "description": "A workspace's bots, groups, routines or runs changed; read them again.",
+   "payload": {
+    "$ref": "#/$defs/BotsChanged"
+   }
+  },
   "conversation_changed": {
    "description": "A conversation got new events; read them from the conversation's event cursor.",
    "payload": {
@@ -692,6 +698,21 @@
     "op"
    ],
    "title": "BotLists",
+   "type": "object"
+  },
+  "BotsChanged": {
+   "additionalProperties": false,
+   "properties": {
+    "workspaceId": {
+     "minLength": 1,
+     "title": "Workspaceid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "workspaceId"
+   ],
+   "title": "BotsChanged",
    "type": "object"
   },
   "Budget": {
@@ -2789,7 +2810,7 @@
   }
  },
  "migration": {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "replacePaths": [
    "data/models.sqlite",
    "data/search.json",

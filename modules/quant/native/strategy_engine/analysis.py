@@ -290,7 +290,7 @@ def run_walk_forward_lookahead_check(
 
     clock_ns = (
         data.open_times_ns
-        if unit in ("day", "week")
+        if unit in ("hour", "day", "week")
         else (data.daily_day_ids.astype(np.int64) - 719163) * 86_400_000_000_000
     )
     windows = _compute_walk_windows(clock_ns, window_type=window_type, unit=unit, train_length=train_len, test_length=test_len)

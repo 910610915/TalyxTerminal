@@ -1,7 +1,7 @@
 /* Passive snapshot item detail pane: plain-text version selector, manual rerun v(N+1) / import new version,
    one-click downstream object creation, ref-protected deletion, and Overview / Values / Versions tabs. */
 import { t } from "../i18n";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   TxButton,
   TxIcon,
@@ -13,6 +13,7 @@ import {
   type TxMenuItem,
 } from "@talyx/sdk";
 import { useEvent } from "../objects";
+import { openRunInChart } from "../shared/openInChart";
 import { mdy, nf } from "./format";
 import type {
   DownstreamTarget,
@@ -138,9 +139,20 @@ export function LibraryItem({
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [rerunning, setRerunning] = useState(false);
+  const [rerunCancelled, setRerunCancelled] = useState(false);
+  const rerunAbortRef = useRef<AbortController | null>(null);
+  const [openingChart, setOpeningChart] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SnapshotVersion | null>(null);
   const workspaceId = ctx.workspace.identity.get()?.workspaceId ?? null;
+
+  useEffect(() => {
+    setRerunCancelled(false);
+    return () => {
+      rerunAbortRef.current?.abort();
+      rerunAbortRef.current = null;
+    };
+  }, [itemId, versionId]);
 
   useEffect(() => {
     let live = true;
@@ -196,12 +208,20 @@ export function LibraryItem({
   const canImportNewVersion = item.kind === "signal" || item.kind === "strategy_returns";
 
   const triggerRerun = () => {
+    if (rerunning) return;
+    rerunAbortRef.current?.abort();
+    const controller = new AbortController();
+    rerunAbortRef.current = controller;
     setRerunning(true);
+    setRerunCancelled(false);
     void api
-      .rerun(item.itemId, { baseVersionId: version.versionId })
+      .rerun(item.itemId, { baseVersionId: version.versionId, signal: controller.signal })
       .then(
         published => {
-          setRerunning(false);
+          if (rerunAbortRef.current === controller) {
+            rerunAbortRef.current = null;
+            setRerunning(false);
+          }
           toast({
             title: t("Published {name} v{version}", { name: published.name, version: published.version }),
           });
@@ -209,13 +229,31 @@ export function LibraryItem({
           setTick(v => v + 1);
         },
         reason => {
-          setRerunning(false);
+          if (rerunAbortRef.current === controller) {
+            rerunAbortRef.current = null;
+            setRerunning(false);
+          }
+          const isAborted = controller.signal.aborted
+            || (reason instanceof DOMException && reason.name === "AbortError")
+            || (reason instanceof Error && reason.name === "AbortError");
+          if (isAborted) {
+            setRerunCancelled(true);
+            toast({
+              title: t("Recalculation cancelled"),
+              tone: "info",
+            });
+            return;
+          }
           toast({
             title: reason instanceof Error ? reason.message : String(reason),
             tone: "failed",
           });
         },
       );
+  };
+
+  const cancelRerun = () => {
+    rerunAbortRef.current?.abort();
   };
 
   const createDownstream = (target: DownstreamTarget) => {
@@ -270,6 +308,24 @@ export function LibraryItem({
         setSwitchingId(null);
         toast({
           title: reason instanceof Error ? reason.message : String(reason),
+          tone: "failed",
+        });
+      },
+    );
+  };
+
+  const canOpenChart = item.kind === "strategy_returns" && version.runAvailable && Boolean(version.runId);
+  const openInChart = () => {
+    if (!version.runId || openingChart) return;
+    setOpeningChart(true);
+    const cell = typeof version.meta.cell === "number" ? version.meta.cell : null;
+    void openRunInChart(ctx, { runId: version.runId, cell }).then(
+      () => { setOpeningChart(false); },
+      reason => {
+        setOpeningChart(false);
+        toast({
+          title: t("Could not open in Chart"),
+          detail: reason instanceof Error ? reason.message : String(reason),
           tone: "failed",
         });
       },
@@ -334,16 +390,30 @@ export function LibraryItem({
                 </TxButton>
               )
             ) : (
-              <TxButton
-                size="sm"
-                loading={rerunning}
-                disabled={rerunning || !version.canRerun}
-                title={version.rerunReason ?? t("Recalculate this version without changing its consumers.")}
-                onClick={triggerRerun}
-              >
-                <TxIcon name="refresh" />
-                {t("Update from v{version}", { version: version.version })}
-              </TxButton>
+              <>
+                <TxButton
+                  size="sm"
+                  loading={rerunning}
+                  disabled={rerunning || !version.canRerun}
+                  title={version.rerunReason ?? t("Recalculate this version without changing its consumers.")}
+                  onClick={triggerRerun}
+                >
+                  <TxIcon name="refresh" />
+                  {t("Update from v{version}", { version: version.version })}
+                </TxButton>
+                {rerunning && (
+                  <TxButton
+                    size="sm"
+                    variant="quiet"
+                    onClick={cancelRerun}
+                  >
+                    {t("Cancel")}
+                  </TxButton>
+                )}
+                {rerunCancelled && !rerunning && (
+                  <span className="lb-t3" role="status">{t("Recalculation cancelled")}</span>
+                )}
+              </>
             )}
 
             <TxMenu
@@ -361,6 +431,19 @@ export function LibraryItem({
                 </TxButton>
               }
             />
+
+            {canOpenChart && (
+              <TxButton
+                size="sm"
+                variant="quiet"
+                disabled={openingChart}
+                title={t("Open this strategy snapshot in Chart")}
+                onClick={openInChart}
+              >
+                <TxIcon name="arrow-up-right" />
+                {t("Open in Chart")}
+              </TxButton>
+            )}
 
             {version.runAvailable && version.runId && (
               <TxButton

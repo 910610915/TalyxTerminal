@@ -47,13 +47,13 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 ## 官方模块
 
 **[Chart](../../modules/chart/README.md)：看图和盯盘。** TradingView 风格的图表，指标用 Python 写。
-- 几十个内置指标，十几种图型（含平均 K 线、砖形图、卡吉图、点数图），5 万根滑动窗口支持无限历史浏览，一个工作区最多八张联动的图
+- 几十个内置指标，十几种图型（含平均 K 线、砖形图、卡吉图、点数图），支持秒级（`1s`–`30s`）至日线周期、5 万根滑动窗口无限历史浏览、多图拖拽调比例、主/附图独立纵轴滚轮缩放，一个工作区最多八张联动的图
 - 指标就是 Python：Pine 能表达的都能写，还能用 scikit-learn、PyTorch 这类库，把机器学习模型直接画到图上
 - 订单流足迹图（Footprint）、流动性热力图和盘口深度（DOM），以及图上财报、宏观与新闻标记；价格、指标和画线警报；K 线回放；按指标条件筛选一组品种
 
 **[Quant](../../modules/quant/README.md)：量化研究和回测。** 从一个想法走到一个信得过的策略，全部运行在统一的 Python 3.13 环境中。
-- 信号研究：支持一行公式、多因子合成、表格机器学习模型（LightGBM、XGBoost、CatBoost、scikit-learn）或自定义 Python，几秒内查看 Rank IC、ICIR、分组收益和模拟多空组合
-- 策略回测：多市场多币种按 K 线模拟下单和账户（覆盖股票、加密现货/永续、外汇与 MT5 CFD），计入手续费、印花税、价差、融券、隔夜息与资金费率，支持参数扫描、连续带仓滚动验证、未来数据检查以及包含净值、回撤、危机时段、风格归因、成本和容量的完整报告
+- 信号研究：支持一行公式（含 37 项标准化时点财务与估值指标）、批量公式快评、多因子合成、表格机器学习模型（LightGBM、XGBoost、CatBoost、scikit-learn）或自定义 Python，几秒内查看 Rank IC、ICIR、分组收益和模拟多空组合
+- 策略回测：原生编译 Rust 策略引擎覆盖 8 套市场规则（美股、A 股、港股、台股、加密现货/永续、外汇贵金属与 MT5 CFD），支持 K 线、柱内放大与逐笔级回测，计入手续费、印花税、价差、融券、隔夜息与资金费率，支持参数扫描、连续带仓滚动验证、逐笔复验、未来数据检查以及包含净值、回撤、危机时段、风格归因、成本和容量的完整报告
 - 资产配置（14 种内置方法或自定义 Python）、Python 笔记本，以及版本化快照资料库，供下游研究与策略复用
 
 <p align="center"><img src="../../.github/assets/screenshot-quant-results.png" alt="Quant 策略结果"></p>
@@ -66,9 +66,9 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="正在工作的 Bot"></p>
 
 **[Market](../../modules/market/README.md)：实时市场面板与所有行情数据的地基。** 别的模块都向 Market 要数据；数据从哪来、怎么存，是 Market 的事。
-- 覆盖全球、美股、A 股、港股与加密货币的实时总览和热力云图，含涨跌广度、行业板块图、财报、异动榜与自选股
-- 支持自定义公式的全市场选股器，以及整合宏观数据、财报与新闻的事件日历
-- 开箱即用的免费数据源（含免费 A/港股分时），内置免 OpenD 的 Futu OpenAPI 并支持对接本机 MetaTrader 5（外汇、黄金、股指与 CFD）；读数据先读本机、离线可用，填上付费数据源的 key 即可自动切换
+- 覆盖全球、美股、A 股、港股、台股与加密货币的实时总览和热力云图，含涨跌广度、行业板块图、三大法人净买卖、财报、异动榜与自选股
+- 支持标准化财务指标与自定义公式的全市场选股器、流式本地数据导入（CSV/TSV/Parquet、MT5/Tickstory、秒级与逐笔），以及整合宏观数据、财报与新闻的事件日历
+- 开箱即用的免费数据源（含免 Key 台湾证交所/柜买官方源、免费 SEC EDGAR/东财/BaoStock 财务及免费 A/港股分时），内置免 OpenD 的 Futu OpenAPI 并支持对接本机 MetaTrader 5（外汇、黄金、股指与 CFD）；读数据先读本机、离线可用，填上付费数据源的 key 即可自动切换
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 美股总览与标普 500 热力云图"></p>
 
@@ -88,6 +88,7 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 
 ```powershell
 uv sync --python 3.13 --locked
+.\.venv\Scripts\python.exe -B scripts/build_quant_engine.py --build
 npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```

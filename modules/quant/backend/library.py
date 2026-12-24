@@ -73,7 +73,7 @@ class Library:
             return
         self.ctx.publish("library_changed", payload)
 
-    def _resolve_item_and_version(self, args: dict) -> tuple[dict, dict | None]:
+    def _resolve_item_and_version(self, args: dict) -> tuple[dict, dict]:
         version_id = args.get("versionId")
         item_id = args.get("itemId")
         name = args.get("name")
@@ -226,8 +226,6 @@ class Library:
 
     async def read_values(self, args: dict) -> dict:
         item, version = self._resolve_item_and_version(args)
-        if version is None:
-            raise ContractError("not_found", t("Snapshot version was not found."))
 
         frame = await asyncio.to_thread(self.store.read_values_frame, version["versionId"])
         filtered = await asyncio.to_thread(
@@ -364,7 +362,9 @@ class Library:
             if version and not self.store.get_version(version["versionId"]):
                 if prep:
                     self.ctx.environments.release(prep, "quant-version:" + version["versionId"])
-                shutil.rmtree(self.store.values_root / version["versionId"])
+                version_dir = self.store.values_root / version["versionId"]
+                if version_dir.exists():
+                    shutil.rmtree(version_dir, ignore_errors=True)
         self._emit_changed(item, version, "published", fact=fact)
         return self.receipt(item, version)
 
@@ -376,7 +376,9 @@ class Library:
             raise ContractError("not_found", t("Snapshot version {version_id} does not exist.", version_id=version_id))
         item = self.store.get_item(item_id=ver["itemId"])
         result = self.deletions.commit(version_id, workspace, call, token, freeze_store=self.freeze_store)
-        shutil.rmtree(self.store.values_root / version_id)
+        version_dir = self.store.values_root / version_id
+        if version_dir.exists():
+            shutil.rmtree(version_dir)
         execution = ver["meta"].get("execution")
         if execution and execution["environment"]["preparationId"]:
             self.ctx.environments.release(execution["environment"]["preparationId"], "quant-version:" + version_id)

@@ -7,6 +7,8 @@
    6. Price overlay & settings (overlay — RunPrice chart.layer_chart, cross-section values table, settings snapshot)
    7. Conditional (windows — Rolling windows & baseline / multi-factor weights). */
 import { ChapterBody, Report, useReportVisit } from "../shared/Report";
+import { KeyValueTable, ReportCard, ReportFigure, SignedCell } from "../shared/ReportPrimitives";
+import { FundamentalsDataNotes, StatutoryLagNoticeLine } from "../shared/FundamentalsControls";
 import { t } from "../i18n";
 import { useMemo, useState } from "react";
 import { useProjection } from "../shared/projection";
@@ -64,6 +66,10 @@ const SIGNAL_SETTING_LABELS: Record<string, () => string> = {
   "data.index": () => t("Index"),
   "data.universe": () => t("Universe"),
   "data.candidates": () => t("Candidates"),
+  "data.freezeId": () => t("Pinned snapshot"),
+  "data.filingDateMode": () => t("Filing dates"),
+  "data.rawFinancials": () => t("Raw financial fields"),
+  freezeId: () => t("Pinned snapshot"),
   minNames: () => t("Min names"),
   libraryInputs: () => t("Library inputs"),
   returnClock: () => t("Return clock"),
@@ -105,13 +111,16 @@ const SIGNAL_SETTING_LABELS: Record<string, () => string> = {
   "hyperparams.alpha": () => t("Regularization (alpha)"),
 };
 
-const SIGNAL_SKIP_KEYS = new Set(["data.freezeId", "data.extras", "data.byCode", "freezeId"]);
+const SIGNAL_SKIP_KEYS = new Set(["data.extras", "data.byCode"]);
 
 function formatSignalSettingValue(key: string, v: unknown): string {
   if (typeof v === "boolean") return v ? t("On") : t("Off");
   if (key === "mode") return signalModeLabel(String(v) as SignalMode);
   if (key === "data.adjustment") {
     return v === "split_dividend" ? t("Split & dividend") : v === "split" ? t("Split only") : v === "raw" ? t("Unadjusted") : String(v);
+  }
+  if (key === "data.filingDateMode") {
+    return v === "statutory_lag" ? t("Statutory deadline when unavailable") : t("Actual filing date only");
   }
   if (key === "data.timeframe") return intervalName(String(v));
   if ((key === "data.until" || key === "data.end") && v === "latest") return t("Latest close");
@@ -127,6 +136,10 @@ function formatSignalSettingValue(key: string, v: unknown): string {
     return v === "industry" ? t("Industry") : v === "size" ? t("Size") : v === "industry+size" ? t("Industry + Size") : t("None");
   }
   if (key === "negativeIc") return v === "clip_zero" ? t("Clip to zero") : t("Flip sign");
+  if (key === "costBps" && typeof v === "number") return `${v} ${t("bps")}`;
+  if (key === "borrowPct" && typeof v === "number") return `${v}%`;
+  if ((key === "holding" || key === "delay") && typeof v === "number") return `${v} ${t("bars")}`;
+  if (key === "filters.newListingDays" && typeof v === "number") return `${v}d`;
   if (key === "filters.illiquidPercentile" && typeof v === "number") return `${Math.round(v * 100)}%`;
   if (key === "minCoverage" && typeof v === "number") return `${Math.round(v * 100)}%`;
   return String(v);
@@ -269,72 +282,57 @@ export function SignalResults({
                 { label: t("Max drawdown"), value: retTab.maxDrawdown != null ? pc(retTab.maxDrawdown, 1) : "—" },
               ]}
             />
-            <section className="sg-card">
-              <TxRegionHead title={t("Quantile & long-short cumulative returns")} sub={portfolioBasis(retTab)} />
-              <div className="sg-card-pad">
-                {quantileFig ? (
-                  <div className="fx-rch" data-size="l"><Plot figure={quantileFig} ariaLabel={t("Quantile cumulative returns")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No quantile return series available.")}</p>
-                )}
-              </div>
-            </section>
+            <StatutoryLagNoticeLine notice={retTab.fundamentalsNotice} />
+            <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Quantile & long-short cumulative returns")} sub={portfolioBasis(retTab)}>
+              <ReportFigure figure={quantileFig} size="l" ariaLabel={t("Quantile cumulative returns")} empty={t("No quantile return series available.")} />
+            </ReportCard>
             {retTab.diagnostics && <>
-              <section className="sg-card">
-                <TxRegionHead title={t("Forward returns by score group")} sub={t("Fixed holding period · before costs")} />
-                <div className="fx-rtable sg-card-pad">
-                  <table className="fx-g">
-                    <thead><tr><th className="l">{t("Group")}</th><th>{t("Mean return")}</th><th>{t("Periods")}</th></tr></thead>
-                    <tbody>
-                      {retTab.diagnostics.forward.map(row => <tr key={row.group}>
-                        <td className="l">{row.group}</td><td>{row.mean == null ? "—" : pc(row.mean, 2)}</td><td>{row.observations}</td>
-                      </tr>)}
-                      <tr><td className="l">{t("Highest minus lowest")}</td>
-                        <td>{retTab.diagnostics.spread == null ? "—" : pc(retTab.diagnostics.spread, 2)}</td>
-                        <td>{retTab.diagnostics.pairedSpreads}</td></tr>
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-              <section className="sg-card">
-                <TxRegionHead title={t("Event study")} sub={t("5 bars before to 20 bars after the signal close")} />
-                <div className="fx-rch sg-card-pad" data-size="m">
-                  <Plot figure={eventFigure(retTab.diagnostics)} ariaLabel={t("Event study")} />
-                </div>
-              </section>
+              <ReportCard className="sg-card" bodyClassName="fx-rtable sg-card-pad" title={t("Forward returns by score group")} sub={t("Fixed holding period · before costs")}>
+                <table className="fx-g">
+                  <thead><tr><th className="l">{t("Group")}</th><th>{t("Mean return")}</th><th>{t("Periods")}</th></tr></thead>
+                  <tbody>
+                    {retTab.diagnostics.forward.map(row => <tr key={row.group}>
+                      <td className="l">{row.group}</td><td>{row.mean == null ? "—" : pc(row.mean, 2)}</td><td>{row.observations}</td>
+                    </tr>)}
+                    <tr><td className="l">{t("Highest minus lowest")}</td>
+                      <td>{retTab.diagnostics.spread == null ? "—" : pc(retTab.diagnostics.spread, 2)}</td>
+                      <td>{retTab.diagnostics.pairedSpreads}</td></tr>
+                  </tbody>
+                </table>
+              </ReportCard>
+              <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Event study")} sub={t("5 bars before to 20 bars after the signal close")}>
+                <ReportFigure figure={eventFigure(retTab.diagnostics)} size="m" ariaLabel={t("Event study")} empty={t("No quantile return series available.")} />
+              </ReportCard>
             </>}
             {retTab.annual?.length > 0 && (
-              <section className="sg-card">
-                <TxRegionHead title={t("By year")} sub={t("Annual Rank IC and long-short net return")} />
-                <div className="fx-rtable sg-card-pad">
-                  <table className="fx-g">
-                    <thead>
-                      <tr>
-                        <th className="l">{t("Year")}</th>
-                        <th>{t("Rank IC")}</th>
-                        <th>{t("Long-short net")}</th>
-                        <th>{t("Newey-West t")}</th>
-                        <th>{t("Valid periods")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {retTab.annual.map(row => {
-                        const nwT = row.t ?? row.sharpe;
-                        const days = row.days ?? row.validDays;
-                        return (
-                          <tr key={row.year}>
-                            <td className="l">{row.year}</td>
-                            <td className={toneClass(row.rankIc)}>{row.rankIc != null ? sgn(row.rankIc, 4) : "—"}</td>
-                            <td className={toneClass(row.longShortNet)}>{row.longShortNet != null ? pc(row.longShortNet, 2) : "—"}</td>
-                            <td>{nwT != null ? nf(nwT, 2) : "—"}</td>
-                            <td>{days != null ? String(days) : "—"}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <ReportCard className="sg-card" bodyClassName="fx-rtable sg-card-pad" title={t("By year")} sub={t("Annual Rank IC and long-short net return")}>
+                <table className="fx-g">
+                  <thead>
+                    <tr>
+                      <th className="l">{t("Year")}</th>
+                      <th>{t("Rank IC")}</th>
+                      <th>{t("Long-short net")}</th>
+                      <th>{t("Newey-West t")}</th>
+                      <th>{t("Valid periods")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {retTab.annual.map(row => {
+                      const nwT = row.t ?? row.sharpe;
+                      const days = row.days ?? row.validDays;
+                      return (
+                        <tr key={row.year}>
+                          <td className="l">{row.year}</td>
+                          <SignedCell value={row.rankIc} format={v => sgn(v, 4)} />
+                          <SignedCell value={row.longShortNet} format={v => pc(v, 2)} />
+                          <td>{nwT != null ? nf(nwT, 2) : "—"}</td>
+                          <td>{days != null ? String(days) : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ReportCard>
             )}
           </>
         ),
@@ -349,23 +347,28 @@ export function SignalResults({
                 { label: t("IC > 0 rate"), value: icTab.icPositiveRate != null ? pct(icTab.icPositiveRate, 1) : "—" },
               ]}
             />
-            <section className="sg-card">
-              <TxRegionHead title={t("IC day counts")} sub={t("Chart and table both require at least {n} instruments per period", { n: icTab.minNames ?? 3 })} />
-              <div className="fx-rtable sg-card-pad">
-                <table className="fx-g">
-                  <tbody>
-                    <tr><td className="l fx-t3">{t("Predicted periods")}</td><td>{icTab.predictedDays}</td></tr>
-                    <tr><td className="l fx-t3">{t("Labelled periods")}</td><td>{icTab.labelledDays}</td></tr>
-                    {icTab.pairedPeriods != null && <tr><td className="l fx-t3">{t("Paired periods")}</td><td>{icTab.pairedPeriods}</td></tr>}
-                    <tr><td className="l fx-t3">{t("Valid IC periods")}</td><td>{icTab.validIcDays}</td></tr>
-                    <tr><td className="l fx-t3">{t("Constant-prediction days")}</td><td>{icTab.constantPredictionDays}</td></tr>
-                  </tbody>
-                </table>
-                {icTab.constantDayNotice && <p className="fx-t3 sg-inline-note">{icTab.constantDayNotice}</p>}
-              </div>
-            </section>
-            <section className="sg-card">
-              <TxRegionHead title={icChartKind === "daily" ? t("Rank IC by period") : t("Cumulative Rank IC")}>
+            <ReportCard
+              className="sg-card"
+              bodyClassName="sg-card-pad"
+              title={t("IC day counts")}
+              sub={t("Chart and table both require at least {n} instruments per period", { n: icTab.minNames ?? 3 })}
+            >
+              <KeyValueTable
+                rows={[
+                  [t("Predicted periods"), icTab.predictedDays],
+                  [t("Labelled periods"), icTab.labelledDays],
+                  ...(icTab.pairedPeriods != null ? [[t("Paired periods"), icTab.pairedPeriods] as [string, number]] : []),
+                  [t("Valid IC periods"), icTab.validIcDays],
+                  [t("Constant-prediction days"), icTab.constantPredictionDays],
+                ]}
+              />
+              {icTab.constantDayNotice && <p className="fx-t3 sg-inline-note">{icTab.constantDayNotice}</p>}
+            </ReportCard>
+            <ReportCard
+              className="sg-card"
+              bodyClassName="sg-card-pad"
+              title={icChartKind === "daily" ? t("Rank IC by period") : t("Cumulative Rank IC")}
+              actions={
                 <TxSegmented
                   size="sm"
                   label={t("IC series")}
@@ -373,25 +376,13 @@ export function SignalResults({
                   onChange={v => setIcChartKind(v as "cumulative" | "daily")}
                   options={[{ value: "cumulative", label: t("Cumulative") }, { value: "daily", label: t("By period") }]}
                 />
-              </TxRegionHead>
-              <div className="sg-card-pad">
-                {icFig ? (
-                  <div className="fx-rch" data-size="m"><Plot figure={icFig} ariaLabel={t("Rank IC series")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No daily IC data.")}</p>
-                )}
-              </div>
-            </section>
-            <section className="sg-card">
-              <TxRegionHead title={t("IC decay across holding periods")} />
-              <div className="sg-card-pad">
-                {icDecayFig ? (
-                  <div className="fx-rch" data-size="s"><Plot figure={icDecayFig} ariaLabel={t("IC decay")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("Not enough bars for IC decay.")}</p>
-                )}
-              </div>
-            </section>
+              }
+            >
+              <ReportFigure figure={icFig} size="m" ariaLabel={t("Rank IC series")} empty={t("No daily IC data.")} />
+            </ReportCard>
+            <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("IC decay across holding periods")}>
+              <ReportFigure figure={icDecayFig} size="s" ariaLabel={t("IC decay")} empty={t("Not enough bars for IC decay.")} />
+            </ReportCard>
             {icTab.monthly?.length > 0 && (
               <section className="sg-card">
                 <TxRegionHead title={t("Monthly Rank IC")} />
@@ -423,16 +414,9 @@ export function SignalResults({
                 { label: t("Assumed cost"), value: `${nf(toTab.costBps, 1)} bps`, unit: toTab.borrowPct ? t("+ {borrow}% borrow", { borrow: nf(toTab.borrowPct, 1) }) : undefined },
               ]}
             />
-            <section className="sg-card">
-              <TxRegionHead title={t("Gross traded value / portfolio equity")} />
-              <div className="sg-card-pad">
-                {turnoverFig ? (
-                  <div className="fx-rch" data-size="m"><Plot figure={turnoverFig} ariaLabel={t("Turnover by period")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No turnover series available.")}</p>
-                )}
-              </div>
-            </section>
+            <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Gross traded value / portfolio equity")}>
+              <ReportFigure figure={turnoverFig} size="m" ariaLabel={t("Turnover by period")} empty={t("No turnover series available.")} />
+            </ReportCard>
           </>
         ),
         industrySize: indTab && (
@@ -630,21 +614,13 @@ export function SignalResults({
             </section>
 
             {ovTab?.settings && (
-              <section className="sg-card">
-                <TxRegionHead title={t("Settings snapshot")} />
-                <div className="fx-rtable sg-card-pad">
-                  <table className="fx-g">
-                    <tbody>
-                      {flattenSignalSettings(ovTab.settings).map(([k, v]) => (
-                        <tr key={k}>
-                          <td className="l fx-t3">{k}</td>
-                          <td className="l fx-num">{v}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Settings snapshot")}>
+                <KeyValueTable
+                  valueAlign="left"
+                  rows={flattenSignalSettings(ovTab.settings).map(([k, v]) => [k, <span className="fx-num">{v}</span>])}
+                />
+                <FundamentalsDataNotes meta={ovTab.fundamentalsMeta} />
+              </ReportCard>
             )}
           </>
         ),

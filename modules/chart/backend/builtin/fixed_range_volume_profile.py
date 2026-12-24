@@ -1,6 +1,7 @@
 """@pyne"""
 from pynecore.lib import (
     array,
+    bar_index,
     barstate,
     box,
     close,
@@ -28,7 +29,7 @@ DESCRIPTION = ("Fixed Range Volume Profile: volume by price between two times fr
                "start it begins with the chart's data; without an end it follows the latest bar.")
 CATEGORY = 'Volume'
 
-def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors):
+def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors, loc=xloc.bar_time):
     """Boxes (up and down volume per price row) and the point-of-control line of one range (``colors``: up, down,
     point of control)."""
     top, bottom = max(highs), min(lows)
@@ -59,20 +60,23 @@ def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, c
             inside += below
     up_color, down_color, poc_color = colors
     width = (end - start) * 0.7
+    by_index = loc == xloc.bar_index
     boxes = []
     for row in range(rows):
         strength = 30 if low_row <= row <= high_row else 70
-        up_right = start + int(width * up[row] / peak)
-        down_right = up_right + int(width * down[row] / peak)
+        up_w = round(width * up[row] / peak) if by_index else int(width * up[row] / peak)
+        down_w = round(width * down[row] / peak) if by_index else int(width * down[row] / peak)
+        up_right = start + up_w
+        down_right = up_right + down_w
         row_bottom, row_top = bottom + row * step, bottom + (row + 1) * step
-        if up[row] > 0:
+        if up[row] > 0 and up_w > 0:
             boxes.append(box.new(start, row_top, up_right, row_bottom, border_color=color.new(up_color, 100),
-                                 bgcolor=color.new(up_color, strength), xloc=xloc.bar_time))
-        if down[row] > 0:
+                                 bgcolor=color.new(up_color, strength), xloc=loc))
+        if down[row] > 0 and down_w > 0:
             boxes.append(box.new(up_right, row_top, down_right, row_bottom, border_color=color.new(down_color, 100),
-                                 bgcolor=color.new(down_color, strength), xloc=xloc.bar_time))
+                                 bgcolor=color.new(down_color, strength), xloc=loc))
     middle = bottom + (poc + 0.5) * step
-    return boxes, [line.new(start, middle, end, middle, xloc=xloc.bar_time, color=poc_color, width=2)]
+    return boxes, [line.new(start, middle, end, middle, xloc=loc, color=poc_color, width=2)]
 
 
 @script.indicator('Fixed Range Volume Profile', shorttitle='FRVP', overlay=True, max_boxes_count=500,
@@ -95,6 +99,8 @@ def main(start_time: int = input.time(0, "From"), end_time: int = input.time(0, 
     range_volumes: Persistent[list[float]] = []
     start: Persistent[int] = 0
     end: Persistent[int] = 0
+    start_bar: Persistent[int] = -1
+    end_bar: Persistent[int] = -1
     done: Persistent[bool] = False
     drawn_boxes: Persistent[list] = []
     drawn_lines: Persistent[list] = []
@@ -102,20 +108,26 @@ def main(start_time: int = input.time(0, "From"), end_time: int = input.time(0, 
     if inside and not done:
         if start == 0:
             start = time
+            start_bar = bar_index
         range_highs.extend(highs)
         range_lows.extend(lows)
         range_opens.extend(opens)
         range_closes.extend(closes)
         range_volumes.extend(volumes)
         end = time_close
+        end_bar = bar_index
     finished = end_time != 0 and time >= end_time and not done
     if (finished or barstate.islast) and range_highs:
         for item in drawn_boxes:
             box.delete(item)
         for item in drawn_lines:
             line.delete(item)
-        boxes, lines = profile(start, end, range_highs, range_lows, range_opens, range_closes, range_volumes, rows,
-                               value_area, (up_volume, down_volume, poc))
+        if timeframe.in_seconds() < 60 and end_bar > start_bar >= 0:
+            sx, ex, loc = start_bar, end_bar + 1, xloc.bar_index
+        else:
+            sx, ex, loc = start, end, xloc.bar_time
+        boxes, lines = profile(sx, ex, range_highs, range_lows, range_opens, range_closes, range_volumes, rows,
+                               value_area, (up_volume, down_volume, poc), loc)
         drawn_boxes.clear()
         drawn_boxes.extend(boxes)
         drawn_lines.clear()

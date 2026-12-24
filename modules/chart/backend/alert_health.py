@@ -250,7 +250,7 @@ def diagnose_source(
         if status is not None and status["state"] == "failed":
             problem = status.get("problem") or {}
             err_msg = problem.get("message") or t("That didn't go through")
-        elif getattr(feed, "_ended", False) and not getattr(feed, "_closed", False):
+        elif (getattr(feed, "is_ended", False) or getattr(feed, "_ended", False)) and not getattr(feed, "_closed", False):
             err_msg = t("Market data stream ended unexpectedly")
         if err_msg is not None:
             if not is_watchlist:

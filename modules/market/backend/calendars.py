@@ -24,7 +24,7 @@ from .common import DAY_NS, NS, MarketError
 
 CONTINUOUS = "24_7"
 FX_24_5 = "FX_24_5"
-EXCHANGES = ("XNYS", "XSHG", "XHKG")
+EXCHANGES = ("XNYS", "XSHG", "XHKG", "XTAI")
 _ALIASES = {"XNAS": "XNYS", "XASE": "XNYS", "ARCX": "XNYS", "BATS": "XNYS", "OTCM": "XNYS", "XSHE": "XSHG",
             "XBSE": "XSHG", "ROCO": "XTAI"}
 _KNOWN_TIMEZONES = {
@@ -72,8 +72,8 @@ def _rule_spec(calendar_id: str) -> dict | None:
         # Unregistered MT5 calendar falls back to NY 17:00 rollover with evidence="unknown".
         return {"timezone": "America/New_York", "day_start": "17:00", "weekdays": (0, 1, 2, 3, 4), "verified": False}
     return None
-# XSHG: Shanghai sessions start in 1991. XTAI (lazy-loaded on demand, not in EXCHANGES): Taiwan kept daylight
-# saving until 1979 so 1960-1979 summer midnights do not exist in Asia/Taipei; 1980 is the first year without it.
+# XSHG: Shanghai sessions start in 1991. XTAI: Taiwan kept daylight saving until 1979 so 1960-1979
+# summer midnights do not exist in Asia/Taipei; 1980 is the first year without it.
 _STARTS = {"XSHG": "1991-01-01", "XTAI": "1980-01-01"}
 # US extended hours (pre-market 04:00, after hours until 20:00 New York time).
 _EXTENDED = {"XNYS": (4 * 3600, 20 * 3600)}
@@ -371,18 +371,28 @@ def _regular_length(calendar_id: str) -> int:
     return _bundle(canonical(calendar_id)).regular_length
 
 
+MAX_BAR_TIMES_ROWS = 100_000
+
+
 def bar_times(calendar_id: str, timeframe: str, scope: str, start: int, end: int, after: int | None,
               limit: int) -> dict:
     """Open and close instants of the bars of one timeframe inside [start, end)."""
     timeframe = normalize_timeframe(timeframe)
     if end <= start or end - start > 366 * DAY_NS:
         raise MarketError("invalid_input", t("bar_times takes a window of at most 366 days"))
-    opens, closes = bar_grid(calendar_id, timeframe, start, end, scope)
-    if after is not None:
-        keep = opens > after
-        opens, closes = opens[keep], closes[keep]
-    more = len(opens) > limit
-    opens, closes = opens[:limit], closes[:limit]
+    if limit <= 0 or limit > MAX_BAR_TIMES_ROWS:
+        raise MarketError(
+            "invalid_input",
+            t("bar_times limit must be between 1 and {max_rows}", max_rows=MAX_BAR_TIMES_ROWS),
+        )
+    eff_start = max(start, after + 1) if after is not None else start
+    if eff_start >= end:
+        opens, closes = np.empty(0, np.int64), np.empty(0, np.int64)
+        more = False
+    else:
+        opens, closes = bar_grid(calendar_id, timeframe, eff_start, end, scope, limit=limit + 1)
+        more = len(opens) > limit
+        opens, closes = opens[:limit], closes[:limit]
     cid = canonical(calendar_id)
     spec = _rule_spec(cid)
     continuous = cid == CONTINUOUS
@@ -407,24 +417,11 @@ def _date(ns: int) -> date:
     return (np.datetime64(ns, "ns").astype("datetime64[D]")).astype(object)
 
 
-def bar_grid(calendar_id: str, timeframe: str, start: int, end: int, scope: str = "regular"
-             ) -> tuple[np.ndarray, np.ndarray]:
-    """Every bar [open, close) of a timeframe whose open lies in [start, end)."""
-    timeframe = normalize_timeframe(timeframe)
-    step = timeframe_nanoseconds(timeframe)
+def _intraday_pieces(calendar_id: str, start: int, end: int, scope: str = "regular") -> tuple[np.ndarray, np.ndarray]:
+    """Sorted non-overlapping trading session pieces ``[a, b)`` overlapping ``[start, end)`` in O(log S + K)."""
+    if end <= start:
+        return np.empty(0, np.int64), np.empty(0, np.int64)
     cid = canonical(calendar_id)
-    if cid == CONTINUOUS:
-        if step is None or step >= DAY_NS:
-            days = np.arange(np.datetime64(_date(start)), np.datetime64(_date(end - 1)) + np.timedelta64(1, "D")).astype("datetime64[D]")
-            opens = period_starts(CONTINUOUS, timeframe, days.astype("datetime64[ns]").astype(np.int64))
-            opens = np.unique(opens)
-            closes = period_ends(CONTINUOUS, timeframe, opens)
-        else:
-            first = -(-start // step) * step
-            opens = np.arange(first, end, step, dtype=np.int64)
-            closes = opens + step
-        keep = (opens >= start) & (opens < end)
-        return opens[keep], closes[keep]
     spec = _rule_spec(cid)
     if spec is not None:
         weekdays = set(spec["weekdays"])
@@ -437,59 +434,324 @@ def bar_grid(calendar_id: str, timeframe: str, start: int, end: int, scope: str 
         arr = np.asarray(days_list, dtype="datetime64[D]")
         s_open = _rule_day_starts(spec, arr)
         s_close = _rule_day_starts(spec, arr + np.timedelta64(1, "D"))
-        if step is None or step >= DAY_NS:
-            if step == DAY_NS:
-                opens, closes = s_open, s_close
-            else:
-                opens = np.unique(period_starts(cid, timeframe, s_open))
-                closes = period_ends(cid, timeframe, opens)
-            keep = (opens >= start) & (opens < end)
-            return opens[keep], closes[keep]
-        out_open, out_close = [], []
-        for o, c in zip(s_open.tolist(), s_close.tolist(), strict=True):
-            if c <= start or o >= end:
-                continue
-            bars = np.arange(o, c, step, dtype=np.int64)
-            out_open.append(bars)
-            out_close.append(np.minimum(bars + step, c))
-        if not out_open:
-            return np.empty(0, np.int64), np.empty(0, np.int64)
-        opens, closes = np.concatenate(out_open), np.concatenate(out_close)
-        keep = (opens >= start) & (opens < end)
-        return opens[keep], closes[keep]
-    days, s_open, s_close, b_start, b_end = _schedule(calendar_id)
-    # One session either side catches bars whose local day differs from the UTC day; past the calendar's last session there are none.
-    lo = max(np.searchsorted(days, np.datetime64(_date(start))) - 1, 0)
-    hi = min(np.searchsorted(days, np.datetime64(_date(end - 1)), side="right") + 1, len(days))
-    if step is None or step >= DAY_NS:
-        mids = _session_midnights(calendar_id)[lo:hi]
-        if step == DAY_NS:
-            opens, closes = mids, s_close[lo:hi]
-        else:
-            opens = np.unique(period_starts(calendar_id, timeframe, mids))
-            closes = period_ends(calendar_id, timeframe, opens)
-        keep = (opens >= start) & (opens < end)
-        return opens[keep], closes[keep]
-    out_open, out_close = [], []
+        keep = (s_close > start) & (s_open < end)
+        return s_open[keep], s_close[keep]
+    days, s_open, s_close, b_start, b_end = _schedule(cid)
+    lo = max(int(np.searchsorted(days, np.datetime64(_date(start)))) - 1, 0)
+    hi = min(int(np.searchsorted(days, np.datetime64(_date(end - 1)), side="right")) + 1, len(days))
+    p_starts: list[int] = []
+    p_ends: list[int] = []
+    ext = _EXTENDED.get(cid) if scope in ("extended", "all") else None
+    mids = _session_midnights(cid) if ext is not None else None
     for i in range(lo, hi):
-        o, c = int(s_open[i]), int(s_close[i])
-        if scope in ("extended", "all") and canonical(calendar_id) in _EXTENDED:
-            mid = int(_session_midnights(calendar_id)[i])
-            o, c = mid + _EXTENDED[canonical(calendar_id)][0] * NS, mid + _EXTENDED[canonical(calendar_id)][1] * NS
-            pieces = [(o, c)]
+        if ext is not None and mids is not None:
+            mid = int(mids[i])
+            pieces = ((mid + ext[0] * NS, mid + ext[1] * NS),)
         elif b_start[i] > 0:
-            pieces = [(o, int(b_start[i])), (int(b_end[i]), c)]
+            pieces = ((int(s_open[i]), int(b_start[i])), (int(b_end[i]), int(s_close[i])))
         else:
-            pieces = [(o, c)]
+            pieces = ((int(s_open[i]), int(s_close[i])),)
         for a, b in pieces:
-            bars = np.arange(a, b, step, dtype=np.int64)
-            out_open.append(bars)
-            out_close.append(np.minimum(bars + step, b))
+            if b > start and a < end:
+                p_starts.append(a)
+                p_ends.append(b)
+    if not p_starts:
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    return np.asarray(p_starts, dtype=np.int64), np.asarray(p_ends, dtype=np.int64)
+
+
+def _daily_lookback_ns(timeframe: str, step: int | None) -> int:
+    """Wide enough lookback to bridge long exchange holidays (e.g. XSHG 11-day Spring Festival) and multi-day periods."""
+    if step == DAY_NS:
+        return 21 * DAY_NS
+    if step is not None and step > DAY_NS:
+        return max(35 * DAY_NS, 3 * step)
+    if timeframe.endswith("y"):
+        return 450 * DAY_NS
+    return 95 * DAY_NS
+
+
+def bar_at(calendar_id: str, timeframe: str, moment: int, scope: str = "regular") -> tuple[int, int] | None:
+    """Return ``(open, close)`` of the bar containing ``moment`` (``open <= moment < close``) in O(log S)."""
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS and step is not None:
+        if step < DAY_NS:
+            o = moment - moment % step
+            return o, o + step
+        if step == DAY_NS:
+            o = moment - moment % DAY_NS
+            return o, o + DAY_NS
+        o = int(period_starts(CONTINUOUS, timeframe, np.array([moment], dtype=np.int64))[0])
+        return o, period_end(CONTINUOUS, timeframe, o)
+    if step is None or step >= DAY_NS:
+        lookback = _daily_lookback_ns(timeframe, step)
+        opens, closes = bar_grid(calendar_id, timeframe, moment - lookback, moment + DAY_NS, scope)
+        forming = np.flatnonzero((opens <= moment) & (closes > moment))
+        return (int(opens[forming[0]]), int(closes[forming[0]])) if len(forming) else None
+    p_starts, p_ends = _intraday_pieces(cid, moment - 2 * DAY_NS, moment + 2 * DAY_NS, scope)
+    if not len(p_starts):
+        return None
+    idx = int(np.searchsorted(p_starts, moment, side="right")) - 1
+    if idx >= 0 and moment < int(p_ends[idx]):
+        a, b = int(p_starts[idx]), int(p_ends[idx])
+        o = a + ((moment - a) // step) * step
+        return o, min(o + step, b)
+    return None
+
+
+def last_closed_bar(calendar_id: str, timeframe: str, moment: int, scope: str = "regular") -> tuple[int, int] | None:
+    """Return ``(open, close)`` of the newest bar with ``close <= moment`` in O(log S)."""
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS and step is not None and step <= DAY_NS:
+        c = moment - moment % step
+        return c - step, c
+    if step is None or step >= DAY_NS:
+        eff_tf = "1d" if step == DAY_NS else timeframe
+        lookback = _daily_lookback_ns(eff_tf, step)
+        opens, closes = bar_grid(calendar_id, eff_tf, moment - lookback, moment + DAY_NS, scope)
+        done = np.flatnonzero(closes <= moment)
+        return (int(opens[done[-1]]), int(closes[done[-1]])) if len(done) else None
+    p_starts, p_ends = _intraday_pieces(cid, moment - 21 * DAY_NS, moment + DAY_NS, scope)
+    for idx in range(len(p_starts) - 1, -1, -1):
+        a, b = int(p_starts[idx]), int(p_ends[idx])
+        if b <= moment:
+            last_o = a + ((b - 1 - a) // step) * step
+            return last_o, b
+        if a < moment:
+            k_max = (moment - a) // step - 1
+            if k_max >= 0:
+                o = a + k_max * step
+                return o, o + step
+    return None
+
+
+def first_bar_opening_in(calendar_id: str, timeframe: str, start: int, end: int,
+                         scope: str = "regular") -> tuple[int, int] | None:
+    """Return ``(open, close)`` of the earliest bar with ``start <= open < end`` in O(log S)."""
+    if end <= start:
+        return None
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS and step is not None and step < DAY_NS:
+        o = -(-start // step) * step
+        return (o, o + step) if o < end else None
+    if step is None or step >= DAY_NS:
+        opens, closes = bar_grid(calendar_id, timeframe, start, end, scope, limit=1)
+        return (int(opens[0]), int(closes[0])) if len(opens) else None
+    p_starts, p_ends = _intraday_pieces(cid, start, end, scope)
+    for a, b in zip(p_starts.tolist(), p_ends.tolist(), strict=True):
+        k0 = 0 if a >= start else (start - a + step - 1) // step
+        o = a + k0 * step
+        if o < min(b, end):
+            return o, min(o + step, b)
+    return None
+
+
+def last_bar_opening_before(calendar_id: str, timeframe: str, start: int, end: int,
+                            scope: str = "regular") -> tuple[int, int] | None:
+    """Return ``(open, close)`` of the latest bar with ``start <= open < end`` in O(log S)."""
+    if end <= start:
+        return None
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS and step is not None and step < DAY_NS:
+        o = ((end - 1) // step) * step
+        return (o, o + step) if o >= start else None
+    if step is None or step >= DAY_NS:
+        opens, closes = bar_grid(calendar_id, timeframe, start, end, scope)
+        return (int(opens[-1]), int(closes[-1])) if len(opens) else None
+    p_starts, p_ends = _intraday_pieces(cid, start, end, scope)
+    for idx in range(len(p_starts) - 1, -1, -1):
+        a, b = int(p_starts[idx]), int(p_ends[idx])
+        stop = min(b, end)
+        if stop <= a:
+            continue
+        k_max = (stop - 1 - a) // step
+        o = a + k_max * step
+        if o >= start:
+            return o, min(o + step, b)
+    return None
+
+
+def bar_count(calendar_id: str, timeframe: str, start: int, end: int, scope: str = "regular") -> int:
+    """Count bars with ``start <= open < end`` via session interval arithmetic (zero grid allocation)."""
+    if end <= start:
+        return 0
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS and step is not None and step < DAY_NS:
+        first = -(-start // step) * step
+        return 0 if first >= end else int((end - 1 - first) // step + 1)
+    if step is None or step >= DAY_NS:
+        opens, _closes = bar_grid(calendar_id, timeframe, start, end, scope)
+        return len(opens)
+    p_starts, p_ends = _intraday_pieces(cid, start, end, scope)
+    total = 0
+    for a, b in zip(p_starts.tolist(), p_ends.tolist(), strict=True):
+        k0 = 0 if a >= start else (start - a + step - 1) // step
+        first_open = a + k0 * step
+        stop = min(b, end)
+        if first_open < stop:
+            total += (stop - 1 - first_open) // step + 1
+    return total
+
+
+def bar_slots(calendar_id: str, timeframe: str, times: np.ndarray,
+              scope: str = "regular") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map intraday timestamps ``times`` to ``(valid_mask, opens, closes)`` in O(N log S) with zero grid allocation."""
+    n = len(times)
+    if n == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=bool), empty, empty
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    if step is None or step >= DAY_NS:
+        raise MarketError("invalid_input", t("bar_slots applies only to intraday timeframes"))
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
+        opens = times - times % step
+        return np.ones(n, dtype=bool), opens, opens + step
+    lo_t = int(times.min())
+    hi_t = int(times.max()) + 1
+    p_starts, p_ends = _intraday_pieces(cid, lo_t, hi_t, scope)
+    if not len(p_starts):
+        empty = np.empty(0, dtype=np.int64)
+        return np.zeros(n, dtype=bool), empty, empty
+    p_idx = np.searchsorted(p_starts, times, side="right") - 1
+    safe_idx = np.maximum(p_idx, 0)
+    valid = (p_idx >= 0) & (times < p_ends[safe_idx])
+    if not valid.any():
+        empty = np.empty(0, dtype=np.int64)
+        return valid, empty, empty
+    v_times = times[valid]
+    v_idx = p_idx[valid]
+    a = p_starts[v_idx]
+    b = p_ends[v_idx]
+    opens = a + ((v_times - a) // step) * step
+    closes = np.minimum(opens + step, b)
+    return valid, opens, closes
+
+
+def _filter_limit_grid(
+    opens: np.ndarray, closes: np.ndarray, start: int, end: int, limit: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    keep = (opens >= start) & (opens < end)
+    opens, closes = opens[keep], closes[keep]
+    return (opens[:limit], closes[:limit]) if limit is not None else (opens, closes)
+
+
+def _continuous_bar_grid(
+    timeframe: str, step: int | None, start: int, end: int, limit: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    if step is None or step >= DAY_NS:
+        days = np.arange(
+            np.datetime64(_date(start)), np.datetime64(_date(end - 1)) + np.timedelta64(1, "D")
+        ).astype("datetime64[D]")
+        opens = np.unique(period_starts(CONTINUOUS, timeframe, days.astype("datetime64[ns]").astype(np.int64)))
+        closes = period_ends(CONTINUOUS, timeframe, opens)
+        return _filter_limit_grid(opens, closes, start, end, limit)
+    first = -(-start // step) * step
+    if first >= end:
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    stop = min(end, first + limit * step) if limit is not None else end
+    opens = np.arange(first, stop, step, dtype=np.int64)
+    if limit is not None and len(opens) > limit:
+        opens = opens[:limit]
+    return opens, opens + step
+
+
+def _rule_daily_grid(
+    cid: str, spec: dict, timeframe: str, step: int | None, start: int, end: int, limit: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    weekdays = set(spec["weekdays"])
+    lo_day = _date(start) - timedelta(days=2)
+    hi_day = _date(end - 1) + timedelta(days=2)
+    days_list = [
+        lo_day + timedelta(days=i)
+        for i in range((hi_day - lo_day).days + 1)
+        if (lo_day + timedelta(days=i)).weekday() in weekdays
+    ]
+    if not days_list:
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    arr = np.asarray(days_list, dtype="datetime64[D]")
+    s_open = _rule_day_starts(spec, arr)
+    s_close = _rule_day_starts(spec, arr + np.timedelta64(1, "D"))
+    if step == DAY_NS:
+        opens, closes = s_open, s_close
+    else:
+        opens = np.unique(period_starts(cid, timeframe, s_open))
+        closes = period_ends(cid, timeframe, opens)
+    return _filter_limit_grid(opens, closes, start, end, limit)
+
+
+def _exchange_daily_grid(
+    cid: str, timeframe: str, step: int | None, start: int, end: int, limit: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    days, _s_open, s_close, _b_start, _b_end = _schedule(cid)
+    lo = max(int(np.searchsorted(days, np.datetime64(_date(start)))) - 1, 0)
+    hi = min(int(np.searchsorted(days, np.datetime64(_date(end - 1)), side="right")) + 1, len(days))
+    mids = _session_midnights(cid)[lo:hi]
+    if step == DAY_NS:
+        opens, closes = mids, s_close[lo:hi]
+    else:
+        opens = np.unique(period_starts(cid, timeframe, mids))
+        closes = period_ends(cid, timeframe, opens)
+    return _filter_limit_grid(opens, closes, start, end, limit)
+
+
+def _intraday_bar_grid(
+    cid: str, step: int, start: int, end: int, scope: str, limit: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    p_starts, p_ends = _intraday_pieces(cid, start, end, scope)
+    if not len(p_starts):
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    out_open: list[np.ndarray] = []
+    out_close: list[np.ndarray] = []
+    remaining = limit
+    for a, b in zip(p_starts.tolist(), p_ends.tolist(), strict=True):
+        k0 = 0 if a >= start else (start - a + step - 1) // step
+        first_open = a + k0 * step
+        stop = min(b, end)
+        if first_open >= stop:
+            continue
+        if remaining is not None:
+            piece_stop = min(stop, first_open + remaining * step)
+            bars = np.arange(first_open, piece_stop, step, dtype=np.int64)[:remaining]
+            remaining -= len(bars)
+        else:
+            bars = np.arange(first_open, stop, step, dtype=np.int64)
+        out_open.append(bars)
+        out_close.append(np.minimum(bars + step, b))
+        if remaining is not None and remaining <= 0:
+            break
     if not out_open:
         return np.empty(0, np.int64), np.empty(0, np.int64)
-    opens, closes = np.concatenate(out_open), np.concatenate(out_close)
-    keep = (opens >= start) & (opens < end)
-    return opens[keep], closes[keep]
+    return np.concatenate(out_open), np.concatenate(out_close)
+
+
+def bar_grid(calendar_id: str, timeframe: str, start: int, end: int, scope: str = "regular",
+             *, limit: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Every bar [open, close) of a timeframe whose open lies in [start, end)."""
+    if end <= start or (limit is not None and limit <= 0):
+        return np.empty(0, np.int64), np.empty(0, np.int64)
+    timeframe = normalize_timeframe(timeframe)
+    step = timeframe_nanoseconds(timeframe)
+    cid = canonical(calendar_id)
+    if cid == CONTINUOUS:
+        return _continuous_bar_grid(timeframe, step, start, end, limit)
+    spec = _rule_spec(cid)
+    if step is None or step >= DAY_NS:
+        if spec is not None:
+            return _rule_daily_grid(cid, spec, timeframe, step, start, end, limit)
+        return _exchange_daily_grid(cid, timeframe, step, start, end, limit)
+    return _intraday_bar_grid(cid, step, start, end, scope, limit)
 
 
 def period_starts(calendar_id: str, timeframe: str, times: np.ndarray) -> np.ndarray:

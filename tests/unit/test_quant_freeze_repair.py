@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import numpy as np
 import orjson
@@ -38,15 +39,29 @@ class LocalMarket:
         self.actions = {
             "market.instruments.get": (public_inputs.Get, self.market.public.get, public_results.Matches),
             "market.read_series": (public_inputs.ReadSeries, self.market.public.series, models.DataReadOutput),
-            "market.read_research": (public_inputs.Research, self.market.public.research, public_results.Research),
+            "market.read_research": (
+                public_inputs.Research,
+                self.market.public.research,
+                public_results.Research | public_results.ResearchFile,
+            ),
             "market.instruments.terms": (public_inputs.Terms, self.market.public.terms, public_results.Terms),
             "market.calendar.sessions": (public_inputs.Sessions, self.market.public.sessions, public_results.Sessions),
+            "market.estimate_fetch": (
+                public_inputs.EstimateFetch,
+                lambda req: self.market.public.estimate_fetch(req, SimpleNamespace(workspace_id="A", progress=None)),
+                public_results.FetchEstimate,
+            ),
         }
 
     async def call(self, name, args):
+        from pydantic import TypeAdapter
+
         request, handler, response = self.actions[name]
         data = await handler(request.model_validate(args).model_dump(mode="json", exclude_unset=True))
-        wire = response.model_validate(data).model_dump_json(exclude_unset=True).encode()
+        if hasattr(response, "model_validate"):
+            wire = response.model_validate(data).model_dump_json(exclude_unset=True).encode()
+        else:
+            wire = TypeAdapter(response).dump_json(TypeAdapter(response).validate_python(data), exclude_unset=True)
         self.calls.append((name, len(wire)))
         assert len(wire) < 16 * 1024 * 1024
         return orjson.loads(wire)
@@ -687,8 +702,15 @@ def test_shares_auxiliary_preserves_pre_window_filing_without_future_leak(tmp_pa
             )
             fid = res["freezeId"]
             bars, info = store.read_bars(fid)
-            extra = store.read_extra(fid, "shares")
-            dates_saved = [row["date"] for row in extra["byInstrument"][iid]]
+            extra = store.read_shares_extra(fid, info=info)
+            extra_dict = DataFreezeStore.shares_extra_to_dict(extra)
+            assert extra_dict is not None
+            from modules.quant.native.fundamentals import exchange_date_of_ns
+
+            dates_saved = [
+                row["date"] if isinstance(row["date"], str) else exchange_date_of_ns(int(row["date"]), "America/New_York").isoformat()
+                for row in extra_dict["byInstrument"][iid]
+            ]
             assert dates_saved == ["2024-12-31", "2025-01-23"]
             panel = SignalPanel.from_bars(bars, info)
             shares = parse_shares_extra(extra, panel.dates, panel.columns, info, close_times=panel.close_times)

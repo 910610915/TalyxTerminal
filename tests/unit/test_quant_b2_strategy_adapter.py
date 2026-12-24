@@ -742,12 +742,20 @@ def test_b3a_cold_start_defaults_and_presets_populate_valid_2y_range():
     assert d_preset["settings"]["data"]["since"] == expected_since
     assert d_preset["settings"]["data"]["until"] == "latest"
 
-    # 3) Preset list carries label + valid since/until
+    # 3) Preset list carries label + valid since/until (6 bar presets with 2Y lookback + 2 pure-tick presets with 7d/3d lookback)
     presets = preset_list()
-    assert len(presets) == 6
-    for p in presets:
+    assert len(presets) == 8
+    tick_presets = [p for p in presets if (p.get("run") or {}).get("eventMode") in ("quotes", "trades")]
+    bar_presets = [p for p in presets if p not in tick_presets]
+    assert len(bar_presets) == 6
+    assert len(tick_presets) == 2
+    for p in bar_presets:
         assert p["label"] and p["name"]
         assert p["data"]["since"] == expected_since
+        assert p["data"]["until"] == "latest"
+    for p in tick_presets:
+        assert p["label"] and p["name"]
+        assert p["data"]["since"] and p["data"]["since"] > expected_since
         assert p["data"]["until"] == "latest"
 
     # 4) Explicit user freezeId/start/end are NOT overwritten by default symbols/since/until

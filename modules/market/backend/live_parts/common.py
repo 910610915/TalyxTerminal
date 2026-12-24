@@ -6,7 +6,10 @@ import logging
 
 import numpy as np
 
+from vocabulary.identity import timeframe_nanoseconds
+
 from .. import bars
+from ..common import NS
 
 GRACE = 10.0
 APPEND_ROWS = 500
@@ -15,8 +18,22 @@ ROW_BYTES = 120
 BACKOFF = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 CATCH_UP_REQUESTS = 200
 WRITE_EVERY = 2.0
+SUB_MINUTE_WRITE_EVERY = 60.0
+_MINUTE_NS = 60 * NS
 log = logging.getLogger("modules.market.backend.live")
 FATAL = {"not_found", "unsupported", "unauthorized", "forbidden", "payment_required"}
+
+
+def is_sub_minute(timeframe: str | None) -> bool:
+    if not timeframe:
+        return False
+    step = timeframe_nanoseconds(timeframe)
+    return step is not None and step < _MINUTE_NS
+
+
+def same_granularity_band(base: str, target: str) -> bool:
+    """True iff ``base`` and ``target`` are both sub-minute (``< 1m``) or both ``>= 1m``."""
+    return is_sub_minute(base) == is_sub_minute(target)
 
 
 def _wire_row(rows: bars.Columns, index: int = -1) -> dict:

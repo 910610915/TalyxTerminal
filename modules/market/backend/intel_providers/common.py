@@ -179,6 +179,8 @@ _CN_COUNTRY_NAME_MAP: dict[str, tuple[str, str]] = {
     "加拿大": ("CA", "CAD"),
     "中国香港": ("HK", "HKD"),
     "香港": ("HK", "HKD"),
+    "台湾": ("TW", "TWD"),
+    "中国台湾": ("TW", "TWD"),
     "印度": ("IN", "INR"),
     "荷兰": ("NL", "EUR"),
     "西班牙": ("ES", "EUR"),

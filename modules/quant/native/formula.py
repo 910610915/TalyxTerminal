@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .fundamentals import STANDARD_FINANCIAL_METRICS
 from .i18n import mark
 
 try:
@@ -129,7 +130,17 @@ PRICE_FIELDS = {
     "$turnover": mark("Real trading turnover"),
     "$vwap": mark("Real turnover-based VWAP (NaN when source lacks real turnover)"),
     "$amount": mark("Dollar volume (real turnover when present, else close * volume)"),
+    "$buy_volume": mark("Taker buy volume (when provided by Market)"),
+    "$sell_volume": mark("Taker sell volume (when provided by Market)"),
+    "$delta": mark("Order-flow volume delta (buy_volume - sell_volume)"),
+    "$spread": mark("Bid-ask spread on bar (when provided by Market)"),
+    "$open_interest": mark("Derivatives open interest (point-in-time)"),
+    "$long_short_account_ratio": mark("Long/short account ratio (point-in-time)"),
+    "$top_trader_account_ratio": mark("Top trader long/short account ratio (point-in-time)"),
+    "$top_trader_position_ratio": mark("Top trader long/short position ratio (point-in-time)"),
+    "$taker_volume": mark("Taker buy/sell volume ratio (point-in-time)"),
 }
+FUNDAMENTAL_FIELDS: dict[str, str] = {f"${name}": name for name in STANDARD_FINANCIAL_METRICS}
 CLASSIFICATION = {"$industry"}
 
 
@@ -232,8 +243,10 @@ class Node:
         return source[self.at:self.at + self.length]
 
 
+FIELD_PATTERN = r"\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*"
+FIELD_RE = re.compile(FIELD_PATTERN)
 TOKEN = re.compile(
-    r"\s*(?:(?P<num>\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)|(?P<field>\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+    rf"\s*(?:(?P<num>\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)|(?P<field>{FIELD_PATTERN})|(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
     r"|(?P<str>\"[^\"]*\"|'[^']*')|(?P<op>>=|<=|==|!=|[-+*/()<>,&|]))"
 )
 
@@ -364,7 +377,7 @@ def _scan(source, fields):
         if match.group(1) not in OPERATORS:
             fix = closest_operator(match.group(1))
             raise FormulaError("function", match.start(1), len(match.group(1)), f"Unknown function {match.group(1)}", fix)
-    for match in re.finditer(r"\$[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)?", source):
+    for match in FIELD_RE.finditer(source):
         declared = fields.get(match.group(0)) if fields is not None else {}
         if declared is None:
             known = [name for name, item in fields.items() if not item.get("unavailable")]

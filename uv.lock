@@ -3158,7 +3158,7 @@ wheels = [
 
 [[package]]
 name = "talyx"
-version = "0.3.90"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -3221,6 +3221,7 @@ dependencies = [
     { name = "socksio" },
     { name = "statsmodels" },
     { name = "trafilatura" },
+    { name = "truststore" },
     { name = "uvicorn" },
     { name = "websockets" },
     { name = "windows-toasts" },
@@ -3301,6 +3302,7 @@ requires-dist = [
     { name = "socksio", specifier = "==1.0.0" },
     { name = "statsmodels", specifier = ">=0.14" },
     { name = "trafilatura", specifier = ">=2,<3" },
+    { name = "truststore", specifier = ">=0.10,<1" },
     { name = "uvicorn", specifier = ">=0.30" },
     { name = "websockets", specifier = ">=17.1" },
     { name = "windows-toasts", marker = "sys_platform == 'win32'", specifier = "==1.3.1" },

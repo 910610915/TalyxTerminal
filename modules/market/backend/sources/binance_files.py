@@ -25,12 +25,13 @@ trade, frozen in the identity store); the current contract starts at the cut.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import csv
 import gzip
 import io
+import math
 import re
-import tempfile
 import zipfile
 import zlib
 from datetime import UTC, datetime
@@ -43,6 +44,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from .. import bars
 from ..common import DAY_NS, NS, MarketError, now_ns
 from ..routing import in_worker
+from . import _archive_io, _recent_1s, tick_agg
 from .base import History, archive, empty_history, row
 
 FILES = "https://data.binance.vision/data"
@@ -262,12 +264,27 @@ class BinanceFiles:
         swap = {**scope, "marketTypes": ["swap"]}
         option = {**scope, "marketTypes": ["option"]}
         metrics = {"archives": [archive("day", "2021-12-01", "PT12H")]}
+        spot_1s = {
+            "archives": [archive("day", SPOT_FILES, "PT12H")],
+            "downloadBytesPerDay": 2_600_000,
+            "diskBytesPerDay": 2_000_000,
+        }
+        futures_1s = {
+            "archives": [archive("day", FUTURES_START, "PT12H")],
+            "synthesizedFrom": "trades",
+            "downloadBytesPerDay": 45_000_000,
+            "diskBytesPerDay": 2_000_000,
+        }
         return [
             row(spot, "bars", [(tf, depth, rows_, files(SPOT_FILES)) for tf, depth, rows_, _more in periods],
                 live="realtime", delisted=True, live_periods=["1m"], price_bases=["last"]),
+            row(spot, "bars", [("1s", "P1D", 1000, spot_1s)],
+                live="realtime", delisted=True, live_periods=["1s"], price_bases=["last"]),
             row({**scope, "marketTypes": ["swap", "future"]}, "bars",
                 [(tf, FUTURES_API, rows_, files(FUTURES_START, tuple(KLINES))) for tf, _depth, rows_, _more in periods],
                 live="realtime", delisted=True, live_periods=["1m"], price_bases=list(KLINES)),
+            row({**scope, "marketTypes": ["swap", "future"]}, "bars", [("1s", "P2D", 86_400, futures_1s)],
+                live="realtime", delisted=True, live_periods=["1s"], price_bases=["last"]),
             row(option, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]),
             row(spot, "trades", [("1m", "P1D", 1000, trade_files(SPOT_FILES))], live="realtime", delisted=True),
             row({**scope, "marketTypes": ["swap", "future"]}, "trades",
@@ -308,9 +325,15 @@ class BinanceFiles:
         if lower is not None and start < lower:
             return History(bars.empty(), lower, none=[(start, lower)])
         if file is not None:
-            return await self._file(fam, native, kind, timeframe, basis, file, start, end, lower, upper, record=record)
+            env_kw = {"environment": target.environment} if target.environment != "production" else {}
+            return await self._file(
+                fam, native, kind, timeframe, basis, file, start, end, lower, upper,
+                record=record, **env_kw,
+            )
         if record.get("active") is False and record.get("retiredAt") is None and fam != "spot":
             return History(bars.empty(), missing=True)  # a delisted futures contract: only its files have it
+        if kind == "bars" and timeframe == "1s" and fam != "spot":
+            return await self._futures_1s_rest_warmup(target, record, basis, start, end, upper)
         history = await self.source._rest_history("binance", target, kind, timeframe, basis, start, end)
         stop = history.next if history.next is not None else end
         if upper is not None and stop > upper:
@@ -323,59 +346,94 @@ class BinanceFiles:
                 history.none.append((max(a, start), min(b, stop)))
         return history
 
+    async def _futures_1s_rest_warmup(
+        self, target, record: dict, basis: str, start: int, end: int, upper: int | None
+    ) -> History:
+        """Synthesize contiguous 1s futures bars via backward ``aggTrades`` pagination (no forward fallback holes)."""
+        del record
+        now = now_ns()
+        eff_end = min(end, upper, now) if upper is not None else min(end, now)
+        is_live_tail = eff_end >= now - 5 * NS
+        return await _recent_1s.synthesize_recent_1s(
+            source_id="binance",
+            market=self.market,
+            target=target,
+            basis=basis,
+            start=start,
+            end=end,
+            upper=upper,
+            fetch_trades=lambda req_start, stop: self.source._binance_trades_history(
+                target,
+                req_start,
+                stop,
+                max_pages=6 if is_live_tail else 16,
+                budget_s=2.0 if is_live_tail else 4.5,
+                backward=True,
+            ),
+            continuous=True,
+        )
+
+    async def _stream_to_temp_and_parse(self, url: str, parser, *args, **kwargs):
+        """Download ``url`` via shared streaming spooled temp helper and parse in worker."""
+        root = getattr(self.market, "root", None)
+        async with _archive_io.stream_url_to_spooled_file(self.egress, "binance", url, root=root) as handle:
+            if handle is None:
+                return None
+            try:
+                return await in_worker(parser, handle, *args, **kwargs)
+            except (zipfile.BadZipFile, gzip.BadGzipFile, zlib.error, OSError, EOFError, StopIteration, ValueError) as exc:
+                raise MarketError(
+                    "source_unavailable",
+                    t("binance file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
+                    source_id="binance",
+                ) from exc
+
     async def _file(self, fam: str, native: str, kind: str, timeframe: str | None, basis: str,
                     file: tuple[str, int], start: int, end: int, lower: int | None, upper: int | None,
-                    *, record: dict | None = None) -> History:
+                    *, record: dict | None = None, environment: str = "production") -> History:
         unit, first = file
         label = _month_label(first) if unit == "month" else _day_label(first)
         folder = f"{FILES}/{fam}/{'monthly' if unit == 'month' else 'daily'}"
         if kind == "trades":
             url = f"{folder}/aggTrades/{native}/{native}-aggTrades-{label}.zip"
-            from .tardis import parse_binance_agg_trades_csv
             hi = min(end, upper) if upper is not None else end
-            if hasattr(self.egress, "stream"):
-                tmp_dir = (self.market.root / "tmp") if getattr(self.market, "root", None) is not None else None
-                if tmp_dir is not None:
-                    tmp_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, dir=tmp_dir) as spooled:
-                    async with self.egress.stream("binance", url, accept_status=(404,), timeout=300.0, chunk_size=256 * 1024) as (
-                        status,
-                        _headers,
-                        chunks,
-                    ):
-                        if status == 404:
-                            return History({}, missing=True)
-                        got_any = False
-                        async for chunk in chunks:
-                            got_any = True
-                            spooled.write(chunk)
-                        if not got_any:
-                            return History({}, missing=True)
-                    spooled.seek(0)
-                    try:
-                        cols = await in_worker(_parse_binance_agg_trades_file, spooled, start=start, end=hi, instrument=record)
-                    except (zipfile.BadZipFile, gzip.BadGzipFile, zlib.error, OSError, EOFError, StopIteration, ValueError) as exc:
-                        raise MarketError(
-                            "source_unavailable",
-                            t("binance file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
-                            source_id="binance",
-                        ) from exc
-            else:
-                status, body, _headers = await self.egress.request("binance", url, accept_status=(404,), timeout=120)
-                if status == 404 or not body:
-                    return History({}, missing=True)
-                try:
-                    cols = await in_worker(parse_binance_agg_trades_csv, body, start=start, end=hi, instrument=record)
-                except (zipfile.BadZipFile, gzip.BadGzipFile, zlib.error, OSError, EOFError, StopIteration, ValueError) as exc:
-                    raise MarketError(
-                        "source_unavailable",
-                        t("binance file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
-                        source_id="binance",
-                    ) from exc
+            cols = await self._stream_to_temp_and_parse(
+                url, _parse_binance_agg_trades_file, start=start, end=hi, instrument=record
+            )
+            if cols is None:
+                return History({}, missing=True)
             none_spans = [(max(upper, start), end)] if upper is not None and end > upper else []
             if not len(cols["time"]):
                 return History({}, none=none_spans, empty_reason="source_has_none")
             return History(cols, none=none_spans)
+        if kind == "bars" and timeframe == "1s":
+            if basis != "last":
+                raise MarketError("unsupported", t("Binance 1s bars only support last price"), source_id="binance")
+            hi = min(end, upper) if upper is not None else end
+            none_spans = [(max(upper, start), end)] if upper is not None and end > upper else []
+            if fam == "spot":
+                url = f"{folder}/klines/{native}/1s/{native}-1s-{label}.zip"
+                columns = await self._stream_to_temp_and_parse(
+                    url, _stream_kline_zip, NS, 5, start=start, end=hi
+                )
+                if columns is None:
+                    return History(bars.empty(), missing=True)
+                columns.pop("trades", None)
+                return History(columns if bars.length(columns) else bars.empty(), none=none_spans)
+            # Binance UM/CM perpetuals & futures have no native 1s klines (404): synthesize from aggTrades and discard.
+            local_tr = await in_worker(
+                tick_agg.local_day_trades, self.market, record, start, hi, environment=environment
+            )
+            if local_tr is not None:
+                columns = await in_worker(tick_agg.aggregate_trades_columns, local_tr, NS, start=start, end=hi)
+                return History(columns if bars.length(columns) else bars.empty(), none=none_spans)
+            url = f"{folder}/aggTrades/{native}/{native}-aggTrades-{label}.zip"
+            columns = await self._stream_to_temp_and_parse(
+                url, _stream_binance_agg_trades_to_bars, NS, start=start, end=hi, instrument=record
+            )
+            if columns is None:
+                return History(bars.empty(), missing=True)
+            return History(columns if bars.length(columns) else bars.empty(), none=none_spans)
         if kind == "bars":
             rows = await self.rows(f"{folder}/{KLINES[basis]}/{native}/{timeframe}/{native}-{timeframe}-{label}.zip")
         elif kind == "funding_rate":
@@ -493,52 +551,41 @@ class BinanceFiles:
         return [name for name in await self.listing(f"data/{fam}/monthly/klines/") if name and name not in known]
 
 
-def _parse_binance_agg_trades_file(
+def _stream_kline_zip(
     fp,
+    step: int,
+    volume_column: int = 5,
     *,
     start: int | None = None,
     end: int | None = None,
-    instrument: dict | None = None,
-) -> dict[str, np.ndarray]:
-    """Stream-parse a Binance ``aggTrades`` zip/gz/csv file object in bounded batches (no full-file RAM buffer)."""
-    from ..microstructure import normalize_timestamp_ns, normalize_trade_side
-    from .crypto_live import trade_base_size
-
-    parts_t: list[np.ndarray] = []
-    parts_p: list[np.ndarray] = []
-    parts_s: list[np.ndarray] = []
-    parts_side: list[np.ndarray] = []
-    parts_id: list[np.ndarray] = []
-    buf_t: list[int] = []
-    buf_p: list[float] = []
-    buf_s: list[float] = []
-    buf_side: list[int] = []
-    buf_id: list[str] = []
-    batch_rows = 65_536
-
-    def _flush() -> None:
-        if not buf_t:
-            return
-        parts_t.append(np.asarray(buf_t, dtype=np.int64))
-        parts_p.append(np.asarray(buf_p, dtype=np.float64))
-        parts_s.append(np.asarray(buf_s, dtype=np.float64))
-        parts_side.append(np.asarray(buf_side, dtype=np.int8))
-        parts_id.append(np.asarray(buf_id, dtype=object))
-        buf_t.clear()
-        buf_p.clear()
-        buf_s.clear()
-        buf_side.clear()
-        buf_id.clear()
+) -> bars.Columns:
+    """Stream-parse a Binance kline zip/gz/csv directly into compact typed arrays (no giant Python row list)."""
+    times = array.array("q")
+    opens = array.array("d")
+    highs = array.array("d")
+    lows = array.array("d")
+    closes = array.array("d")
+    vols = array.array("d")
+    trades_arr = array.array("d")
+    turnovers = array.array("d")
+    buy_vols = array.array("d")
+    has_turnover = False
+    has_buy = False
+    buy_idx = 9 if volume_column == 5 else 10
 
     def _consume(reader) -> None:
+        nonlocal has_turnover, has_buy
+        checked_header = False
         for line in reader:
-            if len(line) < 7:
+            if len(line) < 6:
                 continue
-            tid = line[0].strip()
-            if tid.lower() in ("agg_trade_id", "id"):
-                continue
+            first_col = line[0].strip()
+            if not checked_header:
+                checked_header = True
+                if not first_col.lstrip("-").replace(".", "", 1).isdigit() and ":" not in first_col:
+                    continue
             try:
-                ts_ns = normalize_timestamp_ns(line[5])
+                ts_ns = _instant(first_col)
             except (ValueError, TypeError):
                 continue
             if start is not None and ts_ns < start:
@@ -546,20 +593,30 @@ def _parse_binance_agg_trades_file(
             if end is not None and ts_ns >= end:
                 continue
             try:
-                px = float(line[1])
-                raw_sz = float(line[2])
-            except (ValueError, TypeError):
+                o = float(line[1])
+                h = float(line[2])
+                lo = float(line[3])
+                c = float(line[4])
+                v = float(line[volume_column])
+            except (ValueError, IndexError):
                 continue
-            sz = trade_base_size(instrument, raw_sz, px) if instrument is not None else raw_sz
-            ibm = line[6].strip().lower() in ("true", "1")
-            side_int, _ = normalize_trade_side("binance", is_buyer_maker=ibm)
-            buf_t.append(ts_ns)
-            buf_p.append(px)
-            buf_s.append(sz)
-            buf_side.append(side_int)
-            buf_id.append(tid)
-            if len(buf_t) >= batch_rows:
-                _flush()
+            times.append(ts_ns)
+            opens.append(o)
+            highs.append(h)
+            lows.append(lo)
+            closes.append(c)
+            vols.append(v)
+            tr = float(line[8]) if len(line) > 8 and line[8] != "" else math.nan
+            trades_arr.append(tr)
+            if volume_column == 5:
+                to = float(line[7]) if len(line) > 7 and line[7] != "" else math.nan
+                turnovers.append(to)
+                if not math.isnan(to):
+                    has_turnover = True
+            bv = float(line[buy_idx]) if len(line) > buy_idx and line[buy_idx] != "" else math.nan
+            buy_vols.append(bv)
+            if not math.isnan(bv):
+                has_buy = True
 
     magic = fp.read(2)
     fp.seek(0)
@@ -574,19 +631,126 @@ def _parse_binance_agg_trades_file(
     else:
         _consume(csv.reader(io.TextIOWrapper(fp, encoding="utf-8", errors="replace", newline="")))
 
-    _flush()
-    if not parts_t:
+    if not times:
+        return {**bars.empty(), "trades": np.empty(0, dtype=np.float64)}
+    t_np = np.frombuffer(times, dtype=np.int64).copy()
+    v_np = np.frombuffer(vols, dtype=np.float64).copy()
+    cols: bars.Columns = {
+        "time": t_np,
+        "close_time": t_np + step,
+        "open": np.frombuffer(opens, dtype=np.float64).copy(),
+        "high": np.frombuffer(highs, dtype=np.float64).copy(),
+        "low": np.frombuffer(lows, dtype=np.float64).copy(),
+        "close": np.frombuffer(closes, dtype=np.float64).copy(),
+        "volume": v_np,
+        "trades": np.frombuffer(trades_arr, dtype=np.float64).copy(),
+    }
+    if volume_column == 5 and has_turnover:
+        cols["turnover"] = np.frombuffer(turnovers, dtype=np.float64).copy()
+    if has_buy:
+        bv_np = np.frombuffer(buy_vols, dtype=np.float64).copy()
+        cols["buyVolume"] = bv_np
+        cols["sellVolume"] = np.where(
+            np.isnan(bv_np) | np.isnan(v_np), np.nan, np.maximum(0.0, v_np - bv_np)
+        )
+    return bars.sort_unique(cols)
+
+
+def _iter_binance_agg_trades(fp, start: int | None, end: int | None, instrument: dict | None):
+    """Yield ``(ts_ns, px, sz, side_int, trade_id)`` from a Binance ``aggTrades`` zip/gz/csv stream."""
+    from ..microstructure import normalize_timestamp_ns, normalize_trade_side
+    from .crypto_live import trade_base_size
+
+    def _rows(reader):
+        for line in reader:
+            if len(line) < 7:
+                continue
+            tid = line[0].strip()
+            if tid.lower() in ("agg_trade_id", "id"):
+                continue
+            try:
+                ts_ns = normalize_timestamp_ns(line[5])
+                if (start is not None and ts_ns < start) or (end is not None and ts_ns >= end):
+                    continue
+                px, raw_sz = float(line[1]), float(line[2])
+            except (ValueError, TypeError):
+                continue
+            sz = trade_base_size(instrument, raw_sz, px) if instrument is not None else raw_sz
+            side_int, _ = normalize_trade_side("binance", is_buyer_maker=line[6].strip().lower() in ("true", "1"))
+            yield ts_ns, px, sz, side_int, tid
+
+    magic = fp.read(2)
+    fp.seek(0)
+    if magic == b"PK":
+        with zipfile.ZipFile(fp) as zf:
+            name = next(n for n in zf.namelist() if n.endswith(".csv"))
+            with zf.open(name) as raw_fp:
+                yield from _rows(csv.reader(io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace", newline="")))
+    elif magic == b"\x1f\x8b":
+        with gzip.GzipFile(fileobj=fp) as gz_fp:
+            yield from _rows(csv.reader(io.TextIOWrapper(gz_fp, encoding="utf-8", errors="replace", newline="")))
+    else:
+        yield from _rows(csv.reader(io.TextIOWrapper(fp, encoding="utf-8", errors="replace", newline="")))
+
+
+def _stream_binance_agg_trades_to_bars(
+    fp,
+    step_ns: int = NS,
+    *,
+    start: int | None = None,
+    end: int | None = None,
+    instrument: dict | None = None,
+) -> bars.Columns:
+    """Stream Binance ``aggTrades`` zip/gz/csv directly into ``TradeBarAggregator`` (no raw trades kept in RAM)."""
+    agg = tick_agg.TradeBarAggregator(step_ns, start=start, end=end)
+    for ts_ns, px, sz, side_int, _tid in _iter_binance_agg_trades(fp, start, end, instrument):
+        agg.add(ts_ns, px, sz, side_int)
+    return agg.finish()
+
+
+def _parse_binance_agg_trades_file(
+    fp,
+    *,
+    start: int | None = None,
+    end: int | None = None,
+    instrument: dict | None = None,
+) -> dict[str, np.ndarray]:
+    """Stream-parse a Binance ``aggTrades`` zip/gz/csv file object in bounded batches (no full-file RAM buffer)."""
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    bt: list[int] = []
+    bp: list[float] = []
+    bs: list[float] = []
+    bd: list[int] = []
+    bi: list[str] = []
+    for ts_ns, px, sz, side_int, tid in _iter_binance_agg_trades(fp, start, end, instrument):
+        bt.append(ts_ns)
+        bp.append(px)
+        bs.append(sz)
+        bd.append(side_int)
+        bi.append(tid)
+        if len(bt) >= 65_536:
+            parts.append((
+                np.asarray(bt, dtype=np.int64), np.asarray(bp, dtype=np.float64),
+                np.asarray(bs, dtype=np.float64), np.asarray(bd, dtype=np.int8), np.asarray(bi, dtype=object),
+            ))
+            bt.clear(); bp.clear(); bs.clear(); bd.clear(); bi.clear()
+    if bt:
+        parts.append((
+            np.asarray(bt, dtype=np.int64), np.asarray(bp, dtype=np.float64),
+            np.asarray(bs, dtype=np.float64), np.asarray(bd, dtype=np.int8), np.asarray(bi, dtype=object),
+        ))
+    if not parts:
         return {
             "time": np.empty(0, dtype=np.int64),
             "price": np.empty(0, dtype=np.float64),
             "size": np.empty(0, dtype=np.float64),
             "side": np.empty(0, dtype=np.int8),
         }
-    t_arr = parts_t[0] if len(parts_t) == 1 else np.concatenate(parts_t)
-    p_arr = parts_p[0] if len(parts_p) == 1 else np.concatenate(parts_p)
-    s_arr = parts_s[0] if len(parts_s) == 1 else np.concatenate(parts_s)
-    side_arr = parts_side[0] if len(parts_side) == 1 else np.concatenate(parts_side)
-    id_arr = parts_id[0] if len(parts_id) == 1 else np.concatenate(parts_id)
+    t_arr = parts[0][0] if len(parts) == 1 else np.concatenate([p[0] for p in parts])
+    p_arr = parts[0][1] if len(parts) == 1 else np.concatenate([p[1] for p in parts])
+    s_arr = parts[0][2] if len(parts) == 1 else np.concatenate([p[2] for p in parts])
+    side_arr = parts[0][3] if len(parts) == 1 else np.concatenate([p[3] for p in parts])
+    id_arr = parts[0][4] if len(parts) == 1 else np.concatenate([p[4] for p in parts])
     order = np.argsort(t_arr, kind="mergesort")
     return {
         "time": t_arr[order],

@@ -8,13 +8,15 @@ margin snapshots -> halted detection -> text columns) while re-exporting bar/fin
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .. import terms
 from ..common import NS, now_ns
+from ..financials_eval import DYNAMIC_VALUATION_SET, LIVE_QUOTE_ONLY_FIELDS
 from ..screener_formula import _EvalContext, _record_asset_class
 from .bar_loader import (
     apply_factors,
@@ -77,6 +79,8 @@ def _resolve_scope_metadata(
         industries = list(cached_industries)
         if not any(industries) and (
             screener.market.board._hk_snapshot.get("rows")
+            or screener.market.board._tw_eod_snapshot.get("rows")
+            or screener.market.board._tw_snapshot.get("rows")
             or screener.market.research.documents["classification"].ids()
         ):
             ind_map = screener.market.board.resolve_industries(records)
@@ -98,12 +102,13 @@ def _compute_poc_columns(
     adj_cols: dict[str, np.ndarray], last_times: np.ndarray, last_close_times: np.ndarray, needs_poc: bool,
 ) -> None:
     n = len(records)
+    cols = max(raw_cols["close"].shape[1], 0)
     if not needs_poc or n == 0:
-        raw_cols["poc"] = np.full((n, max(raw_cols["close"].shape[1], 0)), np.nan, dtype=np.float64)
+        raw_cols["poc"] = np.full((n, cols), np.nan, dtype=np.float64)
         adj_cols["poc"] = raw_cols["poc"]
         return
 
-    poc_arr = np.full((n, 1), np.nan, dtype=np.float64)
+    poc_1d = np.full(n, np.nan, dtype=np.float64)
     for i, rec in enumerate(records):
         if last_times[i] > 0 and last_close_times[i] > last_times[i]:
             poc_val = market.microstructure.compute_poc(
@@ -112,15 +117,134 @@ def _compute_poc_columns(
                 np.asarray([last_close_times[i]], dtype=np.int64),
             )
             if len(poc_val) > 0:
-                poc_arr[i, 0] = poc_val[0]
-    raw_cols["poc"] = poc_arr
-    if raw_cols["close"].shape[1] > 0 and adj_cols["close"].shape[1] > 0:
+                poc_1d[i] = poc_val[0]
+    width = cols if cols > 0 else 1
+    raw_poc = np.full((n, width), np.nan, dtype=np.float64)
+    raw_poc[:, -1] = poc_1d
+    raw_cols["poc"] = raw_poc
+    if cols > 0 and adj_cols["close"].shape[1] > 0:
         rc, ac = raw_cols["close"][:, -1], adj_cols["close"][:, -1]
         with np.errstate(divide="ignore", invalid="ignore"):
             p_ratio = np.where(np.isfinite(rc) & (rc > 0) & np.isfinite(ac), ac / rc, 1.0)
-        adj_cols["poc"] = poc_arr * p_ratio[:, np.newaxis]
+        adj_poc = np.full((n, width), np.nan, dtype=np.float64)
+        adj_poc[:, -1] = poc_1d * p_ratio
+        adj_cols["poc"] = adj_poc
     else:
-        adj_cols["poc"] = poc_arr.copy()
+        adj_cols["poc"] = raw_poc.copy()
+
+
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _round_cn_limit_vec(refs: np.ndarray, mul_scaled: float, scale_int: int) -> np.ndarray:
+    """Vectorized half-up price-limit rounding matching CN tick precision (0.01 equity / 0.001 fund)."""
+    valid = np.isfinite(refs) & (refs > 0.0)
+    out = np.full(refs.shape, np.nan, dtype=np.float64)
+    if np.any(valid):
+        out[valid] = np.floor(refs[valid] * mul_scaled + 0.5 + 1e-9) / scale_int
+    return out
+
+
+def _cn_limit_groups(
+    records: list[dict[str, Any]],
+    names: list[str],
+    st_arr: np.ndarray | None,
+    day_iso: str,
+) -> dict[tuple[Decimal, int], list[int]]:
+    """Group CN instruments by ``(limit_ratio, decimal_scale)`` for vectorized rounding."""
+    groups: dict[tuple[Decimal, int], list[int]] = {}
+    for i, rec in enumerate(records):
+        if rec.get("venueId") != "CN":
+            continue
+        asset_class = str(rec.get("assetClass") or "equity")
+        is_st = bool(st_arr[i]) if st_arr is not None else False
+        ratio, _ev = terms.cn_limit_pct(
+            str(rec.get("symbol") or ""), asset_class, day_iso, is_st, name=names[i],
+        )
+        if ratio is None:
+            continue
+        groups.setdefault((ratio, 1000 if asset_class == "fund" else 100), []).append(i)
+    return groups
+
+
+def _compute_cn_limit_columns(
+    records: list[dict[str, Any]],
+    names: list[str],
+    snapshots: dict[str, np.ndarray],
+    raw_cols: dict[str, np.ndarray],
+    adj_cols: dict[str, np.ndarray],
+    as_of_ns: int,
+    *,
+    timeframe: str = "1d",
+    live_quotes: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Populate 2D ``limit_up``/``limit_down`` bar matrices and 1D latest snapshot limit prices for CN equities/funds."""
+    n = len(records)
+    cols = max(raw_cols["close"].shape[1], 0)
+    raw_up = np.full((n, cols), np.nan, dtype=np.float64)
+    raw_dn = np.full((n, cols), np.nan, dtype=np.float64)
+    if n == 0:
+        raw_cols["limit_up"], raw_cols["limit_down"] = raw_up, raw_dn
+        adj_cols["limit_up"], adj_cols["limit_down"] = raw_up, raw_dn
+        return
+
+    day_iso = datetime.fromtimestamp(max(as_of_ns, 0) // NS, _CN_TZ).strftime("%Y-%m-%d")
+    prev_close_snap = snapshots.get("prev_close")
+    raw_close = raw_cols["close"]
+    groups = _cn_limit_groups(records, names, snapshots.get("st"), day_iso)
+    is_daily = timeframe == "1d"
+    # On intraday timeframes, snapshots["prev_close"] initialized from bars[:, -2] is the prior intraday bar,
+    # NOT yesterday's daily close; only live exchange quotes carry a genuine daily prevClose.
+    has_daily_snap_prev = None
+    if not is_daily and live_quotes:
+        has_daily_snap_prev = np.asarray(
+            [
+                bool((q := _resolve_live_quote(rec, live_quotes)) and q.get("prevClose") is not None)
+                for rec in records
+            ],
+            dtype=bool,
+        )
+    for (ratio, scale_int), indices in groups.items():
+        idx_arr = np.asarray(indices, dtype=np.intp)
+        up_mul = float((Decimal("1") + ratio) * scale_int)
+        dn_mul = float((Decimal("1") - ratio) * scale_int)
+        if is_daily and cols >= 2:
+            refs = raw_close[idx_arr, :-1]
+            raw_up[idx_arr, 1:] = _round_cn_limit_vec(refs, up_mul, scale_int)
+            raw_dn[idx_arr, 1:] = _round_cn_limit_vec(refs, dn_mul, scale_int)
+        if prev_close_snap is not None and (is_daily or has_daily_snap_prev is not None):
+            snap_idx = idx_arr if (is_daily or has_daily_snap_prev is None) else idx_arr[has_daily_snap_prev[idx_arr]]
+            if len(snap_idx) == 0:
+                continue
+            snap_refs = prev_close_snap[snap_idx]
+            snap_up = _round_cn_limit_vec(snap_refs, up_mul, scale_int)
+            snap_dn = _round_cn_limit_vec(snap_refs, dn_mul, scale_int)
+            valid_snap = np.isfinite(snap_up)
+            if np.any(valid_snap):
+                v_idx = snap_idx[valid_snap]
+                snapshots["limit_up"][v_idx] = snap_up[valid_snap]
+                snapshots["limit_down"][v_idx] = snap_dn[valid_snap]
+                if cols >= 1:
+                    need_last = np.isnan(raw_up[v_idx, -1])
+                    if np.any(need_last):
+                        fill_idx = v_idx[need_last]
+                        raw_up[fill_idx, -1] = snap_up[valid_snap][need_last]
+                        raw_dn[fill_idx, -1] = snap_dn[valid_snap][need_last]
+
+    raw_cols["limit_up"] = raw_up
+    raw_cols["limit_down"] = raw_dn
+    if cols > 0 and adj_cols["close"].shape == raw_close.shape:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            p_ratio = np.where(
+                np.isfinite(raw_close) & (raw_close > 0) & np.isfinite(adj_cols["close"]),
+                adj_cols["close"] / raw_close,
+                1.0,
+            )
+        adj_cols["limit_up"] = raw_up * p_ratio
+        adj_cols["limit_down"] = raw_dn * p_ratio
+    else:
+        adj_cols["limit_up"] = raw_up.copy()
+        adj_cols["limit_down"] = raw_dn.copy()
 
 
 def _apply_snapshot_price_fallback(
@@ -160,11 +284,19 @@ def load_columnar_data(
     timeframe: str = "1d", needs_history: bool, needs_orderflow: bool, needs_poc: bool,
     needed_bar_cols: frozenset[str] | None = None, financial_metrics: set[str],
     pool_name: str | None = None, live_quotes: dict[str, dict[str, Any]] | None = None,
-    is_historical: bool = False,
+    is_historical: bool = False, pit_mode: str | None = None,
+    as_of_by_idx: list[int] | None = None,
 ) -> _EvalContext:
     """Load aligned raw & adjusted 2D bar matrices, point-in-time financials, and snapshots."""
     n = len(records)
-    need_bar_load = n > 0 and (needs_history or not live_quotes or (n <= 500 and len(live_quotes) < n))
+    has_equities = any(not is_crypto_record(r) for r in records)
+    needs_equity_dynamic_px = bool(financial_metrics & DYNAMIC_VALUATION_SET) and has_equities
+    need_bar_load = n > 0 and (
+        needs_history
+        or not live_quotes
+        or (needs_equity_dynamic_px and (is_historical or len(live_quotes) < n))
+        or (n <= 500 and len(live_quotes) < n)
+    )
     if (need_bar_load and timeframe == "1d") or financial_metrics:
         screener.market.merged.ensure_synced()
 
@@ -185,30 +317,51 @@ def load_columnar_data(
     if need_bar_load and timeframe != "1d":
         raw_cols, adj_cols, lengths, last_times, last_close_times = screener._load_intraday_bars(
             records, inst_ids, id_to_idx, adj_modes, timeframe, effective_lookback, as_of_ns, needs_orderflow,
+            as_of_by_idx=as_of_by_idx,
         )
     elif need_bar_load:
         daily_files = screener._select_daily_files(as_of_ns, effective_lookback)
         if daily_files:
             raw_cols, adj_cols, lengths, last_times, last_close_times = screener._load_bars_duckdb(
                 daily_files, inst_ids, id_to_idx, adj_modes, effective_lookback, as_of_ns,
-                needs_orderflow, needs_poc, frozenset(proj_cols),
+                needs_orderflow, needs_poc, frozenset(proj_cols), as_of_by_idx=as_of_by_idx,
             )
         else:
             raw_cols, adj_cols = empty_bar_matrices(n)
     else:
         raw_cols, adj_cols = empty_bar_matrices(n)
 
-    if live_quotes:
+    if live_quotes and not is_historical:
         raw_cols, adj_cols, lengths = screener._stitch_live_quotes(
             records, raw_cols, adj_cols, lengths, last_times, live_quotes,
         )
 
     _compute_poc_columns(screener.market, records, raw_cols, adj_cols, last_times, last_close_times, needs_poc)
-    financials = screener._load_financials_duckdb(inst_ids, id_to_idx, financial_metrics, as_of_ns)
     snapshots, text_cols = screener._build_snapshots(
-        records, symbols, names, venues, industries, raw_cols, lengths, pool_name, live_quotes,
+        records, symbols, names, venues, industries, raw_cols, lengths, pool_name,
+        None if is_historical else live_quotes,
     )
-    _apply_snapshot_price_fallback(raw_cols, adj_cols, snapshots, needs_history, live_quotes)
+    if is_historical:
+        for lq_field in LIVE_QUOTE_ONLY_FIELDS:
+            if lq_field in snapshots:
+                snapshots[lq_field] = np.full(n, np.nan, dtype=np.float64)
+    effective_pit = pit_mode if pit_mode in ("strict", "statutory_lag") else ("strict" if is_historical else "statutory_lag")
+    # Live today screening (asOf=None, no explicit pitMode) allows non-PIT shares (e.g. HK Yahoo) so HK market cap keeps working.
+    allow_non_pit_shares = (not is_historical) and (pit_mode is None)
+    financials = screener._load_financials_duckdb(
+        records,
+        snapshots["last"],
+        financial_metrics,
+        as_of_ns,
+        pit_mode=effective_pit,
+        allow_non_pit_shares=allow_non_pit_shares,
+        as_of_by_idx=as_of_by_idx,
+    )
+    _apply_snapshot_price_fallback(raw_cols, adj_cols, snapshots, needs_history, None if is_historical else live_quotes)
+    _compute_cn_limit_columns(
+        records, names, snapshots, raw_cols, adj_cols, as_of_ns, timeframe=timeframe,
+        live_quotes=None if is_historical else live_quotes,
+    )
 
     return _EvalContext(
         instrument_ids=inst_ids, symbols=symbols, names=names, venues=venues, industries=industries,
@@ -425,7 +578,7 @@ def _apply_cn_limit_fallback(
 ) -> None:
     if pool_copy.get("limit_up") or not has_bars:
         return
-    today_iso = datetime.fromtimestamp(now_ns() // NS, UTC).strftime("%Y-%m-%d")
+    today_iso = datetime.fromtimestamp(now_ns() // NS, _CN_TZ).strftime("%Y-%m-%d")
     for i, rec in enumerate(records):
         if rec.get("venueId") != "CN" or np.isnan(snap["pct"][i]):
             continue
@@ -472,7 +625,7 @@ def _mark_halted_stocks(
     zero_vol = (lengths > 0) & (raw_cols["volume"][:, -1] == 0.0)
     if np.any(zero_vol):
         for i in np.flatnonzero(zero_vol):
-            if venues[int(i)] in ("CN", "HK", "US"):
+            if venues[int(i)] in ("CN", "HK", "US", "TW"):
                 snap["halted"][int(i)] = True
 
 

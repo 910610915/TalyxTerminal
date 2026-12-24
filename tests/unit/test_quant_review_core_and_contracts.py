@@ -803,8 +803,8 @@ def test_talyx_quant_no_legacy_strategy_export_and_protocol_on_bar():
     from modules.quant.native.strategy_engine.types import EngineConfig, InstrumentSpec
     from modules.quant.quant_api.strategy import Strategy as NativeStrategyProtocol
 
-    # design.md locks removal of legacy Nautilus q.Strategy from talyx_quant; native protocol lives in quant_api.strategy
-    assert not hasattr(q, "Strategy")
+    # Legacy Nautilus q.Strategy is gone; talyx_quant.Strategy re-exports the native quant_api.strategy protocol.
+    assert q.Strategy is NativeStrategyProtocol
     assert "IndicatorRegistry" in q.__all__
 
     seen_bars: list[int] = []

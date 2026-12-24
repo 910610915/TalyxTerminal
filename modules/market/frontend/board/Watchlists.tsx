@@ -24,8 +24,8 @@ import type { BoardInstrument, MarketCode, PerformanceFillState } from "./types"
 import {
   addWatchlistSection, buildAddWatchlistItemOp, buildRemoveWatchlistItemOp, buildRenameWatchlistOp,
   buildUpdateSectionsOp, deleteWatchlistSection, formatDeleteWatchlistConfirm, localizeWatchlistName,
-  moveInstrumentByDrop, renameWatchlistSection, resolveDefaultAddSectionId, shouldApplyPerfFillResponse,
-  shouldShowEmptyWatchlist, watchlistColumnWidths, watchlistSectionDisplayName,
+  moveInstrumentByDrop, renameWatchlistSection, resolveDefaultAddSectionId, resolveWatchlistCurrency,
+  shouldApplyPerfFillResponse, shouldShowEmptyWatchlist, watchlistColumnWidths, watchlistSectionDisplayName,
 } from "./watchlistHelpers";
 
 type WatchlistsStreamItem = ContractTypes["stream:watchlists"]["item"];
@@ -116,6 +116,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const quoteReqId = useRef(0);
   const perfReqId = useRef(0);
   const perfAbortRef = useRef<AbortController | null>(null);
+  const metricsAbortsRef = useRef<Set<AbortController>>(new Set());
   const visibleFetchAbortRef = useRef<AbortController | null>(null);
   const fetchedVisibleRef = useRef<Set<string>>(new Set());
   const inflightVisibleRef = useRef<Set<string>>(new Set());
@@ -130,6 +131,8 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
 
   useEffect(() => () => {
     perfAbortRef.current?.abort();
+    metricsAbortsRef.current.forEach(c => c.abort());
+    metricsAbortsRef.current.clear();
     visibleFetchAbortRef.current?.abort();
   }, []);
 
@@ -191,22 +194,23 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   const activeList = useMemo(() => lists.find(w => w.id === selectedId) ?? lists[0] ?? null, [lists, selectedId]);
   activeListRef.current = activeList;
 
-  // Reset transient editing state when switching to a different watchlist.
+  // Reset transient editing state and stale metrics when switching to a different watchlist.
   useEffect(() => {
+    perfAbortRef.current?.abort();
+    perfAbortRef.current = null;
+    metricsAbortsRef.current.forEach(c => c.abort());
+    metricsAbortsRef.current.clear();
     setBarMode(prev => (prev.kind === "create-list" ? prev : { kind: "idle" }));
     setRenamingSection(null);
     setClosedSections(new Set());
     setProblem(null);
+    setMetricsById({});
+    setQuotesById({});
   }, [activeList?.id]);
 
+  // 1 & 3. Paginate read_watchlist + subscribe to live quotes stream (does NOT tear down on view tab switch).
   useEffect(() => {
-    // Abort any in-flight perfFill poll and reset stale progress bar immediately on list/view switch.
-    perfAbortRef.current?.abort();
-    perfAbortRef.current = null;
-    perfReqId.current += 1;
-    setPerfFill(null);
     setConfirmDeleteOpen(false);
-
     if (!activeList) {
       setQuotesById({});
       setMetricsById({});
@@ -252,27 +256,6 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
       }
     })().catch(() => undefined);
 
-    // 2. Populate Overview/Performance/Fundamentals metrics (with abort & cross-list race guard).
-    const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
-    const initialVisibleIds = allIds.slice(0, 40);
-    fetchedVisibleRef.current = new Set(initialVisibleIds);
-    inflightVisibleRef.current = new Set();
-    visibleFetchAbortRef.current?.abort();
-    const ac = new AbortController();
-    perfAbortRef.current = ac;
-    const pSeq = ++perfReqId.current;
-    void panelCall<{ metrics: Record<string, Partial<BoardInstrument>>; performanceFill?: PerformanceFillState | null }>(
-      ctx, "board_watchlist_metrics", { instrumentIds: allIds, visibleIds: initialVisibleIds, view: viewParam }, ac.signal,
-    ).then(res => {
-      if (quoteReqId.current !== seq || perfReqId.current !== pSeq) return;
-      setMetricsById(res.metrics ?? {});
-      setPerfFill(view === "Performance" ? (res.performanceFill ?? null) : null);
-    }).catch(err => {
-      if (!isAbortError(err) && quoteReqId.current === seq) {
-        setProblem(errorText(err));
-      }
-    });
-
     // 3. Subscribe to live quotes stream for up to 500 instruments of the active watchlist.
     let disposed = false;
     const liveTargets = allInsts.slice(0, 500);
@@ -300,9 +283,45 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     }).then(sub => sub, () => null);
     return () => {
       disposed = true;
-      ac.abort();
       void opened.then(sub => sub?.close());
     };
+  }, [ctx, activeList?.id, activeList?.revision]);
+
+  // 2. Populate Overview/Performance/Fundamentals metrics (merges metrics across view switches without aborting same-list hydration).
+  useEffect(() => {
+    perfReqId.current += 1;
+    setPerfFill(null);
+    if (!activeList) return;
+    const listId = activeList.id;
+    const allInsts = activeList.sections.flatMap(sec => sec.members.map(m => m.instrument));
+    const allIds = [...new Set(allInsts.map(i => i.instrumentId))];
+    if (!allIds.length) return;
+
+    const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
+    const initialVisibleIds = allIds.slice(0, 40);
+    fetchedVisibleRef.current = new Set(initialVisibleIds);
+    inflightVisibleRef.current = new Set();
+    visibleFetchAbortRef.current?.abort();
+    const ac = new AbortController();
+    metricsAbortsRef.current.add(ac);
+    const pSeq = perfReqId.current;
+    void panelCall<{ metrics: Record<string, Partial<BoardInstrument>>; performanceFill?: PerformanceFillState | null }>(
+      ctx, "board_watchlist_metrics", { instrumentIds: allIds, visibleIds: initialVisibleIds, view: viewParam }, ac.signal,
+    ).then(res => {
+      if (activeListRef.current?.id !== listId) return;
+      if (res.metrics && Object.keys(res.metrics).length) {
+        setMetricsById(prev => ({ ...prev, ...res.metrics }));
+      }
+      if (perfReqId.current === pSeq) {
+        setPerfFill(viewRef.current === "Performance" ? (res.performanceFill ?? null) : null);
+      }
+    }).catch(err => {
+      if (!isAbortError(err) && perfReqId.current === pSeq && activeListRef.current?.id === listId) {
+        setProblem(errorText(err));
+      }
+    }).finally(() => {
+      metricsAbortsRef.current.delete(ac);
+    });
   }, [ctx, activeList?.id, activeList?.revision, view]);
 
   const pollPerfFill = useCallback(async () => {
@@ -383,7 +402,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
           name: inst.name || inst.displaySymbol || inst.symbol,
           market: mkt,
           venue: inst.venueId,
-          ccy: inst.quote || (mkt === "CN" ? "CNY" : mkt === "HK" ? "HKD" : mkt === "TW" ? "TWD" : "USD"),
+          ccy: resolveWatchlistCurrency(inst, mkt, met?.ccy),
           dp: priceDp(lastPx, met?.dp ?? (mkt === "FX" ? 4 : 2)),
           sym: mkt === "US" || mkt === "CR",
           crypto: mkt === "CR",

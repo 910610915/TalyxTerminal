@@ -183,7 +183,7 @@ class Research(Targets, Window, Page):
         "crypto_categories",
         "crypto_global",
     ]
-    market: Literal["US", "CN", "HK", "crypto"] | None = None
+    market: Literal["US", "CN", "HK", "TW", "crypto"] | None = None
     """Market scope for classification, sectors, breadth, crypto_categories, and crypto_global."""
     boardKind: Literal["industry", "concept"] | None = None
     """sectors only: CN industry or concept boards (default industry)."""
@@ -193,12 +193,24 @@ class Research(Targets, Window, Page):
     """The state on this date (members, classification, shares)."""
     asOf: Moment | None = None
     """Hide what was published after this time (point in time)."""
+    scope: Literal["standard", "raw", "all"] = "standard"
+    """financials only: standard (29 canonical metrics, default), raw (source-native concepts), or all. Auto-widens to all when metrics contains raw:* and scope is omitted."""
     metrics: list[str] | None = None
-    """financials only: the source's concept names, e.g. us-gaap:Revenues."""
-    periodKinds: list[Literal["FY", "FQ"]] | None = None
-    """financials only: fiscal years, fiscal quarters or both."""
+    """financials only: canonical metric names (e.g. revenue_ttm, roe_ttm) or raw source concepts (raw:sec:us-gaap:Revenues)."""
+    periodKinds: list[Literal["TTM", "FQ", "FY", "MRQ", "YTD"]] | None = None
+    """financials only: period types to keep (TTM, FQ, FY, MRQ, YTD)."""
+    includeRevisions: bool = False
+    """financials only: true returns all restatement revisions uncollapsed; false returns latest knownAt/revision per period."""
+    includePrior: bool = False
+    """shares and financials only: when true and start is set, also include the latest baseline row prior to start so day-1 carry-forward works without dropping start."""
+    pitMode: Literal["strict", "statutory_lag"] | None = None
+    """financials defaults to strict; shares omitted allows non-PIT fallback (e.g. HK / legacy market cap), while explicit strict or statutory_lag rejects non-PIT sources."""
+    source: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    """Optional explicit data source ID to read/fetch from."""
+    format: Literal["rows", "file"] = "rows"
+    """rows: paged JSON table (default); file: full selection as one Arrow Parquet file with coverage metadata in talyx.research.meta."""
     fill: Literal["none", "await"] = "await"
-    """none: only what is stored locally."""
+    """none: only what is stored locally; await: fetch missing data up to the 60-second guard (else fill_too_large)."""
 
     @model_validator(mode="before")
     @classmethod
@@ -269,6 +281,8 @@ class ReadSeries(Model):
     before: m.TimestampNs | None = None
     limit: Annotated[int, Field(ge=1, le=10000)] = 48
     fill: Literal["none", "await"] = "await"
+    source: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    """Optional explicit data source ID to use for this read."""
     environment: Environment = "production"
 
 
@@ -283,7 +297,20 @@ class Fetch(Targets, Window):
     """What to download: [{kind:"bars", timeframe:"1d"}, {kind:"funding_rate"}, {kind:"actions"} ...]."""
     billing: Literal["free", "paid"] = "free"
     """free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests."""
+    maxCostUsd: Annotated[float | None, Field(ge=0.0)] = None
+    """With billing='paid': hard USD ceiling (+10% tolerance); fails with cost_exceeded before billing if exceeded."""
+    source: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    """Optional explicit data source ID to use for this download."""
+    pitMode: Literal["strict", "statutory_lag"] | None = None
+    """Optional PIT routing mode for financials/shares downloads (strict vs statutory_lag)."""
+    replaceSource: bool = False
+    """When true with source (or a new preferred source), atomically replace stored series rows from that source."""
     environment: Environment = "production"
+
+
+class EstimateFetch(Fetch):
+    includeCost: bool = True
+    """When false, performs a fast local routing check without querying upstream cost APIs."""
 
 
 class LaunchSource(Model):
@@ -365,8 +392,10 @@ class ListDownloads(Page):
 
 
 class ChangeDownload(Model):
-    op: Literal["cancel", "resume"]
+    op: Literal["cancel", "resume", "resume_paid", "inspect_resume"]
     jobId: str
+    maxCostUsd: Annotated[float | None, Field(ge=0.0)] = None
+    """With op='resume_paid': review/confirm USD ceiling (+10% tolerance) before resuming a paid job."""
 
 
 class Downloads(Model):
@@ -467,8 +496,8 @@ class RunScreen(Page):
     Supported fields across conditions, formula, columns, and sortBy:
     - Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.
     - Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).
-    - Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.
-    - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.
+    - Valuation & financials: 37 canonical equity metrics (market_cap, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, ev_ebitda, fcf_yield, dividend_yield, revenue_ttm, revenue_q, gross_profit_ttm, operating_income_ttm, ebitda_ttm, net_income_ttm, net_income_q, eps_ttm, ocf_ttm, fcf_ttm, rd_expense_ttm, dividends_paid_ttm, revenue_yoy, net_income_yoy, eps_yoy, total_assets_mrq, total_liabilities_mrq, book_value_mrq, cash_mrq, net_debt_mrq, roe_ttm, roa_ttm, gross_margin_ttm, net_margin_ttm, operating_margin_ttm, rd_to_revenue_ttm, debt_to_assets, debt_to_equity, current_ratio), live-quote-only pe/pb/dy, and CN margin (financing_balance, financing_net_buy).
+    - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), market_cap, fdv, circulating_supply, total_supply.
     """
     limit: Annotated[int, Field(gt=0, le=1000)] = 100
     mode: Literal["conditions", "formula", "script"] = "formula"
@@ -478,12 +507,14 @@ class RunScreen(Page):
     scope: ScreenScopeInput | None = None
     timeframe: m.Timeframe = "1d"
     conditions: list[dict] | None = None
-    """Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv)."""
+    """Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, 37 canonical equity metrics, CN margin, crypto: market_cap/funding_8h/oi/fdv)."""
     formula: str | None = None
-    """Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi."""
+    """Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, pe_ttm, pb_mrq, roe_ttm, revenue_ttm, fdv, financing_net_buy, funding_8h, oi."""
     script: Annotated[str | None, Field(min_length=1, max_length=500_000)] = None
     """Python script (mode='script'). Minimal signature: SCREEN = {"lookback_days": 60, "fields": ["close", "buyVolume", "sellVolume", "delta"], "adjusted": True}; def screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]"""
     asOf: Moment | None = None
+    pitMode: Literal["strict", "statutory_lag"] | None = None
+    """Optional financial PIT mode: historical asOf screens default to strict; live screens default to statutory_lag (fullest source)."""
     fill: Literal["none", "check", "auto"] = "none"
     format: Literal["rows", "file"] = "rows"
     columns: list[str] | None = None

@@ -5,28 +5,38 @@
 import { t } from "../i18n";
 import { useMemo, useRef, useState } from "react";
 import { TxButton, TxIcon, TxPopover, TxSearch, TxTextarea } from "@talyx/sdk";
-import type { FormulaError, FormulaWarning, OperatorSpec } from "./api";
+import type { FieldSpec, FormulaError, FormulaWarning, OperatorSpec } from "./api";
 
-const FIELD_DESCRIPTIONS: Record<string, string> = {
-  "$open": t("Open price"),
-  "$high": t("High price"),
-  "$low": t("Low price"),
-  "$close": t("Close price"),
-  "$volume": t("Trading volume"),
-  "$turnover": t("Real trading turnover"),
-  "$vwap": t("Real turnover-based VWAP (NaN when source lacks real turnover)"),
-  "$amount": t("Dollar volume (real turnover when present, else close × volume)"),
-  "$industry": t("Industry classification"),
-  "$size": t("Market capitalization (or dollar volume proxy)"),
-  "$shares": t("Total shares outstanding"),
-};
+function fieldDescriptions(): Record<string, string> {
+  return {
+    "$open": t("Open price"),
+    "$high": t("High price"),
+    "$low": t("Low price"),
+    "$close": t("Close price"),
+    "$volume": t("Trading volume"),
+    "$turnover": t("Real trading turnover"),
+    "$vwap": t("Real turnover-based VWAP (NaN when source lacks real turnover)"),
+    "$amount": t("Dollar volume (real turnover when present, else close × volume)"),
+    "$industry": t("Industry classification"),
+    "$size": t("Market capitalization (or dollar volume proxy)"),
+    "$shares": t("Total shares outstanding"),
+  };
+}
 
-const OPERATOR_GROUP_LABELS: Record<string, string> = {
-  "Over time": t("Over time"),
-  "Across names": t("Across names"),
-  "Math and logic": t("Math and logic"),
-  "Other series": t("Other series"),
-};
+function fieldGroupLabel(group: string): string {
+  if (group === "market") return t("Market & derivatives");
+  if (group === "fundamentals") return t("Fundamentals (PIT)");
+  if (group === "library") return t("Library snapshots");
+  return group;
+}
+
+function operatorGroupLabel(group: string): string {
+  if (group === "Over time") return t("Over time");
+  if (group === "Across names") return t("Across names");
+  if (group === "Math and logic") return t("Math and logic");
+  if (group === "Other series") return t("Other series");
+  return group;
+}
 
 export function SignalFormulaBar({
   value,
@@ -35,6 +45,7 @@ export function SignalFormulaBar({
   validating,
   operators,
   fields,
+  fieldSpecs,
   libraryKeys,
   onChange,
   onRun,
@@ -47,6 +58,7 @@ export function SignalFormulaBar({
   validating: boolean;
   operators: OperatorSpec[];
   fields: string[];
+  fieldSpecs?: FieldSpec[];
   libraryKeys: string[];
   onChange(next: string): void;
   onRun(): void;
@@ -55,6 +67,7 @@ export function SignalFormulaBar({
 }) {
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const [fieldsOpen, setFieldsOpen] = useState(false);
+  const [fieldQuery, setFieldQuery] = useState("");
   const [opsOpen, setOpsOpen] = useState(false);
   const [opQuery, setOpQuery] = useState("");
 
@@ -96,11 +109,37 @@ export function SignalFormulaBar({
     return [...groups.entries()];
   }, [operators, opQuery]);
 
-  const allFields = useMemo(() => {
-    const base = fields.length ? fields : Object.keys(FIELD_DESCRIPTIONS);
-    const lib = libraryKeys.map(k => (k.startsWith("$lib.") ? k : `$lib.${k}`));
-    return [...base, ...lib];
-  }, [fields, libraryKeys]);
+  const groupedFields = useMemo(() => {
+    const q = fieldQuery.trim().toLowerCase();
+    const descs = fieldDescriptions();
+    const specs: FieldSpec[] = fieldSpecs && fieldSpecs.length > 0
+      ? [...fieldSpecs]
+      : (fields.length ? fields : Object.keys(descs)).map(name => ({
+          name,
+          group: "market",
+          label: name,
+          help: descs[name] ?? "",
+        }));
+    for (const k of libraryKeys) {
+      const name = k.startsWith("$lib.") ? k : `$lib.${k}`;
+      specs.push({ name, group: "library", label: k, help: t("Attached snapshot library series") });
+    }
+    const groups = new Map<string, FieldSpec[]>();
+    for (const item of specs) {
+      if (
+        q
+        && !item.name.toLowerCase().includes(q)
+        && !item.label.toLowerCase().includes(q)
+        && !item.help.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const list = groups.get(item.group) ?? [];
+      list.push(item);
+      groups.set(item.group, list);
+    }
+    return [...groups.entries()];
+  }, [fieldSpecs, fields, libraryKeys, fieldQuery]);
 
   const errorPos = error ? (typeof error.offset === "number" ? error.offset : error.at) + 1 : null;
 
@@ -127,6 +166,7 @@ export function SignalFormulaBar({
       </div>
       <div className="sg-formula-tools">
         <TxPopover
+          flush
           open={fieldsOpen}
           onOpenChange={setFieldsOpen}
           label={t("Fields")}
@@ -134,29 +174,45 @@ export function SignalFormulaBar({
           trigger={<TxButton size="sm" variant="quiet">{t("Fields")}</TxButton>}
         >
           <div className="sg-picker-pop">
-            <div className="sg-picker-head">
-              <span>{t("Price & library fields")}</span>
+            <div className="sg-picker-search">
+              <TxSearch
+                value={fieldQuery}
+                onValueChange={setFieldQuery}
+                placeholder={t("Filter fields")}
+                aria-label={t("Filter fields")}
+              />
             </div>
-            <div className="sg-picker-list">
-              {allFields.map(fld => (
-                <TxButton
-                  key={fld}
-                  size="sm"
-                  variant="row"
-                  className="sg-picker-row"
-                  onClick={() => insertAtCursor(fld)}
-                >
-                  <span className="fx-num sg-picker-code">{fld}</span>
-                  <span className="fx-t3 sg-picker-help">
-                    {FIELD_DESCRIPTIONS[fld] ?? (fld.startsWith("$lib.") ? t("Attached snapshot library series") : "")}
-                  </span>
-                </TxButton>
-              ))}
+            <div className="tx-popover-scroll sg-picker-list">
+              {groupedFields.length === 0 ? (
+                <p className="fx-empty">{t("No matching fields")}</p>
+              ) : (
+                groupedFields.map(([group, items]) => (
+                  <div key={group} className="sg-op-group">
+                    <div className="sg-op-group-title">{fieldGroupLabel(group)}</div>
+                    {items.map(spec => (
+                      <TxButton
+                        key={spec.name}
+                        size="sm"
+                        variant="row"
+                        className="sg-picker-row"
+                        title={spec.help || spec.label}
+                        onClick={() => insertAtCursor(spec.name)}
+                      >
+                        <span className="fx-num sg-picker-code">{spec.name}</span>
+                        {spec.cadence && <span className="fx-t3 sg-picker-cadence">{spec.cadence}</span>}
+                        <span className="fx-t3 sg-picker-help">{spec.label || spec.help}</span>
+                      </TxButton>
+                    ))}
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </TxPopover>
 
         <TxPopover
+          flush
+          size="compact"
           open={opsOpen}
           onOpenChange={setOpsOpen}
           label={t("Operators")}
@@ -164,19 +220,21 @@ export function SignalFormulaBar({
           trigger={<TxButton size="sm" variant="quiet">{t("Operators ({count})", { count: operators.length || 47 })}</TxButton>}
         >
           <div className="sg-picker-pop sg-picker-ops">
-            <TxSearch
-              value={opQuery}
-              onValueChange={setOpQuery}
-              placeholder={t("Filter 47 operators")}
-              aria-label={t("Filter 47 operators")}
-            />
-            <div className="sg-picker-list">
+            <div className="sg-picker-search">
+              <TxSearch
+                value={opQuery}
+                onValueChange={setOpQuery}
+                placeholder={t("Filter 47 operators")}
+                aria-label={t("Filter 47 operators")}
+              />
+            </div>
+            <div className="tx-popover-scroll sg-picker-list">
               {groupedOperators.length === 0 ? (
                 <p className="fx-empty">{t("No matching operators")}</p>
               ) : (
                 groupedOperators.map(([group, items]) => (
                   <div key={group} className="sg-op-group">
-                    <div className="sg-op-group-title">{OPERATOR_GROUP_LABELS[group] ?? group}</div>
+                    <div className="sg-op-group-title">{operatorGroupLabel(group)}</div>
                     {items.map(op => (
                       <TxButton
                         key={op.name}

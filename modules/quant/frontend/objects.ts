@@ -1,4 +1,5 @@
 import { allPages } from "./shared/pages";
+import { pc } from "./shared/format";
 import { ContractError, intlLocale } from "@talyx/sdk";
 /* Quant object models, data-setting helpers, event hooks, and public-action API facade. */
 import { t } from "./i18n";
@@ -7,7 +8,7 @@ import type { IconName, Json, ModuleContext } from "@talyx/sdk";
 import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
 import { createClient as developerClient } from "../../developer/public/ts/types";
 import { createClient as createQuantClient } from "../public/ts/types";
-import { route, at } from "./types";
+import { route } from "./types";
 import type { RestoredObject } from "./shared/restored";
 
 export type ResearchKind = "signal" | "allocation" | "strategy" | "notebook";
@@ -24,8 +25,8 @@ export const KINDS: Record<Kind, {label: string; plural: string; icon: IconName}
 };
 
 export type Instrument = NonNullable<NonNullable<MarketTypes["instruments.get"]["input"]["records"]>[number]>;
-export type CoverageItem = {capability: string; available: {periods: string[]}; source: unknown; local: unknown};
-export const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"] as const;
+export type CoverageItem = {capability: string; available: {periods: string[]; earliest?: string | null; live?: string | boolean}; source: unknown; local: unknown};
+export const TIMEFRAMES = ["1m", "2m", "5m", "10m", "15m", "20m", "30m", "1h", "4h", "6h", "8h", "12h", "1d"] as const;
 export type Timeframe = typeof TIMEFRAMES[number];
 
 /** An exact Market index identity; a run freezes its historical members at its cutoff. */
@@ -34,6 +35,14 @@ export interface IndexSelection { instrument: Instrument; asOf?: number }
 export type IndexMaterial = {index: Instrument; source: {name: string}; start: string | null; end: string | null; pointInTime?: boolean; note?: string | null};
 /** A symbol entry in data settings: either a full Market instrument wrapper or a canonical symbol string (from presets/API). */
 export type SymbolEntry = {instrument: Instrument} | string;
+export type FilingDateMode = "strict" | "statutory_lag";
+export interface RawFinancialSpec {
+  alias: string;
+  metric: string;
+  source?: string | null;
+  periodKind?: "TTM" | "FQ" | "FY" | "MRQ" | "YTD" | null;
+}
+
 /** One way of choosing the symbols: symbols, a research list (by id), a historical index or the code's own rule. Research may also choose adjusted or raw prices. */
 export interface DataSettings {
   symbols?: {instrument: Instrument}[];
@@ -46,8 +55,11 @@ export interface DataSettings {
   since?: string;
   until?: string;
   adjustment?: "split_dividend" | "split" | "raw";
+  freezeId?: string | null;
+  filingDateMode?: FilingDateMode | null;
+  rawFinancials?: RawFinancialSpec[] | null;
 }
-export const RESEARCH_KINDS: Kind[] = ["signal", "factor", "model", "allocation"];
+export const RESEARCH_KINDS: Kind[] = ["signal", "allocation"];
 
 export function symbolEntryId(entry: SymbolEntry): string {
   return typeof entry === "string" ? entry : entry.instrument.instrumentId;
@@ -294,7 +306,7 @@ export interface LegacyArchiveInfo {
 
 export interface Preset {
   id: string;
-  kind: ResearchKind | "factor" | "model";
+  kind: ResearchKind;
   name?: string;
   label: string;
   description: string;
@@ -368,7 +380,7 @@ export interface DataDefaults {
   account: {currency: string; capital: number; leverage: number; fee: {maker: number; taker: number} | null; defaults: {capital: number; leverage: number; fee: {maker: number; taker: number} | null}};
   strategy?: Pick<
     import("./strategy/api").RunSettingsView,
-    "defaults" | "kind" | "applicable" | "commission" | "markets" | "currencies" | "isMultiMarket" | "isMultiCurrency" | "capabilities" | "reportProjection" | "notes"
+    "defaults" | "kind" | "applicable" | "commission" | "markets" | "currencies" | "isMultiMarket" | "isMultiCurrency" | "capabilities" | "strategyCapabilities" | "reportProjection" | "notes"
   >;
   market?: string;
   markets?: string[];
@@ -403,7 +415,7 @@ export interface Comparison {
 export interface ResearchListSummary { id: string; name: string; count: number; createdAt: number; updatedAt: number }
 export interface ResearchList extends ResearchListSummary { members: {instrument: Instrument; displaySymbol: string; venue: string}[] }
 
-export type LibraryKind = "factor" | "prediction" | "allocation" | "model" | "data" | "signal" | "strategy_returns";
+export type LibraryKind = "allocation" | "signal" | "strategy_returns";
 export type LibraryState = "updating" | "failed" | "expired" | "delisted" | "fixed";
 export interface LibraryVersionSummary {
   versionId: string; itemId: string; name: string; kind: LibraryKind; version: number; state: LibraryState;
@@ -414,20 +426,13 @@ export interface LibraryVersionSummary {
   origin: {objectId: string | null; runId: string | null; objectName: string | null; objectKind: Kind | null} | null;
 }
 export interface LibraryItemSummary { itemId: string; name: string; kind: LibraryKind; createdAt: number; versions: number; latest: LibraryVersionSummary }
-export interface LibraryItem { itemId: string; name: string; kind: LibraryKind; versions: LibraryVersionSummary[] }
 export type CheckMetrics = Record<string, number | null> & {updatedAt: number};
 export interface LibraryVersion extends LibraryVersionSummary {
   checks: Record<string, CheckMetrics>; parameters: Record<string, ParamValue>; data: (DataSettings & {listName?: string}) | null;
   calendar: {calendarId: string; sessionScope: string; timezone: string; annualization: number} | null;
-  code: {entry: string; digest: string} | null; model: Record<string, unknown> | null; hasReport: boolean;
+  code: {entry: string; digest: string} | null; hasReport: boolean;
   publication: {name: string; kind: LibraryKind; field?: string; path?: string} | null;
 }
-export interface LibraryUpdate {
-  at: number; versionId: string; version: number; outcome: "updated" | "failed" | "expired" | "interrupted" | "cancelled"; values: number;
-  firstDatetime: number | null; lastDatetime: number | null; mode: "scheduled" | "catch_up" | null; message: string | null;
-}
-export interface ValueRow { datetime: number; instrument: string; field: string; value: number; availableAt: number; recordedAt: number; mode: "history" | "scheduled" | "catch_up" }
-export interface ValuePage { versionId: string; state: LibraryState; version: number; rows: ValueRow[]; total: number; nextOffset: number | null }
 
 export const TERMINAL: RunState[] = ["completed", "failed", "cancelled", "interrupted"];
 export const active = (run: {state: RunState}) => !TERMINAL.includes(run.state);
@@ -698,14 +703,12 @@ export const api = (ctx: ModuleContext) => {
       quant.manage_folders({op: "delete", kind: toResearchKind(kind), name}),
     create: async (kind: Kind, folder?: string | null, preset?: string): Promise<ObjectDetail> => {
       const targetKind = toResearchKind(kind);
-      // Cold-start runnable default for new Strategy objects (includes 2Y date range so TxDataChip is immediately ready).
+      // Let backend preset metadata supply the canonical lookback window (2Y for bar presets, 3d/7d for tick presets).
       const effectivePreset = preset ?? (targetKind === "strategy" ? "strategy_ma_cross" : undefined);
-      const defaultStart = monthsBack(24);
       const created = await quant.create_object({
         kind: targetKind,
         ...(folder ? {folder} : {}),
         ...(effectivePreset ? {preset: effectivePreset} : {}),
-        ...(targetKind === "strategy" ? {data: {start: defaultStart, end: "latest", since: defaultStart, until: "latest"}} : {}),
       });
       const id = created.objectId;
       const options = await loadOptions(id, targetKind);
@@ -784,6 +787,7 @@ export const api = (ctx: ModuleContext) => {
         applicable: import("./strategy/api").RunSettingsView["applicable"];
         commission: import("./strategy/api").RunSettingsView["commission"];
         capabilities?: Record<string, unknown>;
+        strategyCapabilities?: import("./strategy/capabilities").StrategyCapabilities;
         reportProjection?: import("./strategy/api").ReportProjection;
         notes?: string[];
         timezone?: string;
@@ -819,6 +823,7 @@ export const api = (ctx: ModuleContext) => {
           isMultiMarket: def.isMultiMarket,
           isMultiCurrency: def.isMultiCurrency,
           capabilities: def.capabilities,
+          strategyCapabilities: def.strategyCapabilities,
           reportProjection: def.reportProjection,
           notes: def.notes,
         },
@@ -855,10 +860,6 @@ export const api = (ctx: ModuleContext) => {
         name: String(item.name ?? ver.name ?? ""),
       };
     },
-    libraryReport: (versionId: string) => route<import("./types").ResearchResult>(ctx, "GET", at`/library/versions/${versionId}/report`),
-    libraryValues: (versionId: string, input: {offset?: number; limit?: number; field?: string}) => route<ValuePage>(ctx, "GET", at`/library/versions/${versionId}/values`, input),
-    libraryUpdates: (versionId: string) => route<{items: LibraryUpdate[]}>(ctx, "GET", at`/library/versions/${versionId}/updates`, {limit: 200}),
-    delist: (itemId: string) => route<LibraryItem>(ctx, "POST", at`/library/items/${itemId}/delist`),
     // Research lists via read_resources + write_research_list
     lists: async (): Promise<{items: ResearchListSummary[]}> => {
       const res = await quant.read_resources({part: "research_lists", limit: 200});
@@ -914,8 +915,11 @@ export async function openCommonCode(ctx: ModuleContext, clientApi: Api) {
   if (!info.directory) return;
   try {
     await developerClient(ctx)["projects.open"]({directory: info.directory, name: t("Common code")});
-  } catch {
-    // Opening the folder target still succeeds even if project registration is already active.
+  } catch (reason) {
+    // Opening the folder target still succeeds if project registration is already active; log unexpected failures.
+    if (!(reason instanceof ContractError && reason.code === "conflict")) {
+      console.warn("Opening common code project registration failed:", reason);
+    }
   }
   const first = info.files.find(file => file.endsWith(".py")) ?? info.files[0];
   if (first !== undefined) {
@@ -932,12 +936,22 @@ export function plain(value: number, digits = 8): string {
   return value.toLocaleString("en-US", {maximumFractionDigits: digits, useGrouping: false});
 }
 export const percent = (value: number | null | undefined, digits = 2) =>
-  typeof value === "number" ? `${value > 0 ? "+" : ""}${(value * 100).toFixed(digits)}%` : "—";
+  typeof value === "number" && Number.isFinite(value) ? pc(value, digits) : "—";
 
 const STAGES = {
   queued: t("Queued"),
   preparing: t("Preparing data"),
   fetching_bars: t("Fetching prices"),
+  fetching_factors: t("Fetching adjustment factors"),
+  fetching_magnifier: t("Fetching intrabar prices"),
+  fetching_ticks: t("Fetching real ticks"),
+  fetching_limits: t("Fetching trading rules"),
+  fetching_corporate_actions: t("Fetching corporate actions"),
+  fetching_classification: t("Fetching industry classifications"),
+  fetching_financials: t("Fetching financials"),
+  fetching_shares: t("Fetching share counts"),
+  fetching_st: t("Fetching ST flags"),
+  fetching_aux: t("Fetching auxiliary data"),
   running: t("Running"),
   loading: t("Loading data"),
   simulating: t("Backtesting"),

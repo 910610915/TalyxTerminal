@@ -259,8 +259,10 @@ def test_shares_by_quarter_resume_after_the_workspace_closes_with_one_login(tmp_
             assert first["state"] == "interrupted"
             # Each stock commits its own quarters. Starting the sixth source request does not order
             # the first five writes across the three stocks. Read a fresh store to check what survived.
+            from modules.market.backend.research import doc_key
+
             disk = DocumentStore(tmp_path / "research", "shares")
-            committed = {(r["symbol"], q) for r in records for q in (disk.read(r["instrumentId"]) or {}).get("parts", [])}
+            committed = {(r["symbol"], q) for r in records for q in (disk.read(doc_key(r["instrumentId"], "baostock")) or {}).get("parts", [])}
             expected = {(r["symbol"], f"2023Q{q}") for r in records for q in range(1, 5)}
             assert 0 < len(committed) <= 5
             before = len(replay.requests)
@@ -284,7 +286,11 @@ def test_shares_by_quarter_resume_after_the_workspace_closes_with_one_login(tmp_
                                                "end": str(ns_of_date("2024-01-01"))})
             assert dict(zip(page["columns"]["kind"], page["columns"]["shares"], strict=True)) == \
                 {"outstanding": "1256197800", "float": "1256197800"}
-            assert page["columns"]["knownAt"][0] == str(day_ns("2024-04-03"))
+            from datetime import date
+
+            from modules.market.backend.financials_norm import local_day_end_ns
+
+            assert page["columns"]["knownAt"][0] == str(local_day_end_ns(date(2024, 4, 3), "Asia/Shanghai"))
         finally:
             release.set()
             await market.close()
@@ -320,7 +326,9 @@ def test_interrupt_waits_for_a_quarter_being_written_before_it_can_be_requested_
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await fetching
-            assert DocumentStore(tmp_path / "research", "shares").read(record["instrumentId"])["parts"] == ["2023Q1", "2023Q2"]
+            from modules.market.backend.research import doc_key
+
+            assert DocumentStore(tmp_path / "research", "shares").read(doc_key(record["instrumentId"], "baostock"))["parts"] == ["2023Q1", "2023Q2"]
             result = await market.research.ensure(record, "shares", **span)
             assert result["parts"] == ["2023Q1", "2023Q2", "2023Q3", "2023Q4"]
             assert replay.count("query_profit_data") == 4

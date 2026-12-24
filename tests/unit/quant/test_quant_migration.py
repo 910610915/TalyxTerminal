@@ -113,7 +113,7 @@ def _create_library_db(path: Path, values_path: str) -> None:
 def test_quant_migration_declaration_paths():
     spec = entry.module.migration
     assert spec is not None
-    assert entry.module.format_version == 6
+    assert entry.module.format_version == 7
     assert spec.replace_paths == (
         "data/work-records.sqlite3",
         "data/objects",
@@ -169,7 +169,7 @@ def test_quant_inspect_and_export_with_and_without_library_snapshots(tmp_path: P
     ctx = _FakeCtx(data_dir, user_dir)
     # Without library/data-freeze, extras should be empty
     inspect_empty = asyncio.run(migration.inspect_export(ctx))
-    assert inspect_empty.formatVersion == 6
+    assert inspect_empty.formatVersion == 7
     assert inspect_empty.estimatedBytes > 0
     assert inspect_empty.extras == []
 
@@ -236,14 +236,18 @@ def test_quant_inspect_import_and_v4_to_v5_upgrade(tmp_path: Path):
     v4_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 4}))
     assert v4_preview.compatible is True
     assert v4_preview.willUpgrade is True
-    assert v4_preview.currentFormatVersion == 6
+    assert v4_preview.currentFormatVersion == 7
 
     v6_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 6}))
     assert v6_preview.compatible is True
-    assert v6_preview.willUpgrade is False
+    assert v6_preview.willUpgrade is True
+
+    v7_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 7}))
+    assert v7_preview.compatible is True
+    assert v7_preview.willUpgrade is False
 
     with pytest.raises(ContractError) as exc_info:
-        asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 7}))
+        asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 8}))
     assert exc_info.value.code == "data_too_new"
 
     # Simulate a v4 library.sqlite3 (missing last_version column & strategy_returns unit) upgrading to v5
@@ -268,7 +272,7 @@ def test_quant_inspect_import_and_v4_to_v5_upgrade(tmp_path: Path):
 
     steps = {ver: (lambda s=step: s(ctx)) for ver, step in entry.module.format_steps.items()}
     reached = asyncio.run(upgrade.bring_up_to_date(data_dir, entry.module.format_version, steps))
-    assert reached == [5, 6]
+    assert reached == [5, 6, 7]
 
     check = sqlite3.connect(lib_db)
     try:

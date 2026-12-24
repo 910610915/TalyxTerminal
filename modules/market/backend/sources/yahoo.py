@@ -36,11 +36,13 @@ _TYPES = {"EQUITY": "equity", "ETF": "fund", "MUTUALFUND": "fund", "INDEX": "ind
           "FUTURE": "commodity", "CRYPTOCURRENCY": None}
 _SECURITY = {"EQUITY": "common_stock", "ETF": "etf", "MUTUALFUND": "mutual_fund", "INDEX": "index"}
 _ASSETS = ["equity", "fund", "index", "fx", "commodity", "rate"]
-SCOPE = {"markets": ["US", "HK", "CN", "FX"], "assetClasses": _ASSETS}
+SCOPE = {"markets": ["US", "HK", "CN", "TW", "FX"], "assetClasses": _ASSETS}
 
 
 class YahooSource(Source):
     id = "yfinance"
+    estimated_rows_per_sec = 12_000.0
+    research_pit_flags: dict[str, tuple[bool, bool]] = {"shares": (False, False)}
     descriptor = {
         "name": "Yahoo Finance", "sourceIds": ["yfinance"],
         "kinds": ["bars", "quotes", "actions", "classification", "shares"],
@@ -53,13 +55,18 @@ class YahooSource(Source):
         self._events: dict[str, tuple[float, dict]] = {}
         self._crumb: tuple[float, str, dict] | None = None
 
+    def covers_instrument(self, source_id: str, instrument: dict, kind: str) -> bool:
+        if instrument.get("venueId") == "TW" and str(instrument.get("symbol") or "").upper() == "^TPEX":
+            return False
+        return True
+
     async def describe(self, source_id: str) -> dict:
         intraday = [("1m", "P30D", 2730), ("5m", "P60D", 4600), ("15m", "P60D", 1550)]
         hourly = ("1h", "P730D", 3500)
         # The day's last intraday bar is final only with the closing auction row (Hong Kong's ends by 16:10 and
         # Yahoo's Hong Kong data runs 15 minutes late): 30 minutes, taken conservatively, not measured.
         return coverage([
-            row({"markets": ["US", "CN", "FX"], "assetClasses": _ASSETS}, "bars", [*intraday, hourly], live="delayed", live_limit=None,
+            row({"markets": ["US", "CN", "TW", "FX"], "assetClasses": _ASSETS}, "bars", [*intraday, hourly], live="delayed", live_limit=None,
                 live_periods=["1m", "5m", "15m", "1h"], publish_delay="PT30M"),
             # Hong Kong 60m bars run from :30 in the afternoon (12:30-16:30), off the exchange's 13:00-16:00 hours:
             # Market builds 1h from 15m there, 60 days deep.
@@ -73,11 +80,20 @@ class YahooSource(Source):
                 live_periods=["1d"], publish_delay="PT4H"),
             row({"markets": ["CN"]}, "bars", [("1d", "1990-12-19", 100000)], live="delayed", live_periods=["1d"],
                 publish_delay="PT4H"),
+            row({"markets": ["TW"], "assetClasses": _ASSETS}, "bars", [("1d", "1997-07-01", 100000)], live="delayed",
+                live_periods=["1d"], publish_delay="PT4H"),
             row(SCOPE, "quotes", live="delayed"),
             row({"markets": ["US", "HK"]}, "actions", [("1d", "1962-01-02", 100000)]),
             row({"markets": ["CN"]}, "actions", [("1d", "1990-12-19", 100000)]),
-            row({"markets": ["US", "HK"]}, "classification"),
-            row({"markets": ["US", "HK"]}, "shares", [("1d", "2015-10-01", 100000)]),
+            row({"markets": ["TW"]}, "actions", [("1d", "1997-07-01", 100000)]),
+            row({"markets": ["US", "HK", "TW"]}, "classification"),
+            row(
+                {"markets": ["US", "HK", "TW"]},
+                "shares",
+                [("1d", "2015-10-01", 100000)],
+                point_in_time=self.research_pit_flags["shares"][0],
+                statutory_lag=self.research_pit_flags["shares"][1],
+            ),
         ], concurrency=8, rpm=None)
 
     # ── search ──────────────────────────────────────────────────────────────
@@ -412,26 +428,41 @@ def _quote_of_meta(meta: dict) -> dict:
                       as_of=int(stamp) * NS if stamp else None, delayed=True)
 
 
+def _align_ex_date(ex: int, calendar: str) -> int:
+    """Shift an ex-date falling on a non-trading day (e.g. typhoon closure) forward to the next open session."""
+    cid = calendars.canonical(calendar)
+    if cid == calendars.CONTINUOUS or calendars._rule_spec(cid) is not None:
+        return ex
+    sessions = calendars._session_midnights(cid)
+    if not len(sessions) or ex < int(sessions[0]):
+        return ex
+    idx = int(sessions.searchsorted(ex, side="left"))
+    if idx < len(sessions):
+        return int(sessions[idx])
+    return ex
+
+
 def _splits(events: dict, calendar: str) -> tuple[np.ndarray, np.ndarray]:
     items = list((events.get("splits") or {}).values())
     if not items:
         return np.empty(0, np.int64), np.empty(0)
     days = calendars.trading_day(calendar, np.asarray([int(i["date"]) * NS for i in items], dtype=np.int64))
-    times = calendars.local_midnight(calendar, days)
+    raw_times = calendars.local_midnight(calendar, days)
+    times = np.asarray([_align_ex_date(int(t_ns), calendar) for t_ns in raw_times.tolist()], dtype=np.int64)
     ratios = np.asarray([float(i["numerator"]) / float(i["denominator"]) for i in items])
     return times, ratios
 
 
 def _actions_rows(events: dict, calendar: str, raw_daily: bars.Columns) -> list[dict]:
-    """Splits and cash dividends; dividend amounts are un-adjusted for later splits."""
+    """Splits and cash dividends; dividend amounts are un-adjusted for strictly later splits."""
     split_times, ratios = _splits(events, calendar)
     rows = []
     for ex, ratio in zip(split_times.tolist(), ratios.tolist(), strict=True):
         rows.append({"exDate": str(ex), "kind": "split", "ratio": _text(ratio), "amount": None, "knownAt": str(ex)})
     for item in (events.get("dividends") or {}).values():
         day = calendars.trading_day(calendar, np.asarray([int(item["date"]) * NS], dtype=np.int64))
-        ex = int(calendars.local_midnight(calendar, day)[0])
-        later = ratios[split_times >= ex].prod() if len(ratios) else 1.0
+        ex = _align_ex_date(int(calendars.local_midnight(calendar, day)[0]), calendar)
+        later = ratios[split_times > ex].prod() if len(ratios) else 1.0
         rows.append({"exDate": str(ex), "kind": "cash_dividend", "ratio": None,
                      "amount": _text(round(float(item["amount"]) * later, 6)), "knownAt": str(ex)})
     rows.sort(key=lambda r: (int(r["exDate"]), r["kind"]))

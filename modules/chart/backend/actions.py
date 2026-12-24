@@ -34,6 +34,7 @@ from .derived_native import (
     parse_derived_ref,
 )
 from .document import COMMANDS, PRICE_PANE, Indicator, drawing_group
+from .feeds import is_feed_historical
 from .flows import PROJECTED
 from .models import ResearchLayer
 from .orderflow import is_native_builtin
@@ -425,7 +426,7 @@ async def first_output(app, feed, ref: dict, params: dict) -> dict:
             since_ms = times[0] if times else None
             if getattr(feed.raw, "replay", False):
                 until_ms = getattr(feed.raw, "at", None)
-            elif getattr(feed.raw, "has_more_after", False) or getattr(feed.raw, "_historical", False):
+            elif is_feed_historical(feed.raw):
                 until_ms = (closes[-1] if closes else times[-1]) if times else None
             else:
                 until_ms = None
@@ -976,18 +977,19 @@ async def read_indicator(app, value: dict, call_ctx) -> dict:
             answer["files"] = [default_name]
             full_source = authoring._native_doc(ref["id"])
         elif definition.root is not None:
+            from .pine.symbols import SKIP_PROJECT_DIRS, iter_project_py_files
+
             root_resolved = definition.root.resolve()
             files = sorted(
                 item.relative_to(root_resolved).as_posix()
-                for item in root_resolved.rglob("*.py")
-                if "__pycache__" not in item.parts
+                for item in iter_project_py_files(root_resolved)
             )
             chosen = req_file or "main.py"
             target = (root_resolved / chosen).resolve()
             if not target.is_relative_to(root_resolved):
                 raise ContractError("invalid_input", t("File must be inside the indicator folder"))
             rel_parts = target.relative_to(root_resolved).parts
-            if not target.is_file() or target.suffix != ".py" or "__pycache__" in rel_parts:
+            if not target.is_file() or target.suffix != ".py" or any(part.lower() in SKIP_PROJECT_DIRS for part in rel_parts[:-1]):
                 raise ContractError("not_found", t("No file {file} in indicator {name}", file=chosen, name=ref["id"]))
             answer["file"] = target.relative_to(root_resolved).as_posix()
             answer["files"] = files

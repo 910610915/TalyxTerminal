@@ -102,7 +102,11 @@ def _extract_workspace_strategy_returns(
     report_doc = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
     work = report_doc.get("work") or {}
     insts = work.get("instruments") or ((strat_run.get("symbols") or {}).get("instruments") or [])
-    currencies = [inst.get("currency") for inst in insts if inst.get("currency")]
+    currencies = [
+        inst.get("currency") or inst.get("quote")
+        for inst in insts
+        if inst.get("currency") or inst.get("quote")
+    ]
     calendars = [inst.get("calendarId") for inst in insts if inst.get("calendarId")]
     eff_run = (strat_run.get("effectiveSettings") or strat_run.get("settings") or {}).get("run") or {}
     currency = str(work.get("currency") or eff_run.get("currency") or (currencies[0] if currencies else "USD"))
@@ -357,7 +361,9 @@ def _read_allocation_material(store, fid, strategy_returns=None, strategy_calend
                 else:
                     part["column"] = "benchmark:" + item["instrument"]["instrumentId"]
                     info.setdefault("benchmarks", {})[symbol] = {
-                        "column": part["column"].iat[0], "currency": item["instrument"].get("currency")}
+                        "column": part["column"].iat[0],
+                        "currency": P.money(item["instrument"].get("currency") or item["instrument"].get("quote")),
+                    }
                 frames.append(align_auxiliary(decisions, part))
     return pd.concat(frames, ignore_index=True), info
 
@@ -396,16 +402,27 @@ def _reconcile_pool_rows_with_bars(pool_rows, bars, info):
             group = P.GROUP_BY_CLASS.get(inst.get("assetClass"), group or "Other")
         out.append({**row, "ticker": ticker, "instrumentId": iid, "group": group,
                     "name": row.get("name") or inst.get("name") or ticker,
-                    "currency": inst.get("currency") or row.get("currency")})
+                    "currency": inst.get("currency") or inst.get("quote") or row.get("currency")})
     return out
 
 
-async def _freeze_for_allocation(services, settings, pool_rows, call, *, strategy_returns=None, sweep_rates=False):
-    data = settings.get("data") or {}
-    params = settings.get("params") or {}
+async def _freeze_for_allocation(
+    services, settings, pool_rows, call, *,
+    strategy_returns=None, sweep_rates=False,
+    resolved_source: str | None = None, depth_conflict_resolution: str | None = None,
+    cache_only: bool = False,
+):
+    from .run_data_plan import build_run_data_plan
+
+    data, params = settings.get("data") or {}, settings.get("params") or {}
+    plan = build_run_data_plan(
+        data_cfg=data, run_cfg=settings.get("run") or {}, object_kind="allocation",
+        resolved_source=resolved_source, depth_conflict_resolution=depth_conflict_resolution,
+        cache_only=bool(cache_only or data.get("cacheOnly")),
+    )
     base = P.money(params.get("currency") or "USD")
     benchmark = P.resolved_benchmark(params)
-    allocation = {"base": base, "currencies": sorted({P.money(r.get("currency")) for r in pool_rows}),
+    allocation = {"base": base, "currencies": sorted({P.money(r.get("currency") or r.get("quote")) for r in pool_rows}),
                   "benchmark": [symbol for symbol, _ in benchmark["parts"]],
                   "irx": sweep_rates or params.get("risk_free") == "tbill"}
     selection = universe_request(data)
@@ -428,7 +445,9 @@ async def _freeze_for_allocation(services, settings, pool_rows, call, *, strateg
         if not symbols and not list_id and not index:
             if not strategy_returns:
                 raise ContractError("invalid_input", t("Expected daily strategy returns."))
-            freeze_id = await services.freeze.allocation_auxiliaries(first, last, allocation)
+            freeze_id = await services.freeze.allocation_auxiliaries(
+                first, last, allocation, call=call, cache_only=plan.cache_only,
+            )
         else:
             req_extras = list(data.get("extras") or [])
             if selection["by_code"]:
@@ -438,7 +457,8 @@ async def _freeze_for_allocation(services, settings, pool_rows, call, *, strateg
             result = await services.freeze.freeze_bars(
                 symbols=symbols or None, list_id=list_id, index=index, timeframe=data.get("timeframe", "1d"),
                 start=start or "2020-01-01", end=end, extras=req_extras or None,
-                allocation=allocation, export=False, call=call, by_code=selection["by_code"])
+                allocation=allocation, export=False, call=call, by_code=selection["by_code"],
+                source=plan.source, replace_source=plan.replace_source, cache_only=plan.cache_only)
             freeze_id = result["freezeId"]
     return freeze_id
 
@@ -453,13 +473,22 @@ async def _allocation_data(services, freeze_id, strategy_returns=None, strategy_
     return bars, info, calendars, zones, _parse_delisted_dates(info)
 
 
+def _benchmark_currency(part: dict[str, Any] | None, col: str, info: dict[str, Any]) -> str:
+    if part:
+        part_inst = part.get("instrument") if isinstance(part.get("instrument"), dict) else {}
+        raw = part.get("currency") or part.get("quote") or part_inst.get("currency") or part_inst.get("quote")
+        return P.money(raw)
+    inst = next((i for i in info.get("instruments") or [] if i.get("column") == col), None)
+    return P.money(inst.get("currency") or inst.get("quote")) if inst else ""
+
+
 def _wire_fx_and_benchmark(obj, params, pool_rows, bars, info):
     params = dict(params)
     for field in ("benchmarkColumns", "benchmarkLabel", "benchmarkUnavailable", "fxColumns"):
         params.pop(field, None)
     selected = P.resolved_benchmark(params)
     target = P.money(params.get("currency") or "USD")
-    currencies = {row["ticker"]: P.money(row.get("currency")) for row in pool_rows}
+    currencies = {row["ticker"]: P.money(row.get("currency") or row.get("quote")) for row in pool_rows}
     weights = {}
     for symbol, weight in selected["parts"]:
         part = info.get("benchmarks", {}).get(symbol)
@@ -470,8 +499,9 @@ def _wire_fx_and_benchmark(obj, params, pool_rows, bars, info):
             params["benchmarkUnavailable"] = symbol
             break
         weights[col] = float(weight)
-        if part:
-            currencies[col] = P.money(part["currency"])
+        bench_ccy = _benchmark_currency(part, col, info)
+        if part or (bench_ccy and not currencies.get(col)):
+            currencies[col] = bench_ccy
     if weights and "benchmarkUnavailable" not in params:
         params.update(benchmarkColumns=weights, benchmarkLabel=selected["label"])
     fx = {}
@@ -557,9 +587,13 @@ async def prepare_allocation(record, args, services, call):
     returns, _, pool, _ = await asyncio.to_thread(
         _load_strategy_snapshots, services, pool, strategy_returns_dir=strat_dir if strat_dir.is_dir() else None
     )
+    args_dict = args if isinstance(args, dict) else {}
     return await _freeze_for_allocation(
         services, settings, pool, call, strategy_returns=returns,
         sweep_rates=any(a["name"] == "risk_free" and "tbill" in expand_axis_values(a) for a in axes),
+        resolved_source=args_dict.get("resolvedSource") or args_dict.get("source"),
+        depth_conflict_resolution=args_dict.get("depthConflictResolution"),
+        cache_only=bool(args_dict.get("cacheOnly") or (settings.get("data") or {}).get("cacheOnly")),
     )
 
 

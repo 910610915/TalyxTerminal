@@ -6,7 +6,7 @@ How to run TalyxTerminal from source, where it keeps its files, and how to check
 
 Windows x64 with:
 
-- Git, [uv](https://docs.astral.sh/uv/) and Node.js LTS (24 is tested)
+- Git, [uv](https://docs.astral.sh/uv/), [Rust toolchain](https://rustup.rs/) (`cargo` / `rustc`, to compile the Quant Rust strategy engine), and Node.js LTS (24 is tested)
 - Microsoft Edge WebView2 (present on current Windows; the installer adds it when missing)
 - Optional: VS Code with the Python extension and `code` on PATH, for Developer's "Open in VS Code" and breakpoint debugging
 
@@ -25,10 +25,11 @@ In a new PowerShell at the repository root:
 ```powershell
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $PWD '.venv'
 uv sync --python 3.13 --managed-python --locked --compile-bytecode
+& .\.venv\Scripts\python.exe -B scripts/build_quant_engine.py --build
 npm.cmd --prefix web ci
 ```
 
-Chart's PyneCore wheel ships in the repository, and Quant's core scientific Python dependencies are locked directly in `pyproject.toml` and `uv.lock` under the unified Python 3.13 `.venv` (no separate NautilusTrader or Qlib wheel download is required). Extra user packages installed inside Quant run in isolated overlay environments managed by the platform.
+Chart's PyneCore wheel ships in the repository, Quant's Rust strategy engine compiles from `crates/talyx_quant_engine/` into `modules/quant/native/strategy_engine/` (never modifying `.venv`), and Quant's core scientific Python dependencies are locked directly in `pyproject.toml` and `uv.lock` under the unified Python 3.13 `.venv`. Extra user packages installed inside Quant run in isolated overlay environments managed by the platform.
 
 ## Run
 
@@ -104,6 +105,7 @@ npm --prefix web run build
 npm --prefix web test
 npm --prefix web run test:contracts
 & .\.venv\Scripts\python.exe -B scripts/checks/check_i18n.py --strict
+& .\.venv\Scripts\python.exe -B scripts/checks/check_ratchet.py --strict
 ```
 
 - The backend suite takes about six minutes with `-n 4`; most of that is tests that start real processes (the multi-process platform, Agent, Developer).

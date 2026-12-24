@@ -251,3 +251,128 @@ def test_crypto_close_venue_network_config_error_and_ws_profiles(tmp_path: Path)
             await market.close()
 
     asyncio.run(scenario())
+
+
+def test_egress_request_transient_retry_get_only_and_skips_proxy_errors():
+    """Egress.request retries transient GET errors up to 2 times, never retries POST or proxy/config errors."""
+    import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
+
+    from modules.market.backend.network import Egress
+
+    conn_key = ConnectionKey("example.com", 443, True, True, None, None, None)
+
+    class _FakeResponse:
+        def __init__(self, status: int = 200, body: bytes = b'{"ok":true}'):
+            self.status = status
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        async def read(self) -> bytes:
+            return self._body
+
+    class _FakeReqCtx:
+        def __init__(self, outcome):
+            self._outcome = outcome
+
+        async def __aenter__(self):
+            if isinstance(self._outcome, BaseException):
+                raise self._outcome
+            return self._outcome
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class _ScriptedSession:
+        def __init__(self, outcomes: list):
+            self.outcomes = list(outcomes)
+            self.calls: list[tuple[str, str]] = []
+            self.closed = False
+
+        def request(self, method: str, url: str, **_kwargs):
+            self.calls.append((method, url))
+            return _FakeReqCtx(self.outcomes.pop(0))
+
+        async def close(self):
+            self.closed = True
+
+    async def scenario():
+        egress = Egress()
+        egress._retry_delays = (0.0, 0.0)
+        egress.reachability.probes = []
+
+        # 1) GET recovers after ServerDisconnectedError + ClientConnectorError (2 retries -> 3 attempts)
+        sess_get = _ScriptedSession([
+            aiohttp.ServerDisconnectedError("reset by peer"),
+            aiohttp.ClientConnectorError(conn_key, OSError("temporary dns blip")),
+            _FakeResponse(200, b"ok"),
+        ])
+        egress._session = sess_get  # type: ignore[assignment]
+        status, body, _hdrs = await egress.request("sec", "http://127.0.0.1:18080/data", method="GET")
+        assert status == 200 and body == b"ok"
+        assert len(sess_get.calls) == 3
+
+        # 2) POST does NOT retry transient transport error (1 attempt only)
+        sess_post = _ScriptedSession([
+            aiohttp.ServerDisconnectedError("reset on post"),
+            _FakeResponse(200, b"should-not-run"),
+        ])
+        egress._session = sess_post  # type: ignore[assignment]
+        with pytest.raises(MarketError) as exc_post:
+            await egress.request("tushare", "http://127.0.0.1:18080/post", method="POST", json_body={"a": 1})
+        assert exc_post.value.code in ("source_unavailable", "network_unreachable")
+        assert len(sess_post.calls) == 1
+
+        # 3) GET proxy auth failure (407) does NOT retry (1 attempt)
+        req_info = aiohttp.RequestInfo(
+            url=aiohttp.client.URL("http://127.0.0.1:18080/a"),
+            method="GET",
+            headers={},
+            real_url=aiohttp.client.URL("http://127.0.0.1:18080/a"),
+        )
+        sess_auth = _ScriptedSession([
+            aiohttp.ClientHttpProxyError(req_info, (), status=407, message="Proxy Authentication Required"),
+            _FakeResponse(200, b"should-not-run"),
+        ])
+        egress._session = sess_auth  # type: ignore[assignment]
+        with pytest.raises(MarketError) as exc_auth:
+            await egress.request("sec", "http://127.0.0.1:18080/a", method="GET")
+        assert (exc_auth.value.details or {}).get("reason") == "proxy_auth_failed"
+        assert len(sess_auth.calls) == 1
+
+        # 4) GET proxy unreachable does NOT retry (1 attempt)
+        sess_proxy = _ScriptedSession([
+            aiohttp.ClientProxyConnectionError(conn_key, OSError("proxy refused")),
+            _FakeResponse(200, b"should-not-run"),
+        ])
+        egress._session = sess_proxy  # type: ignore[assignment]
+        with pytest.raises(MarketError) as exc_proxy:
+            await egress.request("sec", "http://127.0.0.1:18080/b", method="GET")
+        assert (exc_proxy.value.details or {}).get("reason") == "proxy_unreachable"
+        assert len(sess_proxy.calls) == 1
+
+        # 5) GET NetworkConfigurationError does NOT retry (1 attempt)
+        sess_cfg = _ScriptedSession([
+            sdk_network.NetworkConfigurationError("bad proxy uri"),
+            _FakeResponse(200, b"should-not-run"),
+        ])
+        egress._session = sess_cfg  # type: ignore[assignment]
+        with pytest.raises(MarketError) as exc_cfg:
+            await egress.request("sec", "http://127.0.0.1:18080/c", method="GET")
+        assert (exc_cfg.value.details or {}).get("kind") == "config_error"
+        assert len(sess_cfg.calls) == 1
+
+        # 6) GET permanent TLS certificate verification error does NOT retry (1 attempt)
+        import ssl
+
+        sess_cert = _ScriptedSession([
+            ssl.SSLCertVerificationError("certificate verify failed"),
+            _FakeResponse(200, b"should-not-run"),
+        ])
+        egress._session = sess_cert  # type: ignore[assignment]
+        with pytest.raises(MarketError) as exc_cert:
+            await egress.request("sec", "http://127.0.0.1:18080/d", method="GET")
+        assert exc_cert.value.code in ("source_unavailable", "network_unreachable")
+        assert len(sess_cert.calls) == 1
+
+    asyncio.run(scenario())

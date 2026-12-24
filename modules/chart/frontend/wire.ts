@@ -78,7 +78,35 @@ export interface ChartDocument {
   display: Display;
   layers: SavedLayer[];
 }
-export type SavedLayer = Omit<ResearchLayer, "markers" | "series"> & { visible: boolean; version: string; symbol: string };
+export type SavedLayer = Omit<ResearchLayer, "markers" | "series"> & {
+  visible: boolean;
+  version: string;
+  symbol: string;
+  markerCount?: number | null;
+  hasMarkerFile?: boolean;
+};
+
+export interface SlicedResearchMarker {
+  time: string;
+  timeMs?: number;
+  side: "buy" | "sell";
+  price: number;
+  quantity: number;
+  positionId?: string | null;
+  label?: string | null;
+}
+
+export interface MarkerSliceResult {
+  markers: SlicedResearchMarker[];
+  total: number;
+  sampled: boolean;
+}
+
+export type StoredResearchLayer = ResearchLayer & {
+  digest?: string;
+  hasMarkerFile?: boolean;
+  markerCount?: number | null;
+};
 
 export interface ChartState { chartId: string; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
 export interface ChartMutationState extends ChartState { syncedCharts?: ChartState[] }
@@ -158,9 +186,10 @@ export interface Health {
 
 type Empty = Record<string, never>;
 export interface Routes {
-  "/layers/stored": [{ chartId: string; id: string }, ResearchLayer];
-  "/layers/file": [FileRef, ResearchLayer];
+  "/layers/stored": [{ chartId: string; id: string }, StoredResearchLayer];
+  "/layers/file": [FileRef, StoredResearchLayer];
   "/layers/history": [Pick<ResearchLayer, "instrumentId" | "adjustment" | "timeframe" | "window">, { bars: Bars; zone: string; priceFormat: PriceFormat }];
+  "/layers/markers": [{ chartId?: string; digest?: string; markerFile?: FileRef; start?: number; end?: number; limit?: number }, MarkerSliceResult];
   "/charts/open": [{ chartId: string }, ChartState];
   /** Which chart of this workspace stands for each chart a panel names (a copied workspace's panels name the original's). */
   "/charts/adopt": [{ chartIds: string[] }, { charts: Record<string, string> }];
@@ -175,11 +204,11 @@ export interface Routes {
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
       right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
-  "/charts/refresh": [{ chartId: string }, Empty];
+  "/charts/refresh": [{ chartId: string; force?: boolean }, Empty];
   "/charts/retry-indicator": [{ chartId: string; instanceId?: string }, Empty];
   "/charts/export": [{ chartId: string; format: "csv" | "json" | "parquet" }, { filename: string; mediaType: string; rows: number; downloadId: string; file: FileRef }];
   "/panel/ack": [{ requestId: string; ok: boolean; result?: Record<string, unknown> | null; errorCode?: string | null; errorMessage?: string | null; ignored?: boolean }, Empty];
-  "/replay/start": [{ chartId: string; at: number; syncChartIds?: string[] }, Empty];
+  "/replay/start": [{ chartId: string; at: number; syncChartIds?: string[] }, { warnings?: string[] }];
   "/replay/step": [{ chartId: string; bars?: number; syncChartIds?: string[] }, Empty];
   "/replay/stop": [{ chartId: string; syncChartIds?: string[] }, Empty];
   /** `folder`: the absolute path of the user's indicators folder. */
@@ -209,12 +238,18 @@ export interface Routes {
 
 export interface BarColumnsItem { time: number[]; closeTime: number[]; open: number[]; high: number[]; low: number[]; close: number[]; volume: (number | null)[]; sourceTime?: number[] }
 export type MarketState = "connecting" | "live" | "delayed" | "history_only" | "market_closed" | "recovering" | "failed";
-export interface ProblemRemedy { label: string; action: string; input?: Record<string, unknown> }
+export interface ProblemRemedy {
+  label: string;
+  action: string;
+  input?: Record<string, unknown>;
+  view?: string | null;
+  props?: Record<string, unknown> | null;
+}
 export interface MarketProblem { program?: string | null; code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null; remedy?: ProblemRemedy | null }
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
-  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
+  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; liveOnly?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }

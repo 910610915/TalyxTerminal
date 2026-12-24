@@ -37,7 +37,7 @@ def _native_doc(ind_id: str) -> str:
 
 async def read(input: dict, call=None) -> dict:
     key = input["sourceKey"]
-    if key == "guide":
+    if key in ("guide", "indicators"):
         path, language = GUIDE, "markdown"
         content = path.read_text(encoding="utf-8")
         name = path.name

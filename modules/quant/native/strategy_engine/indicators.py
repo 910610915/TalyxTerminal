@@ -216,13 +216,21 @@ def _rsi_2d(close: np.ndarray, window: int) -> np.ndarray:
         losses = np.maximum(-deltas, 0.0)
         avg_g = float(gains[:window].mean())
         avg_l = float(losses[:window].mean())
-        out[valid_idx[window], s] = 100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l)
+        out[valid_idx[window], s] = (
+            50.0
+            if (avg_g == 0.0 and avg_l == 0.0)
+            else (100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
+        )
         inv_w = 1.0 / window
         w_m1 = window - 1.0
         for i in range(window, len(deltas)):
             avg_g = (avg_g * w_m1 + float(gains[i])) * inv_w
             avg_l = (avg_l * w_m1 + float(losses[i])) * inv_w
-            out[valid_idx[i + 1], s] = 100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l)
+            out[valid_idx[i + 1], s] = (
+                50.0
+                if (avg_g == 0.0 and avg_l == 0.0)
+                else (100.0 if avg_l == 0.0 else 100.0 - 100.0 / (1.0 + avg_g / avg_l))
+            )
     return out
 
 
@@ -232,9 +240,13 @@ def _roc_2d(close: np.ndarray, window: int) -> np.ndarray:
     out = np.full((n_bars, n_syms), np.nan, dtype=np.float64)
     if window <= 0 or n_bars <= window:
         return out
+    ok = np.isfinite(close) & (close > 0.0)
+    if ok.all():
+        out[window:, :] = close[window:, :] / close[:-window, :] - 1.0
+        return out
     for s in range(n_syms):
         col = close[:, s]
-        valid_idx = np.flatnonzero(np.isfinite(col) & (col > 0.0))
+        valid_idx = np.flatnonzero(ok[:, s])
         if len(valid_idx) <= window:
             continue
         vals = col[valid_idx]
@@ -489,7 +501,12 @@ class IndicatorRegistry:
             arr = _obv_2d(d.bwd_close, d.bwd_volume)
             lookback = 1
         elif k == "turnover_sma":
-            arr = _sma_2d(d.raw_turnover, window)
+            tv_src = np.where(
+                np.isfinite(d.raw_turnover) & (d.raw_turnover >= 0.0),
+                d.raw_turnover,
+                d.raw_close * d.raw_volume,
+            )
+            arr = _sma_2d(tv_src, window)
         else:
             raise ValueError(f"Unsupported indicator kind: {kind!r}")
 
@@ -517,6 +534,27 @@ class IndicatorRegistry:
     def atr(self, name: str, window: int = 14) -> str:
         return self.register(name, "atr", window)
 
+    def bb_mid(self, name: str, window: int = 20) -> str:
+        return self.register(name, "bb_mid", window)
+
+    def bb_upper(self, name: str, window: int = 20, *, num_std: float = 2.0) -> str:
+        return self.register(name, "bb_upper", window, num_std=num_std)
+
+    def bb_lower(self, name: str, window: int = 20, *, num_std: float = 2.0) -> str:
+        return self.register(name, "bb_lower", window, num_std=num_std)
+
+    def slope(self, name: str, window: int = 20, *, field: str = "close") -> str:
+        return self.register(name, "slope", window, field=field)
+
+    def macd(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str:
+        return self.register(name, "macd", fast=fast, slow=slow, signal=signal)
+
+    def macd_signal(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str:
+        return self.register(name, "macd_signal", fast=fast, slow=slow, signal=signal)
+
+    def macd_hist(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str:
+        return self.register(name, "macd_hist", fast=fast, slow=slow, signal=signal)
+
     def rsi(self, name: str, window: int = 14) -> str:
         return self.register(name, "rsi", window)
 
@@ -525,6 +563,12 @@ class IndicatorRegistry:
 
     def momentum(self, name: str, window: int = 20) -> str:
         return self.register(name, "momentum", window)
+
+    def adx(self, name: str, window: int = 14) -> str:
+        return self.register(name, "adx", window)
+
+    def cci(self, name: str, window: int = 20) -> str:
+        return self.register(name, "cci", window)
 
     def zscore(self, name: str, window: int = 20) -> str:
         return self.register(name, "zscore", window)
@@ -541,6 +585,9 @@ class IndicatorRegistry:
     def volume_sma(self, name: str, window: int = 20) -> str:
         return self.register(name, "volume_sma", window)
 
+    def turnover_sma(self, name: str, window: int = 20) -> str:
+        return self.register(name, "turnover_sma", window)
+
     def obv(self, name: str) -> str:
         return self.register(name, "obv", 1)
 
@@ -549,23 +596,46 @@ class IndicatorRegistry:
         item = self._items[name]
         if bar_idx < 0 or (self._clock is not None and bar_idx > self._clock.visible_bar):
             return float("nan")
-        raw_val = float(item.values_bwd[bar_idx, symbol_idx])
+        raw_val = item.values_bwd.item(bar_idx, symbol_idx)
         sc = item.scale_class
         if sc == SCALE_PRICE:
             if self._data.mp_all_ones:
                 return raw_val
             if raw_val != raw_val:
                 return raw_val
-            mp = float(self._data.mp[bar_idx, symbol_idx])
+            mp = self._data.mp.item(bar_idx, symbol_idx)
             return raw_val / mp if mp > 0.0 else float("nan")
         if sc == SCALE_VOLUME:
             if self._data.mv_all_ones:
                 return raw_val
             if raw_val != raw_val:
                 return raw_val
-            mv = float(self._data.mv[bar_idx, symbol_idx])
+            mv = self._data.mv.item(bar_idx, symbol_idx)
             return raw_val * mv
         # SCALE_DIMENSIONLESS: * 1.0 (never divided by mp!)
+        return raw_val
+
+    def _value_at_visible(self, name: str, bar_idx: int, symbol_idx: int) -> float:
+        """Fast internal lookup when ``bar_idx`` was already read from ``engine.visible_bar``."""
+        if bar_idx < 0:
+            return float("nan")
+        item = self._items[name]
+        raw_val = item.values_bwd.item(bar_idx, symbol_idx)
+        sc = item.scale_class
+        if sc == SCALE_PRICE:
+            if self._data.mp_all_ones:
+                return raw_val
+            if raw_val != raw_val:
+                return raw_val
+            mp = self._data.mp.item(bar_idx, symbol_idx)
+            return raw_val / mp if mp > 0.0 else float("nan")
+        if sc == SCALE_VOLUME:
+            if self._data.mv_all_ones:
+                return raw_val
+            if raw_val != raw_val:
+                return raw_val
+            mv = self._data.mv.item(bar_idx, symbol_idx)
+            return raw_val * mv
         return raw_val
 
     def row_at(self, name: str, bar_idx: int) -> np.ndarray:

@@ -329,6 +329,13 @@
   overflow-wrap: anywhere;
 }
 
+.lb-kvgrid dd .lb-kv-link {
+  padding-inline: 0;
+  height: auto;
+  min-height: 0;
+  vertical-align: baseline;
+}
+
 .lb-acts {
   display: inline-flex;
   align-items: center;
@@ -434,6 +441,7 @@
 
 .lb-sheet-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--tx-space-2);
   width: 100%;
@@ -648,6 +656,7 @@
 
 .lb-wiz-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--tx-space-2);
   width: 100%;

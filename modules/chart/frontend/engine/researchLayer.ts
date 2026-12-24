@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { tokenValue } from "@talyx/sdk";
 import { AreaSeries, LineSeries, LineStyle, LineType, createSeriesMarkers, createTextWatermark,
-  type ISeriesApi, type ITextWatermarkPluginApi, type SeriesMarker, type SeriesType } from "lightweight-charts";
+  type ISeriesApi, type ISeriesMarkersPluginApi, type ITextWatermarkPluginApi, type SeriesMarker, type SeriesType } from "lightweight-charts";
 import type { ResearchLayer, ResearchMarker, ResearchPoint } from "../../public/ts/types";
 import { failure } from "@talyx/sdk";
 import type { Pane, SavedLayer } from "../wire";
@@ -19,7 +19,8 @@ export function checkLayerSize(layer: ResearchLayer): void {
   function limit(name: string, count: number, maximum: number) {
     if (count > maximum) throw failure("too_large", t("{name} contains {count} entries, {value} over the {maximum} limit", { name, count, value: count - maximum, maximum }));
   }
-  limit(t("Trade markers"), layer.markers.length, 20_000);
+  const inlineMarkers = Array.isArray(layer.markers) ? layer.markers.length : 0;
+  limit(t("Trade markers"), inlineMarkers, 20_000);
   for (const series of layer.series) limit(series.name, series.points.length, 200_000);
 }
 
@@ -109,6 +110,64 @@ export function lookupResearchValue(
   return unhovered ? entries[entries.length - 1].value : undefined;
 }
 
+export type ResearchDrawHandle = (() => void) & {
+  /** Replace rendered trade markers smoothly (used by viewport-sliced large markerFile layers). */
+  setMarkers(externalMarkers: readonly ResearchMarker[]): void;
+};
+
+function appendResearchMarkers(
+  markers: readonly ResearchMarker[],
+  times: readonly number[],
+  start: number,
+  end: number,
+  closeTimes: readonly number[] | undefined,
+  cutoffMs: number | null | undefined,
+  palette: ChartColors,
+  targetSeries: SeriesMarker<number>[],
+  targetFills: Map<number, string[]>,
+): void {
+  for (const { open, marker } of alignedMarkers(times, [...markers], start, end, closeTimes, cutoffMs)) {
+    const buy = marker.side === "buy";
+    targetSeries.push({
+      time: open,
+      position: buy ? "belowBar" : "aboveBar",
+      shape: buy ? "arrowUp" : "arrowDown",
+      color: buy ? palette.up : palette.down,
+    });
+    const details = targetFills.get(open) ?? [];
+    details.push(`${buy ? t("Buy") : t("Sell")} ${marker.quantity} @ ${marker.price}`);
+    targetFills.set(open, details);
+  }
+}
+
+function createResearchWatermarks(
+  view: ChartView,
+  legends: Map<string, { title: string; names: string[]; entries: ResearchReadoutEntry[][] }>,
+  indexes: Map<string, number>,
+  fills: Map<number, string[]>,
+  palette: ChartColors,
+): { watermarks: ITextWatermarkPluginApi<number>[]; updates: ((time: number | undefined, unhovered: boolean) => void)[] } {
+  const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
+  const watermarks: ITextWatermarkPluginApi<number>[] = [];
+  const updates = [...legends].map(([id, legend]) => {
+    const mark = createTextWatermark(view.chart.panes()[indexes.get(id)!], {
+      horzAlign: "left", vertAlign: id === "price" ? "bottom" : "top", lines: [],
+    });
+    watermarks.push(mark);
+    return (time: number | undefined, unhovered: boolean) => {
+      const fields = legend.names.map((name, i) => {
+        const value = lookupResearchValue(legend.entries[i], time, unhovered);
+        return `${name} ${value === undefined ? "—" : value.toLocaleString("en-US", {maximumFractionDigits: Math.abs(value) >= 1 ? 2 : 4})}`;
+      });
+      const title = legend.names.length === 1 && legend.names[0] === legend.title ? "" : legend.title;
+      // One line per series: the watermark scales a line down to the pane width, so a joined line shrinks on narrow charts.
+      const texts = [[title, fields[0]].filter(Boolean).join("  ·  "), ...fields.slice(1), ...(id === "price" && time !== undefined ? fills.get(time) ?? [] : [])];
+      mark.applyOptions({ lines: texts.filter(Boolean).map(text => ({ text, ...labelStyle })) });
+    };
+  });
+  return { watermarks, updates };
+}
+
 /** Render supplied values without recomputing them. The embed and document use this same overlay. */
 export function drawResearch(
   view: ChartView,
@@ -118,15 +177,22 @@ export function drawResearch(
   closeTimes?: readonly number[],
   colors?: ChartColors,
   cutoffMs?: number | null,
-) {
+): ResearchDrawHandle {
   const indexes = new Map(panes.map((pane, index) => [pane.id, index]));
   const palette = colors ?? chartColors(), outputs: ISeriesApi<SeriesType, number>[] = [];
-  const labelStyle = { color: palette.text, fontSize: palette.fontSize, fontFamily: tokenValue("--tx-font") };
-  const fills = new Map<number, string[]>(), markers: SeriesMarker<number>[] = [];
+  const fills = new Map<number, string[]>(), inlineSeriesMarkers: SeriesMarker<number>[] = [];
+  const inlineFills = new Map<number, string[]>();
   const legends = new Map<string, { title: string; names: string[]; entries: ResearchReadoutEntry[][] }>();
-  const watermarks: ITextWatermarkPluginApi<number>[] = [];
+  let minStart = Number.POSITIVE_INFINITY, maxEnd = Number.NEGATIVE_INFINITY, hasExternalMarkerLayer = false;
+
   for (const layer of layers) {
     const start = Date.parse(layer.window.from), end = Date.parse(layer.window.to);
+    if (Number.isFinite(start)) minStart = Math.min(minStart, start);
+    if (Number.isFinite(end)) maxEnd = Math.max(maxEnd, end);
+    const layerMeta = layer as ResearchLayer & { markerFile?: unknown; hasMarkerFile?: boolean; markerCount?: number | null };
+    if (layerMeta.markerFile || layerMeta.hasMarkerFile || ((layerMeta.markerCount ?? 0) > 0 && !(layer.markers?.length))) {
+      hasExternalMarkerLayer = true;
+    }
     let dataColor = 0;
     for (const pane of layer.panes) legends.set(paneId(layer.id, pane.key), { title: pane.title, names: [], entries: [] });
     for (const series of layer.series) {
@@ -144,52 +210,53 @@ export function drawResearch(
       if (!legends.has(id)) legends.set(id, { title: "", names: [], entries: [] });
       const legend = legends.get(id)!;
       legend.names.push(series.name);
-      const definedEntries: ResearchReadoutEntry[] = [];
-      for (const row of data) {
-        if ("value" in row && typeof row.value === "number" && Number.isFinite(row.value)) {
-          definedEntries.push({ time: row.time, value: row.value });
-        }
-      }
-      legend.entries.push(definedEntries);
+      legend.entries.push(
+        data.filter((row): row is { time: number; value: number } => "value" in row && typeof row.value === "number" && Number.isFinite(row.value)),
+      );
     }
-    for (const { open, marker } of alignedMarkers(times, layer.markers, start, end, closeTimes, cutoffMs)) {
-      const buy = marker.side === "buy";
-      markers.push({ time: open, position: buy ? "belowBar" : "aboveBar", shape: buy ? "arrowUp" : "arrowDown",
-        color: buy ? palette.up : palette.down });
-      const details = fills.get(open) ?? [];
-      details.push(`${buy ? t("Buy") : t("Sell")} ${marker.quantity} @ ${marker.price}`);
-      fills.set(open, details);
-    }
+    appendResearchMarkers(layer.markers ?? [], times, start, end, closeTimes, cutoffMs, palette, inlineSeriesMarkers, inlineFills);
   }
-  const plugin = markers.length ? createSeriesMarkers(view.main, markers.sort((a, b) => a.time - b.time)) : null;
-  if (fills.size && !legends.has("price")) legends.set("price", { title: "", names: [], entries: [] });
-  const updates = [...legends].map(([id, legend]) => {
-    const mark = createTextWatermark(view.chart.panes()[indexes.get(id)!], {
-      horzAlign: "left", vertAlign: id === "price" ? "bottom" : "top", lines: [],
-    });
-    watermarks.push(mark);
-    return (time: number | undefined, unhovered: boolean) => {
-      const fields = legend.names.map((name, i) => {
-        const value = lookupResearchValue(legend.entries[i], time, unhovered);
-        return `${name} ${value === undefined ? "—" : value.toLocaleString("en-US", {maximumFractionDigits: Math.abs(value) >= 1 ? 2 : 4})}`;
-      });
-      const title = legend.names.length === 1 && legend.names[0] === legend.title ? "" : legend.title;
-      // One line per series: the watermark scales a line down to the pane width, so a joined line shrinks on narrow charts.
-      const texts = [[title, fields[0]].filter(Boolean).join("  ·  "), ...fields.slice(1), ...(id === "price" && time !== undefined ? fills.get(time) ?? [] : [])];
-      mark.applyOptions({ lines: texts.filter(Boolean).map(text => ({ text, ...labelStyle })) });
-    };
-  });
-  let lastIndex: number | undefined;
-  let lastUnhovered: boolean | undefined;
-  const show = (index: number | null) => {
+
+  for (const [k, v] of inlineFills) fills.set(k, [...v]);
+  let plugin: ISeriesMarkersPluginApi<number> | null = inlineSeriesMarkers.length
+    ? createSeriesMarkers(view.main, [...inlineSeriesMarkers].sort((a, b) => a.time - b.time))
+    : null;
+  if ((fills.size || hasExternalMarkerLayer) && !legends.has("price")) {
+    legends.set("price", { title: "", names: [], entries: [] });
+  }
+  const { watermarks, updates } = createResearchWatermarks(view, legends, indexes, fills, palette);
+  let lastIndex: number | undefined, lastUnhovered: boolean | undefined, disposed = false;
+  const show = (index: number | null, force = false) => {
     const unhovered = index === null;
     const row = index ?? times.length - 1;
-    if (row === lastIndex && unhovered === lastUnhovered) return;
+    if (!force && row === lastIndex && unhovered === lastUnhovered) return;
     lastIndex = row;
     lastUnhovered = unhovered;
     updates.forEach(update => update(times[row], unhovered));
   };
   show(null);
-  const stop = view.onReadout(show);
-  return () => { stop(); plugin?.detach(); watermarks.forEach(mark => mark.detach()); outputs.forEach(series => view.removeSeries(series)); };
+  const stop = view.onReadout(index => show(index));
+
+  const setMarkers = (externalMarkers: readonly ResearchMarker[]) => {
+    if (disposed) return;
+    const combined: SeriesMarker<number>[] = [...inlineSeriesMarkers];
+    fills.clear();
+    for (const [k, v] of inlineFills) fills.set(k, [...v]);
+    const effStart = Number.isFinite(minStart) ? minStart : (times[0] ?? 0);
+    const effEnd = Number.isFinite(maxEnd) ? maxEnd : (times[times.length - 1] ?? Number.MAX_SAFE_INTEGER);
+    appendResearchMarkers(externalMarkers, times, effStart, effEnd, closeTimes, cutoffMs, palette, combined, fills);
+    combined.sort((a, b) => a.time - b.time);
+    if (plugin) plugin.setMarkers(combined);
+    else if (combined.length > 0) plugin = createSeriesMarkers(view.main, combined);
+    show(lastUnhovered ? null : (lastIndex ?? null), true);
+  };
+
+  const cleanup = () => {
+    disposed = true;
+    stop();
+    plugin?.detach();
+    watermarks.forEach(mark => mark.detach());
+    outputs.forEach(series => view.removeSeries(series));
+  };
+  return Object.assign(cleanup, { setMarkers });
 }

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.migration import is_symlink_or_junction
 
 from . import changes
 
@@ -29,7 +30,31 @@ CREATE INDEX IF NOT EXISTS objects_workspace ON objects(kind, workspace);
 
 FIRED_SCHEMA = """CREATE TABLE IF NOT EXISTS fired (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, alert TEXT NOT NULL,
-    workspace TEXT NOT NULL, at INTEGER NOT NULL, condition TEXT, record TEXT NOT NULL)"""
+    workspace TEXT NOT NULL, at INTEGER NOT NULL, condition TEXT NOT NULL DEFAULT '', record TEXT NOT NULL)"""
+
+
+def migrate_v2_to_v3(data_dir: Path) -> None:
+    """Data format v2 -> v3 migration: backfill legacy NULL ``fired.condition`` rows to ``''``."""
+    db_path = data_dir / "chart.db"
+    if not db_path.is_file() or is_symlink_or_junction(db_path):
+        return
+    db = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
+    try:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "fired" not in tables:
+            return
+        cols = {row[1] for row in db.execute("PRAGMA table_info(fired)")}
+        if "condition" not in cols:
+            return
+        db.execute("BEGIN")
+        db.execute("UPDATE fired SET condition = '' WHERE condition IS NULL")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    finally:
+        db.close()
 
 
 def dumps(value) -> str:

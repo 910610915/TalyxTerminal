@@ -32,6 +32,10 @@ export interface IndicatorData {
   drawings: PineDrawingSet | null;
   /** Cumulative left-side bars trimmed from this indicator's window since its last replace (maps Pine bar_index to logical index). */
   barIndexOffset?: number;
+  /** Signed offset between indicator replace row 0 and the chart bar index it aligned to (e.g. negative for `calc_bars_count`). */
+  barIndexShift?: number;
+  /** Number of aligned chart bars this indicator has computed (shared across all plots so omitted conditional plots don't keep stale labels). */
+  computedBars?: number;
   /** The script's `indicator(behind_chart=…)` (true unless it says otherwise): on the price pane its plots, fills,
       bgcolor and drawings go under the bars. */
   behindChart: boolean;
@@ -390,8 +394,13 @@ export class IndicatorView {
       series.applyOptions({ priceFormat: dynamicVolumeFormat(volumeRange, 1) as never });
     }
     if (pane === this.view.pricePane && this.data.noScale) this.view.chart.priceScale(this.ownScale, this.view.pricePane).applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
-    // A last bar in na (drawn clear) has no label either.
-    else if (this.placement.labels) this.view.labels.attach(series, shown => lastValueLabel(shown).filter(label => label.color !== clear));
+    // A last bar in na (drawn clear or missing at the visible/terminal edge) has no label either.
+    else if (this.placement.labels) {
+      this.view.labels.attach(series, shown =>
+        lastValueLabel(shown, this.view.labels.terminalIndex(offset, this.data.computedBars ?? this.data.values[item.id]?.length))
+          .filter(label => label.color !== clear),
+      );
+    }
     this.placed(series, pane);
     if (pane === this.placement.pane && !this.firstSeries) this.firstSeries = series;
     const area = style === "area";
@@ -441,7 +450,10 @@ export class IndicatorView {
     if (pane === this.view.pricePane && this.data.noScale) {
       this.view.chart.priceScale(this.ownScale, this.view.pricePane).applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     } else if (this.placement.labels) {
-      this.view.labels.attach(series, shown => lastValueLabel(shown).filter(label => label.color !== clear));
+      this.view.labels.attach(series, shown =>
+        lastValueLabel(shown, this.view.labels.terminalIndex(offset, this.data.computedBars ?? column("close")?.length))
+          .filter(label => label.color !== clear),
+      );
     }
     if (pane === this.placement.pane && !this.firstSeries) this.firstSeries = series;
     // Rows are [body, wick, border] for candles, a colour for bars; a wick or border the script names no colour for takes the

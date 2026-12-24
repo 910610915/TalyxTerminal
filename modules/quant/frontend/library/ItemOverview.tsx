@@ -189,7 +189,7 @@ export function ItemOverview({
               <dt>{t("Based on")}</dt><dd>{detail.versions.find(v => v.versionId === version.baseVersionId)
                 ? `v${detail.versions.find(v => v.versionId === version.baseVersionId)!.version}` : version.baseVersionId}</dd>
             </>}
-            <dt>{t("Update")}</dt><dd>{version.rerunReason ?? t("Recalculate this version without changing its consumers.")}</dd>
+            {version.rerunReason && <><dt>{t("Update")}</dt><dd>{version.rerunReason}</dd></>}
             {!version.runAvailable && version.runId && <><dt>{t("Source run")}</dt><dd title={version.runId}>{version.runLabel ?? t("Source unavailable")}</dd></>}
             {version.runAvailable && version.runId && (
               <>
@@ -198,6 +198,7 @@ export function ItemOverview({
                   <TxButton
                     size="sm"
                     variant="quiet"
+                    className="lb-kv-link"
                     onClick={() => onOpenRun(version.runId!, typeof version.meta.cell === "number" ? version.meta.cell : undefined)}
                   >
                     {version.runLabel ?? t("Source run")}

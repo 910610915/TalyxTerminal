@@ -86,19 +86,25 @@ class ConversationEngine:
         instructions = (await service.instruction_service(turn)).middleware()
         context = Compaction(service, turn, lease.model, backend)
         review = executor.reviews
-        middleware = [review.middleware(), ChildDisplay(service, turn), filesystem, context, instructions, tools]
+        bot = service.bots.profile(conversation)
+        is_bot = bool(bot) or conversation.get("kind") in {"bot", "group"}
+        middleware = [review.middleware(), *(() if is_bot else (ChildDisplay(service, turn),)), filesystem, context, instructions, tools]
         folder = Path(await service.ctx.platform.workspace_folder(turn["workspaceId"]))
         available = await asyncio.to_thread(service.skills.snapshot, folder / "skills")
         skills = ["/skills/global/", "/skills/workspace/"] if available["items"] else None
-        if bot := service.bots.profile(conversation):
+        if bot:
             if skills and bot["skills"]:
                 middleware.append(SelectedSkills(bot["skills"], backend=backend, sources=skills))
             skills = None
         shared_tools = [*tools.tools, *research_tools(service, turn, filesystem)]
-        child = {"name": "general-purpose", "description": "Research an independent part of the user's request.",
-                 "system_prompt": "Complete the assigned task and return the evidence and result to the parent.",
-                 "tools": shared_tools, "middleware": [review.middleware(), ChildModel(service, turn, conversation), tools,
-                                                       filesystem, instructions, Compaction(service, turn, lease.model, backend, child=True)]}
+        subagents = [] if is_bot else [{
+            "name": "general-purpose",
+            "description": "Research an independent part of the user's request.",
+            "system_prompt": "Complete the assigned task and return the evidence and result to the parent.",
+            "tools": shared_tools,
+            "middleware": [review.middleware(), ChildModel(service, turn, conversation), tools,
+                           filesystem, instructions, Compaction(service, turn, lease.model, backend, child=True)],
+        }]
         system_prompt = fixed_profile["system"] + "\n" + service.bots.system_context(conversation)
         experience_prompt = await service.bots.experience.wake_prompt_section(conversation)
         if experience_prompt:
@@ -107,7 +113,7 @@ class ConversationEngine:
             system_prompt += "\nPlan mode is active. Research with read tools, then present a proposed implementation plan."
         personal = memory_tools(service, turn) if service.memory.enabled(conversation["id"]) else []
         graph = await asyncio.to_thread(create_deep_agent, lease.model, tools=[*shared_tools, *personal, *bot_tools(service, turn)], system_prompt=system_prompt, backend=backend,
-            state_schema=AgentState, checkpointer=self.checkpointer, middleware=middleware, subagents=[child],
+            state_schema=AgentState, checkpointer=self.checkpointer, middleware=middleware, subagents=subagents,
             skills=skills)
         config = {"configurable": {"thread_id": thread}, "recursion_limit": 1000, "callbacks": [projection],
             "metadata": {"conversationId": conversation["id"], "turnId": turn["id"],

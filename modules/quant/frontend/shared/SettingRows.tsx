@@ -15,9 +15,10 @@ export function Check({label, checked, changed, onRevert, onChange}: {label: str
 }
 
 /** A number box: it keeps what is typed until it is a valid number, debouncing commits so intermediate edits never trigger HTTP 400. */
-export function NumberBox({label, value, unit, boundsUnit, integer, min, max, exclusiveMin, onValue, allowEmpty}: {
+export function NumberBox({label, value, unit, boundsUnit, integer, min, max, exclusiveMin, onValue, allowEmpty, disabled, title}: {
   label: string; value: number | null | undefined; unit?: string; boundsUnit?: string; integer?: boolean;
   min?: number; max?: number; exclusiveMin?: boolean; onValue(value: number | null): void; allowEmpty?: boolean;
+  disabled?: boolean; title?: string;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [invalid, setInvalid] = useState(false);
@@ -87,7 +88,7 @@ export function NumberBox({label, value, unit, boundsUnit, integer, min, max, ex
   const problem = !invalid ? undefined : !draft?.trim() || !Number.isFinite(n) ? t("Enter a valid number")
     : integer && !Number.isInteger(n) ? t("Enter a whole number")
     : belowMin(n) || aboveMax(n) ? rangeProblem() : t("Enter a valid number");
-  return <PropertyInput numeric aria-label={label} aria-invalid={invalid || undefined} value={draft ?? external} suffix={unit} problem={problem}
+  return <PropertyInput numeric aria-label={label} aria-invalid={invalid || undefined} value={draft ?? external} suffix={unit} problem={problem} disabled={disabled} title={title}
     onChange={event => {
       const text = event.target.value;
       setDraft(text);

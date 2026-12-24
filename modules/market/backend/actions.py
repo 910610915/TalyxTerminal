@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import threading
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 
 import numpy as np
 from talyx_sdk.i18n import t
@@ -22,7 +23,7 @@ from .store import DocumentStore, SeriesKey, SeriesStore, Spans
 class Actions:
     def __init__(self, documents: DocumentStore, store: SeriesStore):
         self.documents, self.store = documents, store
-        self.on_commit = None
+        self.on_commit: Callable[[str], None] | None = None
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
         # instrument -> (actions revision, daily pointer revision, factors): a live bar's adjustment reads no file.

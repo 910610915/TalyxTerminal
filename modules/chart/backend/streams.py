@@ -64,10 +64,17 @@ class Outbox:
         self.items: deque = deque()
         self.keys: dict = {}  # key → the unsent slot a same-time update may still replace
         self.ready = asyncio.Event()
+        self._ended = False
 
     def put(self, item: dict) -> None:
+        if self._ended:
+            return
         for piece in split(item):
             self.put_one(piece)
+
+    def end(self) -> None:
+        self._ended = True
+        self.ready.set()
 
     def put_one(self, item: dict) -> None:
         key = latest_key(item)
@@ -87,6 +94,8 @@ class Outbox:
     async def __aiter__(self):
         while True:
             if not self.items:
+                if self._ended:
+                    return
                 self.ready.clear()
                 await self.ready.wait()
                 continue

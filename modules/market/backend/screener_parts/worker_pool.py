@@ -33,7 +33,10 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_SCRIPT_TIMEOUT_SECONDS = 15.0
-_BAR_NAMES = ("open", "high", "low", "close", "volume", "turnover", "buyVolume", "sellVolume", "delta")
+_BAR_NAMES = (
+    "open", "high", "low", "close", "volume", "turnover",
+    "buyVolume", "sellVolume", "delta", "poc", "limit_up", "limit_down",
+)
 _PRICE_NAMES = ("open", "high", "low", "close")
 
 
@@ -274,8 +277,8 @@ def write_script_bundle(
         selected_bars = list(_BAR_NAMES)
 
     for name in selected_bars:
-        arr = src_bars[name]
-        if arr.size > 0:
+        arr = src_bars.get(name)
+        if arr is not None and arr.size > 0:
             np.save(bundle_dir / f"{name}.npy", arr)
     if adjusted and (not req_f or any(f.startswith("raw_") for f in req_f)):
         for name in _PRICE_NAMES:

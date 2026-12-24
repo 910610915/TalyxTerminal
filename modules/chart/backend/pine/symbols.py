@@ -7,8 +7,48 @@ process.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
+
+SKIP_PROJECT_DIRS: frozenset[str] = frozenset({
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".git",
+    "node_modules",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+})
+
+
+TRANSIENT_WINERRORS: frozenset[int] = frozenset({5, 32, 33})  # ACCESS_DENIED/DELETE_PENDING, SHARING_VIOLATION, LOCK_VIOLATION
+
+
+def is_transient_io_error(error: OSError) -> bool:
+    """Return True for retryable Windows file-sharing/delete-pending errors."""
+    return isinstance(error, PermissionError) or getattr(error, "winerror", None) in TRANSIENT_WINERRORS
+
+
+def iter_project_py_files(root: Path) -> list[Path]:
+    """Return sorted ``.py`` files under ``root``, pruning virtualenv/cache/build subtrees up front."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name.lower() not in SKIP_PROJECT_DIRS)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename.endswith(".py"):
+                found.append(base / filename)
+    found.sort()
+    return found
+
+
+def sec_key(scope: str, symbol: str, timeframe: str) -> str:
+    """Canonical worker-local key for a ``request.security`` feed."""
+    return f"{scope}\x1e{symbol}@{timeframe}" if scope else f"{symbol}@{timeframe}"
 
 # Standard TradingView Pine ``color.*`` named constants (exact match to ``pynecore.lib.color``).
 PINE_NAMED_COLORS: dict[str, str] = {
@@ -91,12 +131,22 @@ def _feed_stem(symbol: str, timeframe: str, scope: str = "") -> str:
     return f"{safe}_{digest}" if safe else digest
 
 
-def feed_file(directory: str | Path, symbol: str, timeframe: str, scope: str = "") -> Path:
-    return Path(directory) / f"{_feed_stem(symbol, timeframe, scope)}.jsonl"
+def feed_file(directory: str | Path, symbol: str, timeframe: str, scope: str = "", *, gen: int = 0) -> Path:
+    stem = _feed_stem(symbol, timeframe, scope)
+    suffix = f".g{gen}.jsonl" if gen > 0 else ".jsonl"
+    return Path(directory) / f"{stem}{suffix}"
 
 
-def forming_file(directory: str | Path, symbol: str, timeframe: str, scope: str = "") -> Path:
-    return Path(directory) / f"{_feed_stem(symbol, timeframe, scope)}.forming.json"
+def forming_file(directory: str | Path, symbol: str, timeframe: str, scope: str = "", *, gen: int = 0) -> Path:
+    stem = _feed_stem(symbol, timeframe, scope)
+    suffix = f".g{gen}.forming.json" if gen > 0 else ".forming.json"
+    return Path(directory) / f"{stem}{suffix}"
+
+
+def crash_file(directory: str | Path, token: str, sec_id: str) -> Path:
+    safe_tok = re.sub(r"[^A-Za-z0-9._-]+", "_", token).strip("_")[:64] or "run"
+    safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "_", sec_id).strip("_")[:64] or "sec"
+    return Path(directory) / f"{safe_tok}__{safe_sid}.json"
 
 
 def row_line(kind: str, bar: dict) -> list:

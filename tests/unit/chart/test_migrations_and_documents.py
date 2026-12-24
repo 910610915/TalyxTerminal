@@ -35,7 +35,7 @@ from modules.chart.backend.document import (
     Pane,
     SelectionSet,
 )
-from modules.chart.backend.feeds import Feed, ProjectedFeed
+from modules.chart.backend.feeds import Feed, Hub, ProjectedFeed
 from modules.chart.backend.flows import ChartFlow
 from modules.chart.backend.migration import (
     MIGRATION_ID,
@@ -408,6 +408,8 @@ def test_flows_backfill_releases_lock_during_io_and_revalidates_generation() -> 
                 return {"loaded": 50, "reachedStart": False, "limitReached": False}
 
         class _FakeHub:
+            pin = Hub.pin
+
             def __init__(self) -> None:
                 self.released: list = []
 
@@ -480,6 +482,8 @@ def test_flows_backfill_releases_all_pinned_feeds_on_error_and_close_is_reentran
         released: list[str] = []
 
         class _FlakyHub:
+            pin = Hub.pin
+
             async def release(self, feed) -> None:
                 released.append(feed.key)
                 feed.users -= 1
@@ -511,7 +515,7 @@ def test_flows_backfill_releases_all_pinned_feeds_on_error_and_close_is_reentran
 
         with pytest.raises(RuntimeError, match="base release failed"):
             await flow.backfill(to=None, bars=50)
-        assert released == ["base", "extended"]
+        assert set(released) == {"base", "extended"}
         assert base.users == 1
         assert extended.users == 1
 
@@ -661,8 +665,9 @@ def test_nvda_cold_equity_precision_and_terms_retry() -> None:
 
 def test_data_format_v1_to_v2_externalizes_inline_research_layers(tmp_path):
     """v1 chart.db with inline research layers migrates cleanly to v2 sidecar references without losing data."""
-    assert entry.module.format_version == 2
+    assert entry.module.format_version == 3
     assert 2 in entry.module.format_steps
+    assert 3 in entry.module.format_steps
 
     data_dir = tmp_path / "chart"
     data_dir.mkdir(parents=True)

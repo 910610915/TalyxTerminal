@@ -8,7 +8,7 @@ import {
 import { t } from "../i18n";
 import { route } from "../types";
 import { PEER_KINDS, normalizeObjectSummary, useEvent, useThrottled, type Kind, type LegacyArchiveInfo, type ObjectRow, type Preset, type ResearchKind } from "../objects";
-import { nf, pc, toneClass, when } from "../shared/format";
+import { nf, pc, sgn, toneClassFor, when } from "../shared/format";
 import { HomeCoverArt } from "./HomeCovers";
 import "./home.css";
 
@@ -54,19 +54,35 @@ export function primaryMetricOf(row: ObjectRow): MetricDisplay {
   const nums = row.keyNumbers ?? (row.representativeRun?.numbers as Record<string, unknown> | undefined) ?? null;
   if (row.kind === "signal" || row.kind === "factor" || row.kind === "model") {
     const ic = typeof nums?.rankIc === "number" ? nums.rankIc : typeof nums?.ic === "number" ? nums.ic : null;
-    if (ic !== null) return {label: t("Rank IC"), value: `${ic > 0 ? "+" : ic < 0 ? "−" : ""}${Math.abs(ic).toFixed(4)}`, tone: toneClass(ic)};
+    if (ic !== null) {
+      const value = sgn(ic, 4);
+      const tone = toneClassFor(ic, value);
+      return tone ? {label: t("Rank IC"), value, tone} : {label: t("Rank IC"), value};
+    }
     const spread = typeof nums?.longShortNet === "number"
       ? nums.longShortNet
       : typeof nums?.longShort === "number"
         ? nums.longShort
         : null;
-    if (spread !== null) return {label: t("Long–Short"), value: pc(spread), tone: toneClass(spread)};
+    if (spread !== null) {
+      const value = pc(spread);
+      const tone = toneClassFor(spread, value);
+      return tone ? {label: t("Long–Short"), value, tone} : {label: t("Long–Short"), value};
+    }
   }
   if (row.kind === "strategy" || row.kind === "allocation") {
     const sharpe = typeof nums?.sharpe === "number" ? nums.sharpe : typeof nums?.dailySharpe === "number" ? nums.dailySharpe : null;
-    if (sharpe !== null) return {label: t("Sharpe"), value: nf(sharpe, 2), tone: toneClass(sharpe)};
+    if (sharpe !== null) {
+      const value = nf(sharpe, 2);
+      const tone = toneClassFor(sharpe, value);
+      return tone ? {label: t("Sharpe"), value, tone} : {label: t("Sharpe"), value};
+    }
     const total = typeof nums?.totalReturn === "number" ? nums.totalReturn : typeof nums?.cagr === "number" ? nums.cagr : null;
-    if (total !== null) return {label: t("Return"), value: pc(total, 1), tone: toneClass(total)};
+    if (total !== null) {
+      const value = pc(total, 1);
+      const tone = toneClassFor(total, value);
+      return tone ? {label: t("Return"), value, tone} : {label: t("Return"), value};
+    }
   }
   if (row.kind === "notebook") {
     if (typeof row.cells === "number") return {label: t("Cells"), value: String(row.cells)};

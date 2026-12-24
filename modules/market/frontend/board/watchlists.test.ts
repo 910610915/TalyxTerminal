@@ -15,6 +15,7 @@ import {
   nextSectionId,
   renameWatchlistSection,
   resolveDefaultAddSectionId,
+  resolveWatchlistCurrency,
   resolveWatchlistRowLabels,
   shouldApplyPerfFillResponse,
   shouldShowEmptyWatchlist,
@@ -159,6 +160,14 @@ describe("Watchlists User Rule 2: quick remove, delete confirmation, label dedup
     const total = compactWidths.nameW + compactWidths.sparkW + compactWidths.lastW + compactWidths.pctW + compactWidths.removeW;
     expect(total).toBeLessThanOrEqual(480);
     expect(compactWidths.pctW).toBeGreaterThanOrEqual(72);
+  });
+
+  it("propagates instrument currency for foreign-currency Taiwan ETFs instead of hardcoding TWD", () => {
+    expect(resolveWatchlistCurrency({ quote: null, currency: "USD" }, "TW")).toBe("USD");
+    expect(resolveWatchlistCurrency({ quote: null, currency: "CNY" }, "TW")).toBe("CNY");
+    expect(resolveWatchlistCurrency({ quote: null, currency: null }, "TW")).toBe("TWD");
+    expect(resolveWatchlistCurrency({ quote: "USDT", currency: null }, "CR")).toBe("USDT");
+    expect(resolveWatchlistCurrency({ quote: null, currency: null }, "TW", "USD")).toBe("USD");
   });
 });
 

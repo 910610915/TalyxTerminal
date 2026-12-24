@@ -3,8 +3,10 @@
 import { t } from "../i18n";
 import type { ReactNode } from "react";
 import { TxKeyNumbers, txDelta, type TxKeyNumber } from "@talyx/sdk";
-import { mdy, nf, pc, pct, pp, secondsText, sgn } from "../shared/format";
-import type { LookaheadBadge, Stats, StrategyWork } from "./api";
+import { mdy, nf, pc, pct, pp, secondsText, sgn, toneFor } from "../shared/format";
+import { StatutoryLagNoticeLine } from "../shared/FundamentalsControls";
+import { formatLookaheadBadge, isLookaheadLeak } from "../shared/runApi";
+import type { LookaheadBadge, Stats, StrategyRunRow, StrategyWork } from "./api";
 
 const sign = (value: number, digits: number) => (value > 0 ? "+" : value < 0 ? "−" : "") + nf(Math.abs(value), digits);
 
@@ -26,7 +28,8 @@ export function benchNames(label: string | null | undefined): {short: string; lo
 
 function costsTitle(work: StrategyWork): string {
   const costs = work.costs;
-  if (!costs.gross) return "";
+  const grossFloor = Math.max(1e-6, Math.abs(work.capital ?? 0) * 1e-9);
+  if (!costs.gross || Math.abs(costs.gross) < grossFloor) return "";
   return [
     [t("Fees"), costs.fees],
     [t("Tax"), costs.tax ?? 0],
@@ -42,10 +45,38 @@ function costsTitle(work: StrategyWork): string {
 }
 
 export function lookaheadText(badge: LookaheadBadge | null | undefined): string | null {
-  if (!badge) return null;
-  if (badge.status === "clean") return t("Code lookahead: clean");
-  if (badge.status === "mismatch" || badge.status === "leak_detected") return t("Code lookahead: mismatch detected");
-  return t("Code lookahead: inconclusive");
+  const text = formatLookaheadBadge(badge);
+  return text || null;
+}
+
+export function runNoteSummary(row: StrategyRunRow): string {
+  if (row.kind === "sweep" && row.sweepSummary) {
+    const total = row.sweepSummary.totalCombos ?? row.sweepSummary.total ?? 0;
+    const failed = row.sweepSummary.failedCount ?? row.sweepSummary.failed ?? 0;
+    const metricKey = row.sweepSummary.metric;
+    const statValue = metricKey && row.stats
+      ? (row.stats as unknown as Record<string, unknown>)[metricKey]
+      : undefined;
+    const bestValue = typeof row.sweepSummary.best?.value === "number"
+      ? row.sweepSummary.best.value
+      : typeof statValue === "number"
+        ? statValue
+        : row.stats?.sharpe ?? row.stats?.totalReturn ?? null;
+    const formattedBest = typeof bestValue === "number"
+      ? (metricKey === "totalReturn" || metricKey === "cagr" || metricKey === "maxDrawdown"
+        ? pc(bestValue, 1)
+        : nf(bestValue, 2))
+      : null;
+    const base = formattedBest !== null
+      ? t("{count} combinations · best {value}", { count: total, value: formattedBest })
+      : t("{count} combinations", { count: total });
+    return failed > 0 ? t("{summary} ({failed} failed)", { summary: base, failed }) : base;
+  }
+  if (row.kind === "walk_forward") {
+    const windows = row.sweepSummary?.windows ?? row.windows;
+    if (windows) return t("{count} windows", { count: windows });
+  }
+  return "";
 }
 
 export function keyNumbers(
@@ -68,11 +99,14 @@ export function keyNumbers(
     : t("annualized over {count} trading days", { count: work.annualization });
   const dash = <span aria-label={t("not available")}>—</span>;
 
+  const cagrText = stats.cagr === null ? "" : pc(stats.cagr, 1);
+  const overBenchText = stats.overBenchmark === null ? "" : pc(stats.overBenchmark, 1);
+
   return [
     {
       label: "CAGR",
-      value: stats.cagr === null ? dash : pc(stats.cagr, 1),
-      tone: stats.cagr === null ? undefined : stats.cagr >= 0 ? "up" : "down",
+      value: stats.cagr === null ? dash : cagrText,
+      tone: stats.cagr === null ? undefined : toneFor(stats.cagr, cagrText),
       delta: delta(stats.cagr, compared?.stats?.cagr, value => t("{value} pt", { value: sgn(value * 100, 1) })),
       title: from && to
         ? t("Total {totalReturn}, {from} – {to}", { totalReturn: pc(stats.totalReturn, 1), from: mdy(from), to: mdy(to) })
@@ -93,8 +127,8 @@ export function keyNumbers(
     },
     {
       label: t("Over {bench}", { bench }),
-      value: stats.overBenchmark === null ? dash : pc(stats.overBenchmark, 1),
-      tone: stats.overBenchmark === null ? undefined : stats.overBenchmark >= 0 ? "up" : "down",
+      value: stats.overBenchmark === null ? dash : overBenchText,
+      tone: stats.overBenchmark === null ? undefined : toneFor(stats.overBenchmark, overBenchText),
       delta: delta(stats.overBenchmark, compared?.stats?.overBenchmark, value => t("{value} pt", { value: sgn(value * 100, 1) })),
       title: t("A year: CAGR minus {bench} CAGR", { bench }),
     },
@@ -134,12 +168,19 @@ export function KeyNumbersRow({
   const sampleNote = work.shortSample
     ? (work.shortSampleNotice || t("Short sample (< 60 days): annualized metrics are less stable."))
     : null;
+  const hedgedAmbiguityRaw = work.assumptions?.hedgedOhlcAmbiguity;
+  const hedgedNote = typeof hedgedAmbiguityRaw === "number" && hedgedAmbiguityRaw > 0
+    && !work.warnings.some(w => w.includes("OHLC"))
+    ? t("Pure OHLC mode encountered {count} bars with simultaneous long & short positions; switch to lower-timeframe magnifier or real ticks for exact fill ordering.", { count: hedgedAmbiguityRaw })
+    : null;
   return <div className="qx-keys">
     <TxKeyNumbers items={keyNumbers(work, go, compared)} />
-    {(lhText || sampleNote || work.warnings.length > 0) && (
+    <StatutoryLagNoticeLine notice={work.fundamentalsNotice} />
+    {(lhText || sampleNote || hedgedNote || work.warnings.length > 0) && (
       <div className="qx-notes" role="status">
-        {lhText && <span className={lookahead?.status === "mismatch" || lookahead?.status === "leak_detected" ? "qx-warn" : undefined}>{lhText}</span>}
+        {lhText && <span className={isLookaheadLeak(lookahead) ? "fx-attn" : undefined}>{lhText}</span>}
         {sampleNote && <span>{sampleNote}</span>}
+        {hedgedNote && <span className="fx-attn">{hedgedNote}</span>}
         {work.warnings.map((note, index) => <span key={index}>{note}</span>)}
       </div>
     )}

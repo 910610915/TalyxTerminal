@@ -23,6 +23,9 @@ from talyx_sdk.i18n import t
 from .object_params import read_parameters
 
 KINDS: tuple[str, ...] = ("signal", "allocation", "strategy")
+STRATEGY_HANDLERS: frozenset[str] = frozenset({
+    "on_bar", "on_bars", "on_tick", "on_trade", "on_aggregated_bar", "on_timer",
+})
 BUILTINS: frozenset[str] = frozenset(dir(builtins)) | frozenset({"q", "display", "get_ipython"})
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
 
@@ -184,31 +187,77 @@ def calls_in(source: str) -> list[tuple[str, ast.Call, str | None]]:
     assigned = _assigned_targets(tree)
     found: list[tuple[str, ast.Call, str | None]] = []
     for node in ast.walk(tree):
-        kind = q_call(node)
-        if kind is not None:
-            found.append((kind, node, assigned.get(id(node))))
+        if isinstance(node, ast.Call):
+            kind = q_call(node)
+            if kind is not None:
+                found.append((kind, node, assigned.get(id(node))))
     return sorted(found, key=lambda item: (item[1].lineno, item[1].col_offset))
 
 
-def _resolve_library_version(
+def _resolve_library_entry(
     *,
     name: str | None,
     version: int | None,
     version_id: str | None,
     library_store: Any | None,
-) -> str | None:
+) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
     if version_id:
         if library_store is None:
-            return version_id
-        return version_id if library_store.get_version(version_id) is not None else None
+            return version_id, None, None
+        ver = library_store.get_version(version_id)
+        if ver is None:
+            return None, None, None
+        item = (
+            library_store.get_item(item_id=ver["itemId"])
+            if isinstance(ver, dict) and ver.get("itemId") and hasattr(library_store, "get_item")
+            else None
+        )
+        return version_id, item if isinstance(item, dict) else None, ver if isinstance(ver, dict) else None
     if name and library_store is not None:
         matches = [item for item in library_store.list_items(query=name) if item["name"] == name]
         if len(matches) != 1:
-            return None
+            return None, None, None
         item = matches[0]
         ver = library_store.get_version_by_item(item["itemId"], version=version)
-        return ver["versionId"] if ver is not None else None
-    return None
+        if ver is None:
+            return None, item if isinstance(item, dict) else None, None
+        return ver["versionId"], item if isinstance(item, dict) else None, ver if isinstance(ver, dict) else None
+    return None, None, None
+
+
+def _build_library_read_entry(
+    call: ast.Call,
+    assigned_var: str | None,
+    env: dict[str, Any],
+    used_keys: set[str],
+    library_store: Any | None,
+) -> tuple[dict[str, Any], str | None]:
+    name = argument(call, 0, "name", env)
+    version = argument(call, 99, "version", env)
+    version_id = argument(call, 99, "version_id", env) or argument(call, 99, "versionId", env)
+    ver_int = version if isinstance(version, int) and not isinstance(version, bool) else None
+    ver_id_str = version_id if isinstance(version_id, str) and version_id.strip() else None
+    name_str = name if isinstance(name, str) and name.strip() else None
+    input_key = _slugify_key(assigned_var or name_str or ver_id_str or "signal", used_keys)
+    resolved_id, item_rec, ver_rec = _resolve_library_entry(
+        name=name_str, version=ver_int, version_id=ver_id_str, library_store=library_store,
+    )
+    snap_kind = (item_rec.get("kind") if item_rec else None) or (ver_rec.get("kind") if ver_rec else None)
+    resolved_ver = ver_rec["version"] if ver_rec and ver_rec.get("version") is not None else ver_int
+    entry = {
+        "key": input_key,
+        "varName": assigned_var,
+        "name": name_str or (item_rec.get("name") if item_rec else None),
+        "kind": snap_kind,
+        "version": resolved_ver,
+        "versionId": resolved_id or ver_id_str,
+        "resolved": resolved_id is not None,
+    }
+    if resolved_id is not None:
+        return entry, None
+    desc = name_str or ver_id_str or "dynamic expression"
+    ver_suffix = f" v{ver_int}" if ver_int is not None else ""
+    return entry, f"q.library.read({desc!r}{ver_suffix}) could not be pinned to a snapshot versionId"
 
 
 def data_settings(cells: list[dict[str, Any]], *, library_store: Any | None = None) -> dict[str, Any]:
@@ -235,38 +284,12 @@ def data_settings(cells: list[dict[str, Any]], *, library_store: Any | None = No
                 if isinstance(run_id, str):
                     runs.append({"runId": run_id})
             elif kind == "library.read":
-                name = argument(call, 0, "name", env)
-                version = argument(call, 99, "version", env)
-                version_id = argument(call, 99, "version_id", env) or argument(call, 99, "versionId", env)
-                ver_int = version if isinstance(version, int) and not isinstance(version, bool) else None
-                ver_id_str = version_id if isinstance(version_id, str) and version_id.strip() else None
-                name_str = name if isinstance(name, str) and name.strip() else None
-                key_hint = assigned_var or name_str or ver_id_str or "signal"
-                input_key = _slugify_key(key_hint, used_keys)
-                resolved_id = _resolve_library_version(
-                    name=name_str,
-                    version=ver_int,
-                    version_id=ver_id_str,
-                    library_store=library_store,
-                )
-                entry = {
-                    "key": input_key,
-                    "varName": assigned_var,
-                    "name": name_str,
-                    "version": library_store.get_version(resolved_id)["version"]
-                    if resolved_id and library_store is not None else ver_int,
-                    "versionId": resolved_id or ver_id_str,
-                    "resolved": resolved_id is not None,
-                }
+                entry, unresolved_msg = _build_library_read_entry(call, assigned_var, env, used_keys, library_store)
                 library_reads.append(entry)
-                if resolved_id is not None:
-                    library_inputs[input_key] = resolved_id
-                else:
-                    desc = name_str or ver_id_str or "dynamic expression"
-                    ver_suffix = f" v{ver_int}" if ver_int is not None else ""
-                    unresolved_library_inputs.append(
-                        f"q.library.read({desc!r}{ver_suffix}) could not be pinned to a snapshot versionId"
-                    )
+                if entry["resolved"] and entry["versionId"]:
+                    library_inputs[entry["key"]] = entry["versionId"]
+                elif unresolved_msg:
+                    unresolved_library_inputs.append(unresolved_msg)
             else:
                 raw_symbols = argument(call, 0, "symbols", env)
                 if isinstance(raw_symbols, str):
@@ -396,15 +419,77 @@ def _dependencies(code):
     return required - defined - set(dir(builtins)) - {"__name__", "__file__"}
 
 
+def _bind_entry_function(
+    node: ast.FunctionDef,
+    kind: str,
+    number: int,
+    lib_var_to_entry: dict[str, dict[str, Any]],
+    data_names: set[str],
+    issues: list[str],
+) -> None:
+    args = [*node.args.posonlyargs, *node.args.args]
+    required = 1 if kind == "signal" else 2
+    if len(args) < required or len(args) - len(node.args.defaults) > (1 if kind == "signal" else 3):
+        issues.append(t("Cell {number}: check the arguments of {name}.", number=number, name=node.name))
+        return
+    unbound = names_used(node) - names_bound(node)
+    if kind == "signal":
+        for lib_var in sorted(set(lib_var_to_entry) & unbound):
+            key = str(lib_var_to_entry[lib_var]["key"])
+            node.body.insert(0, ast.parse(f"{lib_var} = {args[0].arg}.library({key!r})").body[0])
+        for data_name in sorted(data_names & unbound):
+            node.body.insert(0, ast.parse(f"{data_name} = {args[0].arg}").body[0])
+        return
+    for lib_var in reversed(sorted(set(lib_var_to_entry) & unbound)):
+        entry = lib_var_to_entry[lib_var]
+        snap_kind = entry.get("kind")
+        if snap_kind not in (None, "strategy_returns"):
+            issues.append(t(
+                "Cell {number}: Allocation weights can only reference strategy_returns snapshots ({name} is {snap_kind}).",
+                number=number, name=entry.get("name") or lib_var, snap_kind=snap_kind,
+            ))
+            continue
+        vid = entry.get("versionId")
+        if vid:
+            node.body.insert(0, ast.parse(f"{lib_var} = {args[0].arg}[{vid!r}]").body[0])
+
+
+def _extract_allocation_pool(
+    kind: str,
+    library_reads: list[dict[str, Any]],
+    library_inputs: dict[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    if kind != "allocation":
+        return [], dict(library_inputs)
+    pool_entries: list[dict[str, Any]] = []
+    pool_lib_keys: set[str] = set()
+    seen_vids: set[str] = set()
+    for entry in library_reads:
+        vid = entry.get("versionId")
+        if not entry.get("resolved") or not vid or entry.get("kind") not in (None, "strategy_returns"):
+            continue
+        pool_lib_keys.add(str(entry["key"]))
+        vid_str = str(vid)
+        if vid_str not in seen_vids:
+            seen_vids.add(vid_str)
+            row: dict[str, Any] = {"versionId": vid_str, "group": "Strategies"}
+            if entry.get("name"):
+                row["name"] = str(entry["name"])
+            pool_entries.append(row)
+    remaining = {k: v for k, v in library_inputs.items() if k not in pool_lib_keys}
+    return pool_entries, remaining
+
+
 def _formal_code(chosen, order, kind, issues, *, library_reads: list[dict[str, Any]] | None = None):
     """Only standalone notebook reads can become settings. Preserve formal callback bodies."""
     positions = {cell["id"]: label(cell, index) for index, cell in enumerate(order)}
     env = _collect_cell_env(chosen)
-    lib_var_to_key: dict[str, str] = {
-        str(entry["varName"]): str(entry["key"])
+    lib_var_to_entry: dict[str, dict[str, Any]] = {
+        str(entry["varName"]): entry
         for entry in (library_reads or [])
         if entry.get("varName") and entry.get("key")
     }
+    lib_var_to_key: dict[str, str] = {var: str(entry["key"]) for var, entry in lib_var_to_entry.items()}
     blocks, entries, data_names = [], [], set()
     for cell in chosen:
         number = positions[cell["id"]]
@@ -444,10 +529,10 @@ def _formal_code(chosen, order, kind, issues, *, library_reads: list[dict[str, A
                 ):
                     continue
             if kind == "strategy" and isinstance(node, ast.ClassDef):
-                if any(isinstance(fn, ast.FunctionDef) and fn.name in {"on_bar", "on_bars"} for fn in node.body):
+                if any(isinstance(fn, ast.FunctionDef) and fn.name in STRATEGY_HANDLERS for fn in node.body):
                     entries.append(node.name)
                     for fn in node.body:
-                        if isinstance(fn, ast.FunctionDef) and fn.name in {"on_bar", "on_bars"}:
+                        if isinstance(fn, ast.FunctionDef) and fn.name in STRATEGY_HANDLERS:
                             fn_args = [*fn.args.posonlyargs, *fn.args.args]
                             ctx_arg = fn_args[1].arg if len(fn_args) >= 2 else "ctx"
                             used_libs = sorted(set(lib_var_to_key) & (names_used(fn) - names_bound(fn)))
@@ -458,19 +543,7 @@ def _formal_code(chosen, order, kind, issues, *, library_reads: list[dict[str, A
                                 )
             if isinstance(node, ast.FunctionDef) and node.name == {"signal": "compute", "allocation": "weights"}.get(kind):
                 entries.append(node.name)
-                args = [*node.args.posonlyargs, *node.args.args]
-                required = 1 if kind == "signal" else 2
-                if len(args) < required or len(args) - len(node.args.defaults) > (1 if kind == "signal" else 3):
-                    issues.append(t("Cell {number}: check the arguments of {name}.", number=number, name=node.name))
-                elif kind == "signal":
-                    unbound = names_used(node) - names_bound(node)
-                    for lib_var in sorted(set(lib_var_to_key) & unbound):
-                        node.body.insert(
-                            0,
-                            ast.parse(f"{lib_var} = {args[0].arg}.library({lib_var_to_key[lib_var]!r})").body[0],
-                        )
-                    for data_name in sorted(data_names & unbound):
-                        node.body.insert(0, ast.parse(f"{data_name} = {args[0].arg}").body[0])
+                _bind_entry_function(node, kind, number, lib_var_to_entry, data_names, issues)
             for sub in ast.walk(node):
                 if (q_call(sub) or isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
                         and ast.unparse(sub.func) in {"q.allocate", "q.library.list", "q.library.publish", "q.evaluate_signal", "q.show_in_chart"}):
@@ -479,7 +552,11 @@ def _formal_code(chosen, order, kind, issues, *, library_reads: list[dict[str, A
         blocks.append({**cell, "source": "\n\n".join(ast.unparse(node) for node in keep)})
     code = code_as_written(blocks, order)
     if len(entries) != 1:
-        name = {"strategy": "Strategy.on_bar / on_bars", "signal": "compute", "allocation": "weights"}[kind]
+        name = {
+            "strategy": "Strategy (on_bar / on_bars / on_tick / on_trade / on_aggregated_bar / on_timer)",
+            "signal": "compute",
+            "allocation": "weights",
+        }[kind]
         issues.append(t("Select one entry point for {name}.", name=name))
     try:
         missing = _dependencies(code)
@@ -504,41 +581,41 @@ def preview(
     if kind not in KINDS:
         raise ValueError(f"Unsupported extract kind {kind!r}; expected one of {', '.join(KINDS)}.")
 
-    if cell_ids is None:
-        chosen = [cell for cell in order if cell["type"] == "code"]
-    else:
-        wanted = set(cell_ids)
-        chosen = [cell for cell in order if cell["id"] in wanted and cell["type"] == "code"]
-
-    extracted = data_settings(chosen, library_store=library_store)
-    missing = not_taken(
-        chosen,
-        order,
-        unresolved_library_inputs=extracted["unresolvedLibraryInputs"],
+    chosen = (
+        [cell for cell in order if cell["type"] == "code"]
+        if cell_ids is None
+        else [cell for cell in order if cell["id"] in set(cell_ids) and cell["type"] == "code"]
     )
+    extracted = data_settings(chosen, library_store=library_store)
+    missing = not_taken(chosen, order, unresolved_library_inputs=extracted["unresolvedLibraryInputs"])
 
     issues = extracted["conflicts"]
     if cell_ids is not None and len(chosen) != len(cell_ids):
         issues.append(t("Select existing code cells only, once each."))
     issues.extend(extracted["unresolvedLibraryInputs"])
+
+    pool_entries, effective_library_inputs = _extract_allocation_pool(
+        kind, extracted["libraryReads"], extracted["libraryInputs"],
+    )
     data = extracted["data"]
-    if not data or (sum(bool(data.get(k)) for k in ("symbols", "index", "list")) != 1
-                    or not data.get("start") or data.get("adjustment", "split_dividend") not in ("raw", "split", "split_dividend")):
-        issues.append(t("Specify one universe, a start date and a valid adjustment."))
-    elif kind == "allocation" and data.get("timeframe", "1d") != "1d":
-        issues.append(t("Allocation requires daily observations."))
+    if not (kind == "allocation" and pool_entries and not data):
+        if not data or (sum(bool(data.get(k)) for k in ("symbols", "index", "list")) != 1
+                        or not data.get("start") or data.get("adjustment", "split_dividend") not in ("raw", "split", "split_dividend")):
+            issues.append(t("Specify one universe, a start date and a valid adjustment."))
+        elif kind == "allocation" and data.get("timeframe", "1d") != "1d":
+            issues.append(t("Allocation requires daily observations."))
+
     code = _formal_code(chosen, order, kind, issues, library_reads=extracted["libraryReads"])
     declarations = read_parameters(code)
     issues.extend(err["message"] for err in declarations["errors"])
     create_payload: dict[str, Any] = {
         "kind": kind,
         "code": code,
-        "libraryInputs": dict(extracted["libraryInputs"]),
+        "libraryInputs": dict(effective_library_inputs),
+        **({"mode": "code"} if kind in ("signal", "allocation") else {}),
+        **({"params": {"pool": pool_entries}} if pool_entries else {}),
+        **({"data": dict(data)} if data else {}),
     }
-    if kind in ("signal", "allocation"):
-        create_payload["mode"] = "code"
-    if extracted["data"]:
-        create_payload["data"] = dict(extracted["data"])
 
     return {
         "kind": kind,
@@ -546,8 +623,9 @@ def preview(
         "valid": bool(chosen) and not issues,
         "parameters": declarations["parameters"],
         "code": code,
-        "data": extracted["data"],
-        "libraryInputs": extracted["libraryInputs"],
+        "data": data,
+        "libraryInputs": effective_library_inputs,
+        **({"params": {"pool": pool_entries}} if pool_entries else {}),
         "libraryReads": extracted["libraryReads"],
         "unresolvedLibraryInputs": extracted["unresolvedLibraryInputs"],
         "runs": extracted["runs"],

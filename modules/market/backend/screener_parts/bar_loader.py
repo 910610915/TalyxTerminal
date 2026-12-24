@@ -16,8 +16,9 @@ from talyx_sdk.i18n import t
 
 from .. import bars
 from ..common import DAY_NS, NS, MarketError
+from ..financials_eval import evaluate_screener_fundamentals
 from ..public_identity import instant
-from ..screener_formula import FINANCIAL_ALIASES, _sql_quote_path
+from ..screener_formula import _sql_quote_path
 
 if TYPE_CHECKING:
     from ..screener import Screener
@@ -78,6 +79,7 @@ def file_sig(factors_path: Path, paths: list[str]) -> tuple[tuple[str, int, int]
 def load_intraday_bars(
     screener: Screener, records: list[dict[str, Any]], inst_ids: list[str], id_to_idx: dict[str, int],
     adj_modes: list[str], timeframe: str, lookback_bars: int, as_of_ns: int, needs_orderflow: bool,
+    *, as_of_by_idx: list[int] | None = None,
 ) -> _BarPack:
     """Load stored non-1d bars (e.g. 1m/5m/15m/1h/4h) directly from SeriesStore."""
     from ..store import SeriesKey
@@ -91,7 +93,8 @@ def load_intraday_bars(
     for i, rec in enumerate(records):
         session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
         key = SeriesKey(rec["instrumentId"], "ohlcv", "last", session_scope, timeframe)
-        cols = screener.market.store.last_rows(key, as_of_ns + 1, lookback_bars)
+        inst_as_of = as_of_by_idx[i] if as_of_by_idx is not None else as_of_ns
+        cols = screener.market.store.last_rows(key, inst_as_of + 1, lookback_bars)
         if not cols or len(cols.get("time", ())) == 0:
             continue
         k = len(cols["time"])
@@ -132,20 +135,20 @@ def load_intraday_bars(
     run_lens = (run_ends - change_idx).astype(np.int32)
     adj_cols = screener._apply_factors(
         raw_cols, t_arr, row_inst, change_idx, run_ends, run_insts, run_lens, max_len,
-        inst_ids, id_to_idx, adj_modes, as_of_ns,
+        inst_ids, id_to_idx, adj_modes, as_of_ns, as_of_by_idx=as_of_by_idx,
     )
     return raw_cols, adj_cols, lengths, last_times, last_close_times
 
 
 def _find_cached_superset(
     bar_items: list[tuple[tuple[Any, ...], Any]], scope_sig: tuple[Any, ...], fsig: tuple[tuple[str, int, int], ...],
-    lookback_bars: int, as_of_ns: int, needs_orderflow: bool, needs_poc: bool, proj_cols: frozenset[str],
+    lookback_bars: int, as_of_key: Any, needs_orderflow: bool, needs_poc: bool, proj_cols: frozenset[str],
 ) -> _BarPack | None:
     for ckey, cval in bar_items:
         c_scope, c_fsig, c_lb, c_asof, c_of, c_poc, c_proj = ckey
         if (
             c_scope == scope_sig
-            and c_asof == as_of_ns
+            and c_asof == as_of_key
             and c_lb >= lookback_bars
             and (c_of or not needs_orderflow)
             and (c_poc or not needs_poc)
@@ -163,6 +166,7 @@ def _find_cached_superset(
 def _query_bars_duckdb(
     screener: Screener, daily_files: list[str], inst_ids: list[str], load_cols: list[str],
     lookback_bars: int, as_of_ns: int, needs_poc: bool,
+    *, as_of_by_idx: list[int] | None = None,
 ) -> pa.Table:
     n = len(inst_ids)
     select_parts = ["s.idx", "d.time"]
@@ -170,18 +174,25 @@ def _query_bars_duckdb(
         select_parts.append("d.close_time")
     select_parts.extend(f"d.{c}" for c in load_cols)
     files_sql = "[" + ", ".join(_sql_quote_path(f) for f in daily_files) + "]"
-    start_cutoff_ns = as_of_ns - (int(lookback_bars * 1.55) + 45) * DAY_NS
+    min_as_of = min(as_of_by_idx) if as_of_by_idx else as_of_ns
+    start_cutoff_ns = min_as_of - (int(lookback_bars * 1.55) + 45) * DAY_NS
+    as_of_col = (
+        np.asarray(as_of_by_idx, dtype=np.int64)
+        if as_of_by_idx is not None
+        else np.full(n, as_of_ns, dtype=np.int64)
+    )
     query = f"""
         SELECT {", ".join(select_parts)}
         FROM read_parquet({files_sql}) d
         INNER JOIN _scope_ids s ON d.instrumentId = s.instrumentId
-        WHERE d.time >= {start_cutoff_ns} AND d.time <= {as_of_ns}
+        WHERE d.time >= {start_cutoff_ns} AND d.time <= s.as_of_ns
         ORDER BY s.idx, d.time ASC
     """
     with screener._duck_lock:
         id_tbl = pa.table({
             "instrumentId": pa.array(inst_ids, type=pa.string()),
             "idx": pa.array(np.arange(n, dtype=np.int32), type=pa.int32()),
+            "as_of_ns": pa.array(as_of_col, type=pa.int64()),
         })
         screener._duck.register("_scope_ids", id_tbl)
         try:
@@ -256,12 +267,14 @@ def load_bars_duckdb(
     screener: Screener, daily_files: list[str], inst_ids: list[str], id_to_idx: dict[str, int],
     adj_modes: list[str], lookback_bars: int, as_of_ns: int, needs_orderflow: bool,
     needs_poc: bool = False, proj_cols: frozenset[str] = _DEFAULT_PROJ_COLS,
+    *, as_of_by_idx: list[int] | None = None,
 ) -> _BarPack:
     """Query merged yearly daily Parquet files via DuckDB into right-aligned 2D matrices with cache reuse."""
     n = len(inst_ids)
     scope_sig = (tuple(inst_ids), screener.market.identity.revision)
     fsig = screener._file_sig(daily_files)
-    exact_key = (scope_sig, fsig, lookback_bars, as_of_ns, needs_orderflow, needs_poc, proj_cols)
+    as_of_key: Any = (as_of_ns, tuple(as_of_by_idx)) if as_of_by_idx is not None else as_of_ns
+    exact_key = (scope_sig, fsig, lookback_bars, as_of_key, needs_orderflow, needs_poc, proj_cols)
     with screener._cache_lock:
         hit = screener._bar_cache.get(exact_key)
         if hit is not None:
@@ -269,13 +282,16 @@ def load_bars_duckdb(
         bar_items = list(screener._bar_cache.items())
 
     superset = _find_cached_superset(
-        bar_items, scope_sig, fsig, lookback_bars, as_of_ns, needs_orderflow, needs_poc, proj_cols,
+        bar_items, scope_sig, fsig, lookback_bars, as_of_key, needs_orderflow, needs_poc, proj_cols,
     )
     if superset is not None:
         return superset
 
     load_cols = [c for c in _BAR_COLUMNS if c in proj_cols]
-    arrow_tbl = _query_bars_duckdb(screener, daily_files, inst_ids, load_cols, lookback_bars, as_of_ns, needs_poc)
+    arrow_tbl = _query_bars_duckdb(
+        screener, daily_files, inst_ids, load_cols, lookback_bars, as_of_ns, needs_poc,
+        as_of_by_idx=as_of_by_idx,
+    )
     if arrow_tbl.num_rows == 0:
         raw_empty, adj_empty = empty_bar_matrices(n)
         return raw_empty, adj_empty, np.zeros(n, dtype=np.int32), np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
@@ -287,7 +303,7 @@ def load_bars_duckdb(
 
     adj_cols = screener._apply_factors(
         raw_cols, t_arr, row_inst, change_idx, run_ends, run_insts, run_lens, max_len,
-        inst_ids, id_to_idx, adj_modes, as_of_ns,
+        inst_ids, id_to_idx, adj_modes, as_of_ns, as_of_by_idx=as_of_by_idx,
     )
     pack = (raw_cols, adj_cols, lengths, last_times, last_close_times)
     with screener._cache_lock:
@@ -301,6 +317,7 @@ def apply_factors(
     factors_path: Path, raw_cols: dict[str, np.ndarray], t_arr: np.ndarray, row_inst: np.ndarray,
     change_idx: np.ndarray, run_ends: np.ndarray, run_insts: np.ndarray, run_lens: np.ndarray,
     max_len: int, inst_ids: list[str], id_to_idx: dict[str, int], adj_modes: list[str], as_of_ns: int,
+    *, as_of_by_idx: list[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute adjusted bar matrices from ``factors.parquet`` strictly with ``exDate <= as_of_ns``."""
     del row_inst, run_lens, inst_ids
@@ -314,13 +331,20 @@ def apply_factors(
     f_ex = ftbl["exDate"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
     f_ratio = ftbl["ratio"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
     f_div = ftbl["dividendFactor"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+    f_kinds = ftbl["kind"].to_pylist() if "kind" in ftbl.column_names else None
     by_idx: dict[int, list[tuple[int, float, float]]] = {}
-    for iid, ex, rat, divf in zip(f_ids, f_ex.tolist(), f_ratio.tolist(), f_div.tolist(), strict=True):
-        if ex > as_of_ns:
+    for pos, (iid, ex, rat, divf) in enumerate(
+        zip(f_ids, f_ex.tolist(), f_ratio.tolist(), f_div.tolist(), strict=True)
+    ):
+        if f_kinds is not None and f_kinds[pos] != "factor":
             continue
         idx = id_to_idx.get(iid)
-        if idx is not None and adj_modes[idx] != "raw":
-            by_idx.setdefault(idx, []).append((ex, rat, divf))
+        if idx is None or adj_modes[idx] == "raw":
+            continue
+        inst_cutoff = as_of_by_idx[idx] if as_of_by_idx is not None else as_of_ns
+        if ex > inst_cutoff:
+            continue
+        by_idx.setdefault(idx, []).append((ex, rat, divf))
     if not by_idx:
         return raw_cols
 
@@ -429,77 +453,24 @@ def stitch_live_quotes(
 
 def load_financials_duckdb(
     screener: Screener,
-    inst_ids: list[str],
-    id_to_idx: dict[str, int],
+    records: list[dict[str, Any]],
+    raw_close_1d: np.ndarray,
     requested_metrics: set[str],
     as_of_ns: int,
+    *,
+    pit_mode: str = "strict",
+    allow_non_pit_shares: bool = False,
+    as_of_by_idx: list[int] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Load point-in-time financials strictly enforcing ``knownAt <= as_of_ns``."""
-    del id_to_idx
-    n = len(inst_ids)
-    out: dict[str, np.ndarray] = {m: np.full(n, np.nan, dtype=np.float64) for m in requested_metrics}
-    fin_path = screener.market.merged.financials_path
-    if not requested_metrics or not fin_path.is_file() or n == 0:
-        return out
-    st = fin_path.stat()
-    fin_key = (
-        tuple(inst_ids), screener.market.identity.revision,
-        st.st_mtime_ns, st.st_size, tuple(sorted(requested_metrics)), as_of_ns,
+    """Evaluate requested canonical equity metrics (29 stored + 8 dynamic) via ``financials_eval``."""
+    eff_mode = "statutory_lag" if pit_mode == "statutory_lag" else "strict"
+    return evaluate_screener_fundamentals(
+        screener,
+        records,
+        raw_close_1d,
+        requested_metrics,
+        as_of_ns,
+        pit_mode=eff_mode,
+        allow_non_pit_shares=allow_non_pit_shares,
+        as_of_by_idx=as_of_by_idx,
     )
-    with screener._cache_lock:
-        cached = screener._fin_cache.get(fin_key)
-    if cached is not None:
-        return cached
-
-    source_to_targets: dict[str, list[str]] = {}
-    wanted_source_metrics: set[str] = set()
-    for req_m in requested_metrics:
-        for cand in FINANCIAL_ALIASES.get(req_m, (req_m,)):
-            wanted_source_metrics.add(cand)
-            source_to_targets.setdefault(cand, []).append(req_m)
-
-    fpath_sql = _sql_quote_path(str(fin_path))
-    query = f"""
-        WITH pit AS (
-            SELECT
-                s.idx, f.metric, f.value,
-                ROW_NUMBER() OVER (
-                    PARTITION BY s.idx, f.metric
-                    ORDER BY f.periodEnd DESC, f.knownAt DESC, f.revision DESC
-                ) AS rn
-            FROM read_parquet({fpath_sql}) f
-            INNER JOIN _fin_scope_ids s ON f.instrumentId = s.instrumentId
-            INNER JOIN _fin_metrics m ON f.metric = m.metric
-            WHERE f.knownAt <= {int(as_of_ns)}
-        )
-        SELECT idx, metric, value
-        FROM pit
-        WHERE rn = 1
-    """
-    with screener._duck_lock:
-        id_tbl = pa.table({
-            "instrumentId": pa.array(inst_ids, type=pa.string()),
-            "idx": pa.array(np.arange(n, dtype=np.int32), type=pa.int32()),
-        })
-        met_tbl = pa.table({"metric": pa.array(sorted(wanted_source_metrics), type=pa.string())})
-        screener._duck.register("_fin_scope_ids", id_tbl)
-        screener._duck.register("_fin_metrics", met_tbl)
-        try:
-            rows = screener._duck.execute(query).fetchall()
-        except duckdb.Error as exc:
-            raise MarketError("source_unavailable", t("Screener financials query failed: {err}", err=str(exc))) from exc
-        finally:
-            screener._duck.unregister("_fin_scope_ids")
-            screener._duck.unregister("_fin_metrics")
-
-    for idx, metric, val in rows:
-        if val is None:
-            continue
-        for target_m in source_to_targets.get(metric, ()):
-            if np.isnan(out[target_m][idx]):
-                out[target_m][idx] = float(val)
-    with screener._cache_lock:
-        if len(screener._fin_cache) >= 8:
-            screener._fin_cache.pop(next(iter(screener._fin_cache)))
-        screener._fin_cache[fin_key] = out
-    return out

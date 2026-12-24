@@ -59,6 +59,9 @@ KNOWN_BENCHMARK_NAMES: dict[str, str] = {
     "^HSI": mark("HSI"),
     "^HSTECH": mark("HSTECH"),
     "^HSCE": mark("HSCEI"),
+    "^TWII": mark("TAIEX"),
+    "^TPEX": mark("TPEx Index"),
+    "0050.TW": mark("Yuanta Taiwan 50"),
     "^N225": mark("Nikkei 225"),
     "^GDAXI": mark("DAX"),
     "^FTSE": mark("FTSE 100"),
@@ -96,6 +99,11 @@ DEFAULT_BENCHMARKS: dict[str, list[dict[str, Any]]] = {
         {"symbol": "^HSTECH", "name": mark("HSTECH"), "code": "^HSTECH", "market": "HK", "dp": 2},
         {"symbol": "^HSCE", "name": mark("HSCEI"), "code": "^HSCE", "market": "HK", "dp": 2},
     ],
+    "tw": [
+        {"symbol": "^TWII", "name": mark("TAIEX"), "code": "^TWII", "market": "TW", "kind": "index", "dp": 2},
+        {"symbol": "^TPEX", "name": mark("TPEx"), "code": "^TPEX", "market": "TW", "kind": "index", "dp": 2},
+        {"symbol": "0050.TW", "name": mark("Yuanta Taiwan 50"), "code": "0050.TW", "market": "TW", "kind": "equity", "dp": 2},
+    ],
     "crypto": [
         {"symbol": "binance:BTC/USDT", "name": "BTC", "code": "binance:BTC/USDT", "market": "CR", "dp": 2},
         {"symbol": "binance:ETH/USDT", "name": "ETH", "code": "binance:ETH/USDT", "market": "CR", "dp": 2},
@@ -114,6 +122,7 @@ DEFAULT_GLOBAL_GROUPS: list[dict[str, Any]] = [
         "items": [
             {"symbol": "000001.SH", "name": mark("Shanghai Composite"), "market": "CN", "kind": "index", "dp": 2},
             {"symbol": "^HSI", "name": mark("Hang Seng"), "market": "HK", "kind": "index", "dp": 2},
+            {"symbol": "^TWII", "name": mark("TAIEX"), "market": "TW", "kind": "index", "dp": 2},
             {"symbol": "^N225", "name": mark("Nikkei 225"), "market": "US", "kind": "index", "dp": 2},
         ],
     },

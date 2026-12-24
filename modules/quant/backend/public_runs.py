@@ -64,7 +64,7 @@ def _run_extra_fields(
     extra: dict[str, Any] = {}
     if run.get("releasedVersions"):
         extra["releasedVersions"] = run["releasedVersions"]
-    for key in ("createdAt", "startedAt", "endedAt", "stage", "objectVersion", "executionId", "sweepSummary", "selectedCell"):
+    for key in ("createdAt", "startedAt", "endedAt", "stage", "objectVersion", "executionId", "engineBuildId", "sweepSummary", "selectedCell"):
         val = run.get(key)
         if val is not None:
             extra[key] = val

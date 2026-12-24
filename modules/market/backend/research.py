@@ -1,171 +1,371 @@
 """Research data: corporate actions and factors, index member history, classification, shares, financials.
 
-Rows are stored per (instrument, kind) as small documents and read with their
-``knownAt``: ``asOf`` keeps only what was knowable by then. Each document has a ``revision`` that moves when its
-rows change (the source answered differently, or more was stored), as a series' does; a read gives it in each
-coverage item, so a caller that froze what it read can tell whether Market still has the same. A refreshed classification
-keeps the rows known before (a changed one ends where the new one starts), so what was
-known at a time is not lost. Where a source answers a whole market's classification on a
-date (Baostock's CSRC industries), one document per date is kept and an instrument's
-classification over a window is read from those dates (its first day and each quarter
-end): each row then has the time it was known from and, once changed, until. Index members are
-stored by the index's own instrument as codes with intervals and mapped to
-instruments when read (market, code, date), so a later merge or an earlier code
-period maps them without refetching; members that map to nothing stay, counted
-as ``unmapped``. Sources answer through ``Source.research``.
+Rows are stored per ``(instrument, kind)`` (or per ``(instrument, source)`` for multi-source kinds
+``financials`` and ``shares`` so e.g. BaoStock strict PIT and Eastmoney statutory-lag coexist with
+zero overwrites) and read with their ``knownAt``: ``asOf`` keeps only what was knowable by then.
+Canonical ``financials`` documents store ONLY the 29 standard metrics (+ lightweight ``epsQuarterBase``)
+in ``research/financials/<key>.json`` under a small LRU cache bound, while low-frequency ``raw:*``
+rows live in ``research/financials_raw/<key>.json`` with zero in-memory caching and are streamed
+from disk only when ``scope in ("raw", "all")``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import re
+from collections.abc import Callable
 from typing import Any
 
 from talyx_sdk.i18n import t
 
 from .common import DAY_NS, MarketError, now_ns, ns_of_date
-from .data import READ_REQUEST_LIMIT
+from .financials_norm import ResearchPayload
+from .research_parts.estimation import estimate_item as _estimate_item
+from .research_parts.estimation import estimate_research_fill as _estimate_research_fill
+from .research_parts.history import (
+    _day,
+    _text,
+    classification_history,
+    code_at,
+    dumps,
+    member_periods,
+    merged_classification,
+    snapshot_days,
+    weighted_members,
+)
+from .research_parts.parts_sync import fetch_parts as _fetch_parts
+from .research_parts.reader import (
+    classification_days as _classification_days,
+)
+from .research_parts.reader import (
+    describe_research as _describe_research,
+)
+from .research_parts.reader import (
+    market_doc as _market_doc,
+)
+from .research_parts.reader import (
+    market_sources as _market_sources,
+)
+from .research_parts.reader import (
+    read_research as _read_research,
+)
+from .research_parts.storage import (
+    BULK_DOC_MAX_CACHED,
+    COLUMNS,
+    DEFAULT_FINANCIALS_SEC_PER_INSTRUMENT,
+    FINANCIALS_AWAIT_LIMIT_SECONDS,
+    KINDS,
+    MULTI_SOURCE_KINDS,
+    STORED,
+    build_venue_source_ranks,
+    doc_filing_date_mode,
+    doc_key,
+    doc_matches_pit_mode,
+    effective_pit_mode,
+    filing_mode_from_flags,
+    parse_doc_key,
+    prepare_financials_write,
+    raw_rows_digest,
+    row_scope_of,
+    split_financials_rows,
+    stored_source_rank_key,
+    validate_research_rows,
+)
 from .routing import in_worker
 from .sources.extension import ExtensionSource
 from .store import DocumentStore
 
-KINDS = ("actions", "factors", "members", "classification", "shares", "financials", "earnings_dates", "market_cap",
-         "categories", "st", "dragon_tiger", "margin")
-STORED = ("members", "classification", "shares", "financials", "earnings_dates", "market_cap", "categories",
-          "st", "dragon_tiger", "margin")
-COLUMNS = {
-    "actions": ("instrumentId", "exDate", "kind", "ratio", "amount", "currency", "recordDate", "payDate", "knownAt",
-                "sourceId"),
-    "factors": ("instrumentId", "exDate", "splitFactor", "dividendFactor", "knownAt", "basis"),
-    "members": ("indexId", "instrumentId", "code", "from", "until", "knownAt", "weight"),
-    "classification": ("instrumentId", "scheme", "level", "code", "name", "from", "until", "knownAt"),
-    "shares": ("instrumentId", "date", "shares", "kind", "knownAt"),
-    "financials": ("instrumentId", "metric", "periodEnd", "periodKind", "value", "unit", "currency", "knownAt",
-                   "revision"),
-    "earnings_dates": ("instrumentId", "date", "time", "epsEstimate", "epsActual", "knownAt"),
-    "market_cap": ("instrumentId", "date", "value", "currency", "knownAt"),
-    "categories": ("instrumentId", "category", "name", "knownAt"),
-    "st": ("instrumentId", "date", "isST", "knownAt"),
-    "dragon_tiger": ("instrumentId", "date", "code", "tradeId", "reason", "buyAmount", "sellAmount", "netAmount",
-                     "dealAmount", "close", "changePct", "turnoverRate", "buySeats", "sellSeats", "knownAt"),
-    "margin": ("instrumentId", "date", "code", "financingBalance", "financingBuy", "financingRepay", "financingNetBuy",
-               "lendingVolume", "lendingBalance", "lendingSell", "lendingRepay", "lendingNetSell", "totalBalance",
-               "knownAt"),
-}
-_WEIGHT_COLUMNS = ("code", "from", "until", "weight", "knownAt")
-_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
-    "actions": ("exDate", "kind", "knownAt"),
-    "factors": ("exDate", "splitFactor", "dividendFactor", "knownAt"),
-    "members": ("code", "from", "knownAt"),
-    "weights": ("code", "from", "until", "weight", "knownAt"),
-    "classification": ("scheme", "level", "knownAt"),
-    "shares": ("date", "shares", "kind", "knownAt"),
-    "financials": ("metric", "periodEnd", "periodKind", "value", "knownAt"),
-    "earnings_dates": ("date", "knownAt"),
-    "market_cap": ("date", "value", "knownAt"),
-    "categories": ("category", "name", "knownAt"),
-    "st": ("date", "isST", "knownAt"),
-    "dragon_tiger": ("date", "code", "knownAt"),
-    "margin": ("date", "code", "knownAt"),
-}
-_NONEMPTY_STR_FIELDS = frozenset({"code", "scheme", "level", "kind", "metric", "periodKind", "category", "name"})
-_TIMESTAMP_FIELDS = frozenset({"knownAt", "exDate", "recordDate", "payDate", "from", "until", "date", "periodEnd"})
-_CANONICAL_NS_RE = re.compile(r"^(0|[1-9][0-9]*)$")
+# Preserve private helper aliases imported by sibling modules / tests.
+_doc_filing_date_mode = doc_filing_date_mode
+_doc_matches_pit_mode = doc_matches_pit_mode
 
-
-def validate_research_rows(
-    kind: str,
-    rows: Any,
-    *,
-    source_id: str | None = None,
-    strict_columns: bool = True,
-) -> list[dict]:
-    """Validate research rows against ``COLUMNS[kind]`` and canonical ``knownAt`` nanosecond strings."""
-    allowed_tuple = _WEIGHT_COLUMNS if kind == "weights" else COLUMNS.get(kind)
-    if allowed_tuple is None:
-        raise MarketError("invalid_input", t("{name} is not a research kind", name=kind), source_id=source_id)
-    if not isinstance(rows, list):
-        raise MarketError("source_unavailable", t("Source returned an invalid research payload"), source_id=source_id)
-    allowed = set(allowed_tuple)
-    required = _REQUIRED_FIELDS.get(kind, ("knownAt",))
-    validated: list[dict] = []
-    for raw in rows:
-        if not isinstance(raw, dict):
-            raise MarketError(
-                "source_unavailable",
-                t("Research {kind} row must be an object", kind=kind),
-                source_id=source_id,
-            )
-        if strict_columns:
-            unknown = [col for col in raw if col not in allowed]
-            if unknown:
-                raise MarketError(
-                    "source_unavailable",
-                    t("Research {kind} row has unexpected columns: {columns}", kind=kind, columns=", ".join(sorted(unknown))),
-                    source_id=source_id,
-                )
-        for field in required:
-            if field not in raw or raw[field] is None:
-                raise MarketError(
-                    "source_unavailable",
-                    t("Research {kind} row is missing required field {field}", kind=kind, field=field),
-                    source_id=source_id,
-                )
-            if field in _NONEMPTY_STR_FIELDS and (not isinstance(raw[field], str) or not raw[field].strip()):
-                raise MarketError(
-                    "source_unavailable",
-                    t("Research {kind} row has invalid field {field}", kind=kind, field=field),
-                    source_id=source_id,
-                )
-        if kind == "st" and not isinstance(raw["isST"], bool):
-            raise MarketError(
-                "source_unavailable",
-                t("Research {kind} row has invalid field {field}", kind=kind, field="isST"),
-                source_id=source_id,
-            )
-        for field in _TIMESTAMP_FIELDS:
-            if field in raw and raw[field] is not None:
-                val = raw[field]
-                if not isinstance(val, str) or not _CANONICAL_NS_RE.fullmatch(val):
-                    raise MarketError(
-                        "source_unavailable",
-                        t("Research {kind} row has invalid timestamp field {field}", kind=kind, field=field),
-                        source_id=source_id,
-                    )
-        clean = dict(raw)
-        if kind in ("classification", "members"):
-            clean.setdefault("from", None)
-            clean.setdefault("until", None)
-        validated.append(clean)
-    return validated
+__all__ = [
+    "BULK_DOC_MAX_CACHED",
+    "COLUMNS",
+    "DEFAULT_FINANCIALS_SEC_PER_INSTRUMENT",
+    "FINANCIALS_AWAIT_LIMIT_SECONDS",
+    "KINDS",
+    "MULTI_SOURCE_KINDS",
+    "STORED",
+    "Research",
+    "_day",
+    "_doc_filing_date_mode",
+    "_doc_matches_pit_mode",
+    "_text",
+    "classification_history",
+    "code_at",
+    "doc_key",
+    "dumps",
+    "member_periods",
+    "merged_classification",
+    "parse_doc_key",
+    "snapshot_days",
+    "validate_research_rows",
+    "weighted_members",
+]
 
 
 class Research:
     def __init__(self, market):
         self.market = market
-        self.documents = {kind: DocumentStore(market.root / "research", kind) for kind in (*STORED, "weights")}
-        self.on_financials_commit = None
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self.documents = {
+            kind: DocumentStore(
+                market.root / "research",
+                kind,
+                max_cached=BULK_DOC_MAX_CACHED if kind in MULTI_SOURCE_KINDS else None,
+            )
+            for kind in (*STORED, "weights")
+        }
+        # Raw source-native financial facts never stay resident in RAM.
+        self.financials_raw = DocumentStore(market.root / "research", "financials_raw", max_cached=0)
+        self.on_financials_commit: Callable[[str], None] | None = None
+        self.on_shares_commit: Callable[[str], None] | None = None
+        self._locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._index_cache: dict[str, tuple[int, dict[str, list[str]]]] = {}
+        self._inflight_docs: dict[tuple[str, str, str], dict] = {}
 
-    # ── sources and storage ─────────────────────────────────────────────────
+    # ── sources and multi-source storage ────────────────────────────────────
 
-    def source_for(self, instrument: dict, kind: str) -> str | None:
-        ranked = self.market.registry.rank(instrument, kind, history=False)
+    def _doc_ids_for(self, instrument_id: str, kind: str) -> list[str]:
+        store = self.documents[kind]
+        if kind not in MULTI_SOURCE_KINDS:
+            return [instrument_id]
+        cached = self._index_cache.get(kind)
+        if cached is None or cached[0] != store.version:
+            mapping: dict[str, list[str]] = {}
+            for raw_id in store.ids():
+                inst_id, _src = parse_doc_key(raw_id)
+                mapping.setdefault(inst_id, []).append(raw_id)
+            self._index_cache[kind] = (store.version, mapping)
+            cached = self._index_cache[kind]
+        return list(cached[1].get(instrument_id) or ())
+
+    def stored_docs(self, instrument_id: str, kind: str) -> list[tuple[str | None, dict]]:
+        """All stored ``(sourceId, doc)`` pairs for ``instrument_id`` under ``kind``."""
+        store = self.documents[kind]
+        if kind not in MULTI_SOURCE_KINDS:
+            doc = store.read(instrument_id)
+            return [(doc.get("source"), doc)] if doc is not None else []
+        out: list[tuple[str | None, dict]] = []
+        seen_keys: set[str] = set()
+        for raw_key in self._doc_ids_for(instrument_id, kind):
+            doc = store.read(raw_key)
+            if doc is None:
+                continue
+            _iid, key_src = parse_doc_key(raw_key)
+            src = doc.get("source") or key_src
+            out.append((src, doc))
+            seen_keys.add(raw_key)
+        # Fallback check for an unindexed legacy single-key write.
+        if instrument_id not in seen_keys:
+            legacy = store.read(instrument_id)
+            if legacy is not None:
+                out.append((legacy.get("source"), legacy))
+        return out
+
+    def read_raw_rows(
+        self,
+        instrument_id: str,
+        doc: dict[str, Any],
+        *,
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Stream ``scope == 'raw'`` rows from ``financials_raw`` uncached (plus any legacy inline raw rows)."""
+        src = source_id or doc.get("source")
+        inline_raw = [dict(r) for r in (doc.get("rows") or ()) if row_scope_of(r) == "raw"]
+        storage_keys: list[str] = []
+        if src:
+            storage_keys.append(doc_key(instrument_id, str(src)))
+        storage_keys.append(instrument_id)
+        for key in storage_keys:
+            raw_doc = self.financials_raw.read_uncached(key)
+            if raw_doc and raw_doc.get("rows"):
+                sidecar_rows = [dict(r) for r in raw_doc["rows"]]
+                if inline_raw:
+                    seen = {dumps(r) for r in sidecar_rows}
+                    sidecar_rows.extend(r for r in inline_raw if dumps(r) not in seen)
+                return sidecar_rows
+        return inline_raw
+
+    def _check_source_pit_compatibility(
+        self,
+        source: str,
+        instrument: dict,
+        kind: str,
+        cov_row: dict[str, Any],
+        pit_mode: str | None,
+    ) -> None:
+        is_pit = bool(cov_row.get("pointInTime"))
+        is_stat = bool(cov_row.get("statutoryLag"))
+        if kind == "financials":
+            if pit_mode == "strict" and not is_pit:
+                raise MarketError(
+                    "unsupported",
+                    t("Source {source} does not provide strict point-in-time financials", source=source),
+                    source_id=source,
+                )
+            if pit_mode in ("statutory_lag", None) and not (is_pit or is_stat):
+                raise MarketError(
+                    "unsupported",
+                    t("Source {source} does not provide point-in-time or statutory-lag financials", source=source),
+                    source_id=source,
+                )
+        elif kind == "shares":
+            if pit_mode == "strict" and not is_pit:
+                raise MarketError(
+                    "unsupported",
+                    t("Source {source} does not provide strict point-in-time shares", source=source),
+                    source_id=source,
+                )
+            if pit_mode == "statutory_lag" and not (is_pit or is_stat):
+                raise MarketError(
+                    "unsupported",
+                    t("Source {source} does not provide point-in-time or statutory-lag shares", source=source),
+                    source_id=source,
+                )
+
+    def source_for(
+        self,
+        instrument: dict,
+        kind: str,
+        *,
+        pit_mode: str | None = None,
+        source: str | None = None,
+    ) -> str | None:
+        eff_pit = effective_pit_mode(kind, pit_mode, explicit_source=source)
+        if source is not None:
+            entry = self.market.registry.entry(source)
+            if not self.market.registry.usable(entry):
+                raise MarketError(
+                    "unsupported",
+                    t("Data source {source} is not configured or enabled", source=source),
+                    source_id=source,
+                )
+            cov_row = self.market.registry.row(source, instrument, kind)
+            if cov_row is None:
+                raise MarketError(
+                    "unsupported",
+                    t("{source} does not provide {kind} for {symbol}", source=source, kind=kind, symbol=instrument["symbol"]),
+                    source_id=source,
+                )
+            self._check_source_pit_compatibility(source, instrument, kind, cov_row, eff_pit)
+            return source
+        ranked = self.market.registry.rank(
+            instrument,
+            kind,
+            history=False,
+            pit_mode=eff_pit if kind in MULTI_SOURCE_KINDS else None,
+        )
         return ranked[0][0] if ranked else None
 
-    def stored(self, instrument_id: str, kind: str) -> dict | None:
-        return self.documents[kind].read(instrument_id)
+    def stored(
+        self,
+        instrument_id: str,
+        kind: str,
+        *,
+        source: str | None = None,
+        pit_mode: str | None = None,
+    ) -> dict | None:
+        store = self.documents[kind]
+        if kind not in MULTI_SOURCE_KINDS:
+            return store.read(instrument_id)
+        registry = self.market.registry
+        if source is not None:
+            inflight = self._inflight_docs.get((instrument_id, kind, source))
+            if inflight is not None:
+                return inflight if doc_matches_pit_mode(kind, inflight, pit_mode, registry=registry) else None
+            composite = store.read(doc_key(instrument_id, source))
+            if composite is not None:
+                return composite if doc_matches_pit_mode(kind, composite, pit_mode, registry=registry) else None
+            legacy = store.read(instrument_id)
+            if legacy is not None and (legacy.get("source") in (source, None)):
+                return legacy if doc_matches_pit_mode(kind, legacy, pit_mode, registry=registry) else None
+            return None
 
-    def write_financials(self, instrument_id: str, document: dict) -> None:
-        """Synchronously write a financials document and notify ``on_financials_commit``."""
-        self.documents["financials"].write(instrument_id, document)
+        docs = [
+            (src, doc)
+            for src, doc in self.stored_docs(instrument_id, kind)
+            if doc_matches_pit_mode(kind, doc, pit_mode, registry=registry)
+        ]
+        if not docs:
+            return None
+        if kind == "shares":
+            non_empty_docs = [(src, doc) for src, doc in docs if doc.get("rows")]
+            if non_empty_docs:
+                docs = non_empty_docs
+        if len(docs) == 1:
+            return docs[0][1]
+
+        rec = self.market.identity.record(instrument_id)
+        venue = str((rec or {}).get("venueId") or "")
+        rank_map = (
+            build_venue_source_ranks(
+                self.market,
+                {venue},
+                kind,
+                pit_mode if (kind != "financials" or pit_mode is not None) else "strict",
+            )
+            if venue
+            else {}
+        )
+        _best_src, best_doc = min(
+            docs,
+            key=lambda item: stored_source_rank_key(
+                self.market,
+                venue,
+                item[0],
+                kind,
+                pit_mode,
+                rank_map=rank_map,
+                doc=item[1],
+            ),
+        )
+        return best_doc
+
+    def _write_financials_files(self, storage_id: str, document: dict, *, source_id: str | None = None) -> dict:
+        main_doc, raw_doc = prepare_financials_write(document, source_id=source_id)
+        self.documents["financials"].write(storage_id, main_doc)
+        if raw_doc is not None:
+            self.financials_raw.write(storage_id, raw_doc)
+        else:
+            self.financials_raw.delete(storage_id)
+        return main_doc
+
+    def write_financials(self, instrument_id: str, document: dict, *, source: str | None = None) -> None:
+        """Synchronously write a financials document (standard + raw sidecar) and notify ``on_financials_commit``."""
+        src = source or document.get("source")
+        storage_id = doc_key(instrument_id, src) if src else instrument_id
+        self._write_financials_files(storage_id, document, source_id=src)
         if self.on_financials_commit is not None:
             self.on_financials_commit(instrument_id)
 
-    async def _commit(self, instrument_id: str, kind: str, document: dict) -> None:
+    def write_shares(self, instrument_id: str, document: dict, *, source: str | None = None) -> None:
+        """Synchronously write a shares document under ``(instrumentId, sourceId)`` and notify ``on_shares_commit``."""
+        src = source or document.get("source")
+        payload = {**document, "source": src} if src else dict(document)
+        payload.setdefault("revision", 1)
+        payload.setdefault("fetchedAt", now_ns())
+        storage_id = doc_key(instrument_id, src) if src else instrument_id
+        self.documents["shares"].write(storage_id, payload)
+        if self.on_shares_commit is not None:
+            self.on_shares_commit(instrument_id)
+
+    async def _commit(
+        self,
+        instrument_id: str,
+        kind: str,
+        document: dict,
+        *,
+        source_id: str | None = None,
+    ) -> None:
         """Keep this instrument's fetch lock until its accepted answer is on disk, even when the job is stopped."""
-        writing = asyncio.create_task(in_worker(self.documents[kind].write, instrument_id, document))
+        src = source_id or document.get("source")
+        storage_id = doc_key(instrument_id, src) if (kind in MULTI_SOURCE_KINDS and src) else instrument_id
+        if kind == "financials":
+            writing = asyncio.create_task(
+                in_worker(self._write_financials_files, storage_id, document, source_id=src)
+            )
+        else:
+            writing = asyncio.create_task(in_worker(self.documents[kind].write, storage_id, document))
         cancelled = False
         while not writing.done():
             try:
@@ -175,96 +375,269 @@ class Research:
         writing.result()
         if kind == "financials" and self.on_financials_commit is not None:
             self.on_financials_commit(instrument_id)
+        elif kind == "shares" and self.on_shares_commit is not None:
+            self.on_shares_commit(instrument_id)
         if cancelled:
             raise asyncio.CancelledError
 
-    async def ensure(self, instrument: dict, kind: str, environment: str = "production", *, refresh: bool = False,
-                     start: int | None = None, end: int | None = None) -> dict | None:
-        """The stored document, fetched once from the ranked source when there is none. A source that
-        answers in parts (Baostock's shares, one quarter a request) is asked only for the parts in
-        [start, end) not stored yet, and each part is stored as it arrives, so an interrupted fetch resumes."""
+    async def ensure(
+        self,
+        instrument: dict,
+        kind: str,
+        environment: str = "production",
+        *,
+        refresh: bool = False,
+        start: int | None = None,
+        end: int | None = None,
+        pit_mode: str | None = None,
+        source: str | None = None,
+    ) -> dict | None:
+        """The stored document, fetched once from the ranked (or explicit) source when there is none."""
         instrument_id = instrument["instrumentId"]
-        lock = self._locks.setdefault((instrument_id, kind), asyncio.Lock())
+        eff_pit = effective_pit_mode(kind, pit_mode, explicit_source=source)
+        resolved_source = self.source_for(instrument, kind, pit_mode=eff_pit, source=source)
+        lock = self._locks.setdefault((instrument_id, kind, resolved_source or ""), asyncio.Lock())
         async with lock:
-            doc = self.stored(instrument_id, kind)
-            source = self.source_for(instrument, kind)
-            target = self.market.data.target(instrument, environment, source) if source else None
-            parts_of = getattr(self.market.registry.entry(source).source, "research_parts", None) if source else None
-            parts = parts_of(source, target, kind, start, end) if parts_of else None
+            doc = self.stored(
+                instrument_id,
+                kind,
+                source=resolved_source,
+                pit_mode=eff_pit if resolved_source is None else None,
+            )
+            target = self.market.data.target(instrument, environment, resolved_source) if resolved_source else None
+            parts_of = (
+                getattr(self.market.registry.entry(resolved_source).source, "research_parts", None)
+                if resolved_source
+                else None
+            )
+            parts = parts_of(resolved_source, target, kind, start, end) if parts_of else None
             if parts is not None:
-                return await self._parts(instrument_id, kind, source, target, parts, doc)
-            if doc is not None and not refresh:
+                assert resolved_source is not None
+                return await _fetch_parts(
+                    self,
+                    instrument_id,
+                    kind,
+                    resolved_source,
+                    target,
+                    parts,
+                    doc,
+                    instrument,
+                    refresh=refresh,
+                )
+            cooldown_due = (
+                kind in MULTI_SOURCE_KINDS
+                and doc is not None
+                and int(doc.get("fetchedAt") or 0) < (end if end is not None else now_ns())
+                and (now_ns() - int(doc.get("fetchedAt") or 0)) >= DAY_NS
+            )
+            if doc is not None and not refresh and not cooldown_due:
                 return doc
-            if source is None:
+            if resolved_source is None:
                 if doc is not None:
                     return doc
-                raise MarketError("unsupported", t("No configured source gives {kind} for {symbol}", kind=kind, symbol=instrument['symbol']))
-            rows = await self.market.registry.call(source, "research", target, kind)
-            source_obj = self.market.registry.entry(source).source
+                raise MarketError(
+                    "unsupported",
+                    t("No configured source gives {kind} for {symbol}", kind=kind, symbol=instrument["symbol"]),
+                )
+            raw_answer = await self.market.registry.call(resolved_source, "research", target, kind)
+            if isinstance(raw_answer, ResearchPayload):
+                raw_rows = raw_answer.rows
+                extra_meta = dict(raw_answer.meta)
+            else:
+                raw_rows = raw_answer
+                extra_meta = {}
+            source_obj = self.market.registry.entry(resolved_source).source
             rows = validate_research_rows(
                 kind,
-                rows,
-                source_id=source,
+                raw_rows,
+                source_id=resolved_source,
                 strict_columns=isinstance(source_obj, ExtensionSource),
             )
-            if kind == "classification" and doc is not None and doc["source"] == source:
+            if kind == "classification" and doc is not None and doc["source"] == resolved_source:
                 rows = merged_classification(doc["rows"], rows)
-            same = doc is not None and doc["source"] == source and doc["rows"] == rows
-            doc = {"source": source, "fetchedAt": now_ns(), "rows": rows,
-                   "revision": doc["revision"] if same else (doc["revision"] + 1) if doc else 1}
-            await self._commit(instrument_id, kind, doc)
-            return doc
-
-    async def _parts(self, instrument_id: str, kind: str, source: str, target, parts: list[str], doc: dict | None
-                     ) -> dict:
-        if doc is None or doc.get("source") != source:
-            doc = {"source": source, "fetchedAt": now_ns(), "rows": [], "revision": 0, "parts": []}
-        done = set(doc.get("parts") or [])
-        for part in parts:
-            if part in done:
-                continue
-            rows = await self.market.registry.call(source, "research_part", target, kind, part)
-            if kind in ("members", "weights"):
-                combined = member_periods([*doc["rows"], *rows])
+            if kind == "financials":
+                std_rows, sidecar_raw = split_financials_rows(rows)
+                new_raw_hash = raw_rows_digest(sidecar_raw)
+                same = (
+                    doc is not None
+                    and doc.get("source") == resolved_source
+                    and doc.get("rows") == std_rows
+                    and doc.get("rawHash") == new_raw_hash
+                    and doc.get("epsQuarterBase") == extra_meta.get("epsQuarterBase")
+                )
             else:
-                seen = {dumps(row) for row in doc["rows"]}
-                combined = sorted([*doc["rows"], *(row for row in rows if dumps(row) not in seen)],
-                                  key=lambda row: (row.get("date") or row.get("periodEnd") or "", dumps(row)))
-            done.add(part)
-            # A new document each time: the stored one is shared with readers (DocumentStore).
-            doc = {**doc, "rows": combined, "parts": sorted(done), "fetchedAt": now_ns(),
-                   "revision": doc["revision"] + (combined != doc["rows"])}
-            await self._commit(instrument_id, kind, doc)
-        return doc
+                same = doc is not None and doc["source"] == resolved_source and doc["rows"] == rows
+            cov_row = self.market.registry.row(resolved_source, instrument, kind) or {}
+            is_pit = bool(extra_meta.get("pointInTime", cov_row.get("pointInTime", False)))
+            is_stat = bool(extra_meta.get("statutoryLag", cov_row.get("statutoryLag", False)))
+            filing_mode = extra_meta.get("filingDateMode") or filing_mode_from_flags(is_pit, is_stat)
+            new_doc: dict[str, Any] = {
+                **extra_meta,
+                "source": resolved_source,
+                "fetchedAt": now_ns(),
+                "rows": rows,
+                "revision": doc["revision"] if same else (doc["revision"] + 1) if doc else 1,
+            }
+            if kind in MULTI_SOURCE_KINDS:
+                new_doc.setdefault("pointInTime", is_pit)
+                new_doc.setdefault("statutoryLag", is_stat)
+                new_doc.setdefault("filingDateMode", filing_mode)
+            await self._commit(instrument_id, kind, new_doc, source_id=resolved_source)
+            if kind == "financials":
+                return self.stored(instrument_id, kind, source=resolved_source) or new_doc
+            return new_doc
 
-    async def fetch(self, instrument: dict, kind: dict, start, end, environment) -> int:
+    async def fetch(
+        self,
+        instrument: dict,
+        kind: dict,
+        start,
+        end,
+        environment,
+        *,
+        pit_mode: str | None = None,
+        source: str | None = None,
+        force_refresh: bool = False,
+    ) -> int:
         """A fetch job item of a research kind; returns the rows now stored."""
         name = kind["kind"]
         if name in ("actions", "factors"):
             if instrument["identityVersion"] != 2:
                 return 0
             from vocabulary.instruments import MarketInstrument, ohlcv_series
-            series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d",
-                                  adjustment="split_dividend" if name == "factors" else "raw")
+
+            series = ohlcv_series(
+                MarketInstrument.from_wire(instrument),
+                "1d",
+                adjustment="split_dividend" if name == "factors" else "raw",
+            )
             plan = await in_worker(self.market.data.plan, instrument, series, start, environment=environment)
-            await self.market.data.fill_actions(plan, start or ns_of_date("1970-01-02"), end or now_ns(), None,
-                                                environment)
+            await self.market.data.fill_actions(
+                plan, start or ns_of_date("1970-01-02"), end or now_ns(), None, environment
+            )
             return len((await in_worker(self.market.actions.read, instrument["instrumentId"]))["rows"])
         if name not in STORED:
             raise MarketError("invalid_input", t("{name} is not a research kind", name=name))
-        if name == "classification" and self._market_sources(instrument["venueId"], name):
-            days = self._classification_days(instrument, start, end)
+        if name == "classification" and _market_sources(self, instrument["venueId"], name):
+            days = _classification_days(instrument, start, end)
             for day in days:
-                await self._market_doc(instrument["venueId"], name, day)
+                await _market_doc(self, instrument["venueId"], name, day)
             return len(days)
-        # Only what is missing, as for bars: a stored document holds what the source knew when it was fetched, so
-        # it is asked again only when the request reaches past that (or names no end, i.e. up to now).
-        stored = await in_worker(self.stored, instrument["instrumentId"], name)
-        refresh = stored is None or end is None or int(stored["fetchedAt"]) < end
-        doc = await self.ensure(instrument, name, environment, refresh=refresh, start=start, end=end)
+        eff_pit = effective_pit_mode(name, pit_mode, explicit_source=source)
+        resolved_source = self.source_for(instrument, name, pit_mode=eff_pit, source=source)
+        stored = await in_worker(
+            self.stored,
+            instrument["instrumentId"],
+            name,
+            source=resolved_source,
+            pit_mode=eff_pit if resolved_source is None else None,
+        )
+        parts_of = (
+            getattr(self.market.registry.entry(resolved_source).source, "research_parts", None)
+            if resolved_source
+            else None
+        )
+        is_part_source = False
+        if parts_of is not None and resolved_source is not None:
+            target = self.market.data.target(instrument, environment, resolved_source)
+            is_part_source = parts_of(resolved_source, target, name, start, end) is not None
+        # Part-based sources resume unfinished parts cleanly without re-fetching completed quarters;
+        # empty unfiled quarters carry a 24h cooldown unless force_refresh=True.
+        # Non-part sources align with estimation.py / ensure(): skip re-fetch inside 24h cooldown
+        # so interrupted/resumed jobs never re-download already-fetched instruments from scratch.
+        if force_refresh:
+            refresh = True
+        elif is_part_source:
+            refresh = False
+        elif stored is None:
+            refresh = True
+        else:
+            now = now_ns()
+            fetched_at = int(stored.get("fetchedAt") or 0)
+            target_end = end if end is not None else now
+            refresh = (now - fetched_at) >= DAY_NS and fetched_at < target_end
+        doc = await self.ensure(
+            instrument,
+            name,
+            environment,
+            refresh=refresh,
+            start=start,
+            end=end,
+            pit_mode=eff_pit,
+            source=source,
+        )
         if name == "members" and self.source_for(instrument, "weights"):
             await self.ensure(instrument, "weights", environment, start=start, end=end)
-        return len(doc["rows"]) if doc else 0
+        if not doc:
+            return 0
+        return len(doc["rows"]) + int(doc.get("rawRowCount") or 0)
+
+    # ── estimation helpers (delegated to research_parts/estimation.py) ──────
+
+    def estimate_item(
+        self,
+        instrument: dict,
+        kind: str,
+        start: int | None,
+        end: int | None,
+        environment: str = "production",
+        *,
+        pit_mode: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any] | None:
+        return _estimate_item(
+            self,
+            instrument,
+            kind,
+            start,
+            end,
+            environment,
+            pit_mode=pit_mode,
+            source=source,
+        )
+
+    def estimate_research_fill(
+        self,
+        instruments: list[dict],
+        kind: str,
+        start: int | None,
+        end: int | None,
+        environment: str = "production",
+        *,
+        pit_mode: str | None = None,
+        source: str | None = None,
+    ) -> tuple[float, int]:
+        return _estimate_research_fill(
+            self,
+            instruments,
+            kind,
+            start,
+            end,
+            environment,
+            pit_mode=pit_mode,
+            source=source,
+        )
+
+    def estimate_financials_fill(
+        self,
+        instruments: list[dict],
+        start: int | None,
+        end: int | None,
+        environment: str = "production",
+        *,
+        pit_mode: str = "strict",
+        source: str | None = None,
+    ) -> tuple[float, int]:
+        return _estimate_research_fill(
+            self,
+            instruments,
+            "financials",
+            start,
+            end,
+            environment,
+            pit_mode=pit_mode,
+            source=source,
+        )
 
     # ── members ─────────────────────────────────────────────────────────────
 
@@ -275,25 +648,28 @@ class Research:
 
     @staticmethod
     def member_window(row: dict, start: int, end: int) -> tuple[int, int] | None:
-        """The part of a member row inside [start, end), or None when they don't overlap.
-
-        A member's code maps to any listing holding it during this part: a series fetched from ``start``
-        begins at the first session's open (05:00 UTC for New York), after the window's first instant."""
+        """The part of a member row inside [start, end), or None when they don't overlap."""
         row_until = int(row["until"]) if row["until"] else end
         first, last = max(int(row["from"]), start), min(row_until, end)
         return (first, last) if first < last else None
 
-    async def members_between(self, index, start: int | None, end: int | None, *,
-                              candidates: bool = False) -> tuple[list[dict], int]:
-        """Instruments that were members at any time in [start, end), and how many members map to none.
-
-        A member's code maps only where the listing's code period is known to cover the date, and a listing
-        from an exchange list starts when it was first seen until bars show it earlier. With ``candidates``
-        (a fetch of the index), a member that maps to none is fetched under the listing holding its code
-        today when that listing's start is still unknown: its bars then set the start, and reads map it
-        exactly (a code reused later, as FB, ends up not covering the member's dates and stays unmapped)."""
+    async def members_between(
+        self,
+        index,
+        start: int | None,
+        end: int | None,
+        *,
+        candidates: bool = False,
+        allow_fetch: bool = True,
+    ) -> tuple[list[dict], int]:
+        """Instruments that were members at any time in [start, end), and how many members map to none."""
         record = await self.index_record(index)
-        doc = await self.ensure(record, "members", start=start, end=end)
+        if allow_fetch:
+            doc = await self.ensure(record, "members", start=start, end=end)
+        else:
+            doc = self.stored(record["instrumentId"], "members")
+            if doc is None:
+                return [], 0
         start = start if start is not None else 0
         end = end if end is not None else now_ns()
         found: dict[str, dict] = {}
@@ -314,453 +690,10 @@ class Research:
             found.setdefault(instrument_id, self.market.identity.record(instrument_id))
         return [value for value in found.values() if value], unmapped
 
-    # ── reading ─────────────────────────────────────────────────────────────
+    # ── reading and describe (delegated to research_parts/reader.py) ────────
 
     async def read(self, value: dict) -> dict:
-        kind = value["kind"]
-        fill = value.get("fill", "await") == "await"
-        environment = value.get("environment", "production")
-        as_of = int(value["asOf"]) if value.get("asOf") else None
-        at = int(value["at"]) if value.get("at") else None
-        start = int(value["start"]) if value.get("start") else None
-        end = int(value["end"]) if value.get("end") else None
-        limit = int(value.get("limit", 1000))
-        offset = int(value["cursor"]) if value.get("cursor") else 0
-        rows: list[dict] = []
-        coverage: list[dict] = []
-        unmapped, note = 0, None
-        if kind == "members":
-            if not value.get("index"):
-                raise MarketError("invalid_input", t("members needs the index instrument"))
-            index = self.market.instrument_record(value["index"])
-            begin, stop = (at, at + 1) if at is not None else (start, end)
-            doc = await self._doc(index, kind, fill, environment, coverage, begin, stop)
-            if doc is not None:
-                note = self.market.registry.entry(doc["source"]).source.note(doc["source"], "members") \
-                    if doc["source"] in self.market.registry.entries else None
-                weights = self.stored(index["instrumentId"], "weights")
-                if fill and self.source_for(index, "weights"):
-                    weights = await self._doc(index, "weights", fill, environment, coverage, begin, stop)
-                first, last = begin or 0, stop or now_ns()
-                members = doc["rows"]
-                if weights:
-                    members = weighted_members(members, weights["rows"], as_of)
-                for row in members:
-                    known = int(row.get("knownAt") or row["from"])
-                    if as_of is not None and known > as_of:
-                        continue
-                    window = self.member_window(row, first, last)
-                    if window is None:
-                        continue
-                    instrument_id = self.market.identity.find_code_between(index["venueId"], row["code"], *window)
-                    unmapped += instrument_id is None
-                    rows.append({"indexId": index["instrumentId"], "instrumentId": instrument_id, "code": row["code"],
-                                 "from": str(int(row["from"])), "until": str(int(row["until"])) if row["until"] else None,
-                                 "knownAt": str(known), "weight": row.get("weight")})
-        elif value.get("market") and not value.get("instruments"):
-            rows, unmapped = await self._market_rows(value["market"], kind, at, as_of, fill, coverage)
-        else:
-            instruments = [self.market.instrument_record(item) for item in value.get("instruments") or []]
-            if not instruments:
-                raise MarketError("invalid_input", t("{kind} needs instruments", kind=kind))
-            for instrument in instruments:
-                window = value.get("instrumentWindows", {}).get(instrument["instrumentId"], {})
-                rows.extend(await self._rows(instrument, kind, value, fill, environment, coverage,
-                                             window.get("asOf", as_of), window.get("start", start),
-                                             window.get("end", end), window.get("at", at)))
-        if note is None:
-            # A source's words about its rows (CoinGecko's required credit, a member list's bias).
-            for item in coverage:
-                source_id = (item.get("source") or {}).get("sourceId")
-                if source_id in self.market.registry.entries:
-                    note = self.market.registry.entry(source_id).source.note(source_id, kind)
-                    if note:
-                        break
-        page = rows[offset:offset + limit]
-        columns = {name: [row.get(name) for row in page] for name in COLUMNS[kind]}
-        return {"kind": kind, "columns": columns, "total": len(rows), "coverage": coverage, "unmapped": unmapped, "note": note,
-                "nextCursor": str(offset + limit) if offset + limit < len(rows) else None}
-
-    def _market_sources(self, market: str, kind: str) -> list[str]:
-        """The ranked sources that answer a whole market's ``kind`` on a date in one request."""
-        probe = {"identityVersion": 2, "venueId": market, "assetClass": "equity", "marketType": "spot"}
-        return [sid for sid, _row in self.market.registry.rank(probe, kind, history=False)
-                if hasattr(self.market.registry.entry(sid).source, "research_market")]
-
-    async def _market_doc(self, market: str, kind: str, at: int, *, fill: bool = True) -> dict | None:
-        """The whole market's rows on the date of ``at`` (one stored document per date, never replaced: it is that date's
-        answer); fetched from the first ranked source when missing and ``fill``."""
-        key = f"market-{market}-{_day(at)}"
-        doc = self.documents[kind].read(key)
-        if doc is not None or not fill:
-            return doc
-        sources = self._market_sources(market, kind)
-        if not sources:
-            raise MarketError("unsupported", t("No configured source gives {kind} for the whole {market} market", kind=kind, market=market))
-        async with self._locks.setdefault((key, kind), asyncio.Lock()):
-            doc = self.documents[kind].read(key)
-            if doc is None:
-                found = await self.market.registry.call(sources[0], "research_market", market, kind, ns_of_date(_day(at)))
-                doc = {"source": sources[0], "fetchedAt": now_ns(), "rows": found, "revision": 1}
-                await in_worker(self.documents[kind].write, key, doc)
-        return doc
-
-    async def _market_rows(self, market: str, kind: str, at: int | None, as_of: int | None, fill: bool,
-                           coverage: list) -> tuple[list[dict], int]:
-        """A whole market's rows at a date from a source that answers for the market in one request
-        (Baostock's CSRC industries); stock codes map to instruments at that date."""
-        if kind != "classification" or at is None:
-            raise MarketError("invalid_input", t("A market-wide read is for classification at a date (at)"))
-        doc, problem = None, None
-        try:
-            doc = await self._market_doc(market, kind, at, fill=fill)
-        except MarketError as exc:
-            problem = exc.problem()
-        coverage.append({"instrumentId": f"market:{market}", "start": str(at) if doc else None,
-                         "end": str(at) if doc else None,
-                         "source": self.market.source_ref(doc["source"]) if doc else None, "problem": problem,
-                         "revision": doc["revision"] if doc else 0,
-                         "identityRevision": self.market.identity.identity_revision(market)})
-        rows, unmapped = [], 0
-        for row in (doc or {}).get("rows", []):
-            if as_of is not None and int(row["knownAt"]) > as_of:
-                continue
-            instrument_id = self.market.identity.find_code(market, row["stock"], at)
-            unmapped += instrument_id is None
-            rows.append({"instrumentId": instrument_id, **{k: v for k, v in row.items() if k != "stock"}})
-        return rows, unmapped
-
-    def _classification_days(self, instrument: dict, start: int | None, end: int | None) -> list[int]:
-        """The dates an instrument's classification over [start, end) is read on: the window's first day and every quarter end
-        after it, from the quarter before its listing to its delisting. Without a start, only the end (or now)."""
-        last = min(end, now_ns()) if end is not None else now_ns()
-        if start is None:
-            return [last]
-        listed = instrument.get("listedFrom")
-        delisted = instrument.get("delistedAt")
-        first = int(listed) - 92 * DAY_NS if listed else None
-        return [day for day in snapshot_days(start, last)
-                if (first is None or day >= first) and (delisted is None or day <= int(delisted))]
-
-    async def _classification_history(self, instrument: dict, fill: bool, coverage: list, as_of: int | None,
-                                      start: int | None, end: int | None, at: int | None) -> list[dict]:
-        """An instrument's classification over a window, from the whole market's documents on its dates: a row runs from the date
-        it was first seen (its knownAt) until the date it was seen changed or gone, so a change shows a quarter late at most, never
-        early."""
-        market = instrument["venueId"]
-        days = [at] if at is not None else self._classification_days(instrument, start, end)
-        missing = [day for day in days if self.documents["classification"].read(f"market-{market}-{_day(day)}") is None]
-        if fill and len(missing) > READ_REQUEST_LIMIT:
-            raise MarketError("fill_too_large", t("{missing} dates of {market} classification are not stored yet; fetch them first (a download job)", missing=len(missing), market=market))
-        problem, docs = None, []
-        for day in days:
-            try:
-                docs.append((day, await self._market_doc(market, "classification", day, fill=fill)))
-            except MarketError as exc:
-                if exc.code == "invalid_input":
-                    raise
-                problem = exc.problem()
-                docs.append((day, None))
-        have = [day for day, doc in docs if doc is not None]
-        source = next((doc["source"] for _day_, doc in docs if doc is not None), None)
-        # The history is made of the dated answers, each kept as it came: a date answered since moves its revision.
-        coverage.append({"instrumentId": instrument["instrumentId"], "start": str(have[0]) if have else None,
-                         "end": str(have[-1]) if have else None,
-                         "source": self.market.source_ref(source) if source else None, "problem": problem,
-                         "revision": sum(doc["revision"] for _day_, doc in docs if doc is not None),
-                         "identityRevision": self.market.identity.identity_revision(market)})
-        codes = await in_worker(self.market.identity.codes, instrument["instrumentId"])
-        snapshots = [(day, code_at(codes, day), doc) for day, doc in docs if doc is not None]
-        rows = classification_history([(_snapshot_known(doc), (_snapshot_index(doc).get(code) if code else None))
-                                       for _day_, code, doc in snapshots])
-        if as_of is not None:
-            rows = [row for row in rows if int(row["knownAt"]) <= as_of]
-        return [{"instrumentId": instrument["instrumentId"], **row} for row in rows]
-
-    async def _doc(self, instrument, kind, fill, environment, coverage, start=None, end=None) -> dict | None:
-        problem = None
-        doc = self.stored(instrument["instrumentId"], kind)
-        source = self.source_for(instrument, kind) if fill else None
-        in_parts = source is not None and hasattr(self.market.registry.entry(source).source, "research_parts")
-        if (doc is None or in_parts) and fill:
-            try:
-                doc = await self.ensure(instrument, kind, environment, start=start, end=end)
-            except MarketError as exc:
-                if exc.code in ("invalid_input",):
-                    raise
-                problem = exc.problem()
-        source = self.market.source_ref(doc["source"]) if doc else None
-        times = []
-        if doc:
-            for row in doc["rows"]:
-                for name in ("knownAt", "from", "date", "periodEnd", "exDate"):
-                    if row.get(name):
-                        times.append(int(row[name]))
-                        break
-        coverage.append({"instrumentId": instrument["instrumentId"], "start": str(min(times)) if times else None,
-                         "end": str(max(times)) if times else None, "source": source, "problem": problem,
-                         "revision": doc["revision"] if doc else 0,
-                         "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
-        return doc
-
-    async def _rows(self, instrument, kind, value, fill, environment, coverage, as_of, start, end, at) -> list[dict]:
-        instrument_id = instrument["instrumentId"]
-        if kind in ("actions", "factors"):
-            if fill and instrument["identityVersion"] == 2:
-                await self.fetch(instrument, {"kind": kind}, start, end, environment)
-            doc = self.market.actions.read(instrument_id)
-            revision = doc["revision"]
-            if kind == "factors":  # worked out from the daily closes too
-                pointer = await in_worker(self.market.store.pointer, self._daily_key(instrument))
-                revision = max(revision, pointer["revision"] if pointer else 0)
-            coverage.append({"instrumentId": instrument_id,
-                             "start": str(doc["spans"][0][0]) if doc["spans"] else None,
-                             "end": str(doc["spans"][-1][1]) if doc["spans"] else None,
-                             "source": self.market.source_ref(doc["source"]) if doc["source"] else None,
-                             "problem": None, "revision": revision,
-                             "identityRevision": self.market.identity.identity_revision(instrument["venueId"])})
-            out = []
-            for row in doc["rows"]:
-                ex = int(row["exDate"])
-                if (start is not None and ex < start) or (end is not None and ex >= end):
-                    continue
-                known = int(row.get("knownAt") or ex)
-                if as_of is not None and known > as_of:
-                    continue
-                if kind == "actions" and row["kind"] != "factor":
-                    out.append({"instrumentId": instrument_id, "exDate": str(ex), "kind": row["kind"],
-                                "ratio": row.get("ratio"), "amount": row.get("amount"),
-                                "currency": row.get("currency"), "recordDate": row.get("recordDate"),
-                                "payDate": row.get("payDate"), "knownAt": str(known),
-                                "sourceId": row.get("sourceId")})
-            if kind == "factors":
-                daily = self._daily_key(instrument)
-                times, ratios, dividends = await in_worker(self.market.actions.factors, instrument_id, daily, instrument["calendarId"],
-                                                           start - 1 if start is not None else None, end)
-                given = {int(row["exDate"]) for row in doc["rows"] if row["kind"] == "factor"}
-                known_at = {}
-                for row in doc["rows"]:
-                    day = int(row["exDate"])
-                    known_at[day] = max(known_at.get(day, day), int(row.get("knownAt") or day))
-                for ex, ratio, dividend in zip(times.tolist(), ratios.tolist(), dividends.tolist(), strict=True):
-                    if (start is not None and ex < start) or (end is not None and ex >= end):
-                        continue
-                    known = known_at[ex]
-                    if as_of is not None and known > as_of:
-                        continue
-                    out.append({"instrumentId": instrument_id, "exDate": str(ex), "splitFactor": _text(ratio),
-                                "dividendFactor": _text(dividend), "knownAt": str(known),
-                                "basis": "source" if ex in given else "computed"})
-            return out
-        if kind == "classification" and (start is not None or end is not None or at is not None) \
-                and instrument["identityVersion"] == 2 and self._market_sources(instrument["venueId"], kind):
-            return await self._classification_history(instrument, fill, coverage, as_of, start, end, at)
-        doc = await self._doc(instrument, kind, fill, environment, coverage, start, end)
-        if doc is None:
-            return []
-        rows = [dict(row) for row in doc["rows"]]
-        if as_of is not None:
-            rows = [row for row in rows if int(row["knownAt"]) <= as_of]
-        if kind == "financials":
-            metrics = set(value.get("metrics") or [])
-            kinds = set(value.get("periodKinds") or [])
-            rows = [row for row in rows if (not metrics or row["metric"] in metrics)
-                    and (not kinds or row["periodKind"] in kinds)]
-            latest: dict[tuple, dict] = {}
-            for row in sorted(rows, key=lambda r: int(r["knownAt"])):
-                latest[(row["metric"], row["periodEnd"], row["periodKind"])] = row
-            rows = sorted(latest.values(), key=lambda r: (r["metric"], int(r["periodEnd"])))
-            if start is not None:
-                rows = [row for row in rows if int(row["periodEnd"]) >= start]
-            if end is not None:
-                rows = [row for row in rows if int(row["periodEnd"]) < end]
-        elif kind == "classification":
-            if at is not None:
-                rows = [row for row in rows if (row["from"] is None or int(row["from"]) <= at)
-                        and (row["until"] is None or at < int(row["until"]))]
-        elif kind in ("shares", "market_cap", "earnings_dates"):
-            if start is not None:
-                rows = [row for row in rows if int(row["date"]) >= start]
-            if end is not None:
-                rows = [row for row in rows if int(row["date"]) < end]
-        return [{"instrumentId": instrument_id, **row} for row in rows]
-
-    def _daily_key(self, instrument: dict):
-        from vocabulary.instruments import MarketInstrument, ohlcv_series
-        series = ohlcv_series(MarketInstrument.from_wire(instrument), "1d")
-        return self.market.data.plan(instrument, series, None, local_only=True).key
-
-    # ── describe ────────────────────────────────────────────────────────────
+        return await _read_research(self, value)
 
     async def describe(self, value: dict) -> dict:
-        instruments = [self.market.instrument_record(item) for item in value.get("instruments") or []]
-        kinds = value.get("kinds") or list(KINDS)
-        out = []
-        for kind in kinds:
-            sources: dict[str | None, list[int]] = {}
-            count = 0
-            for instrument in instruments:
-                if kind in ("actions", "factors"):
-                    doc = self.market.actions.read(instrument["instrumentId"])
-                    times = [int(r["exDate"]) for r in doc["rows"]]
-                    source = doc["source"]
-                else:
-                    doc = self.stored(instrument["instrumentId"], kind) if kind in STORED else None
-                    times = []
-                    source = doc["source"] if doc else self.source_for(instrument, kind)
-                    if doc:
-                        times = [int(r.get("knownAt") or 0) for r in doc["rows"]]
-                if times:
-                    count += 1
-                sources.setdefault(source, []).extend(times)
-            source = next((s for s in sources if s), None)
-            times = sources.get(source, [])
-            out.append({"kind": kind, "source": self.market.source_ref(source) if source else None,
-                        "instruments": count, "start": str(min(times)) if times else None,
-                        "end": str(max(times)) if times else None})
-        indices = []
-        for source_id, entry in self.market.registry.entries.items():
-            if not self.market.registry.usable(entry):
-                continue
-            for index in getattr(entry.source, "indices", lambda _sid: [])(source_id):
-                if self.source_for(index["index"], "members") != source_id:
-                    continue
-                indices.append({**index, "source": self.market.source_ref(source_id)})
-        return {"kinds": out, "indices": indices}
-
-
-def weighted_members(members, weights, as_of):
-    """Split each membership at observed weight changes; keep members even when no weight is available."""
-    by_code = {}
-    for row in weights:
-        if as_of is None or int(row["knownAt"]) <= as_of:
-            by_code.setdefault(row["code"], []).append(row)
-    for member in members:
-        cursor = int(member["from"])
-        end = int(member["until"]) if member["until"] is not None else None
-        for weight in by_code.get(member["code"], ()):
-            start = max(cursor, int(weight["from"]))
-            stop = int(weight["until"])
-            if end is not None:
-                stop = min(end, stop)
-            if start >= stop:
-                continue
-            if cursor < start:
-                yield {**member, "from": str(cursor), "until": str(start)}
-            yield {**member, "from": str(start), "until": str(stop), "weight": weight["weight"],
-                   "knownAt": str(max(int(member["knownAt"]), int(weight["knownAt"])))}
-            cursor = stop
-        if end is None or cursor < end:
-            yield {**member, "from": str(cursor)}
-
-
-def member_periods(rows):
-    """Coalesce adjacent snapshots so an unchanged member has one holding period."""
-    periods = []
-    for row in sorted(rows, key=lambda r: (r["code"], int(r["from"]))):
-        if (periods and periods[-1]["code"] == row["code"]
-                and (periods[-1]["until"] is None or int(periods[-1]["until"]) >= int(row["from"]))
-                and periods[-1].get("weight") == row.get("weight")):
-            ends = periods[-1]["until"], row["until"]
-            periods[-1] = {**periods[-1], "until": None if None in ends else max(ends, key=int)}
-        else:
-            periods.append(row)
-    return periods
-
-
-def snapshot_days(start: int, end: int) -> list[int]:
-    """UTC midnights: the day of ``start`` and every quarter end (Mar 31, Jun 30, Sep 30, Dec 31) after it, up to ``end``."""
-    from datetime import UTC, date, datetime, timedelta
-    first = datetime.fromtimestamp(start // 10**9, UTC).date()
-    last = datetime.fromtimestamp(max(start, end) // 10**9, UTC).date()
-    days = [first]
-    year, quarter = first.year, (first.month - 1) // 3 + 1
-    while True:
-        following = date(year + (quarter == 4), quarter % 4 * 3 + 1, 1)
-        close = following - timedelta(days=1)
-        if close > last:
-            break
-        if close > first:
-            days.append(close)
-        year, quarter = following.year, (following.month - 1) // 3 + 1
-    return [ns_of_date(day) for day in days]
-
-
-def code_at(codes: list[dict], moment: int) -> str | None:
-    """The code an instrument held at ``moment`` (its ``codes`` periods), or None."""
-    for item in codes:
-        if (item["from"] is None or int(item["from"]) <= moment) and (item["until"] is None or moment < int(item["until"])):
-            return item["code"]
-    return None
-
-
-def _snapshot_index(doc: dict) -> dict[str, dict]:
-    """A whole-market document's rows by stock code, built once per document (stored documents are never changed)."""
-    index = _INDEXES.get(id(doc))
-    if index is None or index[0] is not doc:
-        index = (doc, {row["stock"]: row for row in doc["rows"]})
-        _INDEXES[id(doc)] = index
-        while len(_INDEXES) > 400:
-            _INDEXES.pop(next(iter(_INDEXES)))
-    return index[1]
-
-
-_INDEXES: dict[int, tuple[dict, dict]] = {}
-
-
-def _snapshot_known(doc: dict) -> str | None:
-    """When a whole-market document's answer was known: its rows' (one) update date."""
-    return min((row["knownAt"] for row in doc["rows"]), key=int, default=None)
-
-
-def classification_history(snapshots: list[tuple[str | None, dict | None]]) -> list[dict]:
-    """Rows over time from dated answers, oldest first: (when the answer was known, this instrument's row in it or None). A row
-    starts when it was first seen and ends when an answer shows another one or none."""
-    out: list[dict] = []
-    current = None
-    for known, row in snapshots:
-        if row is None:
-            if current is not None and known is not None:
-                current["until"] = known
-            current = None
-            continue
-        value = {key: row[key] for key in ("scheme", "level", "code", "name")}
-        if current is not None and all(current[key] == value[key] for key in value):
-            continue
-        if current is not None:
-            current["until"] = row["knownAt"]
-        current = {**value, "from": row["knownAt"], "until": None, "knownAt": row["knownAt"]}
-        out.append(current)
-    return out
-
-
-def merged_classification(old: list[dict], new: list[dict]) -> list[dict]:
-    """A source's new answer added to what it said before: an unchanged row stays as it was; a changed one ends where the new
-    one starts (its own start, else when it was known), so a read as of an earlier time still finds the earlier row."""
-    out = [dict(row) for row in old]
-    for row in new:
-        open_rows = [item for item in out if (item["scheme"], item["level"]) == (row["scheme"], row["level"])
-                     and item["until"] is None]
-        latest = max(open_rows, key=lambda item: int(item["knownAt"]), default=None)
-        if latest is not None and (latest["code"], latest["name"]) == (row["code"], row["name"]):
-            continue
-        begins = row["from"] if row["from"] is not None else (row["knownAt"] if latest is not None else None)
-        if latest is not None:
-            latest["until"] = begins
-        out.append({**row, "from": begins})
-    return out
-
-
-def _day(moment: int) -> str:
-    from datetime import UTC, datetime
-    return datetime.fromtimestamp(moment // 10**9, UTC).strftime("%Y-%m-%d")
-
-
-def _text(value: float) -> str:
-    from decimal import Decimal
-    text = format(Decimal(str(round(value, 12))), "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
-
-
-def dumps(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"))
+        return await _describe_research(self, value)

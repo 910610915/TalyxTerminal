@@ -4,11 +4,21 @@ import { allPages } from "../shared/pages";
    Zero legacy held-out, trial, pin-review, or duplicate allocation routes. */
 import { t } from "../i18n";
 import type { ModuleContext } from "@talyx/sdk";
-import { createClient as createQuantClient, type Axis } from "../../public/ts/types";
+import type { Axis } from "../../public/ts/types";
 import { at, route } from "../types";
 import { formatSweepCellSummary, normalizeDataSettings, type DataSettings, type ObjectDetail, type Parameter, type ParameterError, type RunState } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
-import { waitQuantTask, cancelQuantTask, type TaskProgress } from "../shared/tasks";
+import {
+  ACTIVE_RUN_STATES,
+  createRunLifecycleApi,
+  extractRunMessage,
+  formatLookaheadBadge,
+  isLookaheadLeak,
+  isRunActive,
+  isRunCompleted,
+  toFiniteNumber,
+} from "../shared/runApi";
+import type { TaskProgress } from "../shared/tasks";
 
 export type AllocationMode = "standard" | "code";
 
@@ -349,25 +359,14 @@ export interface StrategyLibraryCandidate {
 
 export type AllocationTabId = "summary" | "weights" | "risk" | "attribution" | "costs" | "settings";
 
-export const ACTIVE = ["queued", "preparing", "running", "cancel_requested"];
-export const isActive = (run: { state: string } | null | undefined) => Boolean(run && ACTIVE.includes(run.state));
-export const usable = (run: AllocationRunRow | null | undefined) => Boolean(run && run.state === "completed");
+export const ACTIVE: readonly string[] = ACTIVE_RUN_STATES;
+export const isActive = isRunActive;
+export const usable = (run: AllocationRunRow | null | undefined) => isRunCompleted(run);
 
-export function isAllocationLookaheadLeak(badge: { status?: string } | null | undefined): boolean {
-  return badge?.status === "leak_detected" || badge?.status === "mismatch";
-}
+export const isAllocationLookaheadLeak = isLookaheadLeak;
+export const lookaheadBadgeText = formatLookaheadBadge;
 
-export function lookaheadBadgeText(badge: LookaheadBadge | null | undefined): string {
-  if (!badge?.status) return "";
-  if (badge.status === "clean") return t("Code lookahead: clean");
-  if (isAllocationLookaheadLeak(badge)) return t("Code lookahead: mismatch detected");
-  if (badge.status === "inconclusive") return t("Code lookahead: inconclusive");
-  return t("Code lookahead: {status}", { status: badge.status });
-}
-
-function toNum(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
+const toNum = toFiniteNumber;
 
 function normalizeMetrics(raw: Record<string, unknown> | null | undefined): AllocationMetrics | null {
   if (!raw || typeof raw !== "object") return null;
@@ -416,12 +415,7 @@ function normalizeWarnings(raw: unknown): AllocationWarning[] {
 
 export function normalizeAllocationRunRow(raw: Record<string, unknown>): AllocationRunRow {
   const nums = (raw.numbers ?? raw.metrics ?? null) as Record<string, unknown> | null;
-  const errObj = raw.error as Record<string, unknown> | null | undefined;
-  const msg = typeof raw.message === "string" && raw.message
-    ? raw.message
-    : errObj && typeof errObj === "object" && typeof errObj.message === "string"
-      ? errObj.message
-      : null;
+  const msg = extractRunMessage(raw);
   return {
     id: String(raw.runId ?? raw.id ?? ""),
     number: typeof raw.number === "number" ? raw.number : 0,
@@ -708,7 +702,8 @@ export function extractAllocationMode(detail: ObjectDetail): AllocationMode {
 
 // ---------------------------------------------------------------- Allocation API client
 export const allocationApi = (ctx: ModuleContext) => {
-  const quant = createQuantClient(ctx);
+  const lifecycle = createRunLifecycleApi(ctx);
+  const { quant } = lifecycle;
 
   return {
     readOptions: async (objectId: string): Promise<AllocationOptions> => {
@@ -769,30 +764,28 @@ export const allocationApi = (ctx: ModuleContext) => {
     },
 
     runs: async (objectId: string): Promise<{ items: AllocationRunRow[]; total: number }> => {
-      const items = await allPages(cursor => quant.list_runs({objectId, limit: 100, cursor, scope: "all"}));
+      const items = await lifecycle.listRunsRaw(objectId);
       return {
-        items: items.map(item => normalizeAllocationRunRow(item as Record<string, unknown>)),
+        items: items.map(item => normalizeAllocationRunRow(item)),
         total: items.length,
       };
     },
 
     runSummary: async (runId: string, signal?: AbortSignal, cell?: number | null): Promise<AllocationRunSummary> => {
-      const raw = await route<Record<string, unknown>>(
-        ctx,
-        "GET",
-        at`/runs/${runId}`,
+      const raw = await lifecycle.readRunPart<Record<string, unknown>>(
+        runId,
         { part: "summary", ...(cell != null ? { cell } : {}) },
-        signal ? { signal } : undefined,
+        signal,
       );
       return normalizeAllocationRunSummary(raw);
     },
 
     results: async (runId: string, compareTo?: string, signal?: AbortSignal, cell?: number): Promise<AllocationResultsBundle> => {
-      const raw = await route<{ data?: Record<string, unknown> }>(ctx, "GET", at`/runs/${runId}`, {
+      const raw = await lifecycle.readRunPart<{ data?: Record<string, unknown> }>(runId, {
         part: "results",
         ...(cell != null ? {cell} : {}),
         ...(compareTo ? { compareTo } : {}),
-      }, signal ? { signal } : undefined);
+      }, signal);
       const data = raw.data ?? {};
       const rawWork = (data.work && typeof data.work === "object" ? data.work : null) as Record<string, unknown> | null;
       const rawInput = (data.inputSettings && typeof data.inputSettings === "object" ? data.inputSettings : {}) as AllocationRunSummary["settings"];
@@ -820,7 +813,7 @@ export const allocationApi = (ctx: ModuleContext) => {
     },
 
     sweepData: async (runId: string, signal?: AbortSignal): Promise<SweepSectionData | null> => {
-      const raw = await route<{ data?: SweepSectionData }>(ctx, "GET", at`/runs/${runId}`, { part: "sweep" }, signal ? { signal } : undefined);
+      const raw = await lifecycle.readRunPart<{ data?: SweepSectionData }>(runId, { part: "sweep" }, signal);
       return raw.data ?? null;
     },
 
@@ -828,7 +821,7 @@ export const allocationApi = (ctx: ModuleContext) => {
       route<{ runId: string; selectedCell: number | null }>(ctx, "POST", at`/runs/${runId}/sweep/select`, { cell }),
 
     costSensitivity: async (runId: string, multiples: number[] = [0, 0.5, 1, 2, 3], cell?: number): Promise<CostSensitivityCase[]> => {
-      const raw = await route<{ cases?: Record<string, unknown>[] }>(ctx, "GET", at`/runs/${runId}`, {
+      const raw = await lifecycle.readRunPart<{ cases?: Record<string, unknown>[] }>(runId, {
         part: "cost_sensitivity",
         ...(cell != null ? {cell} : {}),
         costMultiples: multiples.join(","),
@@ -850,7 +843,7 @@ export const allocationApi = (ctx: ModuleContext) => {
     },
 
     shockPreview: async (runId: string, shockTarget: string, shockPct: number, cell?: number): Promise<ShockScenarioRow> => {
-      const raw = await route<{ scenario: ShockScenarioRow }>(ctx, "GET", at`/runs/${runId}`, {
+      const raw = await lifecycle.readRunPart<{ scenario: ShockScenarioRow }>(runId, {
         part: "shock_preview",
         ...(cell != null ? {cell} : {}),
         shockTarget,
@@ -867,41 +860,38 @@ export const allocationApi = (ctx: ModuleContext) => {
       };
     },
 
-    startSingle: async (objectId: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.start_run({ mode: "single", objectId });
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, { onProgress }),
-      };
-    },
+    startSingle: (
+      objectId: string,
+      onProgress?: (progress: TaskProgress) => void,
+      overrides?: { source?: string; depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source" },
+    ) =>
+      lifecycle.startRunTask({
+        mode: "single",
+        objectId,
+        ...(overrides?.source ? { source: overrides.source } : {}),
+        ...(overrides?.depthConflictResolution ? { depthConflictResolution: overrides.depthConflictResolution } : {}),
+      }, onProgress),
 
-    startSweep: async (objectId: string, axes: [Axis, ...Axis[]], onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.start_run({ mode: "sweep", objectId, axes });
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, { onProgress }),
-      };
-    },
+    startSweep: (
+      objectId: string,
+      axes: [Axis, ...Axis[]],
+      onProgress?: (progress: TaskProgress) => void,
+      overrides?: { source?: string; depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source" },
+    ) =>
+      lifecycle.startRunTask({
+        mode: "sweep",
+        objectId,
+        axes,
+        ...(overrides?.source ? { source: overrides.source } : {}),
+        ...(overrides?.depthConflictResolution ? { depthConflictResolution: overrides.depthConflictResolution } : {}),
+      }, onProgress),
 
-    analyzeLookahead: async (runId: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.analyze_run({ runId, kind: "lookahead" });
-      return waitQuantTask<Record<string, unknown>>(ctx, ref, { onProgress });
-    },
-
-    cancelRun: (runId: string) => quant.manage_run({ op: "cancel", runId }),
-    cancelTask: (taskId: string) => cancelQuantTask(ctx, taskId),
-    annotate: (runId: string, input: { starred?: boolean; note?: string }) => quant.manage_run({ op: "annotate", runId, ...input }),
-    deleteRun: (runId: string) => quant.manage_run({ op: "delete", runId }),
-
-    publishSnapshot: async (runId: string, name?: string, note?: string, cell?: number | null, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.publish_snapshot({
-        source: "from_run",
-        runId, ...(cell != null ? {cell} : {}),
-        ...(name?.trim() ? { name: name.trim() } : {}),
-        ...(note?.trim() ? { note: note.trim() } : {}),
-      });
-      return waitQuantTask<{ itemId: string; versionId: string; name: string; version: number; rowCount: number }>(ctx, ref, { onProgress });
-    },
+    analyzeLookahead: lifecycle.analyzeLookahead,
+    cancelRun: lifecycle.cancelRun,
+    cancelTask: lifecycle.cancelTask,
+    annotate: lifecycle.annotateRun,
+    deleteRun: lifecycle.deleteRun,
+    publishSnapshot: lifecycle.publishRunSnapshot,
   };
 };
 

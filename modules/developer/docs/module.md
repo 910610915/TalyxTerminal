@@ -32,6 +32,7 @@ sourceKey}}`:
 
 | sourceKey | What it is |
 |---|---|
+| `guide` | Module development guide (`docs/developer-guide.md`): end-to-end walkthrough of building, testing, debugging, and packaging a TALYX module |
 | `declare` | Declaring a module in Python: `Module`, `module.action` (effects, examples, errors), streams, events, settings, extension points, `Model` |
 | `process` | A module's process: `Context` (`ctx.call`, `ctx.platform`, storage, secrets) and `Call` (caller, workspace) |
 | `typescript` | The frontend: `activate(ctx)`, panels, views, `ctx.actions.call`, the component library |

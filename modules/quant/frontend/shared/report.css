@@ -42,6 +42,14 @@
   border-bottom: var(--tx-hairline) solid var(--tx-line);
 }
 .qr-chapter + .qr-chapter { margin-top: var(--tx-space-1-half); }
+.qr-card {
+  flex: none;
+  background: var(--tx-panel);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+}
+.qr-card-pad {
+  padding: 0 var(--tx-space-3) var(--tx-space-2-half);
+}
 @container qx (max-width: 760px) {
   .qr-nav { display: none; }
   .qr-picker {

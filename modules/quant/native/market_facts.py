@@ -33,11 +33,12 @@ def released_indices(known_at, decisions):
 
 
 def instant_ms(value) -> int | None:
-    """Market sends nanoseconds as decimal text, freeze columns use integer milliseconds."""
+    """Market sends nanoseconds as decimal text or int64 Parquet columns, freeze bars use integer milliseconds."""
     if value is None or value == "" or isinstance(value, bool):
         return None
     if isinstance(value, (int, np.integer)):
-        return int(value)
+        iv = int(value)
+        return iv // 1_000_000 if abs(iv) >= 10**14 else iv
     if isinstance(value, str) and value.lstrip("-").isdigit():
         return int(value) // 1_000_000
     if not isinstance(value, (str, pd.Timestamp)):
@@ -164,7 +165,15 @@ class MarketFactsView:
         return frame.tail(int(window)) if window is not None and window > 0 else frame
 
 
-def _parse_extra_series(extra_payload: dict | None, *, value_keys: tuple[str, ...]) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+_FLOAT_SHARE_KINDS = frozenset({"float", "free_float", "tradable", "circulating"})
+
+
+def _parse_extra_series(
+    extra_payload: dict | None,
+    *,
+    value_keys: tuple[str, ...],
+    exclude_float_share_kinds: bool = False,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Build causal (sorted_known_ms, best_idx, values) release tables keyed by instrumentId / symbol."""
     out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     if not isinstance(extra_payload, dict):
@@ -176,6 +185,13 @@ def _parse_extra_series(extra_payload: dict | None, *, value_keys: tuple[str, ..
         rows = item.get("rows") if isinstance(item, dict) else (item if isinstance(item, list) else None)
         if not rows:
             continue
+        if exclude_float_share_kinds:
+            non_float = [
+                r for r in rows
+                if isinstance(r, dict) and str(r.get("kind") or "").strip().lower() not in _FLOAT_SHARE_KINDS
+            ]
+            if non_float:
+                rows = non_float
         known_list: list[int] = []
         val_list: list[float] = []
         invert = bool(item.get("invert")) if isinstance(item, dict) else False
@@ -230,7 +246,8 @@ class CandidateHistory:
         extras_map = extras or {}
         self._shares = _parse_extra_series(
             extras_map.get("shares"),
-            value_keys=("shares", "floatShares", "totalShares", "value"),
+            value_keys=("shares", "totalShares", "floatShares", "value"),
+            exclude_float_share_kinds=True,
         )
         self._st = _parse_extra_series(
             extras_map.get("st"),

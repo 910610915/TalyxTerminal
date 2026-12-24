@@ -56,7 +56,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const changes = useRef(new Map<string, Change>());
 
   useEffect(() => {
-    void refreshCatalog(ctx);
+    void refreshCatalog(ctx).catch(() => undefined);
   }, [ctx]);
 
   useEffect(() => {
@@ -96,7 +96,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
     setBusy(true);
     try {
       await developer["documents.create"]({ projectId: project!.projectId, relativePath: id, content: template(title) });
-      await refreshCatalog(ctx);
+      await refreshCatalog(ctx, { force: true });
       setUi(panelId, { script: { source: "user", id } });
       setNaming(null);
     } catch (error) { setProblem(message(error)); }
@@ -111,7 +111,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
       let id = `${builtin!.id}_copy.py`, suffix = " copy";
       for (let n = 2; ids.has(id) || titles.has(builtin!.title + suffix); n++) { id = `${builtin!.id}_copy_${n}.py`; suffix = ` copy ${n}`; }
       await developer["documents.create"]({ projectId: project!.projectId, relativePath: id, content: retitled(content, suffix) });
-      await refreshCatalog(ctx);
+      await refreshCatalog(ctx, { force: true });
       setUi(panelId, { script: { source: "user", id } });
     } catch (error) { setProblem(message(error)); }
     setBusy(false);

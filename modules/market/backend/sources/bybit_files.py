@@ -26,8 +26,10 @@ from datetime import UTC, datetime
 import numpy as np
 from talyx_sdk.i18n import t
 
-from ..common import NS, MarketError
+from .. import bars
+from ..common import DAY_NS, NS, MarketError
 from ..routing import in_worker
+from . import _archive_io, _recent_1s, tick_agg
 from .base import History, archive, row
 from .crypto_live import trade_base_size
 
@@ -65,16 +67,21 @@ def _parse_side(raw: str) -> int:
 class BybitTradesParser:
     """Streaming chunked gzip CSV parser for Bybit spot and trading daily trade archives."""
 
-    def __init__(self, instrument: dict, *, start: int | None = None, end: int | None = None):
+    def __init__(
+        self,
+        instrument: dict,
+        *,
+        start: int | None = None,
+        end: int | None = None,
+        bar_aggregator: tick_agg.TradeBarAggregator | None = None,
+    ):
         self.instrument = instrument
         self.spot = instrument.get("marketType") == "spot"
         self.inverse = instrument.get("contractOrientation") == "inverse"
         self.start = start
         self.end = end
-        self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        self._fed_any = False
-        self._saw_eof = False
-        self._pending = b""
+        self._bar_agg = bar_aggregator
+        self._streamer = _archive_io.ChunkedGzipLineStreamer(self._consume_line, auto_detect_gzip=False)
         self._header_parsed = False
         self._idx_ts = 1 if self.spot else 0
         self._idx_px = 2 if self.spot else 4
@@ -158,53 +165,30 @@ class BybitTradesParser:
                 sz = trade_base_size(self.instrument, raw_sz, px) if self.inverse else raw_sz
         except ValueError:
             return
+        side_int = _parse_side(fields[self._idx_side])
+        if self._bar_agg is not None:
+            self._bar_agg.add(ts_ns, px, sz, side_int)
+            return
         self._buf_t.append(ts_ns)
         self._buf_p.append(px)
         self._buf_s.append(sz)
-        self._buf_side.append(_parse_side(fields[self._idx_side]))
+        self._buf_side.append(side_int)
         if len(self._buf_t) >= _BATCH_ROWS:
             self._flush_batch()
 
-    def _consume_text(self, data: bytes) -> None:
-        if not data:
-            return
-        buf = self._pending + data
-        start = 0
-        while True:
-            nl = buf.find(b"\n", start)
-            if nl < 0:
-                self._pending = buf[start:]
-                return
-            self._consume_line(buf[start:nl])
-            start = nl + 1
-
     def feed(self, chunk: bytes) -> None:
         """Feed one compressed gzip chunk and incrementally parse complete lines."""
-        data = chunk
-        while data:
-            self._fed_any = True
-            self._saw_eof = False
-            out = self._decompressor.decompress(data)
-            if out:
-                self._consume_text(out)
-            if self._decompressor.eof:
-                self._saw_eof = True
-                leftover = self._decompressor.unused_data
-                self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                data = leftover
-            else:
-                break
+        self._streamer.feed(chunk)
+
+    def finish_bars(self) -> bars.Columns:
+        """Flush trailing bytes and return aggregated bar columns when ``bar_aggregator`` is attached."""
+        assert self._bar_agg is not None
+        self._streamer.finish()
+        return self._bar_agg.finish()
 
     def finish(self) -> dict[str, np.ndarray]:
         """Flush trailing bytes and return time-sorted ``{time, price, size, side}`` arrays."""
-        tail = self._decompressor.flush()
-        if tail:
-            self._consume_text(tail)
-        if self._fed_any and not (self._saw_eof or self._decompressor.eof):
-            raise zlib.error("Truncated gzip stream (missing EOF trailer)")
-        if self._pending:
-            self._consume_line(self._pending)
-            self._pending = b""
+        self._streamer.finish()
         self._flush_batch()
         if not self._parts_t:
             return {
@@ -247,21 +231,42 @@ class BybitFiles:
         self.egress = source.egress
 
     def declare(self, scope: dict, periods: list[tuple]) -> list[dict]:
-        """Bybit daily trade archives (day-only, UTC+0, falls back to REST if 404)."""
+        """Bybit file-backed rows: trade-synthesized 1s daily bar archives and daily trade archives.
+
+        Native 1m..1d REST bars (reaching 2018) are appended by ``CryptoSource.describe`` without duplication.
+        """
+        spot = {**scope, "marketTypes": ["spot"]}
+        swap_future = {**scope, "marketTypes": ["swap", "future"]}
+        option = {**scope, "marketTypes": ["option"]}
+        spot_1s = {
+            "archives": [archive("day", SPOT_START, "P1D", day_zone=ZONE)],
+            "synthesizedFrom": "trades",
+            "downloadBytesPerDay": 40_000_000,
+            "diskBytesPerDay": 1_800_000,
+        }
+        trading_1s = {
+            "archives": [archive("day", TRADING_START, "P1D", day_zone=ZONE)],
+            "synthesizedFrom": "trades",
+            "downloadBytesPerDay": 140_000_000,
+            "diskBytesPerDay": 1_800_000,
+        }
         return [
+            row(spot, "bars", [("1s", "P2D", 86_400, spot_1s)], live="realtime", live_periods=["1s"], price_bases=["last"]),
+            row(swap_future, "bars", [("1s", "P2D", 86_400, trading_1s)],
+                live="realtime", live_periods=["1s"], price_bases=["last"]),
             row(
-                {**scope, "marketTypes": ["spot"]},
+                spot,
                 "trades",
-                [("1m", "P1D", 1000, {"archives": [archive("day", SPOT_START, "PT2H", day_zone=ZONE)]})],
+                [("1m", "P1D", 1000, {"archives": [archive("day", SPOT_START, "P1D", day_zone=ZONE)]})],
                 live="realtime",
             ),
             row(
-                {**scope, "marketTypes": ["swap", "future"]},
+                swap_future,
                 "trades",
-                [("1m", "P1D", 1000, {"archives": [archive("day", TRADING_START, "PT2H", day_zone=ZONE)]})],
+                [("1m", "P1D", 1000, {"archives": [archive("day", TRADING_START, "P1D", day_zone=ZONE)]})],
                 live="realtime",
             ),
-            row({**scope, "marketTypes": ["option"]}, "trades", live="realtime"),
+            row(option, "trades", live="realtime"),
         ]
 
     async def history(
@@ -274,32 +279,81 @@ class BybitFiles:
         end: int,
         file: tuple[str, int] | None,
     ) -> History:
+        if kind == "bars" and timeframe == "1s":
+            if file is None:
+                def _bybit_limit_problem(_req_start: int, stop: int, now: int) -> tuple[int, dict]:
+                    retry_at = max(now + 1800 * NS, ((stop // DAY_NS) + 1) * DAY_NS + 2 * 3600 * NS)
+                    prob = MarketError(
+                        "no_data",
+                        t("Bybit only provides the latest ~1,000 trades for today's 1s chart. Use Go to date for yesterday's archive or switch to 1m."),
+                        source_id="bybit",
+                        retry_at=retry_at,
+                        details={"reason": "api_recent_only"},
+                    ).problem()
+                    return retry_at, prob
+
+                return await _recent_1s.synthesize_recent_1s(
+                    source_id="bybit",
+                    market=self.source.market,
+                    target=target,
+                    basis=basis,
+                    start=start,
+                    end=end,
+                    fetch_trades=lambda req_start, stop: self.source._trades_history("bybit", target, req_start, stop),
+                    continuous=False,
+                    unavailable_problem_fn=_bybit_limit_problem,
+                )
+            if basis != "last":
+                raise MarketError("unsupported", t("Bybit 1s bars only support last price"), source_id="bybit")
+            inst = target.instrument
+            local_tr = await in_worker(
+                tick_agg.local_day_trades,
+                self.source.market,
+                inst,
+                start,
+                end,
+                environment=target.environment,
+            )
+            if local_tr is not None:
+                cols = await in_worker(tick_agg.aggregate_trades_columns, local_tr, NS, start=start, end=end)
+                return History(cols if bars.length(cols) else bars.empty())
+            return await self._stream_day_file(inst, file, start, end, synthesize_1s=True)
         if file is None or kind != "trades":
             return await self.source._rest_history("bybit", target, kind, timeframe, basis, start, end)
+        return await self._stream_day_file(target.instrument, file, start, end, synthesize_1s=False)
+
+    async def _stream_day_file(
+        self,
+        inst: dict,
+        file: tuple[str, int],
+        start: int,
+        end: int,
+        *,
+        synthesize_1s: bool,
+    ) -> History:
         _unit, first = file
         local = datetime.fromtimestamp(first // NS, UTC)
-        inst = target.instrument
         native = inst.get("nativeId") or inst["symbol"].split(":", 1)[0].replace("/", "")
         if inst.get("marketType") == "spot":
             url = f"{FILES}/spot/{native}/{native}_{local:%Y-%m-%d}.csv.gz"
         else:
             url = f"{FILES}/trading/{native}/{native}{local:%Y-%m-%d}.csv.gz"
-        parser = BybitTradesParser(inst, start=start, end=end)
+        agg = tick_agg.TradeBarAggregator(NS, start=start, end=end) if synthesize_1s else None
+        parser = BybitTradesParser(inst, start=start, end=end, bar_aggregator=agg)
+        empty_out = bars.empty() if synthesize_1s else {}
         try:
-            async with self.egress.stream("bybit", url, accept_status=(404,), timeout=180.0, chunk_size=_CHUNK_BYTES) as (
-                status,
-                _headers,
-                chunks,
-            ):
-                if status == 404:
-                    return History({}, missing=True)
-                got_any = False
-                async for chunk in chunks:
-                    got_any = True
-                    await in_worker(parser.feed, chunk)
-                if not got_any:
-                    return History({}, missing=True)
-            cols = await in_worker(parser.finish)
+            found = await _archive_io.stream_url_chunks(
+                self.egress,
+                "bybit",
+                url,
+                lambda chunk: in_worker(parser.feed, chunk),
+                timeout=180.0,
+                fallback_timeout=180.0,
+                chunk_size=_CHUNK_BYTES,
+            )
+            if not found:
+                return History(empty_out, missing=True)
+            cols = await in_worker(parser.finish_bars if synthesize_1s else parser.finish)
         except (zlib.error, ValueError, UnicodeDecodeError) as exc:
             raise MarketError(
                 "source_unavailable",
@@ -307,5 +361,5 @@ class BybitFiles:
                 source_id="bybit",
             ) from exc
         if not len(cols["time"]):
-            return History({}, empty_reason="source_has_none")
+            return History(empty_out, empty_reason="source_has_none")
         return History(cols)

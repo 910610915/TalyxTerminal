@@ -45,6 +45,15 @@ describe("formatCompact", () => {
     expect(labels).toEqual(["-7.048K", "-7.044K", "-7.040K", "-7.036K"]);
     expect(new Set(labels).size).toBe(4);
   });
+
+  it("preserves significant digits for tiny non-zero volumes instead of rounding to 0.00", () => {
+    expect(formatCompact(0)).toBe("0");
+    expect(formatCompact(0.001234)).toBe("0.0012");
+    expect(formatCompact(0.005)).toBe("0.005");
+    expect(formatCompact(-0.000456)).toBe("-0.00046");
+    expect(formatCompact(0.0000123)).toBe("0.0₄12");
+    expect(formatCompact(0.15)).toBe("0.15");
+  });
 });
 
 describe("value units", () => {

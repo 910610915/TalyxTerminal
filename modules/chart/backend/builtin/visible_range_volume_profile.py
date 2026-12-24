@@ -133,10 +133,11 @@ def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
                 margin = right_margin() if mode == "Chart right" else 0
                 count = len(bar_times) - first
                 step = end - last_open
-                if margin > 0 and step > 0 and end - bar_times[first] == count * step:
+                contiguous = step > 0 and end - bar_times[first] == count * step
+                if contiguous and margin > 0:
                     start_x, end_x, loc = bar_times[first], last_open + margin * step, xloc.bar_time
-                elif margin > 0:
-                    start_x, end_x, loc = bar_indices[first], bar_indices[-1] + margin, xloc.bar_index
+                elif not contiguous and (margin > 0 or count >= 2):
+                    start_x, end_x, loc = bar_indices[first], bar_indices[-1] + (margin if margin > 0 else 1), xloc.bar_index
                 else:
                     start_x, end_x, loc = bar_times[first], end, xloc.bar_time
                 boxes, lines = profile(start_x, end_x, range_highs[offset:], range_lows[offset:],

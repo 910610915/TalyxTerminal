@@ -109,8 +109,9 @@ export function PackagesPage({
             if (LIVE_KERNEL_STATES.has(state)) {
               return { objectId: item.id, name: item.name, state } as RunningKernelRow;
             }
-          } catch {
-            // Skip notebooks whose kernel info cannot be read.
+          } catch (reason) {
+            // Skip notebooks whose kernel info cannot be read while recording the diagnostic.
+            console.warn(`Reading kernel status for notebook ${item.id} failed:`, reason);
           }
           return null;
         }),
@@ -120,8 +121,9 @@ export function PackagesPage({
         const prev = byId.get(row.objectId);
         byId.set(row.objectId, { ...row, stale: prev?.stale ?? false });
       }
-    } catch {
+    } catch (reason) {
       // Keep staleKernels reported by packages status if listing notebooks fails.
+      console.warn("Listing notebook kernels failed:", reason);
     }
     if (kernelGen.current === req) setRunningKernels([...byId.values()]);
   };

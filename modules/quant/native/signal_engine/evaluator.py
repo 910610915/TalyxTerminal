@@ -290,8 +290,14 @@ def evaluate_signal(
             "settings": settings_snapshot or {},
             "staleRemoved": dict(panel.stale_removed),
             "delistedSymbols": sorted(panel.delisted_last_bar.keys()),
+            **({"fundamentalsMeta": panel.fundamentals_meta} if panel.fundamentals_meta else {}),
         },
     }
+    if panel.fundamentals_meta and panel.fundamentals_meta.get("statutoryLagUsed"):
+        tabs["returns"]["fundamentalsNotice"] = {
+            "filingDateMode": panel.fundamentals_meta.get("filingDateMode", "statutory_lag"),
+            "statutoryLagSources": list(panel.fundamentals_meta.get("statutoryLagSources") or ()),
+        }
 
     # Conditional 7th tab for multi_factor / tabular_ml
     if extra.get("windows") is not None or extra.get("weights") is not None:

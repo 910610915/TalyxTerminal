@@ -24,7 +24,7 @@
       "title": "Chart",
       "icon": "chart",
       "launcher": true,
-      "description": "Charts. Open targets: objectId \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";basis=last|mark|index\" or \";import=<importId>\" may follow."
+      "description": "Charts. Open targets: objectId \"chart:<chartId>\" opens or focuses an existing chart by id; \"instrument:<instrumentId>/<timeframe>@<YYYY-MM-DD>\" opens a new chart of that instrument on that timeframe with that day in view; \";basis=last|mark|index\" or \";import=<importId>\" may follow."
     }
   },
   "views": {
@@ -75,7 +75,7 @@
               "source": {
                 "kind": "contribution",
                 "providerId": "chart:indicator-docs",
-                "sourceKey": "guide"
+                "sourceKey": "indicators"
               }
             },
             {

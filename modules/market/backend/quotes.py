@@ -88,7 +88,7 @@ class Feed:
 
     async def run(self) -> None:
         market = self.hub.market
-        ranked = market.registry.rank(self.instrument, "quotes")
+        ranked = market.registry.rank(self.instrument, "quotes", history=False)
         if not ranked:
             self.set(None, MarketError("unsupported", t("No source quotes {symbol}", symbol=self.instrument['symbol'])).problem())
             return
@@ -267,7 +267,7 @@ class Quotes:
             if feed is not None and feed.quote is not None and now - feed.updated < FRESH_NS:
                 items[record["instrumentId"]] = {"quote": feed.quote, "problem": None}
                 continue
-            ranked = self.market.registry.rank(instrument, "quotes")
+            ranked = self.market.registry.rank(instrument, "quotes", history=False)
             if not ranked:
                 items[record["instrumentId"]] = {"quote": None, "problem": MarketError(
                     "unsupported", t("No source quotes {symbol}", symbol=instrument['symbol'])).problem()}

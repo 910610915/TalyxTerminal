@@ -76,6 +76,9 @@ class _MockEgress:
     def set_source_policy(self, source_id: str, policy) -> None:
         return None
 
+    def set_source_ssl(self, source_id: str, ssl_factory) -> None:
+        return None
+
     def set_policy(self, policy) -> None:
         return None
 

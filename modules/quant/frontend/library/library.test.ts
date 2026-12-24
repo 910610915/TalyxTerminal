@@ -15,6 +15,7 @@ import { buildValuesQuery } from "./ItemValues";
 import { buildDownstreamOptions, tabsFor } from "./LibraryItem";
 import { clampSplit, neighbour } from "./LibraryPage";
 import { formatSnapshotMeta, KIND_LABEL } from "./LibraryTable";
+import { openRunInChart } from "../shared/openInChart";
 
 function fakeContext(
   callImpl: (name: string, input: Json) => Promise<Json>,
@@ -303,5 +304,81 @@ describe("3-Step CSV/Parquet Import Wizard helpers & API dispatch", () => {
     const switched = await api.switchRefs("sv_1", "sv_2");
     expect(switched).toEqual({ switchedCount: 2, objectIds: ["o1", "o2"] });
     expect(vi.fn()).toBeDefined();
+  });
+
+  it("opens a strategy snapshot's source run in Chart via shared openRunInChart helper", async () => {
+    const calls: { name: string; input: Json }[] = [];
+    const openedTargets: unknown[] = [];
+    const ctx = {
+      ...fakeContext(async (name, input) => {
+        calls.push({ name, input });
+        if (name === "quant.read_run") {
+          return {
+            runId: "r_snap",
+            part: "chartLayer",
+            data: {
+              layer: {
+                symbol: "CRYPTO:BTC-USDT",
+                timeframe: "1m",
+                title: "Tick Run",
+                markerFile: "runs/r_snap/markers.parquet",
+                markerCount: 12000,
+                panes: [{ id: "main", title: "Price" }],
+                series: [{ name: "BTC hold", kind: "line", points: [[1_700_000_000_000, 35000]] }],
+              },
+            },
+          };
+        }
+        if (name === "chart.write_chart") {
+          return { chartId: "ch_42" };
+        }
+        return {};
+      }),
+      platform: {
+        panels: {
+          openTarget: async (target: unknown) => {
+            openedTargets.push(target);
+          },
+        },
+      },
+    } as unknown as ModuleContext;
+
+    const res = await openRunInChart(ctx, { runId: "r_snap", cell: 3 });
+    expect(res).toEqual({ chartId: "ch_42" });
+    expect(calls.map(c => c.name)).toEqual(["quant.read_run", "chart.write_chart"]);
+    expect(calls[0].input).toMatchObject({ runId: "r_snap", part: "chartLayer", cell: 3 });
+    const createdLayer = (calls[1].input as { operation: { layers: Array<Record<string, unknown>> } }).operation.layers[0];
+    expect(createdLayer.markerFile).toBe("runs/r_snap/markers.parquet");
+    expect(createdLayer.markerCount).toBe(12000);
+    expect(openedTargets).toEqual([{ module: "chart", panelType: "main", objectId: "chart:ch_42" }]);
+  });
+
+  it("cancels backend task via platform.tasks.cancel and rejects with AbortError when Library rerun signal aborts", async () => {
+    const cancelledTaskIds: string[] = [];
+    let polls = 0;
+    const controller = new AbortController();
+    const ctx = fakeContext(async (name, input) => {
+      if (name === "quant.publish_snapshot") {
+        return { taskId: "t_rerun_cancel" };
+      }
+      if (name === "platform.tasks.get") {
+        polls += 1;
+        if (polls === 1) {
+          setTimeout(() => controller.abort(), 5);
+        }
+        return { state: "running", progress: { stage: "running", pct: 0.2 } };
+      }
+      if (name === "platform.tasks.cancel") {
+        cancelledTaskIds.push(String((input as { taskId: string }).taskId));
+        return { cancelled: true };
+      }
+      return {};
+    });
+
+    const api = libraryApi(ctx);
+    await expect(
+      api.rerun("si_1", { baseVersionId: "sv_1", signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelledTaskIds).toEqual(["t_rerun_cancel"]);
   });
 });

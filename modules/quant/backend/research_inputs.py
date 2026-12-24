@@ -12,10 +12,11 @@ from .materials import plain
 REVISION_BATCH = 25  # names per batch so coverage items stay well inside one page
 
 
-async def read_pages(ctx, request):
+async def read_pages(ctx, request, *, cache_only: bool = False):
     """Read one fixed query. Market repeats its whole-query unmapped count on every page."""
     if "asOf" not in request:
         raise ValueError(t("Research reads need an explicit asOf cutoff"))
+    eff_fill = "none" if cache_only else request.get("fill")
     rows, coverage = [], []
     batches = [request]
     if "symbols" in request:
@@ -28,6 +29,8 @@ async def read_pages(ctx, request):
         start = len(rows)
         while True:
             args = {**batch, "limit": 5000}
+            if eff_fill is not None:
+                args["fill"] = eff_fill
             if cursor is not None:
                 args.update(cursor=cursor, fill="none")
             page = plain(await ctx.call("market.read_research", args))

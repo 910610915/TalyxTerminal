@@ -288,7 +288,7 @@ def test_consumers_opening_a_cold_window_together_share_one_fill_and_its_outcome
 
     async def scenario():
         market, _, record, series = await opened(tmp_path)
-        fill, fills = market.data.fill, []
+        fill, fills = market.data.fetcher.fill, []
         newest, rest = asyncio.Event(), asyncio.Event()
 
         async def counted(plan, start, end, *, limit, **options):
@@ -296,7 +296,7 @@ def test_consumers_opening_a_cold_window_together_share_one_fill_and_its_outcome
             await (newest if limit is None else rest).wait()
             return await fill(plan, start, end, limit=limit, **options)
 
-        monkeypatch.setattr(market.data, "fill", counted)
+        monkeypatch.setattr(market.data.fetcher, "fill", counted)
         params = {"instrument": record, "series": series.to_dict(), "warmup": 10_000}
         try:
             async with aclosing(market.sessions.open(params)) as first, aclosing(market.sessions.open(params)) as second, asyncio.timeout(30):

@@ -217,7 +217,7 @@ def _check_target_wire(target: Target | None) -> dict:
         ("US", None, "AAPL", "equity", "XNYS", True),
         ("CN", None, "600519.SH", "equity", "XSHG", True),
         ("HK", None, "00700.HK", "equity", "XHKG", True),
-        ("TW", None, "2330.TW", "equity", "XTAI", False),
+        ("TW", None, "2330.TW", "equity", "XTAI", True),
         ("FX", None, "EURUSD=X", "fx", "24_7", False),
         ("FX", ["precious_metal"], "XAUUSD", "precious_metal", "FX_24_5", False),
     ],

@@ -4,7 +4,7 @@ import { t } from "../i18n";
 import { dir, pct } from "./format";
 import type { BoardInstrument } from "./types";
 
-/** Format display code cleanly: strip leading '^' (Yahoo indices) and preserve full 5-digit HK codes (e.g. 00700.HK). */
+/** Format display code cleanly: strip leading '^' (Yahoo indices) and preserve full HK (5-digit .HK) and TW (.TW/.TWO) suffixes. */
 export function formatDisplayCode(rawCode: string | null | undefined, market?: string): string {
   const raw = (rawCode ?? "").trim();
   if (!raw) return "";
@@ -18,6 +18,10 @@ export function formatDisplayCode(rawCode: string | null | undefined, market?: s
       return `${stem.padStart(5, "0")}.HK`;
     }
     return upper.endsWith(".HK") ? upper : cleaned;
+  }
+  if (market === "TW" || upper.endsWith(".TW") || upper.endsWith(".TWO")) {
+    if (upper.endsWith(".TW") || upper.endsWith(".TWO")) return upper;
+    return cleaned;
   }
   return cleaned.split(".")[0] ?? cleaned;
 }

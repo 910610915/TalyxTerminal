@@ -8,6 +8,7 @@ from talyx_sdk.i18n import t
 from .common import MarketError
 
 FILE = "source-settings.sqlite3"
+VALID_ROLES = frozenset({"preferred", "supplement", "disabled"})
 
 
 class SourceSettings:
@@ -83,3 +84,47 @@ def rename_choice(root, source, name, old, new):
             rename(changed)
             db.execute("UPDATE changes SET original=?, changed=? WHERE call_id=?",
                        (json.dumps(original), json.dumps(changed), call_id))
+
+
+def migrate_enabled_to_role(
+    root,
+    *,
+    usage_billed_ids: frozenset[str] = frozenset({"databento"}),
+) -> int:
+    """Data format 7 -> 8 step: migrate legacy boolean ``enabled`` preferences to single-source ``role``.
+
+    Idempotent: preserves ``enabled`` alongside ``role`` for bidirectional backup compatibility.
+    Returns the number of source records updated.
+    """
+    path = root / FILE
+    if not path.is_file():
+        return 0
+    updated = 0
+    with closing(sqlite3.connect(path)) as db, db:
+        rows = db.execute("SELECT id, settings FROM sources").fetchall()
+        for source_id, raw in rows:
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            changed = False
+            role = record.get("role")
+            if role in VALID_ROLES:
+                expected_enabled = role != "disabled"
+                if record.get("enabled") is not expected_enabled:
+                    record["enabled"] = expected_enabled
+                    changed = True
+            elif "enabled" in record:
+                if record["enabled"] is False:
+                    record["role"] = "disabled"
+                elif source_id in usage_billed_ids:
+                    record["role"] = "supplement"
+                else:
+                    record["role"] = "preferred"
+                changed = True
+            if changed:
+                db.execute("UPDATE sources SET settings=? WHERE id=?", (json.dumps(record), source_id))
+                updated += 1
+    return updated

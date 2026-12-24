@@ -1,42 +1,63 @@
 # Writing Signal, Allocation, and Notebook Code (`talyx_quant`)
 
-Research uses Python 3.13. With no extra packages the interpreter comes from the host environment. Use `quant.read_resources {part:"packages"}` to check the active interpreter. Use `quant.install_packages {mode:"add_requirements", requirements:[...]}` to add packages, or `mode:"from_common_file"` to install from `<userDir>/common/requirements.txt`. This creates an isolated environment without changing the host. New runs and new kernels use the prepared environment. Restarting a kernel discards its variables. In-cell `%pip`, `!pip` and `%conda` are blocked.
+Research runs on Python 3.13. Without extra packages, runs and kernels use the host interpreter. Inspect the environment with `quant.read_resources {part:"packages"}` and install extra packages into an isolated overlay via `quant.install_packages {mode:"add_requirements", requirements:[...]}` or `mode:"from_common_file"` (`<userDir>/common/requirements.txt`). New runs and new kernels pick up the overlay; existing kernels require restart. In-cell `%pip`, `!pip`, and `%conda` are blocked.
 
-> **pandas 3.0 rules**: never read bare `DatetimeIndex.asi8` (use `.as_unit("ms").asi8` or `.as_unit("ns").asi8`); never filter string columns with `dtypes == object` (use `pd.api.types.is_string_dtype`).
+> **pandas 3.0 rules**: never read bare `DatetimeIndex.asi8` (use `.as_unit("ms").asi8` or `.as_unit("ns").asi8`); never check string columns with `dtypes == object` (use `pd.api.types.is_string_dtype`).
+
+---
 
 ## Save, Validate, Run
 
-- Use `signal.py` or `allocation.py` for code mode and `notebook.ipynb` for a notebook. Read `quant.read_object` first. Send its `version` as `expectedVersion` and `projectDigest` as `expectedProjectDigest` when updating a project. On conflict read the current contents and reconcile edits.
-- Save an editable copy of a signal formula with `quant.create_object {kind: "signal", copyOf, writeAsCode: true}`. In-place conversion uses `quant.update_object` with `expectedVersion`, `expectedProjectDigest` and `writeAsCode: true`. An existing handwritten entry is protected. Multi-factor and tabular models have no equivalent formula conversion.
-- Use `quant.validate_object` with `objectId` and the applicable `mode` (formula, code, signal_inputs, universe or sweep). Inspect `valid` and diagnostics. For a normal run use `quant.start_run {mode:"single", objectId}`. Follow the task to completion. Read `quant.read_run` by `runId`, including `part:"materials"` for frozen inputs. `untilLatest` records the date choice and `resolvedUntil` the resolved cutoff. Missing results are distinct from zero.
-- Project parameter declarations use literals. For example, `q.param("window", 20, min=2, max=250)`, `q.choice("horizon", 5, [1, 5, 10])`, `q.table("mix", [{"weight": 0.5}], columns=["weight"])` and `q.pick("signal", None, kinds=("signal",))`. Pass numeric choices as numbers, tables as lists of matching row dictionaries and a selected version as `{"versionId": "..."}`. Declarations can be at module scope or inside callbacks.
-- For a code-selected pool set `data.universe` to `"code"`, supply one of `symbols`, `list` or `index` inside `data.candidates` and send `universeCode` for `universe.py`. Define `select_universe(as_of, candidates)`. The timestamp is UTC. Return unique `row["instrumentId"]` values from the visible candidates. For a historical index omit `index.at` to follow membership through time.
-- On demand, `quant.analyze_run {kind:"lookahead", runId}` replays code on truncated samples. Compare the cutoffs actually checked. An inconclusive result can mean too little evidence or nondeterministic output. Execution errors require separate investigation.
+- Entry files: `signal.py` (signal code mode), `allocation.py` (allocation code mode), `universe.py` (optional code universe), and `notebook.ipynb` (notebook).
+- Read `quant.read_object` first and pass `version` as `expectedVersion` and `projectDigest` as `expectedProjectDigest` to `quant.update_object` or `quant.write_cell`. Reread on conflict.
+- Formula-to-code conversion: `quant.create_object {kind:"signal", copyOf, writeAsCode:true}` creates a code copy; `quant.update_object {..., writeAsCode:true}` converts in place without overwriting an existing handwritten script. Multi-factor and tabular ML signals do not convert from a single formula.
+- Validate before running with `quant.validate_object {mode:"formula"|"code"|"universe"|"signal_inputs"|"sweep"|"notebook_extract", ...}`. Start runs with `quant.start_run {mode:"single"|"sweep", objectId, ...}`. If `start_run` returns `payment_required` (HTTP 402), no failed run record is created — estimate and fetch the paid batch via `market.estimate_fetch` + `market.fetch(billing="paid", maxCostUsd=...)`, then retry.
+- Parameter declarations use literals (`q.param`, `q.choice`, `q.table`, `q.pick`) at module scope or inside callbacks.
+- **Code-selected universe (`universe.py`)**: set `data.universe = "code"`, supply one of `symbols`, `list`, or `index` under `data.candidates`, and define `select_universe(as_of, candidates, facts)` (backward-compatible with 2-arg `select_universe(as_of, candidates)`). `as_of` is UTC; `facts` is a strictly causal `MarketFactsView` (backed by frozen `shares`/`st`/`fx`). Return unique `row["instrumentId"]` values present in `candidates`.
+- Check for unintended future leakage on demand via `quant.analyze_run {kind:"lookahead", runId}`.
 
 ---
 
 ## 1. Signal Research (`kind: "signal"`)
 
-Formula, multi-factor, tabular ML and Python signals use the same frozen bars and decision clock. The cross-section is available when its last required bar is known. Within each observation, membership, listing age in trading sessions, halts and the liquidity cutoff are applied before cross-sectional ranking and neutralization. Ties retain their average rank. Individual price windows may use earlier history. Price inputs follow the selected raw, split or split-and-dividend adjustment at the observation. Mixed-currency turnover and capitalization comparisons use known USD rates. Returns use the asset’s economic price change including splits and cash distributions.
+Formula (`mode:"formula"`), multi-factor (`mode:"multi_factor"`), tabular ML (`mode:"tabular_ml"`), and Python code (`mode:"code"`, `signal.py`) share the same frozen bar panel, universe filtering, causal FX conversion, and evaluation engine.
 
-- Delay and holding periods count source bars. `close_to_close` and `next_open_to_next_open` use the first permitted event at or after the decision. The open clock always waits for at least the next bar. Pass `run.costBps` as a one-way rate in basis points and `run.borrowPct` as an annual percentage.
-- The metrics `predictedDays`, `labelledDays`, `pairedPeriods` and `validIcDays` count periods with scores, labels, both, and defined rank IC respectively. A valid IC needs three paired names and variation on both sides. Daily portfolio statistics compound intraday observations before annualization.
-- Group forward returns and the high-minus-low spread describe fixed-horizon outcomes. Event paths span five bars before through twenty after the signal close. Portfolio curves separately follow marked holdings. Each new cohort targets 1/H of equity for holding period H. The long-short portfolio targets half that amount per side. Positions drift until expiry. Fees use the absolute net trade in each instrument, including the initial trade, and borrowing uses actual short exposure and elapsed time. Legacy reports retain the original estimates with full exposure per leg.
-- Use `quant.read_run_table {runId, table:"crossSection", date:"2024-06-14", filter:{instrument:instrumentId}}` to inspect `value` and `forwardReturn`. An ISO instant in `date` selects `barOpenAt` for an intraday bar. Continue using `nextCursor`. Published score tables exclude forward labels. `availableAt` is inclusive and `validUntil` exclusive. Internal scores expire at the next expected source update, including when that update produces no score. An import can map an explicit timestamp column to `validUntil`. Otherwise the first applicable decision consumes that observation. Historical queries use `asOf` to limit availability, so an expired score remains available for review.
+- Within each cross-section, membership, listing age (trading sessions), halts (zero-volume FX symbols are not misclassified as halted), and liquidity filters are applied before ranking or neutralization. Ties receive average rank.
+- Delay and holding periods count source bars. `returnClock` supports `close_to_close` and `next_open_to_next_open` (never fills halted stocks). `run.costBps` is a one-way rate in bps; `run.borrowPct` is annual short-borrow percent.
+- Inspect coverage via `predictedDays`, `labelledDays`, `pairedPeriods`, and `validIcDays` (rank IC requires at least 3 valid pairs with variation on both sides).
+- Simulated portfolios open a fresh `1/H` cohort each period (for long-short, `1/(2H)` per side) while existing cohorts drift until expiry; fees charge on net traded notional per instrument (including initial entry), and borrow accrues on actual short exposure.
+- Inspect per-date scores and realized forward returns via `quant.read_run_table {runId, table:"crossSection", date:"2024-06-14"}`. Published signal snapshots exclude forward labels and enforce strict `availableAt <= asOf` and exclusive `validUntil`.
+- **Read-only batch formula screening (`quant.evaluate_formulas`)**: evaluate 1–200 candidate formulas in one call against an existing `freezeId` or inline `data` (supports `cacheOnly: true`), returning ranked IC/ICIR/Newey-West t/long-short/turnover metrics with per-formula error isolation and optional cross-sectional rank correlation against published Library signal snapshots (`compareLibraryVersionIds` or `compareAllLibrarySignals`) without creating objects or runs.
 
-### 47 Formula Operators and 8 Price Fields
-- **Fields (8)**: `$open`, `$high`, `$low`, `$close`, `$volume`, `$turnover`, `$vwap`, `$amount`.
-- **Real `$vwap`**: computed as `(raw_turnover / raw_volume) * (adj_close / raw_close)` guarded by `raw_volume > 0`, `raw_close > 0`, `raw_turnover > 0`, and `[raw_low, raw_high]` range check. Missing or degenerate turnover leaves `$vwap` as `NaN`. `$amount` may use close times volume when turnover is unavailable.
-- **47 operators**. Signal expressions such as `CSRank($close / Ref($close, 20) - 1)` restrict lags to past or current observations. A training label can explicitly look ahead.
-  - Over time (24): `Ref`, `Mean`, `Sum`, `Std`, `Var`, `Skew`, `Kurt`, `Max`, `Min`, `Med`, `Mad`, `Slope`, `Rsquare`, `Resi`, `Rank` (mapped to `[0, 1]`), `Count`, `EMA`, `WMA`, `IdxMax`, `IdxMin`, `Delta`, `Quantile`, `Corr`, `Cov`.
+### Formula Fields (17 Market Fields + 37 PIT Fundamental Metrics + Raw & Derived Series) & 47 Operators
+
+- **Standard OHLCV & Valuation Fields (8)**: `$open`, `$high`, `$low`, `$close`, `$volume`, `$turnover`, `$vwap`, `$amount` (`$industry`, `$size`, `$shares` for neutralization/grouping).
+  - Real `$vwap` computes `(raw_turnover / raw_volume) * (adj_close / raw_close)` and stays `NaN` whenever real `turnover` is missing, degenerate, or outside `[low, high]` — never approximated by `(H+L+C)/3`.
+- **37 PIT Fundamental Fields (strict `knownAt <= barCloseAt`, stale-decayed at 195/230d quarterly or 400/510d annual)**:
+  - **29 Market-stored accounting metrics**: `$revenue_ttm`, `$revenue_q`, `$gross_profit_ttm`, `$operating_income_ttm`, `$ebitda_ttm`, `$net_income_ttm`, `$net_income_q`, `$eps_ttm`, `$ocf_ttm`, `$fcf_ttm`, `$rd_expense_ttm`, `$dividends_paid_ttm`, `$revenue_yoy`, `$net_income_yoy`, `$eps_yoy`, `$total_assets_mrq`, `$total_liabilities_mrq`, `$book_value_mrq`, `$cash_mrq`, `$net_debt_mrq`, `$roe_ttm`, `$roa_ttm`, `$gross_margin_ttm`, `$net_margin_ttm`, `$operating_margin_ttm`, `$rd_to_revenue_ttm`, `$debt_to_assets`, `$debt_to_equity`, `$current_ratio`. Pure stored metrics freeze only `financials` (plus `corporate_actions` for `$eps_yoy`).
+  - **8 Dynamic valuation metrics**: `$market_cap`, `$pe_ttm`, `$pb_mrq`, `$ps_ttm`, `$pcf_ttm`, `$ev_ebitda`, `$fcf_yield`, `$dividend_yield` (auto-bind `shares` & `corporate_actions`; reporting-to-trading FX converts causally; SEC 20-F ADRs blank #30–#36 to `NaN` while preserving cash `$dividend_yield`).
+  - **Filing dates (`data.filingDateMode`) & raw fields (`data.rawFinancials`)**: set `data.filingDateMode` to `"strict"` (default, actual filing date only) or `"statutory_lag"` (statutory deadline when unavailable). Declare up to 20 source-native metrics in `data.rawFinancials` (`[{"alias": "def_rev", "metric": "raw:sec:us-gaap:DeferredRevenue", "source": "sec", "periodKind": "MRQ"}]`) and reference them in formulas as `$raw_fin.<alias>`.
+  - **60 s background download guard**: runs whose missing financials/shares exceed 60 s return `fill_too_large`; interactive callers can re-invoke `quant.start_run(..., autoFillFinancials=true)` to run a visible `market.fetch(billing="free")` job and start automatically upon completion.
+- **Bar Order-Flow & Spread Fields (4, newly plumbed from Market)**:
+  - `$buy_volume` — taker buy volume per bar (`NaN` when not supplied by Market).
+  - `$sell_volume` — taker sell volume per bar (`NaN` when not supplied by Market).
+  - `$delta` — order-flow volume delta (`$buy_volume - $sell_volume`).
+  - `$spread` — bar bid-ask price spread (`NaN` when not supplied by Market).
+- **Derivatives & Custom Market Series (point-in-time `knownAt <= closeAt`)**:
+  - Request in `data.extras`: `$open_interest`, `$long_short_account_ratio`, `$top_trader_account_ratio`, `$top_trader_position_ratio`, `$taker_volume`.
+  - Request custom Market `derived_value` series in `data.derivedSeries` (`[{"provider": "demo", "key": "alpha", "scope": "instrument"|"global"}]`) and reference them in formulas as `$derived.<provider>.<key>` (or `$derived.<alias>`).
+- **47 Operators**:
+  - Over time (24): `Ref`, `Mean`, `Sum`, `Std`, `Var`, `Skew`, `Kurt`, `Max`, `Min`, `Med`, `Mad`, `Slope`, `Rsquare`, `Resi`, `Rank` (`[0, 1]`), `Count`, `EMA`, `WMA`, `IdxMax`, `IdxMin`, `Delta`, `Quantile`, `Corr`, `Cov`.
   - Across names (5): `CSRank`, `CSZScore`, `CSDemean`, `IndRank`, `Neutralize`.
-  - Math and logic (16): `Abs`, `Log`, `Sign`, `Power`, `If`, `Greater`, `Less`, `Gt`, `Ge`, `Lt`, `Le`, `Eq`, `Ne`, `And`, `Or`, `Not`.
+  - Math & logic (16): `Abs`, `Log`, `Sign`, `Power`, `If`, `Greater`, `Less`, `Gt`, `Ge`, `Lt`, `Le`, `Eq`, `Ne`, `And`, `Or`, `Not`.
   - Other series (2): `ChangeInstrument`, `TResample`.
-- **`Alpha158` (157 columns)**: permanently fixed at **157 columns** (excludes `VWAP0` to prevent feature drift across sources with differing `turnover` availability).
-- **Multi-factor**. In `mode:"multi_factor"` bind signal versions in `params.inputs`, for example `[{"versionId":"..."}, {"versionId":"..."}]`. Select `weighting` from `equal`, `rolling_ic` or `rolling_icir`. Rolling weights use only settled labels. `negativeIc` permits sign flips or clips at zero. Weights are normalized by total absolute weight and renormalized for missing inputs subject to `minCoverage`.
-- The tabular models `lightgbm`, `xgboost`, `catboost`, `ridge`, `lasso` and `linear` fit transformations exclusively on the training sample. Every training and validation label must settle by the first decision of the next segment. Use `params.labelFormula` for a custom training target such as `Ref($close,-5)/$close-1`. Models need at least 20 training rows. When windows overlap, each decision uses the newest successfully trained model. Window results list the effective dates, coverage, skipped windows and baseline IC.
-- Python signals can call `data.formula("Mean($close, 5)")` to share the formula evaluator, warm-up and missing-value rules. Bind `libraryInputs` by name to immutable version IDs, then use `data.library(name)` for aligned scores. An adjusted-price calculation may be evaluated repeatedly at corporate action boundaries. Keep `compute` deterministic and independent of external state.
-- **Custom Code (`mode: "code"`, `signal.py`)**:
+- **Alpha158 (157 columns)**: permanently fixed at 157 columns (`VWAP0` excluded to avoid cross-source feature drift).
+- **Multi-Factor (`mode:"multi_factor"`)**: bind signal snapshot versions in `params.inputs` (`[{"versionId":"..."}, ...]`); choose `equal`, `rolling_ic`, or `rolling_icir` (rolling weights use only settled labels).
+- **Tabular ML (`mode:"tabular_ml"`)**: `lightgbm`, `xgboost`, `catboost`, `ridge`, `lasso`, `linear`. Preprocessing fits strictly inside each training fold, and train/validation/test splits isolate by label settlement time. Supports custom `params.labelFormula` (e.g. `Ref($close, -5) / $close - 1`).
+
+### Custom Signal Code (`mode: "code"`, `signal.py`)
+
+`compute(data)` receives a `ResearchData`-like panel exposing `.open`, `.high`, `.low`, `.close`, `.volume`, `.raw_*`, `.turnover`, `.vwap`, `.amount`, `.size`, `.shares`, `.industry`, `.buy_volume`, `.sell_volume`, `.delta`, `.spread`, `.extra(name)`, `.formula("...")`, and `.library(name)` (for pinned `libraryInputs`):
 
 ```python
 import talyx_quant as q
@@ -45,31 +66,31 @@ WINDOW = q.param("window", 20, min=2, max=250, step=1, label="Lookback")
 
 
 def compute(data):
-    # Return a wide (date x asset) DataFrame of cross-sectional scores known at bar close.
-    return data.close.pct_change(WINDOW, fill_method=None)
+    """Return a wide (date x asset) DataFrame of causal cross-sectional scores."""
+    mom = data.close.pct_change(WINDOW, fill_method=None)
+    imbalance = data.delta / data.volume.replace(0.0, float("nan"))
+    return q.ops.CSRank(mom) + 0.25 * q.ops.CSRank(imbalance.fillna(0.0))
 ```
 
 ---
 
 ## 2. Portfolio Allocation (`kind: "allocation"`)
 
-Choose `mode:"standard"` or `mode:"code"` (`allocation.py`). Use daily data. Combine `data.symbols` with `params.pool` entries such as `{"versionId":"...", "group":"Strategies"}` for published strategy returns. `data.start` and `data.end` also bound strategy-only pools. Prior observations can warm up the estimator.
+Choose `mode:"standard"` or `mode:"code"` (`allocation.py`) on daily data. Market prices always use total-return (`split_dividend`) coordinates. Mix `data.symbols` with `params.pool` entries referencing published `strategy_returns` snapshots (`{"versionId":"...", "group":"Strategies"}`) or workspace strategy objects (which pin their latest completed single run as `resolvedRunId`; publish the strategy snapshot before publishing the allocation snapshot).
 
-### Method capabilities and units
+### Standard Methods & Units
 
-Use `quant.read_object` with `part="options"` for the supported fields of each objective.
-
-- `min_risk`, `max_ratio`, `max_utility`, `max_return`, `risk_parity`, `risk_budget`, `max_diversification` and `benchmark_tracking` accept individual and group limits and a planned turnover limit. Homogeneous objectives require a positive scaling budget for that limit.
-- `hrp`, `herc` and `schur` support individual bounds only. `equal_weight`, `inverse_volatility` and `nco` reject these constraints.
-- Enter weights, exposures, risk budgets and `max_turnover` as percentages. Enter one-way group fees in basis points from 0 through 500, e.g. `params.costs` of `[{"group":"Stocks","bps":10}]`. Defaults are 0 for Strategies, 5 for Stocks, Bonds and Funds, and 10 for other groups. Reported strategy returns retain their published basis. Group fees apply only to trades by the allocation. The default risk-free rate is zero.
-- `lookback` and `ew_half_life` are trading days. Cross-market pools default to complete weeks ending on Friday. Missing observations can delay the first rebalance. No estimator changes frequency to fill a short sample. Group risk budgets default to equal shares across groups and then within groups. CVaR and CDaR contributions use the optimization confidence.
-- Decisions use only data available at the common close. Execution follows at the next common trading close. Unavailable holdings remain valued and consume budget. Tradable exits incur turnover and fees. A failed solve stops the run without changing constraints.
-- Planned turnover is half the sum of absolute changes from the drifted weights visible at decision time. Initial investment from cash is charged but exempt from the limit. Actual turnover reflects price drift through the execution close. Period tables store weights, turnover and costs as fractions. The report converts cost to bps.
-- An empty benchmark selects equal weight with the same pool eligibility, currency, dates and group fees. Net performance and attribution include initial trading costs. Shock targets use `asset:<column>` or `group:<name>` to distinguish matching labels.
-
-For a sweep, supply one or two axes to `validate_object` and `start_run` with `mode:"sweep"`. An axis like `{"name":"group_max:Stocks","values":[20,40]}` sets a group cap for a supporting method. Read `table:"cells"` and choose a completed `cell`. Use that cell for apply or publication. Allocation cells already store their period weights.
+Check `quant.read_object {objectId, part:"options"}` for exact field support:
+- **14 standard methods**:
+  - Support individual bounds, group limits, and planned `max_turnover`: `min_risk`, `max_ratio`, `max_utility`, `max_return`, `risk_parity`, `risk_budget`, `max_diversification`, `benchmark_tracking`.
+  - Support individual bounds only: `hrp`, `herc`, `schur`.
+  - Reject bounds/turnover caps: `equal_weight`, `inverse_volatility`, `nco`.
+- Weights, exposures, risk budgets, and `max_turnover` are entered in **percent**; one-way group fees in **bps** (`0`–`500`, defaults: 0 Strategies, 5 Stocks/Bonds/Funds, 10 other). Cash (`sum(w) <= net`) earns 0% unless `riskFree` is configured.
+- Decisions use only data known at the common close and execute at the next common trading close. Rebalance cadence supports `daily`, `weekly`, `monthly`, `quarterly`, `yearly`. Cross-timezone pools default to complete weeks ending Friday.
+- Parameter sweeps accept one or two axes (including group caps like `{"name":"group_max:Stocks","values":[20,40]}`).
 
 ### Custom Allocation Code (`allocation.py`)
+
 Write a plain free function (no base class required):
 
 ```python
@@ -79,13 +100,14 @@ import pandas as pd
 def weights(returns_window: pd.DataFrame, prev_weights: pd.Series, ctx=None) -> pd.Series:
     """Compute target portfolio weights for the current rebalance date.
 
-    The window contains eligible columns only. Strategy columns use version IDs.
-    ctx provides date, decision_at, benchmark_window, groups, prices, locked and
-    available_budget. Absolute prices use the decision date as adjustment anchor.
+    ctx provides date, decision_at, benchmark_window, groups, prices (adjusted to decision_at),
+    locked, and available_budget.
     """
     inv_vol = 1.0 / returns_window.std().replace(0.0, float("nan"))
     inv_vol = inv_vol.fillna(0.0)
     total = float(inv_vol.sum())
+    if total <= 0.0:
+        return pd.Series(0.0, index=returns_window.columns)
     return ctx.available_budget * inv_vol / total
 ```
 
@@ -93,38 +115,25 @@ def weights(returns_window: pd.DataFrame, prev_weights: pd.Series, ctx=None) -> 
 
 ## 3. Notebook Interactive SDK (`q.*`)
 
-Each active notebook has a Python 3.13 kernel with `talyx_quant` imported as `q`. Variables persist across executions in that session.
+Each active notebook runs a Python 3.13 kernel with `talyx_quant` pre-imported as `q` (and the Rust strategy engine available on `sys.path` inside the kernel process).
 
-### Editing and running cells
+### Editing & Executing Cells via Public Actions
+1. `quant.read_object {objectId, part:"notebook"}` (follow `nextCursor`).
+2. `quant.write_cell {objectId, expectedVersion, expectedProjectDigest, op:"add"|"replace"|"delete"|"move", ...}`.
+3. `quant.run_cell {objectId, cellId, timeoutSeconds:30}`. If `waitExpired` is reported in progress, keep polling the **same** `taskId` via `platform.tasks.get` (or cancel via `platform.tasks.cancel`); never resubmit on timeout.
+4. `quant.read_object {objectId, part:"kernel"}` inspects variables and running executions; interrupt an exact execution via `quant.control_notebook_kernel {objectId, op:"interrupt", sessionId, executionId}`.
 
-1. Read `quant.read_object {objectId, part:"notebook"}`. Follow `nextCursor` with `cursor`. A large cell may have a source preview and a file containing the full cell.
-2. Send `quant.write_cell {objectId, expectedVersion, expectedProjectDigest, op:"add", cellType:"code", source:"print(42)"}`. For replace, move or delete, pass the existing `cellId`. For insertion after another cell use `position:"after"` and `afterCellId`. Refresh both baselines after writes.
-3. Start `quant.run_cell {objectId, cellId, timeoutSeconds:30}`. A deadline marks `waitExpired` in progress. Continue polling the same `taskId` through `platform.tasks.get`. Cancel queued work through `platform.tasks.cancel`. Do not resubmit on timeout or uncertain execution. A completed calculation may have `saved:false` if the document changed. Check output persistence separately.
-4. Read `quant.read_object {objectId, part:"kernel"}` for the session and running executions. Pass `variableName`, `cursor` and `limit` for variable rows. Interrupt the exact execution with `quant.control_notebook_kernel {objectId, op:"interrupt", sessionId, executionId}`. Prior effects can remain. Stop and restart clear in-memory state.
+### `q.*` API Inside Notebook Cells
+- **`q.data(symbols=..., timeframe="1d", start="2024-01-01", end=None, *, list=None, index=None, adjustment="split_dividend", extras=None, filing_date="strict", raw_financials=None)`**: freezes via `quant.freeze_research_bars` (supports `1s`–`1d` and extras including `financials`, `shares`, `corporate_actions`, `open_interest`, `long_short_account_ratio`, `top_trader_account_ratio`, `top_trader_position_ratio`, `taker_volume`, `derived_value`) and returns `ResearchData` with `.open`/`.high`/`.low`/`.close`/`.volume`, `.raw_*`, `.turnover`, `.vwap`, `.amount`, `.buy_volume`, `.sell_volume`, `.delta`, `.spread`, `.fundamentals` (dict of aligned `(date x symbol)` DataFrames for all 37 metrics + declared `raw_fin.<alias>`), `.extra(name)`, `.timeframe`, `.annualization`, `.instruments`.
+- **`q.run(run_id, *, cell=None)`**: returns a `RunHandle` with `.metrics`, `.warnings`, `.data` (including frozen extras & `.fundamentals`), `.table(name, ...)`, `.part(name)`, and `run["trades"]` indexing.
+- **`q.backtest(strategy, params=None, *, data=None, symbols=None, timeframe="1d", start=None, end=None, run_settings=None, temp_signal=None, filing_date="strict", raw_financials=None, ...)`**:
+  - Pass a Python `Strategy` class/instance to run the Rust strategy engine directly in-kernel (preserving cell closures and auto-detecting `ctx.fundamentals` to freeze `financials`/`shares`/`corporate_actions` with `filing_date`/`raw_financials`) over `data` (or auto-frozen `symbols`);
+  - Or pass a saved strategy `objectId`/name string to run `quant.start_run(mode="notebook_backtest")` (staging `temp_signal` in Quant's private per-run directory and forwarding `filingDateMode`/`rawFinancials`).
+- **`q.evaluate_signal(signal, research_data, *, holding=5, delay=1, return_clock="close_to_close", groups=5, cost_bps=5.0, borrow_pct=0.0, ...)`**: evaluates a cross-sectional signal DataFrame in-kernel and returns a rich `SignalEvaluation`.
+- **`q.show_in_chart(target, *, symbol=None, timeframe=None, chart_id=None, title=None)`**: sends a `RunHandle` or custom layer dict to the optional Chart module (large layers transfer via `FileRef`).
+- **`q.allocate(settings, returns=frame, weights_fn=None, estimator=None, benchmark=None, risk_free=None)`**: runs an in-memory allocation backtest.
+- **`q.library.read(...)`** and **`q.library.publish(...)`**: read (`availableAt <= asOf`) or publish immutable snapshots (`signal` or `strategy_returns`, requiring explicit timing and, for `strategy_returns`, `currency`, `calendar_id`, and `net_of_cost`).
 
-### `q.*` API inside Notebook Cells
-- **`q.data(symbols=..., timeframe="1d", start="2024-01-01", end=None, *, list=None, index=None, adjustment="split_dividend", extras=None)`**:
-  Supply `start` and exactly one of `symbols`, `list` or `index`. Choose `raw`, `split` or `split_dividend`. Notebook adjusted views use the last available multiplier in the requested range as anchor. Use the formal engine for decision-time replay. Check `data.info["coverage"]` and `data.instruments` for coverage and venue identity. Returns a `ResearchData` object exposing `.open`, `.high`, `.low`, `.close`, `.volume`, `.raw_open`, `.raw_high`, `.raw_low`, `.raw_close`, `.raw_volume`, `.turnover`, `.amount`, real `.vwap` (`NaN` when real turnover is absent), `.timeframe`, `.annualization`, and `.instruments`.
-- **`q.run(run_id, *, cell=None)`**:
-  Reads a saved summary and materials (`quant.read_run`), preserving the selected sweep cell and returning a `RunHandle` with `.metrics`, `.warnings`, `.data` (lazy `ResearchData`), `.table(name, start=, end=)` (`quant.read_run_table`), `.part(name)`, and `run["trades"]` indexing.
-- **`q.backtest(strategy, params=None, *, temp_signal=None, signal_param="signal", timing_rule="closeAt", available_at_col=None)`**:
-  Takes a strategy object ID or unique name in the current workspace. Calls `quant.start_run(mode="notebook_backtest")`, stages any `temp_signal` DataFrame as Parquet inside Quant's per-run private staging directory (never system TEMP, cleaned automatically), polls `platform.tasks.get(taskId)` (cancelling via `platform.tasks.cancel(taskId)` on `KeyboardInterrupt`), and returns a `RunHandle`.
-- **`q.library.read(name=None, *, version_id=None, version=None, start=None, end=None, as_of=None, date=None, symbols=None, field=None, order=None)`**:
-  Returns a `LibraryValues` DataFrame with `.meta`. Pass a fixed `version_id`. Use `date` for an observation day or instant, or `start` and `end` for a range. Supply `as_of` to restrict `availableAt <= asOf`, for example `q.library.read(version_id=vid, date="2024-06-14", as_of="2024-06-14T07:00:00Z")`.
-- **`q.library.publish(data, name=None, *, kind="signal", item_id=None, columns=None, market_hint=None, timing_rule=None, non_trading_day="previous_close", timezone=None, currency=None, calendar_id=None, net_of_cost=None, on_unmatched="error", resolutions=None, note=None)`**:
-  Publishes a DataFrame/Series (staged as Parquet in Quant's per-run private staging directory and cleaned on exit) or workspace file via `quant.publish_snapshot(source="from_import")`. Always requires explicit timing (`availableAt` column or `timing_rule="closeAt"|"openAt"`) and, for `kind="strategy_returns"`, explicit `currency`, `calendar_id`, and `net_of_cost`.
-
-- **`q.allocate(settings, returns=frame, weights_fn=None, estimator=None, benchmark=None, risk_free=None)`** runs on an in-memory return panel. Use at most one custom fitter. Prepare the calendar, FX conversion and data availability yourself. Provide the selected benchmark and any required risk-free series.
-
-### Extracting notebook cells
-
-1. Preview with `quant.validate_object {mode:"notebook_extract", objectId, cells, targetKind:"signal"}`. Other targets are `allocation` and `strategy`. Choose existing code cell IDs once each. Include imports, helpers and the target entry. Use literal `q.data` inputs. Standalone exploratory plots stay in the notebook.
-2. Check `valid`, `conflicts`, `notTaken`, extracted code, data, parameters and pinned `libraryInputs`. Fix missing dependencies in the notebook and preview again. Static checks cannot verify arbitrary runtime dependencies.
-3. Send `quant.create_object {kind:"signal", name, fromNotebook:{objectId, cells, previewDigest, expectedVersion, expectedProjectDigest}}` using the same target and cells and all three fields from the preview. Refresh the preview if the source changed. The new project runs independently of the kernel.
-
-### Publishing and maintaining snapshots
-
-- Publish saved values with `quant.publish_snapshot {source:"from_run", runId, name}`. For a sweep include a successful `cell`. Signal snapshots hold scores, strategy snapshots hold daily returns and allocation snapshots hold weights.
-- For CSV or Parquet call `quant.preview_snapshot_import` with a workspace file path, kind, column mapping and timing. Preserve codes as strings. Date-only values use the trading day. Map `columns.availableAt` or choose `timingRule` explicitly. For strategy returns include `currency`, `calendarId` and `netOfCost`. Page through unresolved rows with unchanged inputs, `previewId` and `cursor`. Submit `source:"from_import"` with that `previewId` and `resolutions` keyed by `rowKey`. Check skipped counts.
-- Inspect `canRerun` and `rerunReason` in `quant.read_library`. Use `quant.publish_snapshot {source:"rerun", itemId, baseVersionId}` to run the selected parent's saved recipe and upstream versions. Omission selects the latest version at admission. A fixed end stays fixed. Imported versions require a new file. To retrieve a committed publication after losing its receipt, use the same original `requestId` and arguments in the same workspace.
-- New versions leave downstream bindings unchanged. Use `quant.manage_library {op:"switch_refs", fromVersionId, toVersionId, objectIds}` for the selected objects. Before deleting, page through `quant.read_library {part:"delete_impact", versionId}`. Respect `impact.blocked`. If only independent reports remain, explain the loss of apply and rerun, obtain confirmation, then pass `impact.confirmationToken` as `confirmationToken` to `quant.manage_library {op:"delete_version", versionId, confirmationToken}`. A stale confirmation requires a fresh review.
+### Extracting Notebook Cells & Managing Snapshots
+- **Extract to formal project**: preview with `quant.validate_object {mode:"notebook_extract", objectId, cells, targetKind:"signal"|"allocation"|"strategy"}`, resolve any `conflicts`/`notTaken`, then call `quant.create_object {kind, name, fromNotebook:{objectId, cells, previewDigest, expectedVersion, expectedProjectDigest}}`.
+- **Publish & maintain snapshots**: `quant.publish_snapshot` (`from_run` with completed `cell` for sweeps, `from_import` after `preview_snapshot_import`, or `rerun` with optional `baseVersionId` and `requestId` for idempotent recovery). Switch downstream bindings with `quant.manage_library {op:"switch_refs", fromVersionId, toVersionId, objectIds}`. Before deleting, check `quant.read_library {part:"delete_impact", versionId}` and pass `impact.confirmationToken` to `quant.manage_library {op:"delete_version", versionId, confirmationToken}`.

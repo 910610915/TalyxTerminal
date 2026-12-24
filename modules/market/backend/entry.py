@@ -226,8 +226,358 @@ async def upgrade_v7_global_watchlists_and_daily_store(ctx):
     await asyncio.to_thread(upgrade)
 
 
+def _usage_billed_ids_from_manifest() -> frozenset[str]:
+    """Read declared ``usageBilled`` source IDs from ``talyx.module.json`` without hardcoding source names."""
+    import json
+
+    manifest_path = Path(__file__).resolve().parent.parent / "talyx.module.json"
+    if not manifest_path.is_file():
+        return frozenset()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ids: set[str] = set()
+    for item in (manifest.get("provides") or {}).get("market.data_source") or ():
+        desc = item.get("descriptor") or {}
+        if desc.get("usageBilled"):
+            ids.update(str(sid) for sid in (desc.get("sourceIds") or ()))
+    return frozenset(ids)
+
+
+def _load_mt5_points(root: Path) -> tuple[dict[tuple[str, str], float], dict[str, float]]:
+    from .store import DocumentStore
+
+    by_server_symbol: dict[tuple[str, str], float] = {}
+    by_symbol_only: dict[str, list[float]] = {}
+    if not (root / "mt5-cache").is_dir():
+        return by_server_symbol, {}
+    docs = DocumentStore(root, "mt5-cache")
+    for doc_id in docs.ids():
+        if not doc_id.startswith("specs-"):
+            continue
+        doc = docs.read(doc_id)
+        if not isinstance(doc, dict) or not isinstance(doc.get("symbols"), dict):
+            continue
+        server = str(doc.get("server") or doc_id[len("specs-") :]).strip()
+        for sym_name, spec in doc["symbols"].items():
+            if not isinstance(spec, dict):
+                continue
+            raw_point = spec.get("point")
+            point = (
+                float(raw_point)
+                if isinstance(raw_point, (int, float)) and raw_point > 0
+                else float(10.0 ** (-int(spec["digits"])))
+                if isinstance(spec.get("digits"), int) and spec["digits"] >= 0
+                else None
+            )
+            if point is None or point <= 0:
+                continue
+            sym_key = str(sym_name).strip()
+            if server:
+                by_server_symbol[(server, sym_key)] = point
+                by_server_symbol[(server.lower(), sym_key.lower())] = point
+            by_symbol_only.setdefault(sym_key.lower(), []).append(point)
+    unique = {sym: vals[0] for sym, vals in by_symbol_only.items() if len(set(vals)) == 1}
+    return by_server_symbol, unique
+
+
+def _resolve_mt5_point(
+    record: dict | None,
+    by_server_symbol: dict[tuple[str, str], float],
+    unique_by_symbol: dict[str, float],
+) -> float | None:
+    if record is None:
+        return None
+    venue = str(record.get("venueId") or "")
+    server = venue.split(":", 1)[1] if venue.lower().startswith("mt5:") and ":" in venue else ""
+    for sym in (str(record.get("nativeId") or "").strip(), str(record.get("symbol") or "").strip()):
+        if not sym:
+            continue
+        point = (
+            by_server_symbol.get((server, sym)) or by_server_symbol.get((server.lower(), sym.lower()))
+            if server
+            else None
+        )
+        if point is None:
+            point = unique_by_symbol.get(sym.lower())
+        if point is not None:
+            return point
+    return None
+
+
+def _migrate_mt5_spread_series(root: Path, series_store) -> None:
+    import numpy as np
+    from talyx_sdk.atomic import write_json_atomic
+
+    from vocabulary.identity import timeframe_nanoseconds
+
+    from .common import NS
+    from .identity import IdentityStore
+
+    by_server_symbol, unique_by_symbol = _load_mt5_points(root)
+    identity_path = root / "identity.sqlite"
+    identity = IdentityStore(identity_path) if identity_path.is_file() else None
+    try:
+        for key in list(series_store.keys(environment=None)):
+            if key.import_id is not None or key.capability != "ohlcv":
+                continue
+            step_ns = timeframe_nanoseconds(key.timeframe or "1d")
+            if step_ns is not None and step_ns < 60 * NS:
+                continue
+            pointer = series_store.pointer(key)
+            if not pointer or pointer.get("source") != "mt5" or pointer.get("spreadUnit") == "price":
+                continue
+            record = identity.record(key.instrument_id) if identity is not None else None
+            point = _resolve_mt5_point(record, by_server_symbol, unique_by_symbol)
+            all_cols = series_store.read(key)
+            if all_cols and "spread" in all_cols and len(all_cols["spread"]):
+                raw_spread = np.asarray(all_cols["spread"], dtype=np.float64)
+                converted = (
+                    raw_spread * point
+                    if point is not None and point > 0
+                    else np.full(len(raw_spread), np.nan, dtype=np.float64)
+                )
+                series_store.replace(
+                    key,
+                    {**all_cols, "spread": converted},
+                    list(pointer.get("spans") or ()),
+                    "mt5",
+                )
+            with series_store.lock(key):
+                latest_ptr = series_store.pointer(key)
+                if latest_ptr is not None and latest_ptr.get("spreadUnit") != "price":
+                    latest_ptr = {**latest_ptr, "spreadUnit": "price"}
+                    write_json_atomic(series_store.directory(key) / "pointer.json", latest_ptr)
+                    with series_store._pins:
+                        series_store._pointers[key] = latest_ptr
+    finally:
+        if identity is not None:
+            identity.close()
+
+
+def purge_legacy_yfinance_precious_series(root: Path, series_store) -> int:
+    """Idempotently remove legacy Yahoo Finance cached series for FX precious metals (migrated to Dukascopy)."""
+    from .identity import IdentityStore
+
+    identity_path = root / "identity.sqlite"
+    if not identity_path.is_file():
+        return 0
+    removed = 0
+    identity = IdentityStore(identity_path)
+    try:
+        for key in list(series_store.keys(environment=None)):
+            if key.import_id is not None:
+                continue
+            pointer = series_store.pointer(key)
+            if not pointer or pointer.get("source") != "yfinance":
+                continue
+            record = identity.record(key.instrument_id)
+            if (
+                record is not None
+                and record.get("venueId") == "FX"
+                and record.get("assetClass") == "precious_metal"
+            ):
+                series_store.delete(key)
+                removed += 1
+    finally:
+        identity.close()
+    return removed
+
+
+async def upgrade_v8_hf_roles_and_spread(ctx):
+    """Upgrade data_format 7 -> 8:
+    1. Idempotently split legacy monthly (YYYY-MM) ``quotes`` Parquet parts into daily (YYYY-MM-DD) parts.
+    2. Migrate ``source-settings.sqlite3`` legacy boolean ``enabled`` preferences into ``role`` (preserving ``enabled``).
+    3. Convert legacy MT5 ``1m+`` cached bar ``spread`` values from integer points to price differences using
+       cached ``mt5-cache`` symbol specs (or ``NaN`` when specs are absent), marking ``pointer["spreadUnit"] = "price"``.
+    4. Purge legacy Yahoo Finance precious-metal cached series so Dukascopy serves them cleanly without runtime hooks.
+    """
+    from .microstructure_parts.daily_store import migrate_monthly_to_daily
+    from .source_settings import migrate_enabled_to_role
+    from .store import SeriesStore
+
+    root = Path((await ctx.platform.storage())["dataDir"])
+    usage_billed_ids = _usage_billed_ids_from_manifest()
+
+    def upgrade():
+        migrate_enabled_to_role(root, usage_billed_ids=usage_billed_ids)
+        if not (root / "series").is_dir():
+            return
+        series_store = SeriesStore(root)
+        migrate_monthly_to_daily(series_store)
+        _migrate_mt5_spread_series(root, series_store)
+        purge_legacy_yfinance_precious_series(root, series_store)
+
+    await asyncio.to_thread(upgrade)
+
+
+def upgrade_v9_canonical_financials_sync(root: Path, *, running=None) -> dict[str, int]:
+    """Idempotently upgrade Market data_format 8 -> 9:
+    1. Purge legacy v8 ``research/financials/*.json`` cache files lacking ``canonicalVersion >= 1``
+       (plus matching ``research/financials_raw/*.json`` sidecars).
+    2. Split any inline ``scope == "raw"`` rows out of v9 ``research/financials/*.json`` documents
+       into ``research/financials_raw/<key>.json`` and purge orphan raw sidecars.
+    3. Migrate legacy single-key ``research/shares/<instrumentId>.json`` files with a ``source``
+       field into composite ``<instrumentId>__<source>.json`` files and normalize non-PIT
+       ``filingDateMode`` to ``"none"``.
+    4. Rebuild derived ``merged/{factors,financials,shares}.parquet`` indices cleanly.
+    NEVER touches user bars (``series/``), watchlists, or saved screens (``workspace.sqlite``).
+    """
+    import json
+    from contextlib import suppress
+
+    from talyx_sdk.atomic import write_json_atomic
+
+    from .research_parts.storage import (
+        declared_research_pit_flags,
+        filing_mode_from_flags,
+        parse_doc_key,
+        prepare_financials_write,
+        row_scope_of,
+    )
+
+    purged_financials = 0
+    migrated_shares = 0
+    split_raw_docs = 0
+    purged_orphan_raw = 0
+
+    fin_dir = root / "research" / "financials"
+    raw_dir = root / "research" / "financials_raw"
+    valid_fin_stems: set[str] = set()
+    if fin_dir.is_dir():
+        for path in list(fin_dir.glob("*.json")):
+            keep = False
+            parsed = None
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("canonicalVersion"), int) and parsed["canonicalVersion"] >= 1:
+                    keep = True
+            except (OSError, ValueError):
+                keep = False
+            if not keep:
+                path.unlink(missing_ok=True)
+                if raw_dir.is_dir():
+                    (raw_dir / path.name).unlink(missing_ok=True)
+                purged_financials += 1
+                continue
+            valid_fin_stems.add(path.stem)
+            rows_in = parsed.get("rows")
+            if isinstance(rows_in, list) and any(row_scope_of(r) == "raw" for r in rows_in if isinstance(r, dict)):
+                main_doc, raw_doc = prepare_financials_write(parsed)
+                write_json_atomic(path, main_doc)
+                if raw_doc is not None:
+                    raw_dir.mkdir(parents=True, exist_ok=True)
+                    write_json_atomic(raw_dir / path.name, raw_doc)
+                split_raw_docs += 1
+
+    if raw_dir.is_dir():
+        for raw_path in list(raw_dir.glob("*.json")):
+            if raw_path.stem not in valid_fin_stems:
+                raw_path.unlink(missing_ok=True)
+                purged_orphan_raw += 1
+
+    registry = getattr(running, "registry", None)
+    shares_dir = root / "research" / "shares"
+    if shares_dir.is_dir():
+        for path in list(shares_dir.glob("*.json")):
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            _stem_iid, stem_src = parse_doc_key(path.stem)
+            src = parsed.get("source")
+            src_str = src.strip() if isinstance(src, str) and src.strip() else stem_src
+            if isinstance(parsed.get("pointInTime"), bool):
+                is_pit = parsed["pointInTime"]
+                is_stat = bool(parsed.get("statutoryLag", False)) or (
+                    not is_pit and parsed.get("filingDateMode") == "statutory_lag"
+                )
+            else:
+                declared = declared_research_pit_flags(src_str, kind="shares", registry=registry)
+                if declared is not None:
+                    is_pit, is_stat = declared
+                else:
+                    is_pit, is_stat = False, False
+            fixed_mode = filing_mode_from_flags(is_pit, is_stat)
+            meta_changed = (
+                parsed.get("pointInTime") is not is_pit
+                or parsed.get("statutoryLag") is not is_stat
+                or parsed.get("filingDateMode") != fixed_mode
+            )
+            if meta_changed:
+                parsed = {
+                    **parsed,
+                    "pointInTime": is_pit,
+                    "statutoryLag": is_stat,
+                    "filingDateMode": fixed_mode,
+                }
+            if "__" in path.stem:
+                if meta_changed:
+                    write_json_atomic(path, parsed)
+                continue
+            if not isinstance(src, str) or not src.strip():
+                if meta_changed:
+                    write_json_atomic(path, parsed)
+                continue
+            target = shares_dir / f"{path.stem}__{src.strip()}.json"
+            if target.is_file():
+                try:
+                    existing = json.loads(target.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict) and int(existing.get("revision") or 0) >= int(parsed.get("revision") or 0):
+                        path.unlink(missing_ok=True)
+                        migrated_shares += 1
+                        continue
+                except (OSError, ValueError):
+                    pass
+            write_json_atomic(target, parsed)
+            path.unlink(missing_ok=True)
+            migrated_shares += 1
+
+    if running is not None:
+        for kind in ("financials", "shares"):
+            running.research.documents[kind].clear_cache()
+        running.research.financials_raw.clear_cache()
+        running.merged._write_factors()
+        running.merged._write_financials()
+        running.merged._write_shares()
+    else:
+        merged_dir = root / "merged"
+        if merged_dir.is_dir():
+            for fname in ("factors.parquet", "financials.parquet", "shares.parquet"):
+                with suppress(OSError):
+                    (merged_dir / fname).unlink(missing_ok=True)
+        if (root / "identity.sqlite").is_file() and any(
+            (root / sub).is_dir() for sub in ("merged", "actions", "research")
+        ):
+            from .app import Market
+
+            mkt = Market(None, root, sources=[])
+            try:
+                mkt.merged._write_factors()
+                mkt.merged._write_financials()
+                mkt.merged._write_shares()
+            finally:
+                mkt.screener._duck.close()
+                mkt.intel.close()
+                mkt.workspace_store.close()
+                mkt.identity.close()
+
+    return {
+        "purgedFinancials": purged_financials,
+        "migratedShares": migrated_shares,
+        "splitRawDocs": split_raw_docs,
+        "purgedOrphanRaw": purged_orphan_raw,
+    }
+
+
+async def upgrade_v9_canonical_financials(ctx):
+    """Upgrade data_format 8 -> 9: clear legacy v8 financial caches, migrate shares keys, rebuild merged indices."""
+    root = Path((await ctx.platform.storage())["dataDir"])
+    await asyncio.to_thread(upgrade_v9_canonical_financials_sync, root)
+
+
 module.data_format(
-    7,
+    9,
     {
         2: upgrade_member_dates,
         3: upgrade_databento_dataset,
@@ -235,6 +585,8 @@ module.data_format(
         5: upgrade_v5_bad_caches,
         6: upgrade_v6_watchlist_migration,
         7: upgrade_v7_global_watchlists_and_daily_store,
+        8: upgrade_v8_hf_roles_and_spread,
+        9: upgrade_v9_canonical_financials,
     },
 )
 
@@ -359,6 +711,7 @@ async def open_workspaces(ctx: Context, jobs):
         jobs.workspace_opened(workspace)
         if market is not None:
             market.watchlists.seed_if_needed(workspace)
+            market.track_task(asyncio.create_task(market.notify_pending_startup_launch_failure(workspace)))
     return changes
 
 
@@ -370,6 +723,9 @@ async def follow_workspaces(jobs, changes) -> None:
                 jobs.workspace_opened(change["workspaceId"])
                 if market is not None:
                     market.watchlists.seed_if_needed(change["workspaceId"])
+                    market.track_task(
+                        asyncio.create_task(market.notify_pending_startup_launch_failure(change["workspaceId"]))
+                    )
             elif change["kind"] == "closed":
                 jobs.open_workspaces.discard(change["workspaceId"])
                 if hasattr(jobs, "workspace_closed"):
@@ -439,6 +795,7 @@ def routes(ctx: Context):
             "permission_denied": 403,
             "forbidden": 403,
             "payment_required": 402,
+            "cost_exceeded": 409,
             "local_program_off": 503,
             "rate_limited": 429,
             "source_unavailable": 503,
@@ -486,11 +843,11 @@ async def read_series(input: inputs.ReadSeries, call: Call) -> m.DataReadOutput:
 
 
 @module.action("read_coverage", effects=["read"], examples=[{'symbols': ['binance:BTC/USDT:USDT']}, {'data': 'members'}, {'market': 'US', 'query': 'AAPL'}])
-async def read_coverage(input: inputs.Coverage, call: Call) -> outputs.MarketTable:
+async def read_coverage(input: inputs.Coverage, call: Call) -> outputs.CoverageResult:
     """What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers,
-    the first available date, gaps and why something cannot be fetched (refused, not covered, rate limited).
-    data:"members" lists the indexes with member history. Without symbols: the local data library, filtered by
-    group, market, venue, status or query."""
+    the first available date, gaps and why something cannot be fetched (refused, not covered, rate limited), plus
+    a top-level structured capabilities summary keyed by instrumentId. data:"members" lists the indexes with member
+    history. Without symbols: the local data library, filtered by group, market, venue, status or query."""
     return await market.public.coverage(_value(input))
 
 
@@ -512,17 +869,19 @@ async def read_option_chain(input: inputs.OptionChain, call: Call) -> outputs.Op
 @module.action("read_research", effects=["read"], examples=[
     {'data': 'actions', 'symbols': ['AAPL'], 'start': '2020-01-01', 'end': '2020-12-31'},
     {'data': 'members', 'index': {'symbol': '^GSPC', 'at': '2025-06-30'}},
-    {'data': 'financials', 'symbols': ['MSFT'], 'periodKinds': ['FQ'], 'start': '2024-01-01'},
+    {'data': 'financials', 'symbols': ['MSFT'], 'periodKinds': ['TTM', 'MRQ'], 'start': '2024-01-01'},
     {'data': 'classification', 'market': 'CN', 'at': '2025-06-30'}])
-async def read_research(input: inputs.Research, call: Call) -> outputs.Research:
-    """Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and
-    payDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of
-    each membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in
-    that window; weight is percent when published), classification (sector, industry; with start/end or at, where
-    a source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the
-    window's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,
-    start empty when the source gives none), shares,
-    financials (source concept names in metrics; FY or FQ),
+async def read_research(input: inputs.Research, call: Call) -> outputs.Research | outputs.ResearchFile:
+    """Reference data as one table (format='rows') or Parquet handoff (format='file'): actions (splits with ratio,
+    cash dividends with amount; exDate, recordDate and payDate are exchange-local dates), members of an index (code
+    at the time, current symbol, name, start and end of each membership, both inclusive; index.at for one day's
+    members, start/end for everyone who was in the index in that window; weight is percent when published),
+    classification (sector, industry; with start/end or at, where a source keeps dated answers (A shares) each row
+    runs from when it was known until it changed, read on the window's first day and each quarter end, so a change
+    shows at most a quarter late; elsewhere the source's rows, start empty when the source gives none), shares,
+    financials (29 canonical standard metrics with scope='standard', or source-native concepts with scope='raw'/'all';
+    periodKinds TTM/FQ/FY/MRQ/YTD; pitMode='strict' vs 'statutory_lag'; includeRevisions for full restatement chains;
+    format='file' writes deterministic Arrow Parquet with per-instrument coverage in talyx.research.meta),
     market_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,
     or one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),
     crypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.
@@ -591,19 +950,36 @@ async def calendar_bar_times(input: m.CalendarBarTimesInput, call: Call) -> m.Ca
 
 @module.action(effects=["read"], examples=[{"symbols": ["AAPL"], "data": [{"kind": "bars", "timeframe": "1d"}],
                                           "start": "2025-01-01"}])
-async def estimate_fetch(input: inputs.Fetch, call: Call) -> outputs.FetchEstimate:
+async def estimate_fetch(input: inputs.EstimateFetch, call: Call) -> outputs.FetchEstimate:
     """Estimate bytes for missing time-series rows and report free bytes on the Market data drive before fetch.
     Uses the same selection and space check as fetch, without starting a download."""
     return await market.public.estimate_fetch(_value(input), call)
 
 
-@module.action(effects={"path": "operation.op", "branches": {
-    "list": {"effects": ["read"]}, "cancel": {"effects": ["write"], "target": "operation.jobId"},
-    "resume": {"effects": ["write", "external"], "target": "operation.jobId"},
-}}, examples=[{"operation": {"op": "list"}}, {"operation": {"op": "resume", "jobId": "job_..."}}])
-async def downloads(input: inputs.Downloads, call: Call) -> outputs.Downloads | outputs.DownloadState:
-    """List downloads in this workspace, newest first, or cancel a download or resume an interrupted one by jobId.
-    The list includes progress and items already stored. Follow nextCursor for older jobs."""
+@module.action(
+    effects={
+        "path": "operation.op",
+        "branches": {
+            "list": {"effects": ["read"]},
+            "inspect_resume": {"effects": ["read", "external"], "target": "operation.jobId"},
+            "cancel": {"effects": ["write"], "target": "operation.jobId"},
+            "resume": {"effects": ["write", "external"], "target": "operation.jobId"},
+            "resume_paid": {"effects": ["write", "external", "funds"], "target": "operation.jobId"},
+        },
+    },
+    errors=["invalid_input", "not_found", "conflict", "payment_required", "cost_exceeded"],
+    examples=[
+        {"operation": {"op": "list"}},
+        {"operation": {"op": "resume", "jobId": "job_..."}},
+        {"operation": {"op": "inspect_resume", "jobId": "job_..."}},
+    ],
+)
+async def downloads(
+    input: inputs.Downloads, call: Call
+) -> outputs.Downloads | outputs.DownloadState | outputs.DownloadResumeInspection:
+    """List downloads in this workspace, newest first, inspect remaining work/cost for an interrupted job
+    (inspect_resume), cancel a download, resume a free interrupted job (resume), or resume a paid interrupted job
+    with cost confirmation (resume_paid). Follow nextCursor for older jobs."""
     return await market.public.downloads(_value(input), call.workspace_id)
 
 
@@ -616,7 +992,7 @@ async def downloads(input: inputs.Downloads, call: Call) -> outputs.Downloads | 
         },
     },
     task=True,
-    errors=["invalid_input", "not_found", "insufficient_space", "payment_required"],
+    errors=["invalid_input", "not_found", "insufficient_space", "payment_required", "cost_exceeded"],
     examples=[
         {"symbols": ["AAPL", "MSFT"], "data": [{"kind": "bars", "timeframe": "1d"}], "start": "2015-01-01"},
         {"index": {"symbol": "^GSPC"}, "data": [{"kind": "bars", "timeframe": "1d"}, {"kind": "actions"}], "start": "2018-01-01"},
@@ -709,6 +1085,7 @@ async def read_source(input: m.ReadSourceInput, call: Call) -> m.ReadSourceOutpu
 @module.action(effects={"path": "operation.op", "branches": {
     "enable": {"effects": ["write", "external"], "target": "operation.source"},
     "disable": {"effects": ["write", "external"], "target": "operation.source"},
+    "set_role": {"effects": ["write", "external"], "target": "operation.source"},
     "configure": {"effects": ["write", "external"], "target": "operation.source"},
     "test": {"effects": ["external"]}, "test_all": {"effects": ["external"]},
     "reconnect": {"effects": ["write", "external"], "target": "operation.source"},
@@ -776,7 +1153,7 @@ async def write_screen(input: inputs.WriteScreen, call: Call) -> outputs.WriteSc
     },
     errors=["invalid_input", "not_found", "timeout", "too_large"],
     examples=[
-        {"mode": "formula", "scope": {"kind": "market", "market": "CN"}, "formula": "close > sma(close, 200) and roe > 15"},
+        {"mode": "formula", "scope": {"kind": "market", "market": "CN"}, "formula": "close > sma(close, 200) and roe_ttm > 0.15"},
         {"mode": "conditions", "presetId": "preset:cn_limit_up"},
         {"mode": "script", "scope": {"kind": "market", "market": "CN"}, "script": "SCREEN = {'lookback_days': 60, 'fields': ['close'], 'adjusted': True}\ndef screen(m): return [s for s in m.instruments if len(s.close) and s.close[-1] > 10]"},
     ],
@@ -785,7 +1162,8 @@ async def screen(input: inputs.RunScreen, call: Call) -> outputs.ScreenResult | 
     """Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical
     indicators run on adjusted series (CN split_dividend, US/HK split); direct price levels use raw prices;
     financials enforce knownAt <= asOf. Supported fields include OHLCV/liquidity, order flow (buyVolume,
-    sellVolume, delta), valuation/margin (market_cap, float_cap, pe, pb, roe, financing_net_buy), and crypto
+    sellVolume, delta), canonical 37-metric fundamentals & dynamic valuation (market_cap, pe_ttm, pb_mrq,
+    roe_ttm, revenue_yoy, fcf_yield, dividend_yield), CN margin (financing_net_buy), and crypto
     derivatives/supply (funding_8h, oi, fdv). Returns compact paged rows (<= 20,000 chars) or a Parquet file
     reference when format='file'."""
     return await market.screener.run(_value(input), call.workspace_id)

@@ -11,6 +11,7 @@ import { allocationApi, type AllocationTabId, type PoolRow } from "../allocation
 import { AllocationResults } from "../allocation/Results";
 import { strategyApi } from "../strategy/api";
 import { ResultsView } from "../strategy/Results";
+import { openRunInChart } from "./openInChart";
 import { useProjection } from "./projection";
 
 /** A library rerun need not have a local project. Only fetch material recorded for this run. */
@@ -60,7 +61,20 @@ export function SnapshotReport({ctx, run, title, state, update, onHome, onNotebo
   const cell = state.runCell ?? null;
   const {value, error} = useProjection(JSON.stringify([run.id, cell]), signal => loadReport(ctx, run, cell, signal));
   const [creating, setCreating] = useState(false);
+  const [openingChart, setOpeningChart] = useState(false);
   const [issue, setIssue] = useState<string | null>(null);
+  const openChart = async () => {
+    if (openingChart) return;
+    setOpeningChart(true);
+    setIssue(null);
+    try {
+      await openRunInChart(ctx, { runId: run.id, cell });
+    } catch (reason) {
+      setIssue(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setOpeningChart(false);
+    }
+  };
   const review = async () => {
     setCreating(true);
     setIssue(null);
@@ -85,6 +99,11 @@ export function SnapshotReport({ctx, run, title, state, update, onHome, onNotebo
       <b className="qx-title-name">{title}</b>
       <span className="fx-t3" title={t("This run has no editable project in its workspace.")}>{t("Read only")}</span>
       <span className="tx-spacer" />
+      {value?.kind === "strategy" && (
+        <TxButton size="sm" variant="quiet" disabled={openingChart} onClick={() => void openChart()}>
+          <TxIcon name="arrow-up-right" />{t("Open in Chart")}
+        </TxButton>
+      )}
       {value && <TxButton size="sm" variant="quiet" disabled={creating} onClick={() => void review()}>{t("Notebook")}</TxButton>}
     </header>
     {(issue || error) && <p className="qx-page-error" role="alert">{issue || error}</p>}

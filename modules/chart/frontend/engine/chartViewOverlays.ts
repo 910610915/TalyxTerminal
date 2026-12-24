@@ -170,6 +170,8 @@ export class ChartOverlayManager {
     this.paintHook = new PaintHookPrimitive(() => this.notifyPaint());
     this.labels = new PriceLabels(colors.fontSize, colors.font, {
       visibleFrom: () => this.host.chart.timeScale().getVisibleLogicalRange()?.from ?? null,
+      visibleTo: () => this.host.chart.timeScale().getVisibleLogicalRange()?.to ?? null,
+      lastBarIndex: () => this.host.getBars().time.length - 1,
       side: () => this.host.getSide(),
       measure: series => (series.options().priceScaleId === MEASURED_SCALE ? this.host.getMain() : series),
     });
@@ -367,14 +369,14 @@ export class ChartOverlayManager {
   }
 
   private readonly mainLabelsOf = (series: ISeriesApi<SeriesType, number>): PriceLabel[] => {
-    const last = this.lastPrice.label ? lastValueLabel(series) : [], closeTime = this.closeTime;
+    const last = this.lastPrice.label ? lastValueLabel(series, { globalLast: true }) : [], closeTime = this.closeTime;
     const bars = this.host.getBars(), colors = this.host.getColors();
     if (last.length && this.host.getType() === "footprint" && this.host.isFootprintCanvasActive() && bars.time.length) {
       const idx = bars.time.length - 1;
       last[0].color = bars.close[idx] >= bars.open[idx] ? colors.up : colors.down;
     }
     if (last.length && closeTime !== null && closeTime > Date.now()) {
-      last[0].under = { text: countdownText(closeTime - Date.now()) };
+      last[0].under = { text: countdownText(closeTime - Date.now(), this.countdownSubMinute) };
     }
     const alert = this.alertLook.color ?? colors.accent;
     return [...last, ...this.alertData.map(line => ({ price: line.price, color: alert }))];
@@ -401,10 +403,13 @@ export class ChartOverlayManager {
     if (this.watermarkText !== null) this.setWatermark(this.watermarkText);
   }
 
-  /** The countdown under the last price label to this close time (the forming bar's), or none. Called every second. */
-  setCountdown(closeTime: number | null): void {
+  private countdownSubMinute = false;
+
+  /** The countdown under the last price label to this close time (the forming bar's), or none. */
+  setCountdown(closeTime: number | null, subMinute = false): void {
     if (closeTime === null && this.closeTime === null) return;
     this.closeTime = closeTime;
+    this.countdownSubMinute = subMinute;
     this.mainLabels.update();
   }
 }

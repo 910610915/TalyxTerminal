@@ -26,6 +26,7 @@ class EditingContext(_LocalCtx):
     def __init__(self, root, developer):
         super().__init__(root, "A")
         self.documents = DocumentService(self, ProjectService(root / "developer"), root / "developer") if developer else None
+        self.actions = {"developer.documents.list": True, "developer.documents.replace_files": True}
 
     async def developer(self, name, args):
         if self.documents:

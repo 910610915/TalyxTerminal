@@ -145,7 +145,7 @@ def _backfill_single_bar_key(
     has_persisted_trades: bool,
     fallback_trades: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
 ) -> bool:
-    with store.lock(resolved_trades_key), store.lock(key):
+    with store.lock_many(resolved_trades_key, key):
         pointer = store.pointer(key)
         if not pointer or not pointer.get("parts"):
             return False
@@ -218,6 +218,10 @@ def backfill_bar_volumes_from_trades(
     updated = 0
     for key in candidate_keys:
         if key.capability != "ohlcv" or key.price_basis != "last" or key.import_id is not None:
+            continue
+        step = timeframe_nanoseconds(key.timeframe) if key.timeframe else None
+        if step is not None and step < 60 * NS:
+            # Sub-minute bars (1s..30s) are already synthesized from/isolated from trade backfill.
             continue
         if _backfill_single_bar_key(
             store, resolved_key, key, lo_t, hi_t, now, has_persisted_trades, fallback_trades
@@ -404,7 +408,13 @@ async def sync_bar_volumes_from_trades(
     bar_keys = [
         key
         for key in await in_worker(ms.market.store.keys, instrument_id, environment=environment)
-        if key.capability == "ohlcv" and key.price_basis == "last" and key.import_id is None
+        if key.capability == "ohlcv"
+        and key.price_basis == "last"
+        and key.import_id is None
+        and (
+            key.timeframe is None
+            or (timeframe_nanoseconds(key.timeframe) or DAY_NS) >= 60 * NS
+        )
     ]
     updated = 0
     for bar_key in bar_keys:

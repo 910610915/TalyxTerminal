@@ -25,9 +25,11 @@ import json
 import os
 import re
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -240,8 +242,28 @@ class RunHandle:
             if not bars_path or not info_path:
                 raise AttributeError(f"Run {self.run_id!r} has no frozen bars material.")
             bars_df = pd.read_parquet(bars_path)
-            info = json.loads(Path(info_path).read_text(encoding="utf-8"))
-            view = ResearchData(bars_df, info)
+            info_file = Path(info_path)
+            info = json.loads(info_file.read_text(encoding="utf-8"))
+            loaded_extras: dict[str, Any] = {}
+            freeze_root = info_file.parent
+            for extra_key, part in (info.get("extras") or {}).items():
+                if not isinstance(part, dict) or not part.get("file"):
+                    continue
+                extra_path = freeze_root / str(part["file"])
+                if not extra_path.is_file():
+                    continue
+                if part.get("format") == "parquet" or extra_path.suffix.lower() == ".parquet":
+                    import pyarrow.parquet as pq
+
+                    tbl = pq.read_table(extra_path)
+                    loaded_extras[f"__table__:{extra_key}"] = tbl
+                    loaded_extras[extra_key] = tbl.to_pandas()
+                else:
+                    try:
+                        loaded_extras[extra_key] = json.loads(extra_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+            view = ResearchData(bars_df, info, extras=loaded_extras or None)
             view.readable = True
             self._data_cache = view
         return self._data_cache
@@ -453,15 +475,20 @@ def data(
     index: dict[str, Any] | None = None,
     adjustment: str = "split_dividend",
     extras: list[str] | None = None,
+    filing_date: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> ResearchData:
     """Freeze bars via ``quant.freeze_research_bars`` and return a ``ResearchData`` view.
 
     Computes adjusted price/volume views locally from exact float64 ``mp``/``mv`` multipliers,
-    and exposes ``turnover``, ``raw_close``, ``raw_volume``, and real turnover-based ``vwap``.
+    and exposes ``turnover``, ``raw_close``, ``raw_volume``, real turnover-based ``vwap``,
+    and aligned PIT ``fundamentals`` when ``extras=["financials"]`` is requested.
     """
     if adjustment not in _VALID_ADJUSTMENTS:
         raise ValueError(f"adjustment must be one of {_VALID_ADJUSTMENTS}, got {adjustment!r}")
+    if filing_date not in ("strict", "statutory_lag"):
+        raise ValueError(f"filing_date must be 'strict' or 'statutory_lag', got {filing_date!r}")
 
     chosen = sum(1 for spec in (symbols, list, index) if spec is not None)
     if chosen != 1:
@@ -483,8 +510,19 @@ def data(
         payload["index"] = dict(index)
     if end is not None:
         payload["end"] = _iso_date_or_instant(end, field="end")
-    if extras is not None:
-        payload["extras"] = [str(e) for e in extras]
+    eff_extras = [str(e) for e in extras] if extras is not None else []
+    wants_fin = ("financials" in eff_extras) or bool(raw_financials)
+    if wants_fin:
+        for req_extra in ("financials", "shares", "corporate_actions"):
+            if req_extra not in eff_extras:
+                eff_extras.append(req_extra)
+        payload["filingDateMode"] = filing_date
+        if raw_financials is not None:
+            payload["rawFinancials"] = [dict(spec) for spec in raw_financials]
+    elif filing_date != "strict":
+        payload["filingDateMode"] = filing_date
+    if eff_extras:
+        payload["extras"] = eff_extras
 
     submitted = _channel()("quant.freeze_research_bars", payload, timeout=None)
     if isinstance(submitted, dict) and "taskId" in submitted and "bars" not in submitted:
@@ -499,7 +537,11 @@ def data(
         if isinstance(ref, dict) and ref.get("path"):
             extra_path = Path(ref["path"])
             if extra_path.suffix.lower() == ".parquet":
-                loaded_extras[extra_key] = pd.read_parquet(extra_path)
+                import pyarrow.parquet as pq
+
+                tbl = pq.read_table(extra_path)
+                loaded_extras[f"__table__:{extra_key}"] = tbl
+                loaded_extras[extra_key] = tbl.to_pandas()
             else:
                 loaded_extras[extra_key] = json.loads(extra_path.read_text(encoding="utf-8"))
 
@@ -535,7 +577,359 @@ class _InMemoryFreezeStore:
         return self._bars, self._info
 
     def read_extra(self, _freeze_id: str, kind: str) -> Any:
-        return self._extras.get(kind)
+        if f"__table__:{kind}" in self._extras:
+            return None
+        val = self._extras.get(kind)
+        if kind in ("financials", "shares") and not isinstance(val, dict):
+            return None
+        if val is not None and kind in ("mark", "index", "fx") and isinstance(val, dict) and "byInstrument" not in val:
+            return {"byInstrument": val}
+        return val
+
+    def read_extra_table(self, _freeze_id: str, kind: str) -> Any:
+        """Return a Parquet extra (e.g. ``financials`` or ``shares``) as an Arrow table."""
+        tbl = self._extras.get(f"__table__:{kind}")
+        if tbl is not None:
+            return tbl
+        val = self._extras.get(kind)
+        if val is None:
+            return None
+        if hasattr(val, "column_names") and hasattr(val, "to_pydict"):
+            return val
+        if isinstance(val, pd.DataFrame):
+            import pyarrow as pa
+
+            return pa.Table.from_pandas(val, preserve_index=False)
+        return None
+
+    def read_shares_extra(self, _freeze_id: str, *, info: dict[str, Any] | None = None) -> Any:
+        del info
+        tbl = self.read_extra_table(_freeze_id, "shares")
+        if tbl is not None:
+            return tbl
+        return self.read_extra(_freeze_id, "shares")
+
+
+_ADJUSTMENT_ELIGIBLE_CLASSES = frozenset({"equity", "stock", "etf", "fund"})
+
+
+def _is_adjustment_eligible(inst: dict[str, Any]) -> bool:
+    if "adjustmentEligible" in inst and inst["adjustmentEligible"] is not None:
+        return bool(inst["adjustmentEligible"])
+    return str(inst.get("assetClass") or "").strip().lower() in _ADJUSTMENT_ELIGIBLE_CLASSES
+
+
+def _is_crypto_perp_item(item: Any) -> bool:
+    if isinstance(item, dict):
+        inst = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
+        mt = str(inst.get("marketType") or "").strip().lower()
+        if mt in ("swap", "perpetual", "perp"):
+            return True
+        sym = str(inst.get("symbol") or inst.get("displaySymbol") or inst.get("column") or "").strip()
+    else:
+        sym = str(item or "").strip()
+    if not sym:
+        return False
+    body = sym.split(":", 1)[1] if ":" in sym else sym
+    if ":" in body:
+        return True
+    upper = body.upper()
+    return upper.endswith(("-SWAP", "_SWAP", "-PERP", "_PERP", "PERP"))
+
+
+def _needs_perp_reference_extras(symbols: Any, run_settings: dict[str, Any] | None) -> bool:
+    if isinstance(run_settings, dict):
+        ex = run_settings.get("exchange")
+        if isinstance(ex, dict) and ex.get("stopTrigger") in ("mark", "index"):
+            return True
+    if symbols is None:
+        return False
+    items = [symbols] if isinstance(symbols, str) else list(symbols)
+    return any(_is_crypto_perp_item(item) for item in items)
+
+
+def _bars_have_factor_changes(bars: pd.DataFrame | None) -> bool:
+    if bars is None or bars.empty:
+        return False
+    for factor_col in ("mp", "mv"):
+        if factor_col not in bars.columns:
+            continue
+        if "column" in bars.columns:
+            for _, group in bars.groupby("column"):
+                vals = pd.to_numeric(group[factor_col], errors="coerce").dropna()
+                if len(vals) >= 2 and float(vals.max() - vals.min()) > 1e-12:
+                    return True
+        else:
+            vals = pd.to_numeric(bars[factor_col], errors="coerce").dropna()
+            if len(vals) >= 2 and float(vals.max() - vals.min()) > 1e-12:
+                return True
+    return False
+
+
+def _session_day_for_ms(ms: int, timezone: str | None, day_start: str | None = None) -> str:
+    if timezone:
+        tz = ZoneInfo(str(timezone))
+        local_dt = dt.datetime.fromtimestamp(ms / 1000.0, tz=dt.UTC).astimezone(tz)
+        if day_start and ":" in str(day_start):
+            hh, mm = (int(part) for part in str(day_start).split(":", 1))
+            if (local_dt.hour, local_dt.minute) < (hh, mm):
+                local_dt = local_dt - dt.timedelta(days=1)
+        return local_dt.date().isoformat()
+    return dt.datetime.fromtimestamp(ms / 1000.0, tz=dt.UTC).date().isoformat()
+
+
+def _day_bounds_ms_in_tz(day_iso: str, timezone: str | None) -> tuple[int, int]:
+    if timezone:
+        tz = ZoneInfo(str(timezone))
+        base = dt.datetime.fromisoformat(f"{day_iso}T00:00:00").replace(tzinfo=tz)
+        end = (dt.datetime.fromisoformat(f"{day_iso}T00:00:00") + dt.timedelta(days=1)).replace(tzinfo=tz)
+        return int(round(base.timestamp() * 1000.0)), int(round(end.timestamp() * 1000.0)) - 1
+    ts = pd.Timestamp(day_iso, tz="UTC")
+    start_ms = int(ts.value // 1_000_000)
+    return start_ms, start_ms + 86_399_999
+
+
+def _instrument_lookup_map(instruments: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Map unambiguous symbol/instrument aliases to their instrument metadata dict."""
+    exact: dict[str, dict[str, Any]] = {}
+    alias_hits: dict[str, list[dict[str, Any]]] = {}
+    for inst in instruments:
+        if not isinstance(inst, dict):
+            continue
+        for key in ("instrumentId", "column"):
+            val = inst.get(key)
+            if val:
+                exact[str(val)] = inst
+        for key in ("symbol", "displaySymbol"):
+            val = inst.get(key)
+            if val:
+                alias_hits.setdefault(str(val), []).append(inst)
+    lookup = dict(exact)
+    for alias, hits in alias_hits.items():
+        if alias not in lookup and len(hits) == 1:
+            lookup[alias] = hits[0]
+    return lookup
+
+
+def _build_session_maps(
+    bars_df: pd.DataFrame | None,
+    info: dict[str, Any],
+    sym_to_inst: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, tuple[int, int]]], dict[str, dict[str, tuple[int, int]]], dict[str, tuple[int, int]]]:
+    cal_sess_map: dict[str, dict[str, tuple[int, int]]] = {}
+    for cal_id, cal_doc in (info.get("calendars") or {}).items():
+        sessions = cal_doc.get("sessions") if isinstance(cal_doc, dict) else None
+        if not isinstance(sessions, dict):
+            continue
+        bucket = cal_sess_map.setdefault(str(cal_id), {})
+        for day_k, pair in sessions.items():
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                bucket[str(day_k)[:10]] = (int(pair[0]), int(pair[1]))
+
+    sym_sess_map: dict[str, dict[str, tuple[int, int]]] = {}
+    all_sess_map: dict[str, tuple[int, int]] = {}
+    if bars_df is None or bars_df.empty:
+        return sym_sess_map, cal_sess_map, all_sess_map
+
+    for rec in bars_df.to_dict(orient="records"):
+        raw_col = str(rec.get("column") or rec.get("instrumentId") or "")
+        inst = sym_to_inst.get(raw_col)
+        col_key = str(inst["column"]) if (inst and inst.get("column")) else raw_col
+        o_ms = int(rec["openAt"] if rec.get("openAt") is not None else rec["label"])
+        c_ms = int(rec["closeAt"] if rec.get("closeAt") is not None else (o_ms + 86_400_000))
+        d_key = str(rec.get("sessionDate") or "")[:10] or _session_day_for_ms(
+            o_ms, inst.get("timezone") if inst else None, inst.get("dayStart") if inst else None,
+        )
+        if col_key:
+            col_bucket = sym_sess_map.setdefault(col_key, {})
+            prev_c = col_bucket.get(d_key)
+            col_bucket[d_key] = (o_ms, c_ms) if prev_c is None else (min(prev_c[0], o_ms), max(prev_c[1], c_ms))
+        prev_all = all_sess_map.get(d_key)
+        all_sess_map[d_key] = (o_ms, c_ms) if prev_all is None else (min(prev_all[0], o_ms), max(prev_all[1], c_ms))
+    return sym_sess_map, cal_sess_map, all_sess_map
+
+
+def _resolve_row_session_bounds(
+    ds: str,
+    row_sym: str,
+    sym_to_inst: dict[str, dict[str, Any]],
+    sym_sess_map: dict[str, dict[str, tuple[int, int]]],
+    cal_sess_map: dict[str, dict[str, tuple[int, int]]],
+    all_sess_map: dict[str, tuple[int, int]],
+) -> tuple[int, int]:
+    inst = sym_to_inst.get(row_sym) if row_sym else None
+    col_key = str(inst["column"]) if (inst and inst.get("column")) else row_sym
+    pair = sym_sess_map.get(col_key, {}).get(ds) if col_key else None
+    if pair is not None:
+        return pair
+    if inst is not None:
+        if inst.get("calendarId"):
+            cal_pair = cal_sess_map.get(str(inst["calendarId"]), {}).get(ds)
+            if cal_pair is not None:
+                return cal_pair
+        if inst.get("timezone"):
+            return _day_bounds_ms_in_tz(ds, str(inst["timezone"]))
+    elif ds in all_sess_map:
+        return all_sess_map[ds]
+    return _day_bounds_ms_in_tz(ds, None)
+
+
+def _attach_available_at(
+    frame: pd.DataFrame,
+    bars_df: pd.DataFrame | None,
+    info: dict[str, Any],
+    *,
+    t_rule: str,
+    avail_col: str | None,
+) -> pd.DataFrame:
+    """Attach strictly causal per-symbol ``availableAt`` timestamps using each symbol's own session bounds."""
+    out = frame.copy()
+    col_name = avail_col or "availableAt"
+    if col_name in out.columns:
+        return out.rename(columns={col_name: "availableAt"}) if col_name != "availableAt" else out
+    if "availableAt" in out.columns:
+        return out
+    if "date" not in out.columns:
+        raise ValueError("temp_signal must contain an 'availableAt' or 'date' column.")
+    if t_rule not in _VALID_TIMING_RULES:
+        raise ValueError(f"timing_rule must be one of {_VALID_TIMING_RULES}, got {t_rule!r}")
+
+    instruments = [inst for inst in (info.get("instruments") or []) if isinstance(inst, dict)]
+    sym_to_inst = _instrument_lookup_map(instruments)
+    sym_sess_map, cal_sess_map, all_sess_map = _build_session_maps(bars_df, info, sym_to_inst)
+
+    if isinstance(out["date"].dtype, pd.DatetimeTZDtype):
+        date_strs = out["date"].dt.strftime("%Y-%m-%d")
+    else:
+        date_strs = pd.to_datetime(out["date"], utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna(
+            out["date"].astype("string").str.slice(0, 10)
+        )
+    inst_vals = out["instrument"].tolist() if "instrument" in out.columns else [None] * len(out)
+    sym_vals = out["symbol"].tolist() if "symbol" in out.columns else [None] * len(out)
+    side_idx = 1 if t_rule == "closeAt" else 0
+    stamps: list[int] = []
+    for ds_raw, inst_v, sym_v in zip(date_strs.tolist(), inst_vals, sym_vals, strict=True):
+        cand = inst_v if (inst_v is not None and pd.notna(inst_v) and str(inst_v).strip()) else sym_v
+        row_sym = str(cand).strip() if (cand is not None and pd.notna(cand) and str(cand).strip()) else ""
+        pair = _resolve_row_session_bounds(str(ds_raw), row_sym, sym_to_inst, sym_sess_map, cal_sess_map, all_sess_map)
+        stamps.append(pair[side_idx])
+
+    out["availableAt"] = pd.to_datetime(stamps, unit="ms", utc=True)
+    return out
+
+
+def _strategy_uses_fundamentals(strategy: Any) -> bool:
+    """Detect whether an in-process Python Strategy class or instance accesses ``ctx.fundamentals``."""
+    import inspect
+
+    if __package__ and "." in __package__:
+        from ..native.capabilities import _source_uses_fundamentals
+    else:
+        from native.capabilities import _source_uses_fundamentals
+
+    cls = strategy if isinstance(strategy, type) else type(strategy)
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        try:
+            src = inspect.getsource(base)
+        except (OSError, TypeError):
+            continue
+        if _source_uses_fundamentals(src):
+            return True
+    return False
+
+
+def _auto_fetch_strategy_data(
+    *,
+    symbols: Any,
+    timeframe: str,
+    start: str | None,
+    end: str | None,
+    list_id: str | None,
+    index: dict[str, Any] | None,
+    adjustment: str,
+    run_settings: dict[str, Any] | None,
+    poll_interval: float,
+    uses_fundamentals: bool = False,
+    filing_date: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
+) -> ResearchData:
+    if symbols is None and list_id is None and index is None:
+        raise ValueError("Pass data=ResearchData or symbols=/list=/index= with start= when backtesting a Strategy class.")
+    auto_extras = ["corporate_actions", "funding", "limits", "fx"]
+    if uses_fundamentals or raw_financials:
+        for req_extra in ("financials", "shares"):
+            if req_extra not in auto_extras:
+                auto_extras.append(req_extra)
+    if _needs_perp_reference_extras(symbols, run_settings):
+        auto_extras.extend(["mark", "index"])
+    fin_kw: dict[str, Any] = {}
+    if uses_fundamentals or raw_financials or filing_date != "strict":
+        fin_kw["filing_date"] = filing_date
+    if raw_financials is not None:
+        fin_kw["raw_financials"] = raw_financials
+    fetched = data(
+        symbols=symbols, timeframe=timeframe, start=start, end=end,
+        list=list_id, index=index, adjustment=adjustment, extras=auto_extras, poll_interval=poll_interval,
+        **fin_kw,
+    )
+    if "mark" not in auto_extras and any(_is_crypto_perp_item(i) for i in (fetched.info.get("instruments") or [])):
+        fetched = data(
+            symbols=symbols, timeframe=timeframe, start=start, end=end,
+            list=list_id, index=index, adjustment=adjustment,
+            extras=[*auto_extras, "mark", "index"], poll_interval=poll_interval,
+            **fin_kw,
+        )
+    return fetched
+
+
+def _synthesize_fallback_calendars(bars: pd.DataFrame, info: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    cals: dict[str, dict[str, Any]] = {}
+    has_col = "column" in bars.columns
+    for inst in info.get("instruments") or []:
+        cid = str(inst.get("calendarId") or "24_7")
+        col = inst.get("column") or inst.get("displaySymbol") or inst.get("symbol")
+        sub = bars[bars["column"] == col] if has_col else bars
+        sessions = cals.setdefault(cid, {"sessions": {}, "breaks": {}})["sessions"]
+        for rec in sub.to_dict(orient="records"):
+            o_ms = int(rec["openAt"] if rec.get("openAt") is not None else rec["label"])
+            c_ms = int(rec["closeAt"] if rec.get("closeAt") is not None else (o_ms + 86_400_000))
+            day_key = str(rec.get("sessionDate") or "")[:10] or _session_day_for_ms(o_ms, inst.get("timezone"), inst.get("dayStart"))
+            prev = sessions.get(day_key)
+            sessions[day_key] = [o_ms, c_ms] if prev is None else [min(prev[0], o_ms), max(prev[1], c_ms)]
+    return cals
+
+
+def _warn_missing_stock_auxiliaries(
+    bars: pd.DataFrame,
+    info: dict[str, Any],
+    extras: dict[str, Any],
+) -> list[dict[str, Any]]:
+    adj_insts = [i for i in (info.get("instruments") or []) if isinstance(i, dict) and _is_adjustment_eligible(i)]
+    if not adj_insts or "corporate_actions" in extras:
+        return []
+    missing_aux = ["corporate_actions", *(["limits"] if "limits" not in extras and "terms" not in extras else [])]
+    has_factor_changes = _bars_have_factor_changes(bars)
+    detail = (
+        " Split/dividend adjustment factor changes were detected in bars, so open positions will show "
+        "unadjusted split-day PnL jumps."
+        if has_factor_changes
+        else " Any split or dividend in the window will not adjust positions or cash."
+    )
+    warn_msg = (
+        "In-process q.backtest received ResearchData without 'corporate_actions' extras for "
+        f"adjustment-eligible equity/ETF instruments.{detail} "
+        "Fetch data with q.data(..., extras=['corporate_actions', 'limits', 'fx']) or call "
+        "q.backtest(Strategy, symbols=..., start=...) directly."
+    )
+    warnings.warn(warn_msg, UserWarning, stacklevel=4)
+    return [{
+        "code": "missing_corporate_actions",
+        "missing": missing_aux,
+        "factorChangesDetected": has_factor_changes,
+        "message": warn_msg,
+    }]
 
 
 def _run_inprocess_strategy(
@@ -555,6 +949,8 @@ def _run_inprocess_strategy(
     signal_param: str = "signal",
     timing_rule: str = "closeAt",
     available_at_col: str | None = None,
+    filing_date: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> RunHandle:
     """Run a Strategy class or instance directly in-process over frozen ``ResearchData`` (preserves cell closures)."""
@@ -569,42 +965,23 @@ def _run_inprocess_strategy(
         from native.strategy_engine.report import build_report
         from quant_api.research import _bind_parameters
 
+    caller_supplied_data = research_data is not None
     if research_data is None:
-        if symbols is None and list is None and index is None:
-            raise ValueError("Pass data=ResearchData or symbols=/list=/index= with start= when backtesting a Strategy class.")
-        research_data = data(
-            symbols=symbols,
-            timeframe=timeframe,
-            start=start,
-            end=end,
-            list=list,
-            index=index,
-            adjustment=adjustment,
-            extras=["corporate_actions", "funding", "limits", "fx"],
-            poll_interval=poll_interval,
+        research_data = _auto_fetch_strategy_data(
+            symbols=symbols, timeframe=timeframe, start=start, end=end,
+            list_id=list, index=index, adjustment=adjustment,
+            run_settings=run_settings, poll_interval=poll_interval,
+            uses_fundamentals=_strategy_uses_fundamentals(strategy),
+            filing_date=filing_date,
+            raw_financials=raw_financials,
         )
 
     extras = dict(getattr(research_data, "_extras", None) or {})
     info_copy = dict(research_data.info or {})
     if not info_copy.get("calendars") and not research_data.bars.empty:
-        cals: dict[str, dict[str, Any]] = {}
-        for inst in info_copy.get("instruments") or []:
-            cid = str(inst.get("calendarId") or "24_7")
-            if cid in cals:
-                continue
-            col = inst.get("column") or inst.get("displaySymbol") or inst.get("symbol")
-            sub = research_data.bars[research_data.bars["column"] == col] if "column" in research_data.bars.columns else research_data.bars
-            sessions = {}
-            for rec in sub.to_dict(orient="records"):
-                day_key = str(rec.get("sessionDate") or "")[:10]
-                if not day_key:
-                    day_key = str(pd.Timestamp(int(rec.get("openAt") or rec.get("label")), unit="ms", tz="UTC").date())
-                o_ms = int(rec.get("openAt") or rec.get("label"))
-                c_ms = int(rec.get("closeAt") or (o_ms + 86_400_000))
-                sessions[day_key] = [o_ms, c_ms]
-            cals[cid] = {"sessions": sessions, "breaks": {}}
-        info_copy["calendars"] = cals
+        info_copy["calendars"] = _synthesize_fallback_calendars(research_data.bars, info_copy)
     mem_store = _InMemoryFreezeStore(research_data.bars, info_copy, extras)
+    inprocess_warnings = _warn_missing_stock_auxiliaries(research_data.bars, info_copy, extras) if caller_supplied_data else []
 
     def _by_inst(payload: Any) -> dict[str, Any] | None:
         if not isinstance(payload, dict):
@@ -612,67 +989,22 @@ def _run_inprocess_strategy(
         inner = payload.get("byInstrument")
         return inner if isinstance(inner, dict) else payload
 
-    def _attach_available_at(
-        frame: pd.DataFrame,
-        *,
-        t_rule: str,
-        avail_col: str | None,
-    ) -> pd.DataFrame:
-        out = frame.copy()
-        col_name = avail_col or "availableAt"
-        if col_name in out.columns:
-            if col_name != "availableAt":
-                out = out.rename(columns={col_name: "availableAt"})
-            return out
-        if "availableAt" in out.columns:
-            return out
-        if "date" not in out.columns:
-            raise ValueError("temp_signal must contain an 'availableAt' or 'date' column.")
-        if t_rule not in _VALID_TIMING_RULES:
-            raise ValueError(f"timing_rule must be one of {_VALID_TIMING_RULES}, got {t_rule!r}")
-        sess_map: dict[str, tuple[int, int]] = {}
-        bars_df = research_data.bars
-        if bars_df is not None and not bars_df.empty:
-            for rec in bars_df.to_dict(orient="records"):
-                o_ms = int(rec.get("openAt") if rec.get("openAt") is not None else rec.get("label"))
-                c_ms = int(rec.get("closeAt") if rec.get("closeAt") is not None else (o_ms + 86_400_000))
-                d_key = str(rec.get("sessionDate") or "")[:10]
-                if not d_key:
-                    d_key = pd.Timestamp(o_ms, unit="ms", tz="UTC").strftime("%Y-%m-%d")
-                prev = sess_map.get(d_key)
-                if prev is None:
-                    sess_map[d_key] = (o_ms, c_ms)
-                else:
-                    sess_map[d_key] = (min(prev[0], o_ms), max(prev[1], c_ms))
-        date_strs = pd.to_datetime(out["date"], utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna(
-            out["date"].astype("string").str.slice(0, 10)
-        )
-        side_idx = 1 if t_rule == "closeAt" else 0
-        stamps: list[int] = []
-        for ds in date_strs:
-            pair = sess_map.get(str(ds))
-            if pair is not None:
-                stamps.append(pair[side_idx])
-            else:
-                ts = pd.Timestamp(str(ds), tz="UTC")
-                stamps.append(int(ts.value // 1_000_000) + (86_399_999 if side_idx == 1 else 0))
-        out["availableAt"] = pd.to_datetime(stamps, unit="ms", utc=True)
-        return out
-
     signals_frames: dict[str, pd.DataFrame] | None = None
     if temp_signal is not None:
         if isinstance(temp_signal, dict) and temp_signal.get("path"):
             sig_path = Path(temp_signal["path"])
             raw_sig = pd.read_parquet(sig_path) if sig_path.suffix.lower() == ".parquet" else pd.read_csv(sig_path)
             sig_df = _attach_available_at(
-                raw_sig,
+                raw_sig, research_data.bars, info_copy,
                 t_rule=str(temp_signal.get("timingRule") or timing_rule),
                 avail_col=temp_signal.get("availableAtCol") or available_at_col,
             )
             signals_frames = {str(temp_signal.get("param") or signal_param): sig_df}
         else:
             raw_sig = _normalize_temp_signal_frame(temp_signal)
-            sig_df = _attach_available_at(raw_sig, t_rule=timing_rule, avail_col=available_at_col)
+            sig_df = _attach_available_at(
+                raw_sig, research_data.bars, info_copy, t_rule=timing_rule, avail_col=available_at_col,
+            )
             signals_frames = {signal_param: sig_df}
 
     md, cfg, _info = strategy_inputs.load_market_data_from_freeze(
@@ -715,7 +1047,7 @@ def _run_inprocess_strategy(
         "name": strat_name,
         "freezeId": research_data.info.get("freezeId"),
         "metrics": dict((report_doc.get("work") or {}).get("stats") or {}),
-        "warnings": [*((report_doc.get("work") or {}).get("warnings") or ())],
+        "warnings": [*inprocess_warnings, *((report_doc.get("work") or {}).get("warnings") or ())],
         "resolvedUntil": str(research_data.info.get("end") or ""),
     }
     return RunHandle(
@@ -744,6 +1076,8 @@ def backtest(
     signal_param: str = "signal",
     timing_rule: str = "closeAt",
     available_at_col: str | None = None,
+    filing_date: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> RunHandle:
     """Run a strategy backtest from a notebook.
@@ -755,6 +1089,8 @@ def backtest(
     """
     if timing_rule not in _VALID_TIMING_RULES:
         raise ValueError(f"timing_rule must be one of {_VALID_TIMING_RULES}, got {timing_rule!r}")
+    if filing_date not in ("strict", "statutory_lag"):
+        raise ValueError(f"filing_date must be 'strict' or 'statutory_lag', got {filing_date!r}")
 
     if not isinstance(strategy, str):
         if isinstance(strategy, type) or hasattr(strategy, "on_bars") or hasattr(strategy, "on_bar"):
@@ -774,6 +1110,8 @@ def backtest(
                 signal_param=signal_param,
                 timing_rule=timing_rule,
                 available_at_col=available_at_col,
+                filing_date=filing_date,
+                raw_financials=raw_financials,
                 poll_interval=poll_interval,
             )
         raise ValueError("strategy must be a strategy objectId/name string or a Strategy class/instance.")
@@ -784,6 +1122,10 @@ def backtest(
     payload: dict[str, Any] = {"mode": "notebook_backtest", "strategy": strategy}
     if params is not None:
         payload["params"] = dict(params)
+    if filing_date != "strict":
+        payload["filingDateMode"] = filing_date
+    if raw_financials is not None:
+        payload["rawFinancials"] = [dict(spec) for spec in raw_financials]
 
     staged_path: Path | None = None
     try:
@@ -900,8 +1242,10 @@ def evaluate_signal(
                 panel.info,
                 close_times=panel.close_times,
             )
-    if extras.get("shares") is not None:
-        raw_sh = extras["shares"]
+    raw_sh = extras.get("__table__:shares")
+    if raw_sh is None:
+        raw_sh = extras.get("shares")
+    if raw_sh is not None:
         if isinstance(raw_sh, np.ndarray):
             panel.shares = raw_sh
         else:
@@ -911,10 +1255,14 @@ def evaluate_signal(
                 panel.columns,
                 panel.info,
                 close_times=panel.close_times,
+                ca_extra=extras.get("corporate_actions"),
             )
     if extras.get("fx"):
         fx_df = research_data._fx_frame() if hasattr(research_data, "_fx_frame") else None
         if fx_df is not None:
+            col_map = fx_df.attrs.get("column_map") if isinstance(getattr(fx_df, "attrs", None), dict) else None
+            if isinstance(col_map, dict) and col_map:
+                fx_df = fx_df.rename(columns=col_map)
             aligned_fx = fx_df.reindex(index=panel.dates, columns=panel.columns).ffill().fillna(1.0)
             panel.fx = aligned_fx.to_numpy(dtype=np.float64)
 
@@ -995,6 +1343,44 @@ def _is_file_ref(obj: Any) -> bool:
     )
 
 
+def _resolve_run_instrument_id(target: RunHandle, symbol: str | None) -> str | None:
+    """Resolve a user-supplied symbol or instrumentId against run metadata for ``quant.read_run(part='chartLayer')``."""
+    if not symbol:
+        return None
+    instruments: list[dict[str, Any]] = []
+    summary_syms = target._summary.get("symbols")
+    if isinstance(summary_syms, dict) and isinstance(summary_syms.get("instruments"), list):
+        instruments.extend(item for item in summary_syms["instruments"] if isinstance(item, dict))
+    if target._data_cache is not None:
+        instruments.extend(item for item in (target._data_cache.info.get("instruments") or []) if isinstance(item, dict))
+    if isinstance(target._materials.get("instruments"), list):
+        instruments.extend(item for item in target._materials["instruments"] if isinstance(item, dict))
+    if not instruments and target._materials.get("infoPath"):
+        info_path = Path(str(target._materials["infoPath"]))
+        if info_path.is_file():
+            loaded_info = json.loads(info_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_info, dict) and isinstance(loaded_info.get("instruments"), list):
+                instruments.extend(item for item in loaded_info["instruments"] if isinstance(item, dict))
+
+    if not instruments:
+        return symbol
+    for item in instruments:
+        if item.get("instrumentId") == symbol:
+            return str(item["instrumentId"])
+    matched_ids = list(dict.fromkeys(
+        str(item["instrumentId"])
+        for item in instruments
+        if item.get("instrumentId") and symbol in (item.get("column"), item.get("symbol"), item.get("displaySymbol"))
+    ))
+    if len(matched_ids) == 1:
+        return matched_ids[0]
+    if len(matched_ids) > 1:
+        raise ValueError(
+            f"Symbol {symbol!r} matches multiple instruments in run {target.run_id!r}; pass an exact instrumentId or column."
+        )
+    return symbol
+
+
 def show_in_chart(
     target: RunHandle | dict[str, Any],
     *,
@@ -1005,27 +1391,32 @@ def show_in_chart(
 ) -> dict[str, Any]:
     """Push a Quant run's ResearchLayer or a custom ResearchLayer dict into the optional Chart module.
 
-    - Uses ``quant.read_run(part="chartLayer")`` for persisted runs and builds a schema-valid
-      ``ResearchLayer`` for in-process ``RunHandle`` instances.
+    - Uses ``quant.read_run(part="chartLayer")`` for persisted runs (passing ``instrumentId``)
+      and builds a schema-valid ``ResearchLayer`` only for in-process unpersisted ``RunHandle`` instances.
     - Stages payloads larger than 256 KB to a private staging JSON file as a valid ``FileRef``
       (``{path, sha256, bytes}``) and writes via ``chart.write_chart`` (``create`` or ``edit``).
     - Raises a clear error when the optional ``chart`` module is unavailable.
     """
     layer: dict[str, Any]
     if isinstance(target, RunHandle):
-        layer = {}
         if not target._in_memory and target.run_id:
             req_layer: dict[str, Any] = {"runId": target.run_id, "part": "chartLayer"}
-            if symbol:
-                req_layer["symbol"] = symbol
-            try:
-                built = _channel()("quant.read_run", req_layer, timeout=30)
-                data_part = built.get("data") if isinstance(built, dict) and isinstance(built.get("data"), dict) else built
-                if isinstance(data_part, dict) and isinstance(data_part.get("layer"), dict):
-                    layer = dict(data_part["layer"])
-            except Exception:
-                layer = {}
-        if not layer:
+            if target.cell is not None:
+                req_layer["cell"] = target.cell
+            resolved_instrument_id = _resolve_run_instrument_id(target, symbol)
+            if resolved_instrument_id:
+                req_layer["instrumentId"] = resolved_instrument_id
+            built = _channel()("quant.read_run", req_layer, timeout=30)
+            data_part = built.get("data") if isinstance(built, dict) and isinstance(built.get("data"), dict) else built
+            raw_layer = data_part.get("layer") if isinstance(data_part, dict) else None
+            if not isinstance(raw_layer, dict) or not raw_layer:
+                raise RuntimeError(
+                    f"quant.read_run(part='chartLayer') returned no chart layer for run {target.run_id!r}."
+                )
+            layer = dict(raw_layer)
+            if title and not _is_file_ref(layer):
+                layer["label"] = title
+        else:
             markers: list[dict[str, Any]] = []
             fills_df = target._table_cache.get("fills")
             inferred_sym = symbol
@@ -1074,8 +1465,6 @@ def show_in_chart(
                 "series": [],
                 "markers": markers,
             }
-        elif title and not _is_file_ref(layer):
-            layer["label"] = title
     elif isinstance(target, dict):
         layer = dict(target)
         if title and not _is_file_ref(layer) and "label" not in layer:

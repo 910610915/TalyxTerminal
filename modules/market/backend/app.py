@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
+import uuid
 from pathlib import Path
+from typing import Any
 
 from talyx_sdk.i18n import t
 from talyx_sdk.network import (
@@ -51,6 +54,7 @@ from .watchlists import Watchlists
 from .workspace_store import WorkspaceStore
 
 logger = logging.getLogger(__name__)
+_STARTUP_AUTO_LAUNCH_RAN = False
 
 
 class Market:
@@ -64,6 +68,7 @@ class Market:
         self.workspace_store = WorkspaceStore(root / "workspace.sqlite")
         self.store = SeriesStore(root)
         self.identity.seed_builtin_precious_metals(store=self.store)
+        self.identity.migrate_tw_listings(store=self.store)
         self.identity.repair_mt5_crypto_calendars()
         self.actions = Actions(DocumentStore(root, "actions"), self.store)
         self.registry = Registry(root)
@@ -87,6 +92,7 @@ class Market:
         self.store.on_delete = self.merged.on_series_delete
         self.actions.on_commit = self.merged.on_actions_commit
         self.research.on_financials_commit = self.merged.on_financials_commit
+        self.research.on_shares_commit = self.merged.on_shares_commit
         self.screener = Screener(self)
         self.intel = IntelService(self)
         self.board = BoardService(self)
@@ -98,6 +104,7 @@ class Market:
         self._secrets: dict[str, str] = {}
         self._source_proxy_passwords: dict[str, str] = {}
         self._auto_update_override: bool | None = None
+        self._startup_launch: dict[str, Any] = {"failure": None, "acked": set(), "notified": False}
         for source in sources if sources is not None else _official(self):
             self.registry.add(source)
         for source_id in self.registry.entries:
@@ -118,8 +125,11 @@ class Market:
         return target
 
     async def start(self, *, load_catalogs: bool = True) -> None:
+        from .sources._archive_io import cleanup_source_tmp_dirs
         from .sources.extension import ExtensionSource
 
+        await in_worker(self.store.cleanup_orphans)
+        await in_worker(cleanup_source_tmp_dirs, self.root)
         official_ids: list[str] = []
         ext_ids: list[str] = []
         secret_tasks: list = []
@@ -166,6 +176,128 @@ class Market:
         self.track_task(asyncio.create_task(self._watch_routes()))
         self.watchlists.check_migration_pending()
         await self.microstructure.resume_recordings()
+        self.track_task(asyncio.ensure_future(self.run_startup_auto_launch()))
+
+    def pending_startup_launch_failure(self) -> dict[str, Any] | None:
+        """Return the unacknowledged startup auto-launch failure for this boot, if any."""
+        failure = self._startup_launch["failure"]
+        if failure is None or failure.get("id") in self._startup_launch["acked"]:
+            return None
+        return dict(failure)
+
+    def acknowledge_startup_launch_failure(self, failure_id: str | None = None) -> bool:
+        """Mark the startup launch failure notification as acknowledged so it won't repeat this boot."""
+        failure = self._startup_launch["failure"]
+        if failure is None:
+            return False
+        fid = str(failure.get("id") or "")
+        if failure_id is not None and str(failure_id) != fid:
+            return False
+        if fid:
+            self._startup_launch["acked"].add(fid)
+        return True
+
+    def _should_run_startup_auto_launch(self) -> bool:
+        if _STARTUP_AUTO_LAUNCH_RAN:
+            return False
+        if self.ctx is None:
+            return False
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return False
+        opt_out = str(os.environ.get("TALYX_NO_AUTO_LAUNCH") or "").strip().lower()
+        if opt_out in ("1", "true", "yes", "on"):
+            return False
+        headless = str(os.environ.get("TALYX_HEADLESS") or "").strip().lower()
+        if headless in ("1", "true", "yes", "on"):
+            return False
+        return True
+
+    async def _notify_startup_launch_failure(
+        self, failure: dict[str, Any], *, workspace_id: str | None = None
+    ) -> bool:
+        if self.ctx is None:
+            return False
+        from talyx_sdk.errors import ContractError
+
+        ws_id: str | None = str(workspace_id) if workspace_id else None
+        platform = getattr(self.ctx, "platform", None)
+        open_ws_fn = getattr(platform, "open_workspaces", None) if platform is not None else None
+        if ws_id is None and callable(open_ws_fn):
+            try:
+                workspaces = await open_ws_fn()
+            except (ContractError, OSError, RuntimeError):
+                workspaces = []
+            if not workspaces:
+                # Defer until the first workspace opens so Host banners & navigation target a live workspace.
+                return False
+            ws_id = str(workspaces[0])
+        payload: dict[str, Any] = {
+            "title": t("Could not start {source}", source=failure["sourceName"]),
+            "message": failure["message"],
+        }
+        if ws_id is not None:
+            payload["navigation"] = {
+                "workspaceId": ws_id,
+                "panel": "market.main",
+                "state": {"objectId": failure["openTarget"]},
+            }
+        call_fn = getattr(self.ctx, "call", None)
+        if not callable(call_fn):
+            return False
+        try:
+            if ws_id is not None:
+                await call_fn("platform.notifications.toast", payload, workspace=ws_id)
+            else:
+                await call_fn("platform.notifications.toast", payload)
+            self._startup_launch["notified"] = True
+            return True
+        except (ContractError, OSError, RuntimeError) as exc:
+            logger.debug("Failed to dispatch startup launch failure toast: %s", exc)
+            return False
+
+    async def notify_pending_startup_launch_failure(self, workspace_id: str) -> bool:
+        """Dispatch a deferred startup auto-launch failure notification once the first workspace opens."""
+        failure = self.pending_startup_launch_failure()
+        if failure is None or self._startup_launch["notified"]:
+            return False
+        return await self._notify_startup_launch_failure(failure, workspace_id=workspace_id)
+
+    async def run_startup_auto_launch(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Auto-launch enabled local-program sources that have ``autoLaunchOnStartup=True`` once per Host boot."""
+        global _STARTUP_AUTO_LAUNCH_RAN
+        if not force and not self._should_run_startup_auto_launch():
+            return []
+        if not force:
+            _STARTUP_AUTO_LAUNCH_RAN = True
+        results: list[dict[str, Any]] = []
+        for source_id, entry in sorted(self.registry.entries.items()):
+            if not entry.descriptor.get("localGateway"):
+                continue
+            setting_names = {item.get("name") for item in (entry.descriptor.get("settings") or ())}
+            if "autoLaunchOnStartup" not in setting_names:
+                continue
+            if not self.registry.enabled(source_id):
+                continue
+            if not bool(entry.source.settings.get("autoLaunchOnStartup")):
+                continue
+            try:
+                res = await self.launch_source(source_id)
+                results.append(res)
+            except (MarketError, OSError) as exc:
+                failure = {
+                    "id": f"startup-launch:{source_id}:{uuid.uuid4().hex[:8]}",
+                    "source": source_id,
+                    "sourceName": entry.descriptor.get("name") or source_id,
+                    "code": exc.code if isinstance(exc, MarketError) else "launch_failed",
+                    "message": exc.message if isinstance(exc, MarketError) else str(exc),
+                    "openTarget": f"source:{source_id}",
+                }
+                self._startup_launch["failure"] = failure
+                self._startup_launch["notified"] = False
+                logger.warning("Auto-launch of %s failed on startup: %s", source_id, failure["message"])
+                await self._notify_startup_launch_failure(failure)
+                results.append({"source": source_id, "launched": False, "alreadyRunning": False, "error": failure})
+        return results
 
     async def auto_update_enabled(self) -> bool:
         """True when background auto-updating of stored series is enabled (Market setting ``autoUpdate``)."""
@@ -196,14 +328,16 @@ class Market:
 
     async def auto_update_once(self) -> int:
         """Fill recent tails for locally stored free series when ``autoUpdate`` is enabled:
-        all locally stored bar timeframes + equity corporate actions (splits/dividends) +
-        crypto funding_rate & open_interest. Excludes financials, dragon_tiger, trades, quotes,
-        order_book, imports, delisted symbols, and usage-billed sources."""
+        locally stored ``>= 1m`` bar timeframes + equity corporate actions (splits/dividends) +
+        crypto funding_rate & open_interest. Strictly excludes sub-minute (``< 1m``) bars,
+        financials, dragon_tiger, trades, quotes, order_book, imports, delisted symbols,
+        disabled sources, and usage-billed sources."""
         if not await self.auto_update_enabled():
             return 0
+        from vocabulary.identity import timeframe_nanoseconds
         from vocabulary.instruments import MarketInstrument, market_data_series, ohlcv_series
 
-        from .common import DAY_NS, now_ns
+        from .common import DAY_NS, NS, now_ns
 
         now = now_ns()
         updated = 0
@@ -215,12 +349,21 @@ class Market:
                 continue
             if key.capability not in ("ohlcv", "funding_rate", "open_interest"):
                 continue
+            if key.capability == "ohlcv":
+                step_ns = timeframe_nanoseconds(key.timeframe or "1d")
+                if step_ns is not None and step_ns < 60 * NS:
+                    continue
             pointer = await in_worker(self.store.pointer, key)
             if not pointer or pointer.get("last") is None:
                 continue
             source_id = pointer.get("source")
             entry = self.registry.entries.get(source_id) if source_id else None
-            if entry is None or not self.registry.usable(entry) or getattr(entry.source, "usage_billed", False):
+            if (
+                entry is None
+                or not self.registry.usable(entry)
+                or self.registry.role(source_id) == "disabled"
+                or self.registry.is_usage_billed(entry)
+            ):
                 continue
             record = await in_worker(self.identity.record, key.instrument_id)
             if record is None or record.get("active") is False or record.get("delistedAt"):
@@ -244,7 +387,7 @@ class Market:
             if plan.source_id is None:
                 continue
             plan_entry = self.registry.entries.get(plan.source_id)
-            if plan_entry is not None and getattr(plan_entry.source, "usage_billed", False):
+            if plan_entry is not None and self.registry.is_usage_billed(plan_entry):
                 continue
             gaps = await in_worker(self.data.missing, plan, last_ns, now)
             if not gaps:
@@ -614,7 +757,7 @@ class Market:
                 self._extension_init_gen.pop(source_id, None)
                 del self.registry.entries[source_id]
                 if self.sessions is not None:
-                    self.sessions.fail_aux_source(
+                    self.sessions.fail_source(
                         source_id,
                         "source_unavailable",
                         t("Data source {source} is no longer available", source=source_id),
@@ -653,7 +796,44 @@ class Market:
             if own_actions is None or len(merged_actions["rows"]) > len(own_actions["rows"]):
                 self.actions.documents.write(survivor_id, merged_actions)
             self.actions.documents.delete(merged_id)
-        for documents in self.research.documents.values():
+            if self.actions.on_commit is not None:
+                self.actions.on_commit(survivor_id)
+                self.actions.on_commit(merged_id)
+        from .research import MULTI_SOURCE_KINDS, doc_key, parse_doc_key
+
+        for kind, documents in self.research.documents.items():
+            if kind in MULTI_SOURCE_KINDS:
+                moved_any = False
+                for raw_key in list(documents.ids()):
+                    inst_part, src_part = parse_doc_key(raw_key)
+                    if inst_part != merged_id:
+                        continue
+                    theirs = documents.read_uncached(raw_key)
+                    if theirs is None:
+                        continue
+                    target_key = doc_key(survivor_id, src_part) if src_part else survivor_id
+                    mine = documents.read_uncached(target_key)
+                    if mine is None or len(theirs.get("rows", [])) > len(mine.get("rows", [])):
+                        documents.write(
+                            target_key,
+                            theirs if mine is None else {**theirs, "revision": max(theirs["revision"], mine["revision"] + 1)},
+                        )
+                        if kind == "financials":
+                            theirs_raw = self.research.financials_raw.read_uncached(raw_key)
+                            if theirs_raw is not None:
+                                self.research.financials_raw.write(target_key, theirs_raw)
+                            else:
+                                self.research.financials_raw.delete(target_key)
+                    documents.delete(raw_key)
+                    if kind == "financials":
+                        self.research.financials_raw.delete(raw_key)
+                    moved_any = True
+                if moved_any:
+                    if kind == "financials" and self.research.on_financials_commit is not None:
+                        self.research.on_financials_commit(survivor_id)
+                    elif kind == "shares" and self.research.on_shares_commit is not None:
+                        self.research.on_shares_commit(survivor_id)
+                continue
             theirs = documents.read(merged_id)
             if theirs is None:
                 continue
@@ -804,7 +984,7 @@ class Market:
         return {"sourceId": source_id, "name": name}
 
 
-def _official(market: Market) -> list:
+def _official_source_classes() -> tuple[type, ...]:
     from .sources.alpaca import AlpacaSource
     from .sources.baostock import BaostockSource
     from .sources.coingecko import CoinGecko
@@ -825,11 +1005,18 @@ def _official(market: Market) -> list:
     from .sources.tardis import TardisSource
     from .sources.tencent import TencentSource
     from .sources.tushare import TushareSource
+    from .sources.twse import TwseSource
     from .sources.yahoo import YahooSource
-    return [YahooSource(market), CryptoSource(market), DukascopySource(market), Mt5Source(market),
-            SinaSource(market), TencentSource(market), EastmoneySource(market), TardisSource(market),
-            NasdaqListings(market), Sp500History(market), SecFilings(market), CoinGecko(market),
-            BaostockSource(market), TushareSource(market), FugleSource(market), HkexListings(market),
-            AlpacaSource(market),
-            SharadarSource(market), DatabentoSource(market), IbSource(market), FutuSource(market),
-            FutuOpenApiSource(market)]
+
+    return (
+        YahooSource, CryptoSource, DukascopySource, Mt5Source,
+        SinaSource, TencentSource, EastmoneySource, TardisSource,
+        NasdaqListings, Sp500History, SecFilings, CoinGecko,
+        BaostockSource, TushareSource, TwseSource, FugleSource, HkexListings,
+        AlpacaSource, SharadarSource, DatabentoSource, IbSource,
+        FutuSource, FutuOpenApiSource,
+    )
+
+
+def _official(market: Market) -> list:
+    return [cls(market) for cls in _official_source_classes()]

@@ -9,16 +9,22 @@ Pro's watch methods. Every stream yields the source events Market expects:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import math
 import re
 from decimal import Decimal
+from typing import Any
 
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import timeframe_nanoseconds
 
 from ..common import MarketError, now_ns
-from . import stream
+from . import stream, tick_agg
+from ._fanout import CLOSED as _HUB_CLOSED
+from ._fanout import BoundedFanoutHub, BoundedSubscriberQueue
 from .quotes import make_quote
 
 MS = 1_000_000
@@ -210,7 +216,83 @@ def binance_route(data, *, inverse: bool = False,
             "mark": _number(payload.get("p")),
             "index": _number(payload.get("i")),
         })]
+    if payload.get("e") == "aggTrade":
+        raw_ts = payload.get("T") if payload.get("T") is not None else payload.get("E")
+        return [(key, {
+            "type": "agg_trade",
+            "time": int(raw_ts) * MS,
+            "price": float(payload["p"]),
+            "amount": float(payload["q"]),
+            "isBuyerMaker": bool(payload.get("m")),
+            "id": str(payload.get("a") if payload.get("a") is not None else ""),
+        })]
     return []
+
+
+def _rollover_timeout(tracker: tick_agg.LiveTradeBarTracker) -> float | None:
+    return tracker.rollover_timeout(now_ns())
+
+
+async def binance_agg_trade_bars(
+    pool: stream.WsPool,
+    stream_key: str,
+    timeframe: str,
+    instrument: dict[str, Any] | None = None,
+):
+    """Build live 1s (or sub-minute) bars from Binance futures ``@aggTrade`` over the shared ``WsPool``."""
+    step = timeframe_nanoseconds(timeframe)
+    if step is None:
+        raise MarketError(
+            "unsupported",
+            t("Binance has no live {timeframe} stream", timeframe=timeframe),
+            source_id="binance",
+        )
+    tracker = tick_agg.LiveTradeBarTracker(step)
+    it: Any = stream.events(pool, stream_key).__aiter__()
+    pending: asyncio.Task[Any] | None = None
+    try:
+        while True:
+            task = pending if pending is not None else asyncio.ensure_future(it.__anext__())
+            pending = task
+            wait_s = _rollover_timeout(tracker)
+            done, _ = await asyncio.wait({task}, timeout=wait_s)
+            if not done:
+                closed = tracker.flush_closed(now_ns())
+                if closed is not None:
+                    yield {"type": "bar", "closed": True, "row": closed}
+                continue
+            pending = None
+            try:
+                event = task.result()
+            except StopAsyncIteration:
+                return
+            etype = event["type"]
+            if etype in ("subscribed", "gap"):
+                yield event
+                continue
+            if etype != "agg_trade":
+                continue
+            px = float(event["price"])
+            raw_amt = float(event["amount"])
+            if not (math.isfinite(px) and px > 0.0 and math.isfinite(raw_amt) and raw_amt > 0.0):
+                continue
+            amt = trade_base_size(instrument, raw_amt, px) if instrument is not None else raw_amt
+            side_int = -1 if bool(event.get("isBuyerMaker")) else 1
+            trade_ts = int(event["time"])
+            tracker.observe_time(trade_ts, now_ns())
+            closed, updated = tracker.add(trade_ts, px, amt, side_int, str(event.get("id") or ""))
+            if closed is not None:
+                yield {"type": "bar", "closed": True, "row": closed}
+            if updated and tracker.current is not None:
+                yield {"type": "bar", "closed": False, "row": tracker.current.copy()}
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        aclose = getattr(it, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 async def binance_mark_index_bars(pool: stream.WsPool, stream_key: str, timeframe: str, price_basis: str):
@@ -308,49 +390,50 @@ async def coinbase_minutes(client, symbol: str, *, volume_scale: float = 1.0, in
     """CCXT returns new trades at each watch. Keep the forming UTC minute between batches."""
     from ..microstructure import normalize_trade_side
 
-    row = None
-    seen = set()
-    while True:
-        batch = await client.watch_trades(symbol)
-        for trade in sorted(batch, key=lambda trade: (trade["timestamp"], _trade_id_key(trade.get("id")))):
-            start = trade["timestamp"] // 60_000 * 60_000 * MS
-            price = trade["price"]
-            order = trade["timestamp"], _trade_id_key(trade.get("id"))
-            if row is None or row["time"] < start:
-                if row is None:
-                    yield {"type": "subscribed", "mode": "live"}
-                else:
-                    yield {"type": "bar", "closed": True, "row": row}
-                row = {"time": start, "close_time": start + 60_000 * MS, "open": price, "high": price,
-                       "low": price, "close": price, "volume": 0.0}
-                first = last = order
-                seen.clear()
-            if row["time"] != start or trade["id"] in seen:
+    tracker = tick_agg.LiveTradeBarTracker(60_000 * MS, include_turnover=False)
+    announced = False
+    pending: asyncio.Task[Any] | None = None
+    try:
+        while True:
+            task = pending if pending is not None else asyncio.ensure_future(client.watch_trades(symbol))
+            pending = task
+            wait_s = _rollover_timeout(tracker)
+            done, _ = await asyncio.wait({task}, timeout=wait_s)
+            if not done:
+                closed = tracker.flush_closed(now_ns())
+                if closed is not None:
+                    yield {"type": "bar", "closed": True, "row": closed}
                 continue
-            seen.add(trade["id"])
-            if order < first:
-                first, row["open"] = order, price
-            if order >= last:
-                last, row["close"] = order, price
-            row["high"] = max(row["high"], price)
-            row["low"] = min(row["low"], price)
-            amount = float(trade["amount"])
-            if inverse_volume and price > 0:
-                amount = amount * volume_scale / price
-            elif volume_scale != 1.0:
-                amount = amount * volume_scale
-            row["volume"] += amount
-            side_int, _ = normalize_trade_side("coinbase", trade.get("side"), normalized_taker=True)
-            if side_int != 0:
-                if "buyVolume" not in row:
-                    row["buyVolume"] = 0.0
-                    row["sellVolume"] = 0.0
-                if side_int > 0:
-                    row["buyVolume"] += amount
-                else:
-                    row["sellVolume"] += amount
-        if batch:
-            yield {"type": "bar", "closed": False, "row": row.copy()}
+            pending = None
+            batch = task.result()
+            recv_ns = now_ns()
+            for trade in sorted(batch, key=lambda trade: (trade["timestamp"], _trade_id_key(trade.get("id")))):
+                price = float(trade["price"])
+                amount = float(trade["amount"])
+                if inverse_volume and price > 0:
+                    amount = amount * volume_scale / price
+                elif volume_scale != 1.0:
+                    amount = amount * volume_scale
+                side_int, _ = normalize_trade_side("coinbase", trade.get("side"), normalized_taker=True)
+                tid = str(trade["id"]) if trade.get("id") is not None else ""
+                order = (trade["timestamp"], _trade_id_key(trade.get("id")))
+                if not announced:
+                    announced = True
+                    yield {"type": "subscribed", "mode": "live"}
+                trade_ts = int(trade["timestamp"]) * MS
+                tracker.observe_time(trade_ts, recv_ns)
+                closed, _updated = tracker.add(
+                    trade_ts, price, amount, side_int, tid, order_key=order,
+                )
+                if closed is not None:
+                    yield {"type": "bar", "closed": True, "row": closed}
+            if batch and tracker.current is not None:
+                yield {"type": "bar", "closed": False, "row": tracker.current.copy()}
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
 
 
 async def ccxt_bars(client, symbol: str, timeframe: str, params: dict,
@@ -583,6 +666,208 @@ def order_book_watch_limit(exchange_id: str, depth: int | None) -> int | None:
             return None
         return allowed[-1]
     return depth or None
+
+
+class TradeStreamHub:
+    """Single-connection CCXT Pro ``watch_trades`` bounded fanout hub shared by 1s live bars, footprint, and recording.
+
+    One background ``watch_trades(symbol)`` task runs per ``(source_id, environment, symbol)`` and fans out
+    normalized ``{"type": "trades", "rows": [...]}`` events to bounded consumer queues (drop-oldest backpressure).
+    """
+
+    def __init__(self, source, *, maxsize: int = 256) -> None:
+        self.source = source
+        self._hub = BoundedFanoutHub(maxsize=maxsize, policy="drop_oldest", sentinel=_HUB_CLOSED)
+        self._tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+        self._subscribed: set[tuple[str, str, str]] = set()
+        self._lock = asyncio.Lock()
+
+    def active_streams(self) -> int:
+        return len(self._tasks)
+
+    async def subscribe(self, source_id: str, target) -> tuple[tuple[str, str, str], BoundedSubscriberQueue]:
+        symbol = target.instrument["symbol"]
+        key = (source_id, target.environment, symbol)
+        async with self._lock:
+            queue = self._hub.subscribe(key)
+            if key in self._subscribed:
+                queue.put_nowait({"type": "subscribed", "mode": "live"})
+            task = self._tasks.get(key)
+            if task is None or task.done():
+                self._tasks[key] = asyncio.ensure_future(self._pump(key, target.instrument))
+        return key, queue
+
+    async def unsubscribe(self, key: tuple[str, str, str], queue: BoundedSubscriberQueue) -> None:
+        task_to_cancel: asyncio.Task[None] | None = None
+        async with self._lock:
+            if self._hub.unsubscribe(key, queue):
+                self._subscribed.discard(key)
+                task_to_cancel = self._tasks.pop(key, None)
+        if task_to_cancel is not None and not task_to_cancel.done():
+            task_to_cancel.cancel()
+            with contextlib.suppress(BaseException):
+                await task_to_cancel
+
+    def _broadcast(self, key: tuple[str, str, str], item: Any) -> None:
+        self._hub.broadcast(key, item)
+
+    async def _pump(self, key: tuple[str, str, str], instrument: dict[str, Any]) -> None:
+        source_id, environment, symbol = key
+        client = self.source.pro_client(source_id, environment)
+        announced = False
+        try:
+            while self._hub.has_key(key):
+                try:
+                    batch = await client.watch_trades(symbol)
+                except StopAsyncIteration:
+                    break
+                if not announced:
+                    announced = True
+                    self._subscribed.add(key)
+                    self._broadcast(key, {"type": "subscribed", "mode": "live"})
+                if batch:
+                    rows = [trade_row(item, instrument) for item in batch]
+                    self._broadcast(key, {"type": "trades", "rows": rows})
+        except asyncio.CancelledError:
+            raise
+        except MarketError as exc:
+            self._broadcast(key, {"type": "_error", "error": exc})
+        except _watch_boundary_errors() as exc:
+            mapped = await self.source._mapped(source_id, exc)
+            self._broadcast(key, {"type": "_error", "error": mapped})
+        finally:
+            self._subscribed.discard(key)
+            self._broadcast(key, _HUB_CLOSED)
+            if self._tasks.get(key) is asyncio.current_task():
+                self._tasks.pop(key, None)
+
+    async def events(self, source_id: str, target):
+        key, queue = await self.subscribe(source_id, target)
+        try:
+            while True:
+                item = await queue.get()
+                if item is _HUB_CLOSED:
+                    return
+                if item.get("type") == "_error":
+                    raise item["error"]
+                yield item
+        finally:
+            await self.unsubscribe(key, queue)
+
+    async def close_venue(self, venue: str) -> None:
+        keys = [k for k in list(self._tasks) if k[0] == venue]
+        tasks = []
+        async with self._lock:
+            for key in keys:
+                self._subscribed.discard(key)
+                self._hub.close_key(key)
+                task = self._tasks.pop(key, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                    tasks.append(task)
+        for task in tasks:
+            with contextlib.suppress(BaseException):
+                await task
+
+    async def close(self) -> None:
+        tasks = []
+        async with self._lock:
+            self._hub.close_all()
+            self._subscribed.clear()
+            for task in self._tasks.values():
+                if not task.done():
+                    task.cancel()
+                    tasks.append(task)
+            self._tasks.clear()
+        for task in tasks:
+            with contextlib.suppress(BaseException):
+                await task
+
+
+def _watch_boundary_errors() -> tuple[type[BaseException], ...]:
+    """Concrete network/CCXT/client exception boundary for ``TradeStreamHub._pump``."""
+    from ..network import TRANSPORT_ERRORS
+
+    errs: list[type[BaseException]] = [*TRANSPORT_ERRORS, RuntimeError]
+    try:
+        import ccxt
+        errs.append(ccxt.BaseError)
+    except ImportError:
+        pass
+    return tuple(errs)
+
+
+async def trade_stream_bars(events_iter, timeframe: str, source_id: str):
+    """Aggregate normalized ``{"type": "trades", "rows": [...]}`` events (e.g. from ``TradeStreamHub``) into live bars."""
+    from ..microstructure import normalize_trade_side
+    from . import tick_agg
+
+    step = timeframe_nanoseconds(timeframe)
+    if step is None:
+        raise MarketError(
+            "unsupported",
+            t("{Source} has no live {timeframe} stream", Source=source_id, timeframe=timeframe),
+            source_id=source_id,
+        )
+    tracker = tick_agg.LiveTradeBarTracker(step)
+    it: Any = events_iter.__aiter__()
+    pending: asyncio.Task[Any] | None = None
+    try:
+        while True:
+            task = pending if pending is not None else asyncio.ensure_future(it.__anext__())
+            pending = task
+            wait_s = _rollover_timeout(tracker)
+            done, _ = await asyncio.wait({task}, timeout=wait_s)
+            if not done:
+                closed = tracker.flush_closed(now_ns())
+                if closed is not None:
+                    yield {"type": "bar", "closed": True, "row": closed}
+                continue
+            pending = None
+            try:
+                event = task.result()
+            except StopAsyncIteration:
+                return
+            etype = event.get("type")
+            if etype in ("subscribed", "gap"):
+                yield event
+                continue
+            if etype != "trades":
+                continue
+            updated = False
+            recv_ns = now_ns()
+            for item in event.get("rows") or ():
+                parsed = _parse_trade_stream_item(item, source_id, normalize_trade_side)
+                if parsed is None:
+                    continue
+                tracker.observe_time(parsed[0], recv_ns)
+                closed, did_update = tracker.add(*parsed)
+                if closed is not None:
+                    yield {"type": "bar", "closed": True, "row": closed}
+                updated = updated or did_update
+            if updated and tracker.current is not None:
+                yield {"type": "bar", "closed": False, "row": tracker.current.copy()}
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        if hasattr(events_iter, "aclose"):
+            await events_iter.aclose()
+
+
+def _parse_trade_stream_item(item: dict[str, Any], source_id: str, normalize_trade_side) -> tuple[int, float, float, int, str] | None:
+    raw_t, raw_p, raw_a = item.get("time"), item.get("price"), item.get("amount")
+    if raw_t in (None, "") or raw_p in (None, "") or raw_a in (None, ""):
+        return None
+    try:
+        ts, px, amt = int(raw_t), float(raw_p), float(raw_a)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and px > 0.0 and math.isfinite(amt) and amt > 0.0):
+        return None
+    side_int, _ = normalize_trade_side(source_id, item.get("side"), normalized_taker=True)
+    return ts, px, amt, side_int, str(item.get("id") or "")
 
 
 async def ccxt_observations(client, symbol: str, kind: str, depth: int, *, instrument: dict | None = None):

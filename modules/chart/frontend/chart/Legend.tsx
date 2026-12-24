@@ -2,18 +2,20 @@ import { indicatorDisplayName, indicatorLabel } from "../indicatorText";
 import { t } from "../i18n";
 /* TradingView's status line: symbol, timeframe and exchange with the market state, OHLC and the change under the pointer;
    one row per indicator (name, inputs, values) with show/hide, settings, source code and remove on hover. Data state only when not live. */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useFeedVersion } from "./feedVersion";
-import { TxButton, TxCheckbox, TxField, TxIconButton, TxInput, TxMenu, TxPopover, TxSelect, type Json, type ModuleContext, type Platform } from "@talyx/sdk";
+import { TxButton, TxCheckbox, TxField, TxIconButton, TxInput, TxMenu, TxPopover, TxSelect, type ModuleContext, type Platform } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
 import { pineColor, scriptColor } from "../engine/pinePrimitives";
 import type { PineMeta } from "../engine/indicatorView";
 import { findSignalChannel } from "../signalChannels";
-import { commit, openSource, refreshChart, removeComparison, retryChart, retryIndicator, useStore, type ChartEntry } from "../store";
+import { commit, executeChartRemedy, openSource, refreshChart, removeComparison, retryChart, retryIndicator, shownZone, useStore, type ChartEntry } from "../store";
 import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type PlotStyle, type ProblemRemedy } from "../wire";
 import { comparisonColor } from "../engine/theme";
-import { timeframeLabel } from "./timeframes";
+import { wallClock } from "../engine/timeZone";
+import { isDailyOrLonger, isSubMinuteTimeframe, timeframeLabel } from "./timeframes";
+import { getHistoryNotice, subscribeHistoryNotice } from "./bindingHistory";
 
 function quietLabel(state: string | undefined, delayMinutes?: number | null) {
   switch (state) {
@@ -52,17 +54,38 @@ export function formatInstrumentTitle(instrument: { name?: string | null; displa
   return raw;
 }
 
-/** Subscribe only to structural feed flags (hasBars) so Legend chrome never re-renders per tick or hover. */
-function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean } {
+const two = (v: number) => (v < 10 ? "0" : "") + v;
+
+/** Format a loaded bar range cleanly: dates for daily+, HH:MM for intraday, and HH:MM:SS for sub-minute timeframes. */
+export function formatBarsRange(firstMs: number, lastMs: number, timeframe: string, zone = "UTC"): string {
+  const daily = isDailyOrLonger(timeframe);
+  const subMinute = isSubMinuteTimeframe(timeframe);
+  const fmt = (ms: number) => {
+    const w = wallClock(zone, ms);
+    const d = `${w.getUTCFullYear()}-${two(w.getUTCMonth() + 1)}-${two(w.getUTCDate())}`;
+    if (daily) return { d, t: "" };
+    const hm = `${two(w.getUTCHours())}:${two(w.getUTCMinutes())}`;
+    return { d, t: subMinute ? `${hm}:${two(w.getUTCSeconds())}` : hm };
+  };
+  const a = fmt(firstMs), b = fmt(lastMs);
+  if (daily) return `${a.d} – ${b.d}`;
+  if (a.d === b.d) return `${a.d} ${a.t} – ${b.t}`;
+  return `${a.d} ${a.t} – ${b.d} ${b.t}`;
+}
+
+/** Subscribe only to structural feed flags (hasBars, liveOnly) so Legend chrome never re-renders per tick or hover. */
+function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean; liveOnly: boolean } {
   const feed = entry?.feed;
   const [meta, setMeta] = useState(() => ({
     hasBars: (feed?.bars.time.length ?? 0) > 0,
+    liveOnly: feed?.liveOnly ?? false,
   }));
   useEffect(() => {
     if (!feed) return;
     const sync = () => {
       const nextHasBars = feed.bars.time.length > 0;
-      setMeta(prev => (prev.hasBars === nextHasBars ? prev : { hasBars: nextHasBars }));
+      const nextLiveOnly = feed.liveOnly;
+      setMeta(prev => (prev.hasBars === nextHasBars && prev.liveOnly === nextLiveOnly ? prev : { hasBars: nextHasBars, liveOnly: nextLiveOnly }));
     };
     sync();
     return feed.listen(event => { if (event.kind === "bars") sync(); });
@@ -78,9 +101,10 @@ function ConnectionPopoverBody({ ctx, chartId, entry, issue, remedy, remedyBusy,
   useFeedVersion(entry);
   const { document } = entry.chart!, feed = entry.feed, bars = feed.bars, status = entry.status;
   const count = bars.time.length;
+  const historyNotice = useSyncExternalStore(subscribeHistoryNotice, () => getHistoryNotice(chartId));
   const lastUpdate = feed.lastReceivedAt;
   const rangeText = count > 0
-    ? `${new Date(bars.time[0]).toISOString().slice(0, 10)} – ${new Date(bars.time[count - 1]).toISOString().slice(0, 10)}`
+    ? formatBarsRange(bars.time[0], bars.time[count - 1], document.series.timeframe!, shownZone(entry))
     : "—";
   const canRetry = status?.state === "failed" || stalled || (count === 0 && Boolean(status?.problem));
   const canRefresh = !canRetry && !entry.replay?.active;
@@ -90,6 +114,7 @@ function ConnectionPopoverBody({ ctx, chartId, entry, issue, remedy, remedyBusy,
     <div className="chart-conn-row"><span>{t("Symbol")}</span><span>{document.instrument.displaySymbol} · {timeframeLabel(document.series.timeframe!)}</span></div>
     <div className="chart-conn-row"><span>{t("Bars")}</span><span>{count.toLocaleString()} ({rangeText})</span></div>
     {lastUpdate && <div className="chart-conn-row"><span>{t("Last update")}</span><span>{new Date(lastUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}</span></div>}
+    {feed.liveOnly && !issue && <div className="chart-conn-hint">{historyNotice ?? t("Live only · full history available after daily archive")}</div>}
     {issue && <div className="chart-conn-issue">{issue}</div>}
     {(remedy || canRetry || canRefresh) && <div className="chart-conn-actions">
       {remedy && <TxButton size="sm" variant="primary" loading={remedyBusy} onClick={() => runRemedy(remedy)}>{remedy.label}</TxButton>}
@@ -123,15 +148,46 @@ function MainBarReadout({ chartId, entry, showOhlc, showChange, showVolume, isCf
   </>;
 }
 
+const LEGEND_HOVER_GRACE_MS = 250;
+
+/** Keeps a legend row's hover state open briefly after pointer leave while switching immediately to another row. */
+function useHoverGrace(delayMs = LEGEND_HOVER_GRACE_MS) {
+  const [hovered, setHovered] = useState<string | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (timer.current !== null) clearTimeout(timer.current);
+  }, []);
+  const enter = (key: string) => {
+    if (timer.current !== null) { clearTimeout(timer.current); timer.current = null; }
+    setHovered(key);
+  };
+  const leave = (key: string) => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setHovered(cur => (cur === key ? null : cur));
+    }, delayMs);
+  };
+  return {
+    rowProps: (key: string) => ({
+      hovered: hovered === key,
+      onPointerEnter: () => enter(key),
+      onPointerLeave: () => leave(key),
+    }),
+  };
+}
+
 export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { ctx: ModuleContext; panelId: string; chartId: string; onIndicatorSettings(id: string): void; rects: Map<string, PaneRect> }) {
   const entry = useStore(state => state.charts[chartId]);
   const catalog = useStore(state => state.catalog);
+  const hoverGrace = useHoverGrace();
   const [expanded, setExpanded] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [fpOpen, setFpOpen] = useState(false);
   const [remedyBusy, setRemedyBusy] = useState(false);
-  const { hasBars } = useFeedStructure(entry);
+  const { hasBars, liveOnly } = useFeedStructure(entry);
+  const historyNotice = useSyncExternalStore(subscribeHistoryNotice, () => getHistoryNotice(chartId));
   const status = entry?.status;
   const quiet = quietLabel(status?.state, status?.delayMinutes);
   const [shown, show] = useState("");
@@ -159,14 +215,14 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   // Chart settings › Status line: each part is shown unless turned off.
   const shows = { title: true, ohlc: true, change: true, volume: true, indicatorArguments: true, indicatorValues: true, ...document.display.statusLine };
   const problem = status?.problem;
-  const remedy = problem?.remedy ?? null;
+  const remedy = problem?.remedy ?? entry.errorRemedy ?? null;
   const runRemedy = (item: ProblemRemedy) => {
-    if (remedyBusy) return;
-    setRemedyBusy(true);
-    void ctx.actions.call(item.action, (item.input ?? {}) as Json)
-      .then(() => { setInfoOpen(false); retryChart(ctx, chartId); })
-      .catch(() => undefined)
-      .finally(() => setRemedyBusy(false));
+    void executeChartRemedy(ctx, panelId, chartId, item, {
+      fromStreamProblem: Boolean(problem?.remedy),
+      onBeforeOverlay: () => setInfoOpen(false),
+      onActionSettled: ok => { if (ok) setInfoOpen(false); },
+      onBusyChange: setRemedyBusy,
+    });
   };
   // A series that stopped or stalled always says why, even when cached historical bars are already on screen.
   const healthy = status?.state === "live" || status?.state === "delayed" || status?.state === "history_only" || status?.state === "market_closed";
@@ -179,8 +235,10 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
     || (!healthy && stalled)
   ) ? problem : null;
   const unreachable = !healthy && stalled && connecting ? t("Can't reach {Source}. Check your network or proxy.", { Source: document.instrument.venueName ?? document.instrument.venueId }) : "";
-  const issue = sourceFailure?.message || unreachable || (entry.error ? t("That didn't go through") : "");
-  const details = [...new Set([sourceFailure?.message, entry.error && t("That didn't go through"), shown === quiet && quiet].filter(Boolean))];
+  const preserveError = Boolean(entry.errorRemedy || entry.errorCode === "payment_required" || entry.errorCode === "cost_exceeded");
+  const entryErrorText = entry.error ? (preserveError ? entry.error : t("That didn't go through")) : "";
+  const issue = sourceFailure?.message || unreachable || entryErrorText;
+  const details = [...new Set([sourceFailure?.message, entryErrorText, shown === quiet && quiet].filter(Boolean))];
   const more = details.length > 1 ? <TxButton variant="quiet" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>+{details.length - 1}</TxButton> : null;
   const lastUpdate = feed.lastReceivedAt;
   const hover = status?.state === "recovering" && lastUpdate
@@ -194,7 +252,8 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
     void commit(ctx, chartId, [{ type: "display.update", patch: { footprint: { ...fpSettings, ...patch } } }]);
   const row = (indicator: Indicator) => <IndicatorRow key={indicator.id} ctx={ctx} panelId={panelId} chartId={chartId} entry={entry} indicator={indicator}
     arguments={shows.indicatorArguments} values={shows.indicatorValues} isCfd={isCfd}
-    definition={catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id)} onSettings={() => onIndicatorSettings(indicator.id)} />;
+    definition={catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id)} onSettings={() => onIndicatorSettings(indicator.id)}
+    {...hoverGrace.rowProps(`ind:${indicator.id}`)} />;
   // TradingView: an indicator in its own pane has its legend at that pane's top left; clip to each pane's height.
   const panes = document.panes.filter(pane => pane.id !== PRICE_PANE && rects.has(pane.id));
   const mainRect = rects.get(PRICE_PANE);
@@ -202,11 +261,11 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   return <>{panes.map(pane => {
     const rect = rects.get(pane.id)!;
     return <div key={pane.id} className="chart-legend chart-pane-legend"
-      style={{ top: `calc(${rect.top}px + var(--tx-space-1-half))`, maxHeight: `${Math.max(24, rect.height - 12)}px` }}>
+      style={{ top: `calc(${rect.top}px + var(--tx-space-1-half))`, maxHeight: `${Math.max(30, rect.height - 12)}px` }}>
       {document.indicators.filter(indicator => indicator.paneId === pane.id).map(row)}
     </div>;
   })}<div className="chart-legend"
-    style={{ top: `calc(${mainRect?.top ?? 0}px + var(--tx-space-1-half))`, maxHeight: mainRect ? `${Math.max(28, mainRect.height - 12)}px` : undefined }}>
+    style={{ top: `calc(${mainRect?.top ?? 0}px + var(--tx-space-1-half))`, maxHeight: mainRect ? `${Math.max(32, mainRect.height - 12)}px` : undefined }}>
     {/* One line; parts that don't fit wrap onto the hidden second line, the last first: volume, change, OHLC, then the title shortens. */}
     <div className="chart-legend-row chart-legend-main chart-legend-fit">
       <span className="chart-legend-head">
@@ -277,6 +336,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
         </span>
         {/* Not live while it looks live (reconnecting, delayed): orange; a closed market or history only: grey. */}
         {!issue && shown && shown === quiet && <span className={status?.state === "market_closed" || status?.state === "history_only" ? "chart-muted" : "chart-data-stale"} title={hover}>{quiet}</span>}
+        {!issue && liveOnly && (!shown || shown !== quiet) && <span className="chart-muted" title={historyNotice ?? t("Live only · full history available after daily archive")}>{t("Live only")}</span>}
       </span>
       <MainBarReadout chartId={chartId} entry={entry} showOhlc={shows.ohlc} showChange={shows.change} showVolume={shows.volume && !hasVolumeIndicator} isCfd={isCfd} />
     </div>
@@ -296,7 +356,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
       {more}
     </div>}
     {expanded && more && <div className="chart-data-state">{details.slice(1).map((text, i) => <div key={i}>{text}</div>)}</div>}
-    {document.comparisons.map((comparison, at) => <ComparisonRow key={comparison.id} ctx={ctx} chartId={chartId} entry={entry} comparison={comparison} color={comparison.color ?? comparisonColor(at)} />)}
+    {document.comparisons.map((comparison, at) => <ComparisonRow key={comparison.id} ctx={ctx} chartId={chartId} entry={entry} comparison={comparison} color={comparison.color ?? comparisonColor(at)} {...hoverGrace.rowProps(`cmp:${comparison.id}`)} />)}
     {!collapsed && document.indicators.filter(indicator => indicator.paneId === PRICE_PANE).map(row)}
     {document.indicators.some(indicator => indicator.paneId === PRICE_PANE) && <TxIconButton size="sm" className="chart-legend-toggle" label={collapsed ? t("Show indicator legend") : t("Hide indicator legend")}
       icon={collapsed ? "chevron-down" : "chevron"} onClick={() => setCollapsed(!collapsed)} />}
@@ -315,8 +375,12 @@ function ComparisonValue({ chartId, entry, comparisonId, color }: { chartId: str
 }
 
 /** TradingView's compare row: the symbol in its line's colour and its value under the pointer; show/hide and remove on hover. */
-function ComparisonRow({ ctx, chartId, entry, comparison, color }: { ctx: ModuleContext; chartId: string; entry: ChartEntry; comparison: Comparison; color: string }) {
-  return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!comparison.visible}>
+function ComparisonRow({ ctx, chartId, entry, comparison, color, hovered, onPointerEnter, onPointerLeave }: {
+  ctx: ModuleContext; chartId: string; entry: ChartEntry; comparison: Comparison; color: string;
+  hovered?: boolean; onPointerEnter?: () => void; onPointerLeave?: () => void;
+}) {
+  return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!comparison.visible}
+    data-hovered={hovered ? "true" : undefined} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
     <span className="chart-legend-head"><span className="chart-legend-name" style={{ color }}>{comparison.instrument.displaySymbol}</span></span>
     <span className="chart-legend-actions">
       <TxIconButton size="sm" icon={comparison.visible ? "eye" : "eye-off"} label={comparison.visible ? t("Hide") : t("Show")} onClick={() => void commit(ctx, chartId, [{ type: "comparison.update", id: comparison.id, visible: !comparison.visible }])} />
@@ -401,9 +465,10 @@ export function formatSignalChannelArg(
   return ref.startsWith("sig_") ? t("Deleted channel") : ref;
 }
 
-export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, arguments: showArguments, values: showValues, isCfd, definition, onSettings }: {
+export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, arguments: showArguments, values: showValues, isCfd, definition, onSettings, hovered, onPointerEnter, onPointerLeave }: {
   ctx: ModuleContext; panelId: string; chartId: string; entry: ChartEntry; indicator: Indicator; arguments: boolean; values: boolean; isCfd: boolean;
   definition: CatalogEntry | undefined; onSettings(): void;
+  hovered?: boolean; onPointerEnter?: () => void; onPointerLeave?: () => void;
 }) {
   const error = entry.indicatorErrors[indicator.id];
   const signalChannels = useStore(state => state.signalChannels);
@@ -415,7 +480,7 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
       ? t("Loading order-book depth…")
       : entry.heatmapState === "unsupported"
         ? t("No order book depth for this instrument")
-        : entry.heatmapState === "daily"
+        : entry.heatmapState === "daily" || entry.heatmapState === "subminute"
           ? t("Switch to a minute timeframe to view")
           : entry.heatmapState === "no_data"
             ? t("No historical order-book data for this span")
@@ -458,7 +523,7 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
   const actions = <span className="chart-legend-actions">
     <TxIconButton size="sm" icon={indicator.visible ? "eye" : "eye-off"} label={indicator.visible ? t("Hide") : t("Show")} onClick={() => void commit(ctx, chartId, [{ type: "indicator.update", id: indicator.id, patch: { visible: !indicator.visible } }])} />
     {(!error || error.code === "signal_channel_degraded") && <TxIconButton size="sm" icon="refresh" label={t("Recalculate")} onClick={() => void retryIndicator(ctx, chartId, indicator.id)} />}
-    <TxIconButton size="sm" icon="settings" label={t("Settings")} onClick={onSettings} />
+    <TxIconButton size="sm" icon="settings" label={t("Settings")} onClick={event => { if (event.detail > 0) event.currentTarget.blur(); onSettings(); }} />
     {!isDerived && <TxIconButton size="sm" icon="code" label={t("Source code")} onClick={() => openSource(panelId, indicator.definition)} />}
     <TxIconButton size="sm" icon="close" label={t("Remove")} onClick={() => void commit(ctx, chartId, [{ type: "indicator.delete", id: indicator.id }])} />
     <TxMenu label={t("More")} items={[
@@ -488,15 +553,18 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
                 <TxIconButton size="sm" icon="refresh" label={t("Recalculate")} onClick={() => void retryIndicator(ctx, chartId, indicator.id)} />
               </span>
     : null;
-  // TradingView: the actions appear after the name on hover; the values follow and drop first when the chart is narrow.
-  return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}>
+  const actionsAfterError = Boolean(errorNode && !isSignalDegraded);
+  // TradingView: actions appear after the name on hover; when an error is shown, place actions to the right of the error so hover never shifts the error/refresh button.
+  return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}
+    data-hovered={hovered ? "true" : undefined} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
     <span className="chart-legend-head"><span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
-    {actions}
+    {!actionsAfterError && actions}
     {selectChannelPrompt && <TxButton variant="quiet" size="sm" className="chart-legend-signal-prompt" onClick={onSettings}>{t("Select channel")}</TxButton>}
     {(!error || isSignalDegraded) && (isHeatmap
       ? (heatmapNote ? <span className="chart-muted chart-of-note">{heatmapNote}</span> : null)
       : <IndicatorReadout chartId={chartId} entry={entry} indicator={indicator} showValues={showValues} definition={definition} />)}
     {errorNode}
+    {actionsAfterError && actions}
   </div>;
 }
 

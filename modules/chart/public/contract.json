@@ -864,7 +864,7 @@
       }
      ],
      "default": null,
-     "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered)."
+     "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered)."
     },
     "right2": {
      "anyOf": [
@@ -876,7 +876,7 @@
       }
      ],
      "default": null,
-     "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered)."
+     "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered)."
     },
     "amount": {
      "anyOf": [
@@ -916,7 +916,8 @@
    "additionalProperties": false,
    "properties": {
     "left": {
-     "$ref": "#/$defs/Operand"
+     "$ref": "#/$defs/Operand",
+     "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered)."
     },
     "op": {
      "enum": [
@@ -1165,16 +1166,9 @@
      "type": "string"
     },
     "condition": {
-     "anyOf": [
-      {
-       "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "description": "A readable description of the condition, absent on older log entries",
-     "title": "Condition"
+     "description": "A readable description of the condition, empty string on legacy log entries",
+     "title": "Condition",
+     "type": "string"
     },
     "openTarget": {
      "$ref": "#/$defs/AlertOpenTarget"
@@ -1553,6 +1547,18 @@
      "default": false,
      "title": "Reattached",
      "type": "boolean"
+    },
+    "historyNotice": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Historynotice"
     }
    },
    "required": [
@@ -3172,7 +3178,7 @@
   },
   "Operand": {
    "additionalProperties": true,
-   "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).",
+   "description": "price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).",
    "properties": {
     "kind": {
      "enum": [
@@ -3331,6 +3337,30 @@
      ],
      "default": null,
      "title": "Drawings"
+    },
+    "replay": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Replay"
+    },
+    "timeZone": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timezone"
     }
    },
    "title": "PanelSyncPatch",
@@ -3903,6 +3933,32 @@
      },
      "title": "Markers",
      "type": "array"
+    },
+    "markerFile": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FileRef"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional Parquet sidecar file for large trade markers (columns: time int64 ns/ms, side 'buy'|'sell', price float64, quantity float64, optional positionId/label)."
+    },
+    "markerCount": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Total marker count in markerFile (or inline markers) for display and viewport slicing.",
+     "title": "Markercount"
     }
    },
    "required": [
@@ -3913,8 +3969,7 @@
     "adjustment",
     "window",
     "panes",
-    "series",
-    "markers"
+    "series"
    ],
    "title": "ResearchLayer",
    "type": "object"
@@ -3942,6 +3997,32 @@
     "quantity": {
      "title": "Quantity",
      "type": "number"
+    },
+    "positionId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional position identifier linking entry/exit fills.",
+     "title": "Positionid"
+    },
+    "label": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional concise fill label.",
+     "title": "Label"
     }
    },
    "required": [
@@ -4383,7 +4464,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 2,
+  "formatVersion": 3,
   "replacePaths": [
    "data/chart.db",
    "data/pinned_code",

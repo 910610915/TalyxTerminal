@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reorderWorkspaceTabIds } from "./ShellTopBar";
+import { isOwnWheelTarget, reorderWorkspaceTabIds } from "./ShellTopBar";
 
 describe("reorderWorkspaceTabIds", () => {
   it("moves a dragged tab right or left past sibling midpoints without oscillation on unequal widths", () => {
@@ -24,5 +24,29 @@ describe("reorderWorkspaceTabIds", () => {
     expect(reorderWorkspaceTabIds("chart", ["untitled"], [177.5], 180)).toEqual(["untitled", "chart"]);
     // After swap, "Untitled" moves to [0..65] (mid 32.5); keeping pointer at 180 stays stable.
     expect(reorderWorkspaceTabIds("chart", ["untitled"], [32.5], 180)).toEqual(["untitled", "chart"]);
+  });
+});
+
+describe("isOwnWheelTarget", () => {
+  it("accepts wheel targets inside the strip and ignores portal targets outside it", () => {
+    class FakeNode {
+      constructor(private readonly descendants: Set<FakeNode> = new Set()) {}
+      contains(other: unknown): boolean {
+        return other === this || this.descendants.has(other as FakeNode);
+      }
+    }
+    const prevNode = globalThis.Node;
+    (globalThis as unknown as { Node: unknown }).Node = FakeNode;
+    try {
+      const childTab = new FakeNode();
+      const portalItem = new FakeNode();
+      const strip = new FakeNode(new Set([childTab]));
+      expect(isOwnWheelTarget({ currentTarget: strip, target: childTab })).toBe(true);
+      expect(isOwnWheelTarget({ currentTarget: strip, target: strip })).toBe(true);
+      expect(isOwnWheelTarget({ currentTarget: strip, target: portalItem })).toBe(false);
+      expect(isOwnWheelTarget({ currentTarget: strip, target: null })).toBe(false);
+    } finally {
+      (globalThis as unknown as { Node: unknown }).Node = prevNode;
+    }
   });
 });

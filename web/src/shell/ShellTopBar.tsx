@@ -45,6 +45,11 @@ function ShellLogo({ attention, places, onHome, onCommunity, onFault }: {
 }
 
 
+/** Guards horizontal wheel handlers against React synthetic events bubbling out of portalled popovers/menus. */
+export function isOwnWheelTarget(event: { currentTarget: EventTarget | null; target: EventTarget | null }): boolean {
+  return event.currentTarget instanceof Node && event.target instanceof Node && event.currentTarget.contains(event.target);
+}
+
 /** Slides the workspaces sideways when they don't fit, without a native scroll (so no scroll bar or scroll hint shows);
     the clipped side fades. */
 function useSlidingRow(currentId: string | null, count: number) {
@@ -70,7 +75,11 @@ function useSlidingRow(currentId: string | null, count: number) {
     clip, track, offset: shown, room,
     nudge: (delta: number) => { if (delta && room) setOffset(value => Math.min(Math.max(value + delta, 0), room)); },
     fade: room > 0 ? `${shown > 0 ? "start" : ""} ${shown < room ? "end" : ""}`.trim() || undefined : undefined,
-    onWheel: (event: WheelEvent<HTMLDivElement>) => { const delta = event.deltaX || event.deltaY; if (delta && room) setOffset(Math.min(Math.max(shown + delta, 0), room)); },
+    onWheel: (event: WheelEvent<HTMLDivElement>) => {
+      if (!isOwnWheelTarget(event)) return;
+      const delta = event.deltaX || event.deltaY;
+      if (delta && room) setOffset(Math.min(Math.max(shown + delta, 0), room));
+    },
   };
 }
 

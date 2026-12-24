@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .symbols import iter_project_py_files
+
 _TV_TIMEFRAME_RE = re.compile(r"^(?:|\d+|\d*[SDWM])$")
 _MARKET_TIMEFRAME_RE = re.compile(r"^(\d*)(s|m|h|d|w|mo|y)$", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
@@ -335,9 +337,7 @@ def _collect_files(path: Path, root: Path | None) -> list[tuple[str | None, Path
         rel = resolved_path.relative_to(resolved_root).as_posix() if resolved_path.is_relative_to(resolved_root) else resolved_path.name
         files.append((rel, resolved_path))
         seen.add(resolved_path)
-    for item in sorted(resolved_root.rglob("*.py")):
-        if "__pycache__" in item.parts:
-            continue
+    for item in iter_project_py_files(resolved_root):
         res = item.resolve()
         if res not in seen:
             files.append((res.relative_to(resolved_root).as_posix(), res))

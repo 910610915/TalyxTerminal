@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  COND_FIELDS,
   abortableSleep,
+  baseScopes,
   buildScreenRequestPayload,
   buildWriteScreenOperation,
+  canonicalScreenSymbol,
   isAbortError,
   marketKindOf,
   planScreenSaveAction,
@@ -208,5 +211,60 @@ describe("Screener User Rule 1: save, Save As, preset copy, catalog decoupling, 
     expect(scopeKeyOf({ kind: "watchlist", watchlistId: "wl_global_1" })).toBe("watchlist:wl_global_1");
     expect(scopeKeyOf({ kind: "instruments", symbols: ["AAPL", "BTC/USDT"] })).toBe("custom:instruments");
     expect(scopeKeyOf({ kind: "watchlist", watchlistId: "wl_global_1" })).not.toBe("CN");
+  });
+
+  it("exposes all 37 canonical financial metrics with decimal defaults and zero legacy aliases", () => {
+    const byValue = new Map(COND_FIELDS.map((f) => [f.value, f]));
+    const canonical37 = [
+      "revenue_ttm", "revenue_q", "gross_profit_ttm", "operating_income_ttm", "ebitda_ttm",
+      "net_income_ttm", "net_income_q", "eps_ttm", "ocf_ttm", "fcf_ttm", "rd_expense_ttm",
+      "dividends_paid_ttm", "revenue_yoy", "net_income_yoy", "eps_yoy", "total_assets_mrq",
+      "total_liabilities_mrq", "book_value_mrq", "cash_mrq", "net_debt_mrq", "roe_ttm",
+      "roa_ttm", "gross_margin_ttm", "net_margin_ttm", "operating_margin_ttm",
+      "rd_to_revenue_ttm", "debt_to_assets", "debt_to_equity", "current_ratio",
+      "market_cap", "pe_ttm", "pb_mrq", "ps_ttm", "pcf_ttm", "ev_ebitda", "fcf_yield",
+      "dividend_yield",
+    ];
+    for (const metric of canonical37) {
+      expect(byValue.has(metric)).toBe(true);
+    }
+    expect(byValue.get("roe_ttm")?.defaultRhs).toBe("0.15");
+    expect(byValue.get("gross_margin_ttm")?.defaultRhs).toBe("0.30");
+    for (const legacy of ["roe", "rev_yoy", "net_yoy", "debt_ratio", "div_yield", "gross_margin", "net_margin"]) {
+      expect(byValue.has(legacy)).toBe(false);
+    }
+  });
+
+  it("supports TW market kind, baseScopes, TWD toBoardInst, .TW/.TWO display code, and percent dy field", () => {
+    expect(marketKindOf("TW", { kind: "market", market: "TW" })).toBe("tw");
+    expect(baseScopes().some((s) => s.value === "TW" && s.group === "equity")).toBe(true);
+
+    const dyField = COND_FIELDS.find((f) => f.value === "dy");
+    expect(dyField).toBeDefined();
+    expect(dyField?.markets).toEqual(["tw"]);
+    expect(dyField?.format).toBe("percent");
+
+    const row = {
+      symbol: "6488.TWO",
+      instrumentId: "inst-6488",
+      name: "環球晶",
+      venueId: "TW",
+      last: 516,
+      pct: 3.2,
+      volume: 1800000,
+      turnover: 928800000,
+    };
+    expect(canonicalScreenSymbol(row)).toBe("6488.TWO");
+    const inst = toBoardInst(row);
+    expect(inst.market).toBe("TW");
+    expect(inst.ccy).toBe("TWD");
+    expect(inst.code).toBe("6488.TWO");
+    expect(inst.symbol).toBe("6488.TWO");
+
+    // Foreign-currency TW ETFs preserve explicit ccy / currency instead of hardcoding TWD
+    const usdEtf = toBoardInst({ ...row, symbol: "00687C.TWO", ccy: "USD" });
+    expect(usdEtf.ccy).toBe("USD");
+    const cnyEtf = toBoardInst({ ...row, symbol: "00639K.TW", currency: "CNY" });
+    expect(cnyEtf.ccy).toBe("CNY");
   });
 });

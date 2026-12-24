@@ -20,7 +20,7 @@ import {
   type ModuleContext,
 } from "@talyx/sdk";
 import { TxObjectTitle, TxSpacer } from "../ui";
-import { nf, pc, pct, sgn } from "../shared/format";
+import { isZeroText, nf, pc, pct, sgn } from "../shared/format";
 import { createClient } from "../../public/ts/types";
 import { KINDS, PEER_KINDS, type Kind, type ObjectRow, type ResearchKind } from "../objects";
 import { RepCell, whenText } from "./cells";
@@ -38,9 +38,13 @@ export interface FolderEntry {
   count: number;
 }
 
-const signed = (v: number, text: string) => (
-  <span className={v >= 0 ? "qv-objects-up" : "qv-objects-down"}>{text}</span>
-);
+const signed = (v: number, text: string) =>
+  isZeroText(text) ? <span>{text}</span> : <span className={v >= 0 ? "qv-objects-up" : "qv-objects-down"}>{text}</span>;
+
+const drawdownCell = (v: number) => {
+  const text = pc(v, 1);
+  return isZeroText(text) ? <span>{text}</span> : <span className="qv-objects-down">{text}</span>;
+};
 
 const firstNum = (...keys: string[]) => (row: ObjectRow): number | undefined => {
   const nums = row.keyNumbers;
@@ -59,7 +63,7 @@ const column = (label: string, keys: string[], show: (v: number, row: ObjectRow)
     value: getter,
     show: row => {
       const v = getter(row);
-      return v === undefined ? "" : show(v, row);
+      return v === undefined ? <span className="fx-t3">—</span> : show(v, row);
     },
   };
 };
@@ -87,16 +91,12 @@ const COLUMNS: Record<ResearchKind, Column[]> = {
     column("Sharpe", ["sharpe", "dailySharpe"], v => nf(v, 2)),
     column("Return a year", ["cagr", "return_a_year", "totalReturn"], v => signed(v, pc(v, 1))),
     column("Volatility", ["vol", "volatility"], v => pct(v, 1)),
-    column("Max drawdown", ["maxDrawdown", "max_drawdown"], v => (
-      <span className="qv-objects-down">{pc(v, 1)}</span>
-    )),
+    column("Max drawdown", ["maxDrawdown", "max_drawdown"], drawdownCell),
   ],
   strategy: [
-    column("Return a year", ["cagr", "return_a_year", "totalReturn"], v => signed(v, pc(v, 1))),
+    column("Total return", ["totalReturn", "total_return", "cagr"], v => signed(v, pc(v, 1))),
     column("Sharpe", ["sharpe", "dailySharpe"], v => nf(v, 2)),
-    column("Max drawdown", ["maxDrawdown", "max_drawdown"], v => (
-      <span className="qv-objects-down">{pc(v, 1)}</span>
-    )),
+    column("Max drawdown", ["maxDrawdown", "max_drawdown"], drawdownCell),
     column("Trades", ["trades"], v => nf(v, 0)),
   ],
   notebook: [{ label: "Cells", value: row => row.cells ?? undefined, show: row => row.cells ?? "" }], // i18n-ignore
@@ -122,6 +122,7 @@ function columnHeading(label: string): string {
     case "Long–short, net": return t("Long–short, net");
     case "Turnover": return t("Turnover");
     case "Sharpe": return t("Sharpe");
+    case "Total return": return t("Total return");
     case "Return a year": return t("Return a year");
     case "Volatility": return t("Volatility");
     case "Max drawdown": return t("Max drawdown");

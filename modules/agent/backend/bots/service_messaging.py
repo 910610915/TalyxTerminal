@@ -156,6 +156,7 @@ async def send_message(bots, ws, args):
         bots.message(ws, line, None, text, mentions=mentions, reply=reply)
         _dispatch_accepted(bots, ws, line, text, view, accepted)
     bots.worker.ensure(ws)
+    bots.changed(ws)
     return {"skipped": skipped}
 
 
@@ -247,6 +248,7 @@ async def send_notification(bots, ws, key, line, reason, receipt, body, *, run):
                     "UPDATE bot_wakes SET notice=? WHERE id=?",
                     (encode({"action": action, "code": exc.code, "message": exc.message}), run),
                 )
+            bots.changed(ws)
 
 
 async def stop_wakes(bots, ws, key, *, bot_scope=False):
@@ -266,4 +268,5 @@ async def stop_wakes(bots, ws, key, *, bot_scope=False):
         if row["turn_id"] and bots.store.turn(row["turn_id"])["state"] not in TERMINAL:
             await bots.agent.stop(row["conversation"], ws)
     bots.worker.signal(ws)
+    bots.changed(ws)
     return {"stopped": [r["id"] for r in rows]}

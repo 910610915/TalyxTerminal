@@ -18,7 +18,7 @@ The model gets the instrument, source, timeframe and openable objects from share
 
 Read-only, automatic and full permission apply to the actual side effects of each action. Plan mode forbids changes. When approval is needed, each call gets its own card, and approval resumes the original graph. Approvals the user started directly stay valid; background approvals that time out are recorded as not done. Python runs as the current user; the interface explains its scope on hover.
 
-Long-lived instructions come from global and workspace `AGENTS.md` files; memory is stored separately and injected into the system prompt. Skills and knowledge folders are loaded from the actual files; for skills with the same name, the workspace version wins. Workspace files, bound knowledge folders, selected attachments and temporary computation for this run are each accessed by path. File and module changes can be undone and redone per turn; undo covers later changes to the same object made after that turn. Bound folders belong to the user and are kept when a workspace is deleted.
+Long-lived instructions come from global and workspace `AGENTS.md` files; memory is stored separately and injected into the system prompt. Skills and knowledge folders are loaded from the actual files; for skills with the same name, the workspace version wins. Workspace files, bound knowledge folders, selected attachments and temporary computation for this run are each accessed by path. File and module changes can be undone and redone per turn (file snapshots are capped at 10 MiB per file; larger files are tracked by size/mtime and marked non-reversible); undo covers later changes to the same object made after that turn. Bound folders belong to the user and are kept when a workspace is deleted.
 
 Usage is recorded per model, conversation run and sub-agent. Cost uses the request's actual input, cached and output tokens and the model's prices. Once the monthly limit is reached, new paid requests are blocked. Background tasks continue under their original call id, and their results can be read once the same turn has received a final state.
 
@@ -27,7 +27,7 @@ A bot's single runs and its monthly cost by wake-up reason show each billing cur
 ## Public actions
 
 An external AI in the bound workspace uses `agent.chat` to manage, search and export conversations, read sub-tasks and permission records, and undo or redo by conversation and turn id.
-`agent.bot` manages bots, groups, settings and schedules, and can read threads, send messages, test schedules and handle runs.
+`agent.bot` manages bots, groups, settings and schedules, and can read threads, send messages, test schedules and handle runs; bot and group state updates broadcast through the public `agent.bots_changed` event (bots do not use subagents). Agent's current `data_format` is `2` (losslessly merging `conversation_runtime` into `conversations.value` and dropping the unused `member_id` column in `usage.sqlite`).
 `agent.configure` reads and updates model connections, non-secret settings, instructions, the list of knowledge folders, memory and budgets. API keys are entered by the user on the Settings page.
 `agent.search_web` searches current sources or reads an exact HTTP(S) page through the configured search source, recording its actual usage; errors never switch sources.
 

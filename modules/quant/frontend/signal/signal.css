@@ -88,39 +88,66 @@
 .sg-picker-pop {
   display: flex;
   flex-direction: column;
-  gap: var(--tx-space-1-half);
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   width: 340px;
-  max-width: 85vw;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .sg-picker-ops {
-  width: 420px;
+  width: 100%;
 }
 
 .sg-picker-head {
+  flex: none;
+  padding: var(--tx-space-2) var(--tx-space-3) var(--tx-space-1-half);
   font-size: var(--tx-size-xs);
   font-weight: var(--tx-weight-medium);
   color: var(--tx-text-2);
 }
 
+.sg-picker-search {
+  flex: none;
+  padding: var(--tx-space-2) var(--tx-space-2-half) var(--tx-space-1-half);
+}
+
+.sg-picker-empty {
+  padding: var(--tx-space-2) var(--tx-space-3);
+}
+
 .sg-picker-list {
   display: flex;
   flex-direction: column;
-  max-height: 300px;
-  overflow-y: auto;
+  min-width: 0;
+  padding: var(--tx-space-1) var(--tx-space-1-half) var(--tx-space-2);
   gap: 2px;
 }
 
-.sg-picker-row {
+.sg-picker-list .sg-picker-row {
   justify-content: space-between;
   gap: var(--tx-space-2);
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   text-align: left;
 }
 
 .sg-picker-code {
   flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--tx-size-xs);
+}
+
+.sg-picker-cadence {
+  flex: none;
+  font-size: var(--tx-size-2xs);
+  white-space: nowrap;
 }
 
 .sg-picker-help {

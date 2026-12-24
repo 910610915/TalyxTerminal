@@ -99,11 +99,21 @@ class Panel:
     async def _sources(self, _value: dict, _ctx) -> dict:
         """read_source's list with what the panel needs to draw each row (key kind, local program, coverage, held, mt5)."""
         def held_counts() -> dict[str, int]:
+            from .research import MULTI_SOURCE_KINDS, parse_doc_key
+
             counts: dict[str, int] = {}
             for row in library.series_rows(self.market, {}):
                 src = row.get("source")
                 if src:
                     counts[src] = counts.get(src, 0) + 1
+            for r_kind, doc_store in self.market.research.documents.items():
+                for raw_key in doc_store.ids():
+                    src = parse_doc_key(raw_key)[1] if r_kind in MULTI_SOURCE_KINDS else None
+                    if not src:
+                        doc = doc_store.read_uncached(raw_key)
+                        src = doc.get("source") if isinstance(doc, dict) else None
+                    if src:
+                        counts[src] = counts.get(src, 0) + 1
             return counts
 
         counts = await in_worker(held_counts)
@@ -115,31 +125,42 @@ class Panel:
                 **admin.row(source_id),
                 "credentials": entry.descriptor["credentials"],
                 "localGateway": bool(entry.descriptor.get("localGateway")),
-                "usageBilled": bool(getattr(entry.source, "usage_billed", False)),
+                "usageBilled": self.market.registry.is_usage_billed(entry),
                 "held": counts.get(source_id, 0),
                 "coverage": _dedup_display_coverage(details["coverage"]["rows"]),
                 "settings": details["settings"],
                 "network": None if entry.descriptor.get("localGateway") else self.market.source_network_view(source_id),
                 "lastTest": details["lastTest"],
             }
-            if hasattr(entry.source, "cached_status"):
-                row["mt5"] = await in_worker(entry.source.cached_status)
+            detail_key = getattr(entry.source, "status_detail_key", None)
+            if detail_key:
+                detail = await in_worker(entry.source.status_detail, source_id)
+                if detail is not None:
+                    row[detail_key] = detail
             out.append(row)
 
         def _sort_key(item: dict) -> tuple[int, int, str]:
             lt = item.get("lastTest") or {}
             tests = lt.get("tests") or []
             failed_test = any(tst.get("unreachable") or tst.get("failed") for tst in tests)
-            broken = bool(
+            broken = bool(item.get("enabled")) and bool(
                 item.get("problem")
-                or item.get("state") in ("unreachable", "key_rejected", "unsubscribed")
+                or item.get("state") in ("failing", "rate_limited", "unsubscribed", "unreachable", "key_rejected")
                 or failed_test
             )
             src = item.get("source") or {}
             return (0 if broken else 1, 0 if item.get("enabled") else 1, src.get("name") or src.get("sourceId") or "")
 
         out.sort(key=_sort_key)
-        return {"sources": out, "selection": admin.selection()}
+        return {
+            "sources": out,
+            "selection": admin.selection(),
+            "startupLaunchFailure": self.market.pending_startup_launch_failure(),
+        }
+
+    async def _ack_startup_launch_failure(self, value: dict, _ctx) -> dict:
+        acked = self.market.acknowledge_startup_launch_failure(value.get("id"))
+        return {"acknowledged": acked}
 
     async def _auto_update(self, _value: dict, _ctx) -> dict:
         return {"autoUpdate": await self.market.auto_update_enabled()}
@@ -184,12 +205,53 @@ class Panel:
             raise MarketError("invalid_input", t("Give a source id"))
 
         def purge() -> int:
+            from .research import MULTI_SOURCE_KINDS, parse_doc_key
+
             deleted = 0
             for key in list(self.market.store.keys(environment=None)):
                 pointer = self.market.store.pointer(key)
                 if pointer and pointer.get("source") == source_id:
                     self.market.store.delete(key)
                     deleted += 1
+            for inst_id in list(self.market.actions.documents.ids()):
+                if self.market.actions.read(inst_id).get("source") == source_id:
+                    self.market.actions.documents.delete(inst_id)
+                    if self.market.actions.on_commit is not None:
+                        self.market.actions.on_commit(inst_id)
+                    deleted += 1
+            touched_fin: set[str] = set()
+            touched_sh: set[str] = set()
+            for r_kind, doc_store in self.market.research.documents.items():
+                for raw_key in list(doc_store.ids()):
+                    inst_part, src_part = parse_doc_key(raw_key) if r_kind in MULTI_SOURCE_KINDS else (raw_key, None)
+                    matched = src_part == source_id
+                    if not matched:
+                        doc = doc_store.read_uncached(raw_key)
+                        matched = doc is not None and doc.get("source") == source_id
+                    if matched:
+                        doc_store.delete(raw_key)
+                        if r_kind == "financials":
+                            self.market.research.financials_raw.delete(raw_key)
+                            touched_fin.add(inst_part)
+                        elif r_kind == "shares":
+                            touched_sh.add(inst_part)
+                        deleted += 1
+            # Purge any orphan raw financials sidecars owned by source_id.
+            for raw_key in list(self.market.research.financials_raw.ids()):
+                _inst_part, src_part = parse_doc_key(raw_key)
+                matched = src_part == source_id
+                if not matched:
+                    raw_doc = self.market.research.financials_raw.read_uncached(raw_key)
+                    matched = raw_doc is not None and raw_doc.get("source") == source_id
+                if matched:
+                    self.market.research.financials_raw.delete(raw_key)
+                    deleted += 1
+            for inst_id in touched_fin:
+                if self.market.research.on_financials_commit is not None:
+                    self.market.research.on_financials_commit(inst_id)
+            for inst_id in touched_sh:
+                if self.market.research.on_shares_commit is not None:
+                    self.market.research.on_shares_commit(inst_id)
             return deleted
 
         return {"deleted": await in_worker(purge)}

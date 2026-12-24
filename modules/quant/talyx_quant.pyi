@@ -169,6 +169,20 @@ class ResearchData:
     def turnover(self) -> pd.DataFrame:
         """Real reported trading turnover (`NaN` where the market source lacks real turnover)."""
     @property
+    def buy_volume(self) -> pd.DataFrame:
+        """Taker buy volume per bar (`NaN` when not provided by Market)."""
+    @property
+    def sell_volume(self) -> pd.DataFrame:
+        """Taker sell volume per bar (`NaN` when not provided by Market)."""
+    @property
+    def delta(self) -> pd.DataFrame:
+        """Order-flow volume delta (`buy_volume - sell_volume`)."""
+    @property
+    def spread(self) -> pd.DataFrame:
+        """Bar bid-ask spread (`NaN` when not provided by Market)."""
+    def extra(self, name: str) -> Any:
+        """Return a frozen auxiliary payload (e.g. `open_interest`, `long_short_account_ratio`, `derived_value`)."""
+    @property
     def amount(self) -> pd.DataFrame:
         """Dollar volume: real `turnover` when present and positive, else `raw_close * raw_volume`."""
     @property
@@ -181,6 +195,9 @@ class ResearchData:
     def shares(self) -> pd.DataFrame: ...
     @property
     def industry(self) -> pd.DataFrame: ...
+    @property
+    def fundamentals(self) -> dict[str, pd.DataFrame]:
+        """Aligned point-in-time wide DataFrames for all 37 canonical financial metrics (plus declared raw aliases)."""
     @property
     def timeframe(self) -> str: ...
     @property
@@ -287,8 +304,9 @@ class OrderType:
     MARKET: int
     LIMIT: int
     STOP_MARKET: int
-    STOP_LIMIT: int
     TAKE_PROFIT: int
+    STOP_LIMIT: int
+    TRAILING_STOP: int
     @classmethod
     def label(cls, order_type: int) -> str: ...
 
@@ -309,6 +327,8 @@ class PositionSide:
     NET: int
     LONG: int
     SHORT: int
+    @staticmethod
+    def parse(value: str | int | None) -> int: ...
 
 class TimeInForce:
     GTC: int
@@ -338,6 +358,10 @@ class BarView:
     close: float
     volume: float
     turnover: float
+    buy_volume: float
+    sell_volume: float
+    delta: float
+    spread: float
     mp: float
     mv: float
     mark_open: float
@@ -349,6 +373,7 @@ class BarView:
     index_low: float
     index_close: float
     is_valid: bool
+    tick_count: int
     @property
     def time_ms(self) -> int: ...
     @property
@@ -379,17 +404,23 @@ class Order:
     symbol: str
     side: int
     position_side: int
+    position_id: int
     order_type: int
     qty: float
     filled_qty: float
     limit_price: float
     trigger_price: float
+    trail_offset: float
+    trail_pct: float
+    post_only: bool
     tif: int
     reduce_only: bool
     trigger_basis: int
     status: int
     created_bar: int
+    active_bar: int
     created_time_ns: int
+    activate_time_ns: int
     filled_bar: int
     filled_time_ns: int
     avg_fill_price: float
@@ -411,10 +442,15 @@ class Order:
     converted_from_stop_limit: bool
     @property
     def remaining_qty(self) -> float: ...
+    @property
+    def reject_reason(self) -> str: ...
+
+OrderView = Order
 
 class Fill:
     fill_id: int
     order_id: int
+    position_id: int
     symbol_idx: int
     symbol: str
     side: int
@@ -429,16 +465,19 @@ class Fill:
     tax: float
     spread_cost: float
     impact_cost: float
+    fx_rate: float
     tag: str
     is_liquidation: bool
 
 class Position:
+    position_id: int
     symbol_idx: int
     symbol: str
     position_side: int
     qty: float
     avg_entry_price: float
     cost_basis: float
+    trade_invested: float
     excursion_anchor: float
     sellable_qty: float
     locked_short_proceeds: float
@@ -449,24 +488,28 @@ class Position:
     mae: float
     mfe: float
     trade_fees: float
+    trade_tax: float
     trade_spread: float
     trade_impact: float
     trade_funding: float
+    trade_swap: float
     trade_borrow: float
     trade_dividends: float
     trade_cash_in_lieu: float
     trade_realized_partial: float
     last_valid_price: float
     last_valid_bar: int
+    last_valid_fx: float
     stale_trading_days: int
     interest_halted: bool
     interest_halted_warned: bool
-    last_interest_until_ord: int
     entry_tag: str
+    sl_order_id: int
+    tp_order_id: int
     def reset_trade_state(self) -> None: ...
 
 class IndicatorRegistry:
-    """Declarative causal indicator registry bound to a run (O(1) PIT-scaled lookup)."""
+    """Declarative causal indicator registry bound to a run (O(1) PIT-scaled lookup across all 23 indicators)."""
 
     @property
     def max_lookback(self) -> int: ...
@@ -486,18 +529,31 @@ class IndicatorRegistry:
     def ema(self, name: str, window: int, *, field: str = "close") -> str: ...
     def wma(self, name: str, window: int, *, field: str = "close") -> str: ...
     def atr(self, name: str, window: int = 14) -> str: ...
+    def bb_mid(self, name: str, window: int = 20) -> str: ...
+    def bb_upper(self, name: str, window: int = 20, *, num_std: float = 2.0) -> str: ...
+    def bb_lower(self, name: str, window: int = 20, *, num_std: float = 2.0) -> str: ...
+    def slope(self, name: str, window: int = 20, *, field: str = "close") -> str: ...
+    def macd(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str: ...
+    def macd_signal(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str: ...
+    def macd_hist(self, name: str, *, fast: int = 12, slow: int = 26, signal: int = 9) -> str: ...
     def rsi(self, name: str, window: int = 14) -> str: ...
     def roc(self, name: str, window: int = 20) -> str: ...
     def momentum(self, name: str, window: int = 20) -> str: ...
+    def adx(self, name: str, window: int = 14) -> str: ...
+    def cci(self, name: str, window: int = 20) -> str: ...
     def zscore(self, name: str, window: int = 20) -> str: ...
     def volatility(self, name: str, window: int = 20) -> str: ...
     def donchian_high(self, name: str, window: int = 20) -> str: ...
     def donchian_low(self, name: str, window: int = 20) -> str: ...
     def volume_sma(self, name: str, window: int = 20) -> str: ...
+    def turnover_sma(self, name: str, window: int = 20) -> str: ...
     def obv(self, name: str) -> str: ...
     def value_at(self, name: str, bar_idx: int, symbol_idx: int) -> float: ...
     def row_at(self, name: str, bar_idx: int) -> np.ndarray: ...
     def meta(self) -> list[dict[str, Any]]: ...
+
+class StreamingIndicatorFacade(IndicatorRegistry):
+    """Unified O(1) Rust streaming indicator facade backing ``ctx.indicators`` in pure-tick / trade mode."""
 
 class BrokerView:
     def market(
@@ -509,7 +565,8 @@ class BrokerView:
         reduce_only: bool = False,
         tag: str = "",
         fill_on: str | None = None,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
         stop_loss: float = 0.0,
         take_profit: float = 0.0,
         stop_trigger_basis: str | int | None = None,
@@ -529,7 +586,13 @@ class BrokerView:
         tag: str = "",
         oco_group: int = 0,
         is_strategy_risk_order: bool = False,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        post_only: bool = False,
+        stop_loss: float = 0.0,
+        take_profit: float = 0.0,
+        stop_trigger_basis: str | int | None = None,
+        is_full_close: bool | None = None,
     ) -> Order | None: ...
     def stop_market(
         self,
@@ -544,7 +607,9 @@ class BrokerView:
         tag: str = "exit:stop",
         oco_group: int = 0,
         is_strategy_risk_order: bool = True,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        is_full_close: bool | None = None,
     ) -> Order | None: ...
     def take_profit(
         self,
@@ -559,7 +624,9 @@ class BrokerView:
         tag: str = "exit:target",
         oco_group: int = 0,
         is_strategy_risk_order: bool = True,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        is_full_close: bool | None = None,
     ) -> Order | None: ...
     def stop_limit(
         self,
@@ -575,7 +642,9 @@ class BrokerView:
         tag: str = "exit:stop_limit",
         oco_group: int = 0,
         is_strategy_risk_order: bool = True,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        is_full_close: bool | None = None,
     ) -> Order | None: ...
     def bracket(
         self,
@@ -585,10 +654,15 @@ class BrokerView:
         *,
         stop_loss: float = 0.0,
         take_profit: float = 0.0,
+        stop_limit_price: float = 0.0,
+        trail_offset: float = 0.0,
+        trail_pct: float = 0.0,
         limit_price: float = 0.0,
         trigger_basis: str | int | None = None,
         tag: str = "entry:bracket",
         fill_on: str | None = None,
+        position_side: str | int = ...,
+        post_only: bool = False,
     ) -> Order | None: ...
     def oco(
         self,
@@ -600,6 +674,9 @@ class BrokerView:
         take_profit_price: float,
         trigger_basis: str | int | None = None,
         reduce_only: bool = True,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        is_full_close: bool | None = None,
     ) -> tuple[Order | None, Order | None]: ...
     def cancel(self, order_or_id: Order | int, *, reason: str = "cancelled_by_strategy") -> bool: ...
     def cancel_all(self, symbol: str | None = None, *, reason: str = "cancelled_by_strategy") -> int: ...
@@ -609,13 +686,62 @@ class BrokerView:
         *,
         reason: str = "signal",
         fill_on: str | None = None,
-        position_side: int = ...,
+        position_side: str | int = ...,
+        position_id: int = 0,
     ) -> Order | None: ...
-    def close_all(self, *, reason: str = "signal", fill_on: str | None = None) -> list[Order]: ...
+    def close_all(self, symbol: str | None = None, *, reason: str = "signal", fill_on: str | None = None) -> list[Order]: ...
     def target_value(self, symbol: str, value: float, *, tag: str = "rebalance", fill_on: str | None = None) -> Order | None: ...
     def target_weight(self, symbol: str, weight: float, *, tag: str = "rebalance", fill_on: str | None = None) -> Order | None: ...
     def rebalance_weights(self, weights: Mapping[str, float], *, tag: str = "rebalance", fill_on: str | None = None, close_missing: bool = True) -> list[Order]: ...
+    def order(self, order_or_id: Order | int) -> OrderView | None: ...
     def open_orders(self, symbol: str | None = None) -> list[Order]: ...
+    def trailing_stop(
+        self,
+        symbol: str,
+        side: str | int,
+        qty: float,
+        *,
+        trail_offset: float = 0.0,
+        trail_pct: float = 0.0,
+        trigger_basis: str | int | None = None,
+        tif: str | int = "GTC",
+        reduce_only: bool = True,
+        tag: str = "exit:trailing_stop",
+        oco_group: int = 0,
+        is_strategy_risk_order: bool = True,
+        position_side: str | int = ...,
+        position_id: int = 0,
+        is_full_close: bool | None = None,
+    ) -> Order | None: ...
+    def modify(
+        self,
+        order_or_id: Order | int,
+        *,
+        qty: float | None = None,
+        limit_price: float | None = None,
+        trigger_price: float | None = None,
+        stop_loss: float | None = None,
+        take_profit: float | None = None,
+        trail_offset: float | None = None,
+        trail_pct: float | None = None,
+    ) -> bool: ...
+    def modify_position(
+        self,
+        position_or_symbol: Position | str | int,
+        *,
+        stop_loss: float | None = ...,
+        take_profit: float | None = ...,
+        trigger_basis: str | int | None = None,
+        position_side: str | int | None = None,
+    ) -> bool: ...
+    def close_position(
+        self,
+        position_id: int,
+        *,
+        qty: float | None = None,
+        reason: str = "signal",
+        fill_on: str | None = None,
+    ) -> Order | None: ...
 
 class PortfolioView:
     @property
@@ -634,10 +760,37 @@ class PortfolioView:
     def bankruptcy_deficit(self) -> float: ...
     @property
     def currency(self) -> str: ...
-    def position(self, symbol: str, position_side: int = ...) -> Position: ...
-    def position_qty(self, symbol: str, position_side: int = ...) -> float: ...
+    def position(self, symbol: str, position_side: str | int = ..., *, position_id: int = 0) -> Position: ...
+    def position_qty(self, symbol: str, position_side: str | int = ...) -> float: ...
     def sellable_qty(self, symbol: str) -> float: ...
-    def positions(self) -> dict[str, Position]: ...
+    def positions(self, symbol: str | None = None) -> list[Position]: ...
+    def positions_list(self, symbol: str | None = None) -> list[Position]: ...
+    def position_by_id(self, position_id: int) -> Position | None: ...
+
+class TickView:
+    ts_ns: int
+    symbol_idx: int
+    symbol: str
+    bid: float
+    ask: float
+    bid_size: float
+    ask_size: float
+    @property
+    def mid(self) -> float: ...
+    @property
+    def spread(self) -> float: ...
+    @property
+    def time_ms(self) -> int: ...
+
+class TradeTickView:
+    ts_ns: int
+    symbol_idx: int
+    symbol: str
+    price: float
+    size: float
+    side: int
+    @property
+    def time_ms(self) -> int: ...
 
 class HistoryView:
     """Point-in-time dynamic forward-adjusted history `P_pit(s | t) = P_bwd(s) / M_P(t)`."""
@@ -649,6 +802,12 @@ class HistoryView:
     def lows(self, symbol: str, n: int) -> np.ndarray: ...
     def volumes(self, symbol: str, n: int) -> np.ndarray: ...
     def turnovers(self, symbol: str, n: int) -> np.ndarray: ...
+    def buy_volumes(self, symbol: str, n: int) -> np.ndarray: ...
+    def sell_volumes(self, symbol: str, n: int) -> np.ndarray: ...
+    def deltas(self, symbol: str, n: int) -> np.ndarray: ...
+    def spreads(self, symbol: str, n: int) -> np.ndarray: ...
+    def bids(self, symbol: str, n: int) -> np.ndarray: ...
+    def asks(self, symbol: str, n: int) -> np.ndarray: ...
 
 class SignalsView:
     """Strict `availableAt <= T_close` snapshot signals pinned via `libraryInputs`."""
@@ -659,15 +818,26 @@ class SignalsView:
     def get(self, name: str, symbol: str, field: str | None = None) -> float | None: ...
     def names(self) -> list[str]: ...
 
+class FundamentalsView:
+    """Read-only point-in-time financial statement & valuation view exposed on ``ctx.fundamentals``."""
+
+    def get(self, symbol: str, metric: str) -> float: ...
+    def raw(self, symbol: str, alias: str) -> float: ...
+    def snapshot(self, symbol: str) -> dict[str, float]: ...
+
 class StrategyContext:
     broker: BrokerView
     portfolio: PortfolioView
     history: HistoryView
     signals: SignalsView
-    indicators: IndicatorRegistry
+    indicators: IndicatorRegistry | StreamingIndicatorFacade
     params: dict[str, Any]
     @property
+    def fundamentals(self) -> FundamentalsView: ...
+    @property
     def bar_index(self) -> int: ...
+    @property
+    def is_warmup(self) -> bool: ...
     @property
     def now_ns(self) -> int: ...
     @property
@@ -678,9 +848,29 @@ class StrategyContext:
     def max_position(self) -> float: ...
     def indicator(self, name: str, symbol: str | None = None) -> float: ...
     def indicator_row(self, name: str) -> np.ndarray: ...
-    def spec(self, symbol: str) -> Any: ...
-    def contract_multiplier(self, symbol: str) -> float: ...
-    def funding_rate(self, symbol: str) -> float | None: ...
+    def spec(self, symbol: str | None = None) -> Any: ...
+    def contract_multiplier(self, symbol: str | None = None) -> float: ...
+    def funding_rate(self, symbol: str | None = None) -> float | None: ...
+    def open_interest(self, symbol: str | None = None) -> float | None: ...
+    def long_short_ratio(self, symbol: str | None = None, *, kind: str = "long_short_account_ratio") -> dict[str, float] | None: ...
+    def taker_volume(self, symbol: str | None = None) -> dict[str, float] | None: ...
+    def derived(self, provider: str, key: str, symbol: str | None = None) -> float | None: ...
+    def schedule_timer(self, timer_id: int, interval_ns: int, first_fire_ns: int | None = None) -> None: ...
+    def subscribe_bars(self, timeframe_rank: int, interval_ns: int, *, price_basis: str = "mid") -> None: ...
+    def register_stream_indicator(
+        self,
+        name: str,
+        kind: str,
+        *,
+        window: int = 20,
+        fast: int = 12,
+        slow: int = 26,
+        signal: int = 9,
+        num_std: float = 2.0,
+        field: str = "close",
+    ) -> None: ...
+    def stream_indicator(self, name: str, symbol: str | None = None) -> float: ...
+    def set_reference_prices(self, symbol: str | None = None, *, mark: float | None = None, index: float | None = None) -> None: ...
     def plot(
         self,
         name: str,
@@ -692,6 +882,24 @@ class StrategyContext:
     ) -> None: ...
     def stat(self, name: str, value: float | None) -> None: ...
     def log(self, text: str, *, kind: str = "Info", instrument: str | None = None) -> None: ...
+
+class Strategy:
+    """Optional base class documenting the native pure-Python TALYX Strategy protocol."""
+
+    def on_start(self, ctx: StrategyContext) -> None: ...
+    def on_bars(self, ctx: StrategyContext, bars: BarsSlice) -> None: ...
+    def on_bar(self, ctx: StrategyContext, bar: BarView) -> None: ...
+    def on_tick(self, ctx: StrategyContext, tick: TickView) -> None: ...
+    def on_trade(self, ctx: StrategyContext, trade: TradeTickView) -> None: ...
+    def on_timer(self, ctx: StrategyContext, timer_id: int, fire_ns: int) -> None: ...
+    def on_aggregated_bar(self, ctx: StrategyContext, timeframe_rank: int, bar: BarView) -> None: ...
+    def on_order_accepted(self, ctx: StrategyContext, order: Order) -> None: ...
+    def on_order_modified(self, ctx: StrategyContext, order: Order) -> None: ...
+    def on_order_cancelled(self, ctx: StrategyContext, order: Order) -> None: ...
+    def on_fill(self, ctx: StrategyContext, fill: Fill) -> None: ...
+    def on_order_status(self, ctx: StrategyContext, order: Order) -> None: ...
+    def on_order_rejected(self, ctx: StrategyContext, order: Order) -> None: ...
+    def on_corporate_action(self, ctx: StrategyContext, event: dict[str, Any]) -> None: ...
 
 def trading_day(moment_ns: int, *, timezone: str = "UTC", day_start: str = "00:00") -> dt.date:
     """Exchange-local trading day (`datetime.date`) for an epoch nanosecond timestamp."""
@@ -804,6 +1012,8 @@ def data(
     *,
     adjustment: _Adjustment = "split_dividend",
     extras: list[str] | None = None,
+    filing_date: Literal["strict", "statutory_lag"] = "strict",
+    raw_financials: Sequence[Mapping[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> ResearchData: ...
 @overload
@@ -815,6 +1025,8 @@ def data(
     end: str | None = None,
     adjustment: _Adjustment = "split_dividend",
     extras: list[str] | None = None,
+    filing_date: Literal["strict", "statutory_lag"] = "strict",
+    raw_financials: Sequence[Mapping[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> ResearchData: ...
 @overload
@@ -826,6 +1038,8 @@ def data(
     end: str | None = None,
     adjustment: _Adjustment = "split_dividend",
     extras: list[str] | None = None,
+    filing_date: Literal["strict", "statutory_lag"] = "strict",
+    raw_financials: Sequence[Mapping[str, Any]] | None = None,
     poll_interval: float = 0.25,
 ) -> ResearchData: ...
 

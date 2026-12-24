@@ -12,6 +12,10 @@ export interface SweepRequest {
   axes: {name: string; values: AxisValue[]}[];
   metric?: Metric;
   of?: string;
+  autoFillTicks?: boolean;
+  autoFillFinancials?: boolean;
+  source?: string;
+  depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source";
 }
 
 export interface WalkRequest extends SweepRequest {
@@ -20,6 +24,7 @@ export interface WalkRequest extends SweepRequest {
   pickOn: number;
   trade: number;
   warmupBars?: number | null;
+  warmupDuration?: string | null;
   pickBy?: "sharpe" | "cagr" | "calmar";
 }
 
@@ -181,7 +186,7 @@ export function normalizeWalkDoc(runId: string, state: string, raw: Record<strin
     },
   } : undefined;
 
-  const unit: WalkUnit = raw.unit === "day" || raw.unit === "week" || raw.unit === "month" ? raw.unit : "month";
+  const unit: WalkUnit = raw.unit === "hour" || raw.unit === "day" || raw.unit === "week" || raw.unit === "month" ? raw.unit : "month";
   const trainLength = typeof raw.trainLength === "number"
     ? raw.trainLength
     : typeof raw.trainMonths === "number" ? raw.trainMonths : 12;
@@ -197,6 +202,7 @@ export function normalizeWalkDoc(runId: string, state: string, raw: Record<strin
     trainLength,
     testLength,
     warmupBars: typeof raw.warmupBars === "number" ? raw.warmupBars : undefined,
+    warmupDuration: typeof raw.warmupDuration === "string" ? raw.warmupDuration : null,
     pickBy: String(raw.pickBy ?? "sharpe"),
     handoff: typeof raw.handoff === "string" ? raw.handoff : undefined,
     reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
@@ -259,12 +265,13 @@ export function validationApi(ctx: ModuleContext) {
       axes: Axis[],
       window: {
         windowType: "anchored" | "rolling";
-        unit?: "day" | "week" | "month";
+        unit?: WalkUnit;
         trainLength?: number;
         testLength?: number;
         trainMonths?: number;
         testMonths?: number;
         warmupBars?: number | null;
+        warmupDuration?: string | null;
       },
     ) => quant.validate_object({mode: "walk_forward", objectId, axes, window}),
 
@@ -281,6 +288,10 @@ export function validationApi(ctx: ModuleContext) {
         axes,
         ...(body.metric ? {metric: body.metric} : {}),
         ...(body.of ? {ofRunId: body.of} : {}),
+        ...(body.autoFillTicks ? {autoFillTicks: true} : {}),
+        ...(body.autoFillFinancials ? {autoFillFinancials: true} : {}),
+        ...(body.source ? {source: body.source} : {}),
+        ...(body.depthConflictResolution ? {depthConflictResolution: body.depthConflictResolution} : {}),
       });
       accepted({taskId: ref.taskId});
       return waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress});
@@ -304,7 +315,12 @@ export function validationApi(ctx: ModuleContext) {
         testLength: body.trade,
         ...(unit === "month" ? {trainMonths: body.pickOn, testMonths: body.trade} : {}),
         ...(body.warmupBars != null ? {warmupBars: body.warmupBars} : {}),
+        ...(body.warmupDuration?.trim() ? {warmupDuration: body.warmupDuration.trim()} : {}),
         pickBy: body.pickBy ?? "sharpe",
+        ...(body.autoFillTicks ? {autoFillTicks: true} : {}),
+        ...(body.autoFillFinancials ? {autoFillFinancials: true} : {}),
+        ...(body.source ? {source: body.source} : {}),
+        ...(body.depthConflictResolution ? {depthConflictResolution: body.depthConflictResolution} : {}),
       });
       accepted({taskId: ref.taskId});
       return waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress});

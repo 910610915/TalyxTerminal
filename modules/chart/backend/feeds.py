@@ -19,11 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from bisect import bisect_left
+from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from enum import StrEnum
 from operator import itemgetter
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+
+from vocabulary.identity import is_sub_minute_timeframe
+from vocabulary.identity import timeframe_ms as _vocab_timeframe_ms
 
 from . import bars as wire_bars
 from .bars import price_format
@@ -49,25 +57,116 @@ COLUMNS = wire_bars.FIELDS
 ALL_COLUMNS = wire_bars.ALL_FIELDS
 RECONNECT_DELAYS = (2.0, 5.0, 10.0, 15.0, 30.0, 60.0)
 FORCE_RETRY_MIN_INTERVAL_MS = 3_000
-TERMINAL_FEED_ERRORS = frozenset({"not_found", "unauthorized", "forbidden", "unsupported", "invalid_input"})
-_TF_UNIT_MS = {
-    "s": 1_000,
-    "m": 60_000,
-    "h": 3_600_000,
-    "d": 86_400_000,
-    "w": 7 * 86_400_000,
-    "mo": 30 * 86_400_000,
-    "y": 365 * 86_400_000,
-}
+TERMINAL_FEED_ERRORS = frozenset({"not_found", "unauthorized", "forbidden", "unsupported", "invalid_input", "payment_required"})
+SUB_MINUTE_MAX_BACKFILL_SPAN_MS = 86_400_000
+MAX_EMPTY_OLDER_HOPS = 24
+_PAYMENT_PROBLEM_CODES = frozenset({"payment_required", "cost_exceeded"})
 
 
+def _is_payment_problem(problem: dict | None) -> bool:
+    return isinstance(problem, dict) and problem.get("code") in _PAYMENT_PROBLEM_CODES
+
+
+def _is_sub_minute_extend_soft_error(error: ContractError) -> bool:
+    """True when an older-page read error on a sub-minute feed is a transient/archive-delay miss rather than fatal/402."""
+    return error.code in ("no_data", "source_unavailable", "unavailable", "rate_limited", "timeout")
+
+
+def _is_sub_minute_archive_delay(series: dict, problem: dict | None) -> bool:
+    """True when a sub-minute live source reports a non-fatal historical archive delay (live-only mode)."""
+    if not _is_sub_minute(series.get("timeframe")) or not isinstance(problem, dict):
+        return False
+    code = problem.get("code")
+    if code in _PAYMENT_PROBLEM_CODES or code in TERMINAL_FEED_ERRORS:
+        return False
+    if code == "no_data":
+        return True
+    message = str(problem.get("message") or "").lower()
+    return bool(problem.get("retryAt")) and "fills in later" in message
+
+
+def _to_ms_timestamp(raw: object) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw) if isinstance(raw, (int, float)) else int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val // 1_000_000 if abs(val) > 10**14 else val
+
+
+def _next_empty_before_cursor(page: dict, cursor: int, tf_ms: int, limit: int) -> int:
+    """Choose the next ``before`` cursor when Market returned an empty page with ``hasMoreBefore=True``."""
+    next_before = _to_ms_timestamp(page.get("nextBefore"))
+    if next_before is not None and next_before < cursor:
+        return next_before
+    gap_starts = [
+        ts for gap in (page.get("gaps") or ())
+        if isinstance(gap, dict)
+        and (ts := _to_ms_timestamp(gap.get("start"))) is not None
+        and ts < cursor
+    ]
+    if gap_starts:
+        return min(gap_starts)
+    step = min(SUB_MINUTE_MAX_BACKFILL_SPAN_MS, max(tf_ms * max(limit, 1), tf_ms))
+    return cursor - max(step, 1)
+
+
+def _problem_from_error(error: Exception) -> dict:
+    if isinstance(error, ContractError):
+        problem: dict = {"code": error.code, "message": error.message}
+        if isinstance(error.details, dict):
+            remedy = error.details.get("remedy")
+            if isinstance(remedy, dict):
+                problem["remedy"] = remedy
+        return problem
+    return {"code": "unavailable", "message": t("That didn't go through")}
+
+
+def _raise_if_payment_fill_failed(page: dict) -> None:
+    fill = page.get("fill")
+    if not isinstance(fill, dict) or fill.get("state") not in ("failed", "partial"):
+        return
+    prob = fill.get("problem")
+    if not isinstance(prob, dict) or not _is_payment_problem(prob):
+        return
+    details = {"remedy": prob["remedy"]} if isinstance(prob.get("remedy"), dict) else None
+    raise ContractError(prob["code"], str(prob.get("message") or t("Payment confirmation required")), details)
 def timeframe_ms(timeframe: str | None) -> int:
     if not timeframe:
         return 60_000
-    digits = "".join(ch for ch in timeframe if ch.isdigit())
-    unit = timeframe[len(digits):].lower()
-    count = int(digits) if digits else 1
-    return count * _TF_UNIT_MS.get(unit, 60_000)
+    try:
+        ms = _vocab_timeframe_ms(timeframe, approximate_calendar=True)
+    except ValueError:
+        return 60_000
+    return ms if ms is not None else 60_000
+
+
+def _is_sub_minute(timeframe: str | None) -> bool:
+    if not timeframe:
+        return False
+    try:
+        return is_sub_minute_timeframe(timeframe)
+    except ValueError:
+        return False
+
+
+class FeedMode(StrEnum):
+    """Explicit lifecycle state of a raw Market ``Feed``."""
+    LIVE_SYNCING = "live_syncing"
+    LIVE_READY = "live_ready"
+    HISTORICAL_WINDOW = "historical_window"
+    REATTACHING = "reattaching"
+    ENDED = "ended"
+
+
+def is_feed_historical(raw: object) -> bool:
+    """True when a raw feed (or ReplayFeed/test stub) represents a bounded historical window."""
+    return bool(
+        getattr(raw, "has_more_after", False)
+        or getattr(raw, "is_historical", False)
+        or getattr(raw, "_historical", False)
+    )
 
 
 def empty() -> dict:
@@ -90,14 +189,16 @@ class Feed:
         self.forming_seq = 0
         self.status: dict | None = None
         self.fill_problem: dict | None = None
+        self.is_filling = False
+        self.live_only = False
+        self.history_notice: str | None = None
         self.realtime = False
         self.price_format = {"precision": 2, "minMove": 0.01}
         self.has_more_before = False
         self.has_more_after = False
         self.limit_reached = False
         self.revision = 0
-        self._historical = end is not None or skip_subscribe
-        self._reattaching = False
+        self._mode = FeedMode.HISTORICAL_WINDOW if (end is not None or skip_subscribe) else FeedMode.LIVE_SYNCING
         self.syminfo: dict = {}
         self.listeners: list = []
         self.users = 0
@@ -110,9 +211,54 @@ class Feed:
         self.whole = asyncio.Event()  # Market's replace no longer says "filling", and the window reached back
         self.news = asyncio.Event()  # set (and renewed) at each replace and status: ``wait_whole`` looks again
         self._closed = False
-        self._ended = False
         self._last_force_retry_ms = 0
         self.refills: set[asyncio.Task] = set()  # older spans Market could not give yet, asked again at its retryAt
+
+    @property
+    def mode(self) -> FeedMode:
+        return self._mode
+
+    @property
+    def is_historical(self) -> bool:
+        return self._mode is FeedMode.HISTORICAL_WINDOW
+
+    @property
+    def is_reattaching(self) -> bool:
+        return self._mode is FeedMode.REATTACHING
+
+    @property
+    def is_ended(self) -> bool:
+        return self._mode is FeedMode.ENDED
+
+    @property
+    def _historical(self) -> bool:
+        return self.is_historical
+
+    @property
+    def _reattaching(self) -> bool:
+        return self.is_reattaching
+
+    @property
+    def _ended(self) -> bool:
+        return self.is_ended
+
+    def enter_live_syncing(self) -> None:
+        self._mode = FeedMode.LIVE_SYNCING
+
+    def mark_live_ready(self) -> None:
+        self._mode = FeedMode.LIVE_READY
+        self.ready.set()
+        self.whole.set()
+
+    def enter_historical(self) -> None:
+        self._mode = FeedMode.HISTORICAL_WINDOW
+        self.forming = None
+
+    def enter_reattaching(self) -> None:
+        self._mode = FeedMode.REATTACHING
+
+    def mark_ended(self) -> None:
+        self._mode = FeedMode.ENDED
 
     @property
     def raw(self) -> Feed:
@@ -133,9 +279,8 @@ class Feed:
     async def load_bounded(self, start_ms: int | None, end_ms: int) -> None:
         """Load a bounded historical slice ending at ``end_ms`` (reaching back to ``start_ms`` within
         ``cap``) via ``market.read_series`` without opening a live ``market.session``."""
-        self._historical = True
+        self.enter_historical()
         self.has_more_after = True
-        self.forming = None
         collected = empty()
         before = end_ms + 1
         has_more_before = True
@@ -144,6 +289,7 @@ class Feed:
                 break
             limit = min(10_000, self.cap - len(collected["time"]))
             page = await self.hub.market.older(self.instrument, self.series, before, limit)
+            _raise_if_payment_fill_failed(page)
             rev = page.get("revision")
             if rev is not None:
                 self.revision = max(self.revision, int(rev))
@@ -204,7 +350,8 @@ class Feed:
         self.syminfo.update(mintick=value["minMove"], pricescale=round(1 / value["minMove"]))
 
     async def subscribe(self) -> None:
-        self._ended = False
+        if not self.is_reattaching:
+            self.enter_live_syncing()
         self.subscription = await self.hub.market.subscribe(self.instrument, self.series, DEFAULT_WINDOW)
         self.task = asyncio.create_task(self.run())
 
@@ -225,10 +372,8 @@ class Feed:
                 raise
             except Exception as error:  # noqa: BLE001 -- capped transient reconnect retries
                 LOG.warning("Series %s reconnect attempt %d failed: %s", self.key, attempt, error)
-                code = error.code if isinstance(error, ContractError) else "unavailable"
-                message = error.message if isinstance(error, ContractError) else t("That didn't go through")
-                problem = {"code": code, "message": message}
-                if code in TERMINAL_FEED_ERRORS:
+                problem = _problem_from_error(error)
+                if problem["code"] in TERMINAL_FEED_ERRORS:
                     return False, attempt, problem
         return False, attempt, problem
 
@@ -239,17 +384,17 @@ class Feed:
             transient_error = False
             problem: dict | None = None
             try:
-                async for delivered in self.subscription:
-                    attempt = 0
-                    await self.take(delivered)
+                sub = self.subscription
+                if sub is not None:
+                    async for delivered in sub:
+                        attempt = 0
+                        await self.take(delivered)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 -- the chart shows why the series stopped
                 LOG.exception("Series %s stopped", self.key)
-                code = error.code if isinstance(error, ContractError) else "unavailable"
-                message = error.message if isinstance(error, ContractError) else t("That didn't go through")
-                problem = {"code": code, "message": message}
-                terminal = code in TERMINAL_FEED_ERRORS
+                problem = _problem_from_error(error)
+                terminal = problem["code"] in TERMINAL_FEED_ERRORS
                 transient_error = not terminal
             if self._closed:
                 break
@@ -267,8 +412,23 @@ class Feed:
             if not failed_already and problem is not None:
                 await self.take({"type": "status", "state": "failed", "problem": problem, "since": str(now_ms() * 1_000_000)})
             break
-        self._ended = True
+        if not self.is_historical:
+            self.mark_ended()
         self.renew()
+
+    def _has_payment_remedy(self) -> bool:
+        return _is_payment_problem(self.fill_problem) and isinstance(self.fill_problem.get("remedy"), dict)
+
+    def _clear_non_payment_problem_on_live_data(self) -> None:
+        if self.fill_problem is not None and not self._has_payment_remedy():
+            cleared = self.fill_problem
+            self.fill_problem = None
+            if self.status is not None and self.status["problem"] == cleared:
+                self.status = {**self.status, "problem": None}
+                self.notify("on_status")
+        if not self.is_filling and not self.whole.is_set():
+            self.mark_live_ready()
+            self.renew()
 
     async def take(self, item: dict) -> None:
         kind = item["type"]
@@ -276,29 +436,26 @@ class Feed:
             await self.replace(item["page"])
         elif kind == "append":
             self.append(item["columns"])
-            if self.columns["time"] and self.fill_problem is not None:
-                cleared = self.fill_problem
-                self.fill_problem = None
-                if self.status is not None and self.status["problem"] == cleared:
-                    self.status = {**self.status, "problem": None}
-                    self.notify("on_status")
+            if self.columns["time"]:
+                self._clear_non_payment_problem_on_live_data()
         elif kind == "update":
             self.forming = wire_bars.row(item["row"])
             self.forming_seq += 1
-            if self.fill_problem is not None:
-                cleared = self.fill_problem
-                self.fill_problem = None
-                if self.status is not None and self.status["problem"] == cleared:
-                    self.status = {**self.status, "problem": None}
-                    self.notify("on_status")
+            self._clear_non_payment_problem_on_live_data()
             self.notify("on_forming")
         else:
+            state = item["state"]
             problem = item["problem"]
-            if problem is None and self.fill_problem is not None and not self.columns["time"] and self.forming is None:
+            if state in ("connecting", "live", "delayed", "recovering") and _is_sub_minute_archive_delay(self.series, problem):
+                self.live_only = True
+                problem = None
+            if problem is None and self.fill_problem is not None and (
+                (not self.columns["time"] and self.forming is None) or self._has_payment_remedy()
+            ):
                 problem = self.fill_problem
-            self.status = {"type": "status", "state": item["state"], "problem": problem,
+            self.status = {"type": "status", "state": state, "problem": problem,
                            "since": int(item["since"]) // 1_000_000, "delayMinutes": item.get("delayMinutes")}
-            self.realtime = item["state"] in ("live", "delayed")
+            self.realtime = state in ("live", "delayed")
             self.renew()
             self.notify("on_status")
 
@@ -309,7 +466,7 @@ class Feed:
     async def wait_ready(self) -> bool:
         """Wait until the first replace arrives; return False if the feed failed, ended or closed first."""
         while not self.ready.is_set():
-            if self._closed or (self._ended and not self._historical) or (
+            if self._closed or self.is_ended or (
                 self.status is not None and self.status["state"] == "failed"
             ):
                 return False
@@ -323,7 +480,7 @@ class Feed:
                 problem = self.status["problem"] or {}
                 raise ContractError(problem.get("code", "unavailable"),
                                     problem.get("message") or t("That didn't go through"), execution="failed")
-            if self._closed or (self._ended and not self._historical):
+            if self._closed or self.is_ended:
                 raise ContractError("unavailable", t("That didn't go through"), execution="failed")
             if self.fill_problem is not None and not self.columns["time"]:
                 raise ContractError(self.fill_problem.get("code", "unavailable"),
@@ -341,20 +498,44 @@ class Feed:
             self.revision = max(self.revision, int(rev))
         fill = page["fill"]
         fill_state = fill["state"]
-        self.fill_problem = fill.get("problem") if fill_state == "failed" else None
-        whole = fill_state not in ("filling", "failed")
+        fill_prob = fill.get("problem")
+        self.is_filling = fill_state == "filling"
+        archive_delay = fill_state in ("failed", "partial") and _is_sub_minute_archive_delay(self.series, fill_prob)
+        if archive_delay:
+            self.live_only = True
+            self.fill_problem = None
+            if self.status is not None and _is_sub_minute_archive_delay(self.series, self.status.get("problem")):
+                self.status = {**self.status, "problem": None}
+                self.notify("on_status")
+        else:
+            if fill_state == "complete" and columns["time"]:
+                self.live_only = False
+            self.fill_problem = (
+                fill_prob
+                if (fill_state == "failed" or (fill_state == "partial" and _is_payment_problem(fill_prob)))
+                else None
+            )
+        whole = not self.is_filling and (fill_state != "failed" or archive_delay)
         if fill_state == "filling" and not columns["time"] and not page.get("forming"):
             # Skip empty placeholder filling pages so indicators and charts don't recompute on 0 bars.
+            if not self.is_reattaching:
+                self.enter_live_syncing()
             self.whole.clear()
             self.renew()
             return
-        if self._reattaching and self.ready.is_set() and self.columns["time"] and columns["time"]:
+        if archive_delay and not columns["time"] and (self.columns["time"] or self.forming is not None):
+            # Live bars arrived while the archive check failed with non-fatal delay; keep them intact.
+            self.has_more_before = page["hasMoreBefore"]
+            self.has_more_after = False
+            self.mark_live_ready()
+            self.renew()
+            self.notify("on_replaced")
+            return
+        if self.is_reattaching and self.ready.is_set() and self.columns["time"] and columns["time"]:
             kept = self.extended_by(columns)
             if kept is not None:
                 if whole:
-                    self._reattaching = False
-                    self.whole.set()
-                self._historical = False
+                    self.mark_live_ready()
                 self.has_more_after = False
                 self.append_columns({name: values[kept:] for name, values in columns.items()})
                 self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
@@ -362,6 +543,7 @@ class Feed:
                     self.forming_seq += 1
                 self.renew()
                 self.notify("on_forming")
+                self._surface_fill_problem()
                 return
             # Preserve the 50k sliding prefix ONLY when the live replace actually overlaps/abuts our tail;
             # if a gap exists between the 50k tail and live replace, fall through to a full replace.
@@ -386,14 +568,14 @@ class Feed:
                 if self.forming is not None:
                     self.forming_seq += 1
                 self.has_more_after = False
-                self._historical = False
                 if whole:
-                    self._reattaching = False
-                    self.whole.set()
+                    self.mark_live_ready()
+                else:
+                    self.ready.set()
                 self.start = self.columns["time"][0] if self.columns["time"] else self.start
-                self.ready.set()
                 self.renew()
                 self.notify("on_replaced")
+                self._surface_fill_problem()
                 return
         if self.ready.is_set() and whole == self.whole.is_set() and (kept := self.extended_by(columns)) is not None:
             # Market merged a catch-up into a replace: the bars we have stand, the new ones append.
@@ -402,6 +584,7 @@ class Feed:
             if self.forming is not None:
                 self.forming_seq += 1
             self.notify("on_forming")
+            self._surface_fill_problem()
             return
         self.columns = columns
         self.forming = wire_bars.row(page["forming"]) if page["forming"] else None
@@ -413,8 +596,7 @@ class Feed:
             self.terms = asyncio.create_task(self.read_increment())
         self.has_more_before = page["hasMoreBefore"]
         self.has_more_after = False
-        self._historical = False
-        self._reattaching = False
+        self.enter_live_syncing()
         self.limit_reached = False
         if whole:
             # The older spans read again were read for the window this replace supersedes (reaching back below
@@ -426,26 +608,36 @@ class Feed:
         if whole and self.start is not None:
             await self.reach_back(self.start)
         if whole:
-            self.whole.set()
+            self.mark_live_ready()
         else:
             self.whole.clear()
-        self.ready.set()
+            self.ready.set()
         self.renew()
         self.notify("on_replaced")
-        if not self.columns["time"] and self.forming is None and self.fill_problem is not None:
-            if self.status is None:
-                self.status = {"type": "status", "state": "failed", "problem": self.fill_problem,
-                               "since": now_ms(), "delayMinutes": None}
-                self.notify("on_status")
-            elif self.status["problem"] is None:
-                self.status = {**self.status, "problem": self.fill_problem}
-                self.notify("on_status")
+        self._surface_fill_problem()
         # A request.security window (a long chart's intrabars) goes out with what Market's window holds,
         # so the newest sessions draw at once, then once more reaching back to the chart's first bar (a
         # cold symbol's months of minutes take Market half a minute).
         if whole and self.reach is not None and await self.reach_back(self.reach):
             self.renew()
             self.notify("on_replaced")
+
+    def _surface_fill_problem(self) -> None:
+        if self.fill_problem is None:
+            return
+        empty_window = not self.columns["time"] and self.forming is None
+        has_payment_remedy = bool(
+            _is_payment_problem(self.fill_problem) or self.fill_problem.get("remedy")
+        )
+        if not (empty_window or has_payment_remedy):
+            return
+        if self.status is None:
+            self.status = {"type": "status", "state": "failed" if empty_window else "history_only",
+                           "problem": self.fill_problem, "since": now_ms(), "delayMinutes": None}
+            self.notify("on_status")
+        elif self.status["problem"] is None or (has_payment_remedy and not self.status["problem"].get("remedy")):
+            self.status = {**self.status, "problem": self.fill_problem}
+            self.notify("on_status")
 
     async def reach_back(self, to: int) -> int:
         """Older bars back to ``to``; the bars Market sent stand when it cannot give them."""
@@ -511,14 +703,15 @@ class Feed:
     async def _fetch_forward(self, after_ms: int, desired: int, *, end_ms: int | None = None) -> tuple[dict, bool]:
         """Fetch up to ``desired`` bars strictly after ``after_ms`` (and ``< end_ms`` when bounded).
         Bounds each request span and halves on ``fill_too_large``; returns ``(columns, has_more_after)``."""
-        tf_ms = timeframe_ms(self.series["timeframe"])
+        tf = self.series["timeframe"]
+        tf_ms = timeframe_ms(tf)
         standard = self.hub.feeds.get(self.series["seriesId"])
         live_last: int | None = None
         if (
             end_ms is None
             and standard is not None
             and standard is not self
-            and not getattr(standard.raw, "_historical", False)
+            and not is_feed_historical(standard.raw)
             and standard.raw.ready.is_set()
             and standard.raw.columns["time"]
         ):
@@ -529,8 +722,12 @@ class Feed:
 
         collected = empty()
         cursor = after_ms + 1
-        max_span = max(tf_ms * 50_000, 365 * 86_400_000)
-        span_ms = min(max_span, max(tf_ms * max(desired, 100) * 5, 86_400_000))
+        if _is_sub_minute(tf):
+            max_span = SUB_MINUTE_MAX_BACKFILL_SPAN_MS
+            span_ms = min(max_span, max(tf_ms * max(desired, 100) * 2, tf_ms * 60))
+        else:
+            max_span = max(tf_ms * 50_000, 365 * 86_400_000)
+            span_ms = min(max_span, max(tf_ms * max(desired, 100) * 5, 86_400_000))
         reached_end = False
         last_t = after_ms
 
@@ -544,6 +741,7 @@ class Feed:
                     span_ms = max(tf_ms * 60, span_ms // 2)
                     continue
                 raise
+            _raise_if_payment_fill_failed(page)
             rev = page.get("revision")
             if rev is not None:
                 self.revision = max(self.revision, int(rev))
@@ -577,58 +775,130 @@ class Feed:
             reached_end = True
         return collected, not reached_end
 
+    def _cap_sub_minute_extend(
+        self, to: int | None, bars: int | None,
+    ) -> tuple[bool, int | None, int | None, int | None]:
+        tf = self.series["timeframe"]
+        tf_ms = timeframe_ms(tf)
+        sub_minute = _is_sub_minute(tf)
+        start_anchor = self.columns["time"][0] if self.columns["time"] else None
+        if not sub_minute or start_anchor is None:
+            return sub_minute, start_anchor, to, bars
+        # Cap single sub-minute interactive backward scroll to at most 1 day / 1 tick package.
+        max_bars_one_day = max(1, SUB_MINUTE_MAX_BACKFILL_SPAN_MS // max(1, tf_ms))
+        bars = min(bars, max_bars_one_day) if bars is not None else (max_bars_one_day if to is None else None)
+        floor_to = start_anchor - SUB_MINUTE_MAX_BACKFILL_SPAN_MS
+        if to is not None and to < floor_to:
+            to = floor_to
+        return sub_minute, start_anchor, to, bars
+
     async def extend(self, *, to: int | None = None, bars: int | None = None, slide: bool = False) -> dict:
         """Older bars from Market until the window starts at or before ``to`` or grew by ``bars``,
         Market has nothing older, or (when ``slide=False``) the window holds its cap. When ``slide=True``,
         the window slides left across unlimited history by trimming the right end at ``cap``."""
+        sub_minute, start_anchor, to, bars = self._cap_sub_minute_extend(to, bars)
+        tf_ms = timeframe_ms(self.series["timeframe"])
         loaded = 0
+        cursor: int | None = None
+        empty_hops = 0
         while self.columns["time"] and self.has_more_before:
             if not slide and len(self.columns["time"]) >= self.cap:
                 break
-            if to is not None and self.columns["time"][0] <= to or bars is not None and loaded >= bars:
+            if sub_minute and start_anchor is not None and self.columns["time"][0] <= start_anchor - SUB_MINUTE_MAX_BACKFILL_SPAN_MS:
+                break
+            if (to is not None and self.columns["time"][0] <= to) or (bars is not None and loaded >= bars):
                 break
             if slide and to is not None and bars is None and loaded >= self.cap:
                 break
-            if slide:
-                limit = min(10_000, self.cap, *([bars - loaded] if bars is not None else []))
-            else:
-                limit = min(10_000, self.cap - len(self.columns["time"]), *([bars - loaded] if bars is not None else []))
-            if limit <= 0:
+            cap_room = self.cap if slide else self.cap - len(self.columns["time"])
+            want = min(10_000, cap_room, *([bars - loaded] if bars is not None else []))
+            if want <= 0:
                 break
-            first = self.columns["time"][0]
-            page = await self.hub.market.older(self.instrument, self.series, first, limit)
-            rev = page.get("revision")
-            if rev is not None:
-                self.revision = max(self.revision, int(rev))
+            # When hopping across an empty unpublished gap on sub-minute, query wider slices so we reach prior archives.
+            limit = min(10_000, cap_room) if (sub_minute and empty_hops > 0) else want
+            expected_first = self.columns["time"][0]
+            before = cursor if (cursor is not None and cursor < expected_first) else expected_first
+            try:
+                page = await self.hub.market.older(self.instrument, self.series, before, limit)
+            except ContractError as exc:
+                if sub_minute and self.columns["time"] and _is_sub_minute_extend_soft_error(exc):
+                    LOG.info("Sub-minute backfill stopped on transient/archive error for %s: %s", self.key, exc.code)
+                    if exc.code == "no_data":
+                        self.live_only = True
+                    break
+                raise
+            _raise_if_payment_fill_failed(page)
+            if page.get("revision") is not None:
+                self.revision = max(self.revision, int(page["revision"]))
             older = await asyncio.to_thread(wire_bars.columns, page["columns"])
-            if not self.columns["time"] or self.columns["time"][0] != first:
+            if not self.columns["time"] or self.columns["time"][0] != expected_first:
+                cursor = None
+                empty_hops = 0
                 continue  # a replace (Market's whole window) or another reach came meanwhile: ask from its first bar
-            self.refill_later(page, older["time"][0] if older["time"] else None, first)
+            self.refill_later(page, older["time"][0] if older["time"] else None, before)
             if not older["time"]:
-                self.has_more_before = False
-                break
+                if not page.get("hasMoreBefore"):
+                    self.has_more_before = False
+                    break
+                gaps = page.get("gaps") or ()
+                unavail_gap = next(
+                    (g for g in gaps if g.get("reason") == "unavailable" or g.get("state") == "unavailable"),
+                    None,
+                )
+                if sub_minute and to is None and unavail_gap is not None:
+                    # Locked D-01: default left-scroll MUST NEVER skip across an unavailable trading span
+                    # and fragment the timeline. Stop cleanly, keep has_more_before for explicit Go to date,
+                    # and surface a restrained status hint (e.g. Bybit ~1,000 recent-trades ceiling).
+                    prob = unavail_gap.get("problem") if isinstance(unavail_gap, dict) else None
+                    msg = prob.get("message") if isinstance(prob, dict) else None
+                    generic_msgs = {"fills in later", t("Fills in later").strip().lower()}
+                    self.live_only = True
+                    self.history_notice = (
+                        str(msg)
+                        if isinstance(msg, str) and msg.strip() and msg.strip().lower() not in generic_msgs
+                        else t("Live only · full history available after daily archive")
+                    )
+                    break
+                empty_hops += 1
+                next_cursor = _next_empty_before_cursor(page, before, tf_ms, limit)
+                if next_cursor <= 0:
+                    self.has_more_before = False
+                    break
+                if empty_hops >= MAX_EMPTY_OLDER_HOPS:
+                    break
+                cursor = next_cursor
+                continue
+            cursor = None
+            empty_hops = 0
+            truncated = False
+            if len(older["time"]) > want:
+                for name in ALL_COLUMNS:
+                    older[name] = older[name][-want:]
+                truncated = True
             for name in ALL_COLUMNS:
                 self.columns[name][:0] = older[name]
             loaded += len(older["time"])
-            self.has_more_before = page["hasMoreBefore"]
+            self.has_more_before = True if truncated else bool(page["hasMoreBefore"])
             if slide and len(self.columns["time"]) > self.cap:
                 for name in ALL_COLUMNS:
-                    if name in self.columns:
-                        del self.columns[name][self.cap:]
+                    del self.columns[name][self.cap:]
                 self.has_more_after = True
-                self._historical = True
-                self._reattaching = False
-                self.forming = None
+                self.enter_historical()
                 await self.close_subscription()
+            if sub_minute:
+                break
         self.limit_reached = False if slide else len(self.columns["time"]) >= self.cap
         self.start = self.columns["time"][0] if self.columns["time"] else self.start
-        return {
+        out = {
             "loaded": loaded,
             "reachedStart": not self.has_more_before,
             "limitReached": self.limit_reached,
             "hasMoreAfter": self.has_more_after,
             "reattached": False,
         }
+        if loaded == 0 and self.history_notice:
+            out["historyNotice"] = self.history_notice
+        return out
 
     async def slide_forward(self, *, to: int | None = None, bars: int | None = None) -> dict:
         """Slide a historical window forward (newer bars), left-trimming at ``cap``.
@@ -671,8 +941,7 @@ class Feed:
         self.start = self.columns["time"][0] if self.columns["time"] else self.start
         reattached = False
         if not self.has_more_after:
-            self._historical = False
-            self._reattaching = True
+            self.enter_reattaching()
             reattached = True
         if loaded > 0 or reattached:
             self.notify("on_replaced")
@@ -687,16 +956,39 @@ class Feed:
         }
 
     async def jump_to(self, target_ms: int, *, end_ms: int | None = None,
-                      before_bars: int = 3_000, after_bars: int = 7_000) -> dict:
+                      before_bars: int = 3_000, after_bars: int = 7_000,
+                      require_target: bool = False) -> dict:
         """One-step jump directly to ``target_ms`` with warmup bars before it and context bars after it,
-        without incrementally paging backward from today."""
+        without incrementally paging backward from today.
+
+        When ``require_target`` is True and Market has no bar at or before ``target_ms``, leaves this
+        feed's existing window and live subscription untouched and reports ``earliestTime`` if known."""
         before_limit = min(before_bars, self.cap)
         page_before = await self.hub.market.older(self.instrument, self.series, target_ms + 1, before_limit)
+        _raise_if_payment_fill_failed(page_before)
         rev = page_before.get("revision")
         if rev is not None:
             self.revision = max(self.revision, int(rev))
         before_cols = await asyncio.to_thread(wire_bars.columns, page_before["columns"])
         has_more_before = bool(page_before.get("hasMoreBefore", False))
+
+        if require_target and not before_cols["time"]:
+            earliest_time: int | None = None
+            if not has_more_before:
+                if self.columns["time"] and not self.has_more_before:
+                    earliest_time = self.columns["time"][0]
+                else:
+                    probe_cols, _ = await self._fetch_forward(target_ms - 1, 1, end_ms=end_ms)
+                    if probe_cols["time"]:
+                        earliest_time = probe_cols["time"][0]
+            return {
+                "loaded": 0,
+                "reachedStart": not has_more_before,
+                "limitReached": False,
+                "hasMoreAfter": self.has_more_after if self.columns["time"] else False,
+                "reattached": False,
+                "earliestTime": earliest_time,
+            }
 
         after_from = before_cols["time"][-1] if before_cols["time"] else (target_ms - 1)
         after_limit = min(after_bars, max(0, self.cap - len(before_cols["time"])))
@@ -727,19 +1019,18 @@ class Feed:
         self.has_more_before = has_more_before
         self.has_more_after = has_more_after
         self.limit_reached = False
+        self.live_only = False
+        self.history_notice = None
         self.start = merged["time"][0]
         if merged["close"]:
             closes = merged["close"][-500:]
             self.set_format(price_format(self._effective_increment(closes), closes))
         reattached = False
         if has_more_after or end_ms is not None:
-            self._historical = True
-            self._reattaching = False
-            self.forming = None
+            self.enter_historical()
             await self.close_subscription()
         else:
-            self._historical = False
-            self._reattaching = True
+            self.enter_reattaching()
             reattached = True
         self.ready.set()
         self.whole.set()
@@ -811,7 +1102,7 @@ class Feed:
         if direction == "forward":
             return await self.slide_forward(to=to, bars=bars)
         result = await self.extend(to=to, bars=bars, slide=slide)
-        if result["loaded"]:
+        if result["loaded"] or result.get("historyNotice"):
             self.notify("on_replaced")
         return result
 
@@ -823,34 +1114,61 @@ class Feed:
         await self.load_bounded(first, last)
         return True
 
-    async def retry(self, *, force: bool = False) -> bool:
+    def _has_active_payment_problem(self) -> bool:
+        return (
+            self._has_payment_remedy()
+            or _is_payment_problem(self.fill_problem)
+            or (self.status is not None and _is_payment_problem(self.status.get("problem")))
+        )
+
+    def _needs_live_retry(self, now: int, has_payment_problem: bool) -> bool:
+        state = self.status["state"] if self.status is not None else None
+        empty_problem = (
+            not self.columns["time"]
+            and self.forming is None
+            and (self.fill_problem is not None or (self.status is not None and self.status["problem"] is not None))
+        )
+        stalled = (
+            state in ("connecting", "recovering")
+            and self.status is not None
+            and now - self.status["since"] >= 30_000
+        )
+        return self.is_ended or state == "failed" or empty_problem or has_payment_problem or stalled
+
+    async def _retry_historical(self, now: int, *, force: bool, bypass_throttle: bool, has_payment_problem: bool) -> bool:
+        if not (force or has_payment_problem):
+            return False
+        if not bypass_throttle and not has_payment_problem and now - self._last_force_retry_ms < FORCE_RETRY_MIN_INTERVAL_MS:
+            return False
+        self._last_force_retry_ms = now
+        self.fill_problem = None
+        if self.status is not None and _is_payment_problem(self.status.get("problem")):
+            self.status = {**self.status, "problem": None}
+            self.notify("on_status")
+        return await self._refresh_historical()
+
+    async def retry(self, *, force: bool = False, bypass_throttle: bool = False) -> bool:
         """Market stops a failed series; the user's retry subscribes again, as it does one whose stream ended
         or is still not live after 30 s (the chart then offers Retry: a connection through a proxy node switched away).
-        When ``force`` is True (explicit Refresh), re-subscribe even in healthy/degraded states subject to a
-        per-feed throttle, keeping existing bars visible until Market sends the refreshed window.
+        When ``force`` is True (explicit Refresh or post-payment reload), re-subscribe even in healthy/degraded
+        states, keeping existing bars visible until Market sends the refreshed window.
         Historical feeds never open a live ``market.session``; ``force=True`` refreshes their current span."""
         now = now_ms()
-        if self._historical:
-            if not force or now - self._last_force_retry_ms < FORCE_RETRY_MIN_INTERVAL_MS:
-                return False
-            self._last_force_retry_ms = now
-            return await self._refresh_historical()
-        state = self.status["state"] if self.status is not None else None
-        empty_problem = (not self.columns["time"] and self.forming is None
-                         and (self.fill_problem is not None
-                              or (self.status is not None and self.status["problem"] is not None)))
-        needs_retry = (
-            self._ended or state == "failed" or empty_problem
-            or (state in ("connecting", "recovering") and self.status is not None and now - self.status["since"] >= 30_000)
-        )
-        if not needs_retry:
-            if not force or now - self._last_force_retry_ms < FORCE_RETRY_MIN_INTERVAL_MS:
+        has_payment_problem = self._has_active_payment_problem()
+        if self.is_historical:
+            return await self._retry_historical(
+                now, force=force, bypass_throttle=bypass_throttle, has_payment_problem=has_payment_problem,
+            )
+        if not self._needs_live_retry(now, has_payment_problem):
+            if not force or (not bypass_throttle and now - self._last_force_retry_ms < FORCE_RETRY_MIN_INTERVAL_MS):
                 return False
         if force:
             self._last_force_retry_ms = now
         await self.close_subscription()
         self.status = None
         self.fill_problem = None
+        self.live_only = False
+        self.history_notice = None
         if not self.columns["time"] and self.forming is None:
             self.ready.clear()
             self.whole.clear()
@@ -875,6 +1193,7 @@ class Feed:
 
     async def close(self) -> None:
         self._closed = True
+        self.mark_ended()
         self.renew()
         pending = []
         if self.terms is not None and not self.terms.done():
@@ -1126,11 +1445,80 @@ async def syminfo_of(market: Market, instrument: dict, series: dict) -> dict:
             "type": instrument["assetClass"], "timezone": await market.timezone(instrument["calendarId"])}
 
 
+WARM_FEED_GRACE_SECONDS = 45.0
+WARM_FEED_MAX = 8
+
+
 class Hub:
-    def __init__(self, market: Market):
+    def __init__(self, market: Market, *, warm_grace: float = WARM_FEED_GRACE_SECONDS, warm_max: int = WARM_FEED_MAX):
         self.market = market
         self.feeds: dict[str, Feed | ProjectedFeed] = {}
         self.locks: dict[str, asyncio.Lock] = {}
+        self.warm_grace = warm_grace
+        self.warm_max = warm_max
+        self._warm: OrderedDict[str, tuple[Feed | ProjectedFeed, asyncio.TimerHandle]] = OrderedDict()
+        self._warm_evict_listeners: list[Callable[[str], None]] = []
+        self._evict_tasks: set[asyncio.Task] = set()
+        self._closing = False
+
+    def add_warm_evict_listener(self, listener: Callable[[str], None]) -> None:
+        self._warm_evict_listeners.append(listener)
+
+    def _notify_warm_evict(self, key: str) -> None:
+        for listener in list(self._warm_evict_listeners):
+            try:
+                listener(key)
+            except (ContractError, OSError, RuntimeError):
+                LOG.exception("Warm feed eviction listener failed for %s", key)
+
+    def _cancel_warm(self, key: str) -> bool:
+        entry = self._warm.pop(key, None)
+        if entry is None:
+            return False
+        entry[1].cancel()
+        return True
+
+    def _is_warm_eligible(self, feed: Feed | ProjectedFeed) -> bool:
+        raw = feed.raw
+        return (
+            not self._closing
+            and self.warm_grace > 0
+            and self.warm_max > 0
+            and "@" not in feed.key
+            and feed.ready.is_set()
+            and not raw.is_historical
+            and not raw.is_ended
+            and not raw._closed
+            and (raw.status is None or raw.status.get("state") != "failed")
+        )
+
+    def _schedule_evict_warm(self, key: str) -> None:
+        entry = self._warm.pop(key, None)
+        if entry is None:
+            return
+        feed, handle = entry
+        handle.cancel()
+        if feed.users > 0 or self.feeds.get(key) is not feed:
+            return
+        self._spawn_evict_close(feed)
+
+    def _spawn_evict_close(self, feed: Feed | ProjectedFeed) -> None:
+        self._notify_warm_evict(feed.key)
+        if self.feeds.get(feed.key) is feed:
+            del self.feeds[feed.key]
+        lock = self.locks.get(feed.key)
+        if lock is not None and not lock.locked():
+            self.locks.pop(feed.key, None)
+
+        async def _close():
+            try:
+                await feed.close()
+            except (ContractError, OSError, RuntimeError):
+                LOG.exception("Failed closing evicted warm feed %s", feed.key)
+
+        task = asyncio.ensure_future(_close())
+        self._evict_tasks.add(task)
+        task.add_done_callback(self._evict_tasks.discard)
 
     async def acquire(self, instrument: dict, series: dict, *, window_of: str | None = None, start: int | None = None,
                       end: int | None = None, cap: int = MAX_WINDOW, chart_type: str = "candles",
@@ -1177,6 +1565,7 @@ class Hub:
                             await feed.open()  # holds the base from now on
                             feed.users += 1
                             return feed
+                        self._cancel_warm(projected_key)
                         feed.users += 1
                 finally:
                     if projected_key not in self.feeds and self.locks.get(projected_key) is lock and not lock.locked():
@@ -1206,22 +1595,118 @@ class Hub:
                         await feed.close()
                         raise
                     self.feeds[key] = feed
+                else:
+                    self._cancel_warm(key)
                 feed.users += 1
                 return feed
         finally:
             if key not in self.feeds and self.locks.get(key) is lock and not lock.locked():
                 self.locks.pop(key, None)
 
-    async def release(self, feed: Feed | ProjectedFeed) -> None:
+    @asynccontextmanager
+    async def pin(self, feed: Feed | ProjectedFeed):
+        """Pin ``feed`` with an extra user reference for the duration of an async block, safely releasing even on cancel."""
+        feed.users += 1
+        try:
+            yield feed
+        finally:
+            task = asyncio.ensure_future(self.release(feed))
+            cancelled = False
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    if sys.exc_info()[0] is None:
+                        raise exc
+                    LOG.warning("Failed to release pinned feed %s: %s", getattr(feed, "key", feed), exc)
+
+    async def release(self, feed: Feed | ProjectedFeed, *, keep_warm: bool = False) -> None:
         feed.users -= 1
         if feed.users == 0 and self.feeds.get(feed.key) is feed:
+            if keep_warm and self._is_warm_eligible(feed):
+                self._cancel_warm(feed.key)
+                handle = asyncio.get_running_loop().call_later(self.warm_grace, self._schedule_evict_warm, feed.key)
+                self._warm[feed.key] = (feed, handle)
+                while len(self._warm) > self.warm_max:
+                    _old_key, (old_feed, old_handle) = self._warm.popitem(last=False)
+                    old_handle.cancel()
+                    if old_feed.users == 0 and self.feeds.get(old_feed.key) is old_feed:
+                        self._spawn_evict_close(old_feed)
+                return
+            self._cancel_warm(feed.key)
             del self.feeds[feed.key]
             lock = self.locks.get(feed.key)
             if lock is not None and not lock.locked():
                 self.locks.pop(feed.key, None)
             await feed.close()
 
+    async def evict_warm_instrument(self, instrument_id: str) -> None:
+        """Immediately close any zero-user warm feeds belonging to ``instrument_id``."""
+        targets = [
+            key for key, (feed, _h) in list(self._warm.items())
+            if feed.instrument.get("instrumentId") == instrument_id
+        ]
+        for key in targets:
+            await self.evict_warm_key(key)
+
+    async def evict_warm_key(self, key: str) -> None:
+        entry = self._warm.pop(key, None)
+        if entry is None:
+            return
+        feed, handle = entry
+        handle.cancel()
+        if feed.users > 0 or self.feeds.get(key) is not feed:
+            return
+        self._notify_warm_evict(key)
+        if self.feeds.get(key) is feed:
+            del self.feeds[key]
+        lock = self.locks.get(key)
+        if lock is not None and not lock.locked():
+            self.locks.pop(key, None)
+        await feed.close()
+
+    async def flush_warm(self) -> None:
+        """Close every zero-user warm cached feed immediately (e.g. on workspace/app close)."""
+        for key in list(self._warm):
+            await self.evict_warm_key(key)
+        current = asyncio.current_task()
+        pending = [task for task in list(self._evict_tasks) if task is not current]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def schedule_flush_warm(self) -> None:
+        """Schedule ``flush_warm`` tracked in ``_evict_tasks`` so ``close()`` awaits it cleanly."""
+        if not self._warm:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            try:
+                await self.flush_warm()
+            except (ContractError, OSError, RuntimeError):
+                LOG.exception("Failed flushing warm feeds")
+
+        task = loop.create_task(_run())
+        self._evict_tasks.add(task)
+        task.add_done_callback(self._evict_tasks.discard)
+
     async def close(self) -> None:
+        self._closing = True
+        for _key, (_feed, handle) in list(self._warm.items()):
+            handle.cancel()
+        self._warm.clear()
+        if self._evict_tasks:
+            await asyncio.gather(*list(self._evict_tasks), return_exceptions=True)
+            self._evict_tasks.clear()
         for feed in list(self.feeds.values()):
             if isinstance(feed, Feed):
                 await feed.close()

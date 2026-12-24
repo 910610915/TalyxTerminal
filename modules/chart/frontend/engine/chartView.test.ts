@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LineStyle } from "lightweight-charts";
 import { BrokenLineSeries, areAdjacentBrokenPoints, safeBarX, type BrokenLinePoint } from "./brokenLine";
-import { ChartView, clampNonNegativeScaleMargins, shouldRestoreNormalBarSpacing } from "./ChartView";
+import { ChartView, chartWindowMoveAction, clampNonNegativeScaleMargins, shouldRestoreNormalBarSpacing } from "./ChartView";
+import { buildChartOptions, MAIN_SCALE_MARGINS } from "./chartViewScale";
 import { ChartNavigationController } from "./chartViewNavigation";
 import { onScreen } from "./drawingLayer";
 import { HlcAreaSeries } from "./hlcArea";
@@ -246,6 +247,33 @@ describe("ChartView navigation, barcolor, scale margins, and custom series", () 
     expect(shouldRestoreNormalBarSpacing(32, 6, true)).toBe(true);
     expect(shouldRestoreNormalBarSpacing(28, 6, false)).toBe(true);
     expect(shouldRestoreNormalBarSpacing(8, 6, false)).toBe(false);
+  });
+
+  it("keeps LWC conflation disabled and shifts render window synchronously when scrolling past firstRow", () => {
+    const colors = {
+      up: "#00aa00", down: "#aa0000", borderUp: "#00aa00", borderDown: "#aa0000",
+      wickUp: "#00aa00", wickDown: "#aa0000", background: "#000000", text: "#ffffff",
+      textMuted: "#888888", vertGrid: "#111", horzGrid: "#111", separator: "#222",
+      crosshair: "#333", crosshairLabel: "#444", watermark: "#555", accent: "#666",
+      handleFill: "#fff", series: ["#123456"], fontSize: 12, font: "sans-serif", clear: "rgba(0,0,0,0)",
+    } as ChartColors;
+    const el = { clientWidth: 800, clientHeight: 400 } as HTMLElement;
+    const opts = buildChartOptions(el, {
+      zone: { zone: "UTC", dateOnly: false, showSeconds: true },
+      type: "candles",
+      format: { precision: 1, minMove: 0.1 },
+      colors,
+      magnet: false,
+      box: null,
+    }, MAIN_SCALE_MARGINS);
+    expect(opts.timeScale?.enableConflation).toBe(false);
+
+    // When viewport crosses past firstRow (ahead < 0), moveWindow runs immediately rather than deferring to rAF.
+    expect(chartWindowMoveAction({ from: 7_500, to: 8_000 }, 6_000, 10_000)).toBe("none");
+    expect(chartWindowMoveAction({ from: 6_500, to: 7_000 }, 6_000, 10_000)).toBe("defer");
+    expect(chartWindowMoveAction({ from: 5_500, to: 6_200 }, 6_000, 10_000)).toBe("immediate");
+    expect(chartWindowMoveAction({ from: 5_500, to: 6_200 }, 6_000, 10_000, true)).toBe("none");
+    expect(chartWindowMoveAction({ from: -10, to: 500 }, 0, 10_000)).toBe("none");
   });
 
   it("wires HLC Area chart type and avoids stale bar.x outside visibleRange", () => {

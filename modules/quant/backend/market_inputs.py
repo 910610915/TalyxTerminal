@@ -14,6 +14,7 @@ from .public_settings import timestamp as timestamp
 
 MS = 1_000_000
 FIELDS = ("open", "high", "low", "close", "volume")
+COVERAGE_BATCH_SIZE = 25
 
 
 def ns(milliseconds):
@@ -92,15 +93,22 @@ def price_series(instrument, timeframe, adjusted, *, price_basis="last"):
                         adjustment=adjustment, adjustment_anchor="latest" if adjustment in {"split", "split_dividend"} else None).to_dict()
 
 
-async def revisions(ctx, selections, until):
+async def revisions(ctx, selections, until, *, source=None):
     """The effective read revision includes corporate actions, unlike coverage."""
     gate = asyncio.Semaphore(8)
 
     async def one(selection):
         async with gate:
-            page = plain(await ctx.call("market.read_series", {
-                "instrumentId": selection["instrument"]["instrumentId"], "series": selection["series"],
-                "end": ns(until), "limit": 1, "fill": "none"}))
+            req = {
+                "instrumentId": selection["instrument"]["instrumentId"],
+                "series": selection["series"],
+                "end": ns(until),
+                "limit": 1,
+                "fill": "none",
+            }
+            if source:
+                req["source"] = source
+            page = plain(await ctx.call("market.read_series", req))
             return selection["series"]["seriesId"], {"revision": page["revision"], "source": page["source"]}
     return dict(await asyncio.gather(*(one(item) for item in selections)))
 
@@ -194,7 +202,7 @@ def _window_page(page, lower, upper):
     return frame
 
 
-async def read_window(ctx, series, lower, upper, *, fill="await"):
+async def read_window(ctx, series, lower, upper, *, fill="await", source=None, cache_only=False):
     """Read [lower, upper) nanoseconds backwards, retaining the lower bound on every page.
 
     end selects the oldest page in Market. before selects the newest page and is
@@ -202,12 +210,15 @@ async def read_window(ctx, series, lower, upper, *, fill="await"):
     """
     import pandas as pd
 
+    eff_fill = "none" if cache_only else fill
     identity = series["instrumentId"]
     before = upper
     chunks, revision, gaps = [], None, []
     while True:
         req = {"instrumentId": identity, "series": series, "start": str(lower), "limit": 10000,
-               "fill": "none" if chunks else fill}
+               "fill": "none" if chunks else eff_fill}
+        if source:
+            req["source"] = source
         if before is not None:
             req["before"] = str(before)
         page = plain(await ctx.call("market.read_series", req))
@@ -241,11 +252,16 @@ def table_rows(page):
 
 
 async def coverage(ctx, instruments, data):
-    args = {"symbols": [item["instrumentId"] for item in instruments], "data": data, "limit": 500}
+    sym_ids = [item["instrumentId"] for item in instruments]
+    if not sym_ids:
+        return []
     rows = []
-    while True:
-        page = plain(await ctx.call("market.read_coverage", args))
-        rows.extend(table_rows(page))
-        if page["nextCursor"] is None:
-            return rows
-        args["cursor"] = page["nextCursor"]
+    for start in range(0, len(sym_ids), COVERAGE_BATCH_SIZE):
+        args = {"symbols": sym_ids[start:start + COVERAGE_BATCH_SIZE], "data": data, "limit": 500}
+        while True:
+            page = plain(await ctx.call("market.read_coverage", args))
+            rows.extend(table_rows(page))
+            if page["nextCursor"] is None:
+                break
+            args["cursor"] = page["nextCursor"]
+    return rows

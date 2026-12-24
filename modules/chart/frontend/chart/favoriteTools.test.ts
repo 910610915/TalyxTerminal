@@ -5,6 +5,7 @@ import {
   favoriteToolsOf,
   reorderFavorites,
 } from "./FavoriteTools";
+import { clampFloatingBar } from "./floatingBar";
 import {
   DEFAULT_FAVORITES,
   DEFAULT_FAVORITE_TOOLS,
@@ -54,6 +55,11 @@ describe("favorite tools & layout normalization", () => {
       { id: "hline", center: 60 },
       { id: "rect", center: 100 },
     ], "trendline", 80)).toBe(1);
+    expect(clampFavoriteTools).toBe(clampFloatingBar);
+    expect(clampFloatingBar({ x: -20, y: -10 }, { width: 120, height: 32 }, { width: 500, height: 400 })).toEqual({
+      x: 0,
+      y: 0,
+    });
     expect(clampFavoriteTools({ x: 900, y: 700 }, { width: 120, height: 32 }, { width: 500, height: 400 })).toEqual({
       x: 380,
       y: 368,
@@ -84,8 +90,19 @@ describe("favorite tools & layout normalization", () => {
     expect(after.weakRange).toBe(45);
     expect(after.strongRange).toBe(140);
 
-    // Toggling favorite tool updates drawingTools safely.
+    // Default favoriteTools starts hidden so fresh charts stay unobstructed.
+    expect(DEFAULT_FAVORITE_TOOLS.hidden).toBe(true);
+    expect(store.getState().ui.p1.favoriteTools.hidden).toBe(true);
+
+    // Toggling a new favorite drawing tool adds it and reveals the floating bar if it was hidden.
     toggleFavorite("p1", "drawingTools", "volume_profile");
     expect(store.getState().layouts.p1.favorites.drawingTools).toContain("volume_profile");
+    expect(store.getState().ui.p1.favoriteTools.hidden).toBe(false);
+
+    // Removing a favorite tool does not re-open a hidden floating bar.
+    setUi("p1", { favoriteTools: { ...store.getState().ui.p1.favoriteTools, hidden: true } });
+    toggleFavorite("p1", "drawingTools", "volume_profile");
+    expect(store.getState().layouts.p1.favorites.drawingTools).not.toContain("volume_profile");
+    expect(store.getState().ui.p1.favoriteTools.hidden).toBe(true);
   });
 });

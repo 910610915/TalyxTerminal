@@ -14,6 +14,7 @@ MARKET_CURRENCIES = {"US": "USD", "CN": "CNY", "HK": "HKD", "TW": "TWD"}
 
 _USD_FX = re.compile(r"^USD([A-Z]{3})=X$")
 _HK_INDICES = frozenset({"^HSI", "^HSTECH", "^HSCE"})
+_TW_INDICES = frozenset({"^TWII"})
 
 
 def fx_canonical(code: str) -> str:
@@ -50,25 +51,37 @@ def yahoo_symbol(market: str, code: str) -> str:
             return code
         number = code.split(".")[0]
         return (number[1:] if number.startswith("0") else number) + ".HK"
+    if market == "TW":
+        upper = code.upper()
+        if upper == "^TWII":
+            return "^TWII"
+        if upper == "^TPEX":
+            raise MarketError("unsupported", t("Yahoo has no Taiwan TPEx index ({code})", code=code), source_id="yfinance")
+        return code
     return code
 
 
 def market_from_yahoo(symbol: str, exchange: str | None = None) -> tuple[str, str] | None:
     """Yahoo symbol → (market, code), for searches of sources Market has no list for."""
-    if symbol.endswith(".SS"):
+    upper = symbol.upper()
+    if upper.endswith(".SS"):
         return "CN", symbol[:-3] + ".SH"
-    if symbol.endswith(".SZ"):
+    if upper.endswith(".SZ"):
         return "CN", symbol
-    if symbol.endswith(".HK"):
+    if upper.endswith(".HK"):
         return "HK", symbol[:-3].zfill(5) + ".HK"
-    if symbol.endswith("=X"):
+    if upper.endswith(".TW") or upper.endswith(".TWO"):
+        return "TW", upper
+    if upper.endswith("=X"):
         return "FX", fx_canonical(symbol)
-    if symbol.upper() == "DX-Y.NYB":
+    if upper == "DX-Y.NYB":
         return "FX", "DX-Y.NYB"
+    if upper in _TW_INDICES:
+        return "TW", upper
     if "." in symbol or exchange in {"LSE", "TOR", "GER", "PAR"}:
         return None
-    if symbol.upper() in _HK_INDICES or (symbol.startswith("^") and exchange == "HKG"):
-        return "HK", symbol.upper()
+    if upper in _HK_INDICES or (symbol.startswith("^") and exchange == "HKG"):
+        return "HK", upper
     if symbol.startswith("^") or symbol.endswith("=F"):
         return "US", symbol
     match = re.fullmatch(r"([A-Z0-9]+)-P([A-Z]?)", symbol)
@@ -107,7 +120,7 @@ def alpaca_symbol(code: str) -> str:
 
 def market_codes(market: str, code: str) -> list[str]:
     """The codes `market` may hold for a user's spelling of one: Taiwan listings carry their exchange suffix."""
-    if market == "TW" and "." not in code:
+    if market == "TW" and "." not in code and not code.startswith("^"):
         return [f"{code}.TW", f"{code}.TWO"]
     return [code]
 

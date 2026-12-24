@@ -74,10 +74,7 @@ export function useBotSync({ ctx, client, current, initialLine, fail, onView }: 
 
   useEffect(() => {
     let active = true,
-      timer: number | undefined,
-      reconnectTimer: number | undefined,
-      attempt = 0,
-      socket: WebSocket | null = null;
+      timer: number | undefined;
     const load = () => {
       if (!active) return;
       window.clearTimeout(timer);
@@ -85,32 +82,23 @@ export function useBotSync({ ctx, client, current, initialLine, fail, onView }: 
         void refresh().catch(fail);
       }, 40);
     };
-    const connect = () => {
-      if (!active) return;
-      socket = ctx.routes.websocket("bot-events");
-      socket.addEventListener("open", () => {
-        attempt = 0;
-        load();
-      });
-      socket.addEventListener("message", load);
-      const scheduleReconnect = () => {
-        if (!active) return;
-        const delay = Math.min(15000, 500 * 2 ** attempt);
-        attempt += 1;
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(connect, delay);
-      };
-      socket.addEventListener("close", scheduleReconnect);
-      socket.addEventListener("error", () => socket?.close());
-    };
-    connect();
-    void refresh().catch(fail);
+    const stop = subscribeAndLoad(
+      () =>
+        ctx.events.subscribe(
+          "agent.bots_changed",
+          payload => {
+            if ((payload as { workspaceId?: string }).workspaceId === ctx.workspace.identity.get()?.workspaceId) load();
+          },
+          { onReopen: load },
+        ),
+      refresh,
+      fail,
+    );
     return () => {
       active = false;
       version.current++;
       window.clearTimeout(timer);
-      window.clearTimeout(reconnectTimer);
-      socket?.close();
+      stop();
     };
   }, [ctx, refresh, fail]);
 

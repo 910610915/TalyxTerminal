@@ -122,6 +122,7 @@ def handle_create_or_move_bot(
     if operation == "move_to_bot":
         bot = bots.entry(ws, call_id)
         line = bots.line(ws, bot, call_id)
+        moved = False
         with bots.store.transaction():
             for row in bots.db.execute(
                 "SELECT value FROM bot_routines WHERE conversation=? AND bot IS NULL",
@@ -129,6 +130,9 @@ def handle_create_or_move_bot(
             ).fetchall():
                 routine = json.loads(row[0])
                 bots.write_routine(ws, {**routine, "botId": call_id, "conversationId": line})
+                moved = True
+        if moved:
+            bots.changed(ws)
     return encode(result)
 
 
@@ -156,7 +160,7 @@ def handle_set_resources(ctx: BotToolContext, call_id: str, value: dict[str, Any
             bot["id"],
             before,
             selected,
-            bot["name"] + " skills and knowledge",
+            t("{name} skills and knowledge", name=bot["name"]),
         )
     return "Saved"
 
@@ -168,7 +172,7 @@ def handle_set_duty(ctx: BotToolContext, call_id: str, value: dict[str, Any]) ->
     with bots.store.transaction():
         bots.edit(ws, bot["id"], {"duty": after})
         record_edit(
-            ctx, call_id, bot["id"], "duty", bot["id"], before, after, bot["name"] + " duty"
+            ctx, call_id, bot["id"], "duty", bot["id"], before, after, t("{name} duty", name=bot["name"])
         )
     return "Saved"
 

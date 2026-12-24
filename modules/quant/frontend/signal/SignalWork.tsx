@@ -9,6 +9,7 @@ import { TxKeyNumbers, TxSegmented, txDelta, type TxKeyNumber } from "@talyx/sdk
 import { TxRegionHead } from "../ui";
 import { Plot } from "../chart/Plot";
 import { nf, pc, pct, pp, sgn } from "../shared/format";
+import { StatutoryLagNoticeLine } from "../shared/FundamentalsControls";
 import {
   buildIcDecayFigure,
   buildIcFigure,
@@ -152,6 +153,7 @@ export function SignalWork({
             items={signalKeyNumbers(metrics, compareMetrics, compareNumber, onOpenTab)}
             columns={4}
           />
+          <StatutoryLagNoticeLine notice={returnsTab?.fundamentalsNotice} />
           <div className="sg-day-counts">
             {predictedDays != null && (
               <span>{t("Predicted periods")}: <b className="fx-num">{predictedDays}</b></span>

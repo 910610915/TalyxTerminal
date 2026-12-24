@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest";
 import vectors from "../../../vocabulary/identity-vectors.json";
-import { instrumentId, seriesId, validateSemantics } from "@talyx/vocab";
+import { instrumentId, isSubMinuteTimeframe, seriesId, timeframeDivides, timeframeMs, validateSemantics } from "@talyx/vocab";
 import type { Instrument, SeriesId } from "@talyx/vocab";
 
 describe("shared vocabulary identity vectors", () => {
+  it("parses timeframe lengths and divisibility while distinguishing 1M from 1m", () => {
+    expect(timeframeMs("1s")).toBe(1_000);
+    expect(timeframeMs("1m")).toBe(60_000);
+    expect(timeframeMs("1M")).toBeNull();
+    expect(timeframeMs("1M", true)).toBe(30 * 86_400_000);
+    expect(timeframeMs("1mo", true)).toBe(30 * 86_400_000);
+    expect(isSubMinuteTimeframe("30s")).toBe(true);
+    expect(isSubMinuteTimeframe("1m")).toBe(false);
+    expect(timeframeDivides("1s", "5s")).toBe(true);
+    expect(timeframeDivides("1s", "1m")).toBe(false);
+    expect(timeframeDivides("1m", "1h")).toBe(true);
+    expect(timeframeDivides("1h", "1d", true)).toBe(true);
+    expect(timeframeDivides("1h", "1d", false)).toBe(false);
+  });
   it("keeps native monthly aliases distinct from minutes with Python parity", async () => {
     const record = vectors.series[0] as SeriesId;
     const expectedMonth = "vs1_20f54dc11e0ff90dbdd5a4e6a0d3b84fb83a31539f4315b7da79cd0a7bc6e6bf";

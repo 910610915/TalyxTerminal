@@ -15,6 +15,7 @@
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
 
 const OverlayContext = createContext<HTMLElement | null>(null);
+const PanelOverlayContext = createContext<HTMLElement | null>(null);
 
 export function TxOverlayProvider({ container, children }: { container: HTMLElement | null; children: ReactNode }) {
   return <OverlayContext.Provider value={container}>{children}</OverlayContext.Provider>;
@@ -23,6 +24,15 @@ export function TxOverlayProvider({ container, children }: { container: HTMLElem
 /** The element popups are portalled into. `null` means "use document.body". */
 export function useOverlayContainer(): HTMLElement | null {
   return useContext(OverlayContext);
+}
+
+/** The panel-local overlay root for drawers (`TxSheet`) scoped to the owning panel. */
+export function TxPanelOverlayProvider({ container, children }: { container: HTMLElement | null; children: ReactNode }) {
+  return <PanelOverlayContext.Provider value={container}>{children}</PanelOverlayContext.Provider>;
+}
+
+export function usePanelOverlayContainer(): HTMLElement | null {
+  return useContext(PanelOverlayContext);
 }
 
 /** A body-level module host may already be hidden by a surrounding modal.
@@ -55,6 +65,35 @@ export function useModalContainer(open: boolean) {
     or null when `element` is not inside a module container. */
 export function findOverlayRoot(element: Element | null): HTMLElement | null {
   const container = element?.closest("[data-talyx-container]");
-  const sibling = container?.nextElementSibling;
-  return sibling?.hasAttribute("data-talyx-overlays") ? sibling as HTMLElement : null;
+  for (let sibling = container?.nextElementSibling ?? null; sibling; sibling = sibling.nextElementSibling) {
+    if (sibling.hasAttribute("data-talyx-overlays")) return sibling as HTMLElement;
+  }
+  return null;
+}
+
+/** The kernel-provided panel-local overlay root for the enclosing module panel
+    (crossing embedded views and ShadowRoot boundaries), or null outside a panel. */
+export function findPanelOverlayRoot(element: Element | null): HTMLElement | null {
+  let current: Element | null = element;
+  while (current) {
+    const container = current.closest("[data-talyx-container]");
+    if (!container) {
+      const root = current.getRootNode();
+      if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+        current = root.host;
+        continue;
+      }
+      return null;
+    }
+    for (let sibling = container.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+      if (sibling.hasAttribute("data-talyx-panel-overlays")) return sibling as HTMLElement;
+    }
+    if (container.parentElement) {
+      current = container.parentElement;
+    } else {
+      const root = container.getRootNode();
+      current = typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null;
+    }
+  }
+  return null;
 }

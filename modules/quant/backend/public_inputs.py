@@ -1,4 +1,4 @@
-"""Pydantic input models for all 25 Quant public actions (strictly aligned with contracts.md)."""
+"""Pydantic input models for all 26 Quant public actions (strictly aligned with contracts.md)."""
 from __future__ import annotations
 
 from typing import Any, Literal
@@ -9,13 +9,38 @@ from vocabulary.python.types import Symbol, TaskState
 
 ObjectKind = Literal["signal", "allocation", "strategy", "notebook"]
 SnapshotKind = Literal["signal", "strategy_returns", "allocation"]
-Timeframe = Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+Timeframe = Literal[
+    "1s", "5s", "10s", "15s", "30s",
+    "1m", "2m", "5m", "10m", "15m", "20m", "30m",
+    "1h", "4h", "6h", "8h", "12h", "1d",
+]
+DepthConflictResolution = Literal["shrink_start_keep_preferred", "use_deeper_free_source"]
 ChartAdjustment = Literal["raw", "split", "split_dividend"]
 TableFormat = Literal["rows", "file"]
+FilingDateMode = Literal["strict", "statutory_lag"]
 
 
 class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class RawFinancialSpec(_Input):
+    alias: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+    metric: str = Field(min_length=1)
+    source: str | None = None
+    periodKind: Literal["TTM", "FQ", "FY", "MRQ", "YTD"] | None = None
+
+
+def _validate_unique_raw_aliases(specs: list[RawFinancialSpec] | None) -> None:
+    if not specs:
+        return
+    if len(specs) > 20:
+        raise ValueError("At most 20 raw financial fields can be declared.")
+    seen: set[str] = set()
+    for item in specs:
+        if item.alias in seen:
+            raise ValueError(f"Duplicate raw financial alias: {item.alias}")
+        seen.add(item.alias)
 
 
 # ── Group 1: Research Objects & Folders (6) ───────────────────────────────────
@@ -101,12 +126,13 @@ class Axis(_Input):
 
 class WalkWindow(_Input):
     windowType: Literal["anchored", "rolling"] = "rolling"
-    unit: Literal["day", "week", "month"] = "month"
+    unit: Literal["hour", "day", "week", "month"] = "month"
     trainLength: int | None = Field(default=None, ge=1)
     testLength: int | None = Field(default=None, ge=1)
     trainMonths: int | None = Field(default=None, ge=1)
     testMonths: int | None = Field(default=None, ge=1)
     warmupBars: int | None = Field(default=None, ge=0)
+    warmupDuration: str | None = None
 
     @model_validator(mode="after")
     def _resolve_lengths(self) -> WalkWindow:
@@ -131,6 +157,12 @@ class ValidateObject(_Input):
     window: WalkWindow | None = None
     cells: list[str] | None = None
     targetKind: Literal["signal", "allocation", "strategy"] | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> ValidateObject:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
 
 # ── Group 2: Runs, Experiments, Analysis & Reads (6) ──────────────────────────
@@ -138,6 +170,18 @@ class ValidateObject(_Input):
 class StartSingleRun(_Input):
     mode: Literal["single"] = "single"
     objectId: str = Field(min_length=1)
+    autoFillTicks: bool = False
+    autoFillFinancials: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> StartSingleRun:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
 
 class StartSweepRun(_Input):
@@ -146,6 +190,18 @@ class StartSweepRun(_Input):
     axes: list[Axis] = Field(min_length=1)
     metric: str | None = None
     ofRunId: str | None = None
+    autoFillTicks: bool = False
+    autoFillFinancials: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> StartSweepRun:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
 
 class StartWalkForwardRun(_Input):
@@ -153,13 +209,26 @@ class StartWalkForwardRun(_Input):
     objectId: str = Field(min_length=1)
     axes: list[Axis] = Field(min_length=1)
     windowType: Literal["anchored", "rolling"]
-    unit: Literal["day", "week", "month"] = "month"
+    unit: Literal["hour", "day", "week", "month"] = "month"
     trainLength: int | None = Field(default=None, ge=1)
     testLength: int | None = Field(default=None, ge=1)
     trainMonths: int | None = Field(default=None, ge=1)
     testMonths: int | None = Field(default=None, ge=1)
     warmupBars: int | None = Field(default=None, ge=0)
+    warmupDuration: str | None = None
     pickBy: Literal["sharpe", "cagr", "calmar"] = "sharpe"
+    autoFillTicks: bool = False
+    autoFillFinancials: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> StartWalkForwardRun:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
     @model_validator(mode="after")
     def _resolve_lengths(self) -> StartWalkForwardRun:
@@ -187,6 +256,18 @@ class StartNotebookBacktest(_Input):
     strategy: str = Field(min_length=1)
     params: dict[str, Any] | None = None
     tempSignal: TempSignalSpec | None = None
+    autoFillTicks: bool = False
+    autoFillFinancials: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> StartNotebookBacktest:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
 
 StartRun = StartSingleRun | StartSweepRun | StartWalkForwardRun | StartNotebookBacktest
@@ -194,10 +275,25 @@ StartRun = StartSingleRun | StartSweepRun | StartWalkForwardRun | StartNotebookB
 
 class AnalyzeRun(_Input):
     runId: str = Field(min_length=1)
-    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell"]
+    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell", "verify_on_ticks"]
     cell: int | None = Field(default=None, ge=0)
     costMultiples: list[float] | None = None
     capitals: list[float] | None = None
+    tickKind: Literal["trades", "quotes"] | None = None
+    autoFillTicks: bool = False
+    autoFillFinancials: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> AnalyzeRun:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
+    start: str | None = None
+    end: str | None = None
 
 
 class ListRuns(_Input):
@@ -211,9 +307,68 @@ class ListRuns(_Input):
     limit: int = Field(default=25, ge=1, le=200)
 
 
+RunPart = Literal[
+    "summary",
+    "chartLayer",
+    "materials",
+    "code",
+    "work",
+    "results",
+    "lookahead",
+    # Strategy report sections & analyses
+    "equity",
+    "periods",
+    "rolling",
+    "longShort",
+    "trades",
+    "orders",
+    "account",
+    "sectors",
+    "instruments",
+    "style",
+    "costs",
+    "crisis",
+    "settings",
+    "sweep",
+    "walk_forward",
+    "monte_carlo",
+    "by_year",
+    "strategy_cost_sensitivity",
+    "verify_on_ticks",
+    # Signal report sections
+    "returns",
+    "ic",
+    "turnover",
+    "industrySize",
+    "styles",
+    "overlay",
+    "windows",
+    # Allocation report sections & trials
+    "weights",
+    "risk",
+    "brinson",
+    "shock_preview",
+    "cost_sensitivity",
+]
+RunTableName = Literal[
+    "trades",
+    "orders",
+    "fills",
+    "ledger",
+    "daily",
+    "rebalances",
+    "log",
+    "cells",
+    "windows",
+    "crossSection",
+    "values",
+    "periods",
+]
+
+
 class ReadRun(_Input):
     runId: str = Field(min_length=1)
-    part: str = "summary"
+    part: RunPart = "summary"
     cell: int | None = Field(default=None, ge=0)
     compareTo: str | list[str] | None = None
     chartAdjustment: ChartAdjustment | None = None
@@ -230,7 +385,7 @@ class ReadRun(_Input):
 
 class ReadRunTable(_Input):
     runId: str = Field(min_length=1)
-    table: str = Field(min_length=1)
+    table: RunTableName
     cell: int | None = Field(default=None, ge=0)
     start: str | None = None
     end: str | None = None
@@ -359,6 +514,7 @@ class PublishFromPreview(_Input):
     name: str | None = None
     itemId: str | None = None
     resolutions: dict[str, str] | None = None
+    onUnmatched: Literal["error", "skip"] = "error"
     skipUnmatched: bool = False
     note: str | None = None
 
@@ -443,7 +599,34 @@ class FreezeResearchBars(_Input):
     timeframe: Timeframe = "1d"
     start: str = Field(min_length=10)
     end: str | None = None
-    extras: list[Literal["industry", "shares", "corporate_actions", "st", "limits", "funding", "fx"]] | None = None
+    cacheOnly: bool = False
+    filingDateMode: FilingDateMode = "strict"
+    rawFinancials: list[RawFinancialSpec] | None = None
+    extras: list[
+        Literal[
+            "industry",
+            "shares",
+            "corporate_actions",
+            "financials",
+            "st",
+            "limits",
+            "funding",
+            "mark",
+            "index",
+            "fx",
+            "open_interest",
+            "long_short_account_ratio",
+            "top_trader_account_ratio",
+            "top_trader_position_ratio",
+            "taker_volume",
+            "derived_value",
+        ]
+    ] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> FreezeResearchBars:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self
 
 
 class WriteResearchListCreate(_Input):
@@ -503,3 +686,45 @@ class ReadResources(_Input):
 class InstallPackages(_Input):
     mode: Literal["from_common_file", "replace_requirements", "add_requirements"] = "from_common_file"
     requirements: list[str] | None = None
+
+
+class FormulaCandidate(_Input):
+    formula: str = Field(min_length=1)
+    name: str | None = None
+
+
+class EvaluateFormulas(_Input):
+    formulas: list[str | FormulaCandidate] = Field(min_length=1, max_length=200)
+    names: list[str] | None = None
+    freezeId: str | None = None
+    data: dict[str, Any] | None = None
+    run: dict[str, Any] | None = None
+    filters: dict[str, Any] | None = None
+    adjustment: ChartAdjustment | None = None
+    holding: int = Field(default=5, ge=1, le=252)
+    delay: int = Field(default=1, ge=0, le=20)
+    returnClock: Literal["close_to_close", "next_open_to_next_open"] = "close_to_close"
+    nGroups: int = Field(default=5, ge=2, le=20)
+    costBps: float | None = Field(default=None, ge=0.0, le=500.0)
+    borrowPct: float | None = Field(default=None, ge=0.0, le=200.0)
+    neutralize: Literal["none", "industry", "size", "industry+size"] = "none"
+    winsorize: float | None = Field(default=None, ge=0.0, le=20.0)
+    standardize: bool = False
+    extremes: Literal["none", "pct1", "mad3"] | None = None
+    scale: Literal["none", "zscore", "rank"] | None = None
+    sortBy: Literal["abs_icir", "icir", "abs_rankIc", "rankIc", "longShortNet", "nwT"] = "abs_icir"
+    topK: int = Field(default=50, ge=1, le=200)
+    compareLibraryVersionIds: list[str] | None = None
+    compareAllLibrarySignals: bool = False
+    correlationThreshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    includePairwiseCorrelation: bool = False
+    cacheOnly: bool = False
+    source: str | None = None
+    depthConflictResolution: DepthConflictResolution | None = None
+    filingDateMode: FilingDateMode | None = None
+    rawFinancials: list[RawFinancialSpec] | None = None
+
+    @model_validator(mode="after")
+    def _check_raw_aliases(self) -> EvaluateFormulas:
+        _validate_unique_raw_aliases(self.rawFinancials)
+        return self

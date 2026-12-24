@@ -87,16 +87,21 @@ def test_a_frozen_industry_and_share_count_are_reused_until_market_stores_a_new_
                     "market.read_research": (
                         public_inputs.Research,
                         lambda req: market.public.research({**req, "fill": "none"}),
-                        public_results.Research,
+                        public_results.Research | public_results.ResearchFile,
                     ),
                     "market.instruments.terms": (public_inputs.Terms, market.public.terms, public_results.Terms),
                     "market.calendar.sessions": (public_inputs.Sessions, market.public.sessions, public_results.Sessions),
                 }
 
                 async def call(self, name, args):
+                    from pydantic import TypeAdapter
+
                     req_model, handler, resp_model = self.actions[name]
                     data = await handler(req_model.model_validate(args).model_dump(mode="json", exclude_unset=True))
-                    return orjson.loads(resp_model.model_validate(data).model_dump_json(exclude_unset=True))
+                    if hasattr(resp_model, "model_validate"):
+                        return orjson.loads(resp_model.model_validate(data).model_dump_json(exclude_unset=True))
+                    ta = TypeAdapter(resp_model)
+                    return orjson.loads(ta.dump_json(ta.validate_python(data), exclude_unset=True))
 
             service = FreezeService(_PublicCtx(), store, None)
             req = {"symbols": [iid], "start": "2022-06-01", "end": "2022-12-30", "extras": ["industry", "shares"], "export": False}
@@ -121,8 +126,8 @@ def test_a_frozen_industry_and_share_count_are_reused_until_market_stores_a_new_
             )
             after_shares = (await service.freeze_bars(**req))["freezeId"]
             assert len({first, after_cls, after_shares}) == 3
-            assert len(store.read_extra(first, "shares")["byInstrument"][iid]) == 1
-            assert len(store.read_extra(after_shares, "shares")["byInstrument"][iid]) == 2
+            assert len(DataFreezeStore.shares_extra_to_dict(store.read_shares_extra(first))["byInstrument"][iid]) == 1
+            assert len(DataFreezeStore.shares_extra_to_dict(store.read_shares_extra(after_shares))["byInstrument"][iid]) == 2
         finally:
             store.close()
             await market.close()

@@ -16,7 +16,7 @@ from vocabulary.instruments import (
     ohlcv_series,
 )
 
-from .. import bars, calendars, derived, library
+from .. import bars, calendars, capabilities, derived, library
 from ..common import MarketError, iso_of_ns, now_ns
 from ..library import time_text
 from ..routing import in_worker
@@ -25,6 +25,7 @@ from ..store import SeriesKey, Spans
 LIBRARY_COLUMNS = (
     "instrumentId", "symbol", "venue", "kind", "timeframe", "priceBasis", "rows", "first", "last", "gaps", "bytes",
     "source", "status", "name", "delistedAt", "importId", "former", "provider", "key", "metricLabel",
+    "capability", "sessionScope",
 )
 LIBRARY_PAGE = 2_000  # series a page: about 0.9 MB of rows, within the bridge's 2 MB frame
 DENSITY_BINS = 120
@@ -76,6 +77,10 @@ def library_view(panel) -> dict:
     store_ver = market.store.version
     ident_rev = market.identity.revision
     imports_ver = market.write_data.imports.version
+    sources_sig = tuple(
+        (sid, market.registry.role(sid), bool(e.source.key_configured), bool(e.coverage))
+        for sid, e in sorted(market.registry.entries.items())
+    )
     with panel._library_cache_lock:
         cached = panel._library_cache
     if (
@@ -83,6 +88,7 @@ def library_view(panel) -> dict:
         and cached["store_ver"] == store_ver
         and cached["ident_rev"] == ident_rev
         and cached["imports_ver"] == imports_ver
+        and cached.get("sources_sig") == sources_sig
         and cached["today"] == today
         and period_cutoffs(market, cached["periods"], now) == cached["cutoffs"]
     ):
@@ -117,7 +123,9 @@ def library_view(panel) -> dict:
                 count, size = held.get(row["source"], (0, 0))
                 held[row["source"]] = (count + 1, size + row["bytes"])
         ds_item = {
-            "id": dataset_id, "dataset": first["venue"], "kind": first["kind"], "timeframe": first["timeframe"],
+            "id": dataset_id, "dataset": first["venue"], "kind": first["kind"],
+            "capability": first.get("capability") or ("ohlcv" if first["kind"].startswith("import:") else first["kind"]),
+            "timeframe": first["timeframe"],
             "priceBasis": first.get("priceBasis") or "last",
             "sampleInstrumentId": None if derived.is_derived_storage_id(first["instrumentId"]) else first["instrumentId"],
             "importId": first["kind"][len("import:"):] if first["kind"].startswith("import:") else None,
@@ -125,6 +133,13 @@ def library_view(panel) -> dict:
             "bytes": sum(row["bytes"] for row in rows), "fillableGaps": sum(row["gaps"] for row in rows),
             "first": first["first"], "last": last["last"],
             "sources": list(dict.fromkeys(row["source"] for row in rows if row["source"])),
+            "eligibleSources": capabilities.eligible_sources_for_dataset(
+                market,
+                first.get("_record"),
+                first["kind"],
+                first["timeframe"],
+                price_basis=first.get("priceBasis") or "last",
+            ),
             "statuses": statuses, "held": [[source, count, size] for source, (count, size) in held.items()],
             "density": density([days[id(row)] for row in rows], axis),
         }
@@ -146,6 +161,7 @@ def library_view(panel) -> dict:
                 "store_ver": store_ver,
                 "ident_rev": ident_rev,
                 "imports_ver": imports_ver,
+                "sources_sig": sources_sig,
                 "today": today,
                 "periods": periods,
                 "cutoffs": cutoffs,
@@ -224,11 +240,20 @@ def series_of(record: dict, row: dict) -> dict:
     """The series a library row stores, as callers name it (export, chart)."""
     model = MarketInstrument.from_wire(record)
     if row["kind"].startswith("import:"):
+        cap = row.get("capability") or ("ohlcv" if row.get("timeframe") else "ohlcv")
+        import_id = row["kind"][len("import:"):]
+        if cap == "ohlcv":
+            return MarketSeries(
+                instrumentId=record["instrumentId"], capability="ohlcv", timeframe=row["timeframe"],
+                sessionScope=row.get("sessionScope") or ("continuous" if record["identityVersion"] == 1 else "regular"),
+                adjustment="raw" if record.get("adjustmentEligible") else "not_applicable",
+                importId=import_id,
+            ).to_dict()
         return MarketSeries(
-            instrumentId=record["instrumentId"], capability="ohlcv", timeframe=row["timeframe"],
-            sessionScope="continuous" if record["identityVersion"] == 1 else "regular",
-            adjustment="raw" if record.get("adjustmentEligible") else "not_applicable",
-            importId=row["kind"][len("import:"):],
+            instrumentId=record["instrumentId"], capability=cap, timeframe=None,
+            sessionScope=row.get("sessionScope") or "continuous",
+            adjustment="not_applicable",
+            importId=import_id,
         ).to_dict()
     if row["kind"] == "ohlcv":
         return ohlcv_series(model, row["timeframe"] or "1d", price_basis=row["priceBasis"]).to_dict()
@@ -257,12 +282,12 @@ def _source_supports_history_kind(
         for sid, cov_row in ranked:
             if stored_source and sid != stored_source:
                 continue
-            if lookup == "trades" and sid == "tencent":
-                continue
             entry = market.registry.entries.get(sid)
-            if entry is not None and getattr(entry.source, "usage_billed", False):
+            if entry is not None and not entry.source.supports_historical_download(sid, record, lookup):
                 continue
-            if sid == "tardis" and entry is not None and not getattr(entry.source, "key_configured", False):
+            if entry is not None and (
+                market.registry.is_usage_billed(entry) or market.registry.is_unkeyed_paid(entry)
+            ):
                 continue
             periods = cov_row.get("periods") or []
             if not periods:
@@ -359,11 +384,27 @@ def build_selections(market, value: dict) -> list[dict]:
     out = []
     for item in value["series"]:
         record = record_for_library_item(market, item)
-        kind = f"import:{item['importId']}" if item.get("importId") else item["kind"]
+        import_id = item.get("importId")
+        kind = f"import:{import_id}" if import_id else item["kind"]
+        cap = item.get("capability")
+        session_scope = item.get("sessionScope")
+        if import_id and (cap is None or session_scope is None):
+            stored = next(
+                (
+                    k for k in market.store.keys(record["instrumentId"])
+                    if k.import_id == import_id and k.timeframe == item.get("timeframe")
+                ),
+                None,
+            )
+            if stored is not None:
+                cap = cap or stored.capability
+                session_scope = session_scope or stored.session_scope
         out.append({
             "instrument": record,
             "series": series_of(record, {
                 "kind": kind,
+                "capability": cap,
+                "sessionScope": session_scope,
                 "timeframe": item["timeframe"],
                 "priceBasis": item["priceBasis"],
                 "provider": item.get("provider"),
@@ -385,11 +426,18 @@ async def build_detail(market, value: dict) -> dict:
     else:
         record = market.instrument_record({"instrumentId": raw_inst_id})
         storage_inst_id = record["instrumentId"]
+    default_scope = (
+        "all"
+        if capability == "derived_value"
+        else "continuous"
+        if (capability in ("quotes", "trades", "order_book") or record["identityVersion"] == 1)
+        else "regular"
+    )
     key = SeriesKey(
         storage_inst_id,
         capability,
         value.get("priceBasis", "last"),
-        "all" if capability == "derived_value" else value.get("sessionScope", "continuous" if record["identityVersion"] == 1 else "regular"),
+        value.get("sessionScope") or default_scope,
         value.get("timeframe"),
         value.get("importId"),
         provider=value.get("provider") if capability == "derived_value" else None,
@@ -403,8 +451,9 @@ async def build_detail(market, value: dict) -> dict:
     first, last = pointer["first"], pointer["last"]
     gaps = []
     if first is not None:
+        now = now_ns()
         end = int(last) + 1
-        waiting = pointer.get("unavailable", [])
+        waiting = [item for item in pointer.get("unavailable", []) if int(item[2]) > now]
         held = pointer["spans"] + [[a, b, "waiting"] for a, b, _, _ in waiting]
         spans = [(a, b, "missing") for a, b in Spans.missing(sorted(held), int(first), end)]
         spans += [(a, b, "none") for a, b, state in pointer["spans"] if state == "none"]

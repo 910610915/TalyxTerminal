@@ -470,7 +470,8 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
         quarter = bars(300, 5)
         half = [{**row, "time": row["time"] + 10**9, "closeTime": row["closeTime"] + 10**9} for row in bars(300, 6)]
         times = {"15m": {row["time"] for row in quarter}, "30m": {row["time"] for row in half}}
-        (await session_of("15m")).replace(quarter[:290])
+        fifteen = await session_of("15m")
+        fifteen.replace(quarter[:290])
         await reader.until(lambda item: item["type"] == "bars")
         await app.commit("w1", commit(chart_id, 1, {"type": "indicator.add", "value": {
             "id": "rsi", "definition": {"source": "builtin", "id": "rsi"}, "paneId": "pane-rsi"}}))
@@ -500,13 +501,15 @@ def test_after_a_document_only_its_series_items_follow_through_fast_switches(tmp
         await asyncio.sleep(0.1)
         late = made[0]
 
-        # The 15m switch: a new subscription, its replace and its rows.
+        # The 15m switch reuses the warm 15m session (no duplicate subscription), emits its replace and rows.
         gates["15m"].set()
-        (await session_of("15m", 2)).replace(quarter[:295])
         await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "replace"
-                           and set(item["time"]) <= times["15m"] and len(item["time"]) == 295)
+                           and set(item["time"]) <= times["15m"] and len(item["time"]) == 290)
+        fifteen.replace(quarter[:295])
+        await reader.until(lambda item: item["type"] == "indicator" and item["op"] == "append"
+                           and quarter[294]["time"] in item["time"])
         late({"op": "append", "time": [half[292]["time"]], "values": {"rsi": [50.0]}, "colors": {}})
-        (await session_of("15m", 2)).update(quarter[295])
+        fifteen.update(quarter[295])
         await reader.until(lambda item: item["type"] == "update" and item["bar"]["time"] == quarter[295]["time"])
 
         shown = None

@@ -51,6 +51,7 @@ output: {
 [k: string]: unknown
 }
 }
+"event:bots_changed": BotsChanged
 "event:conversation_changed": ConversationChanged
 "event:settings_changed": Empty
 "point:open_file": Empty
@@ -379,6 +380,9 @@ mode: ("search" | "page")
 query?: (string | null)
 objective?: (string | null)
 url?: (string | null)
+}
+export interface BotsChanged {
+workspaceId: string
 }
 export interface ConversationChanged {
 conversationId: string

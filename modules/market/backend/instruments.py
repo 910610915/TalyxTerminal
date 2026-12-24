@@ -50,19 +50,52 @@ class Instruments:
     # ── directories ─────────────────────────────────────────────────────────
 
     def directories(self) -> list[tuple[str, str, str]]:
-        """(source id, venue or market, family) of every directory a source can list."""
-        found = []
+        """(source id, venue or market, family) of every directory a source can list.
+
+        Deduplicates listing directories strictly by ``(market, family)`` using ``registry.rank`` so
+        competing sources for the same ``(market, family)`` (e.g. ``twse`` vs ``fugle`` on ``("TW", "listings")``)
+        never race, while distinct families (``sharadar`` ``delisted_listings``, ``eastmoney`` ``bse_listings``)
+        stay independent.
+        """
+        contracts: set[tuple[str, str, str]] = set()
+        listing_candidates: dict[tuple[str, str], set[str]] = {}
+        listing_assets: dict[tuple[str, str], str] = {}
         for source_id, entry in self.market.registry.entries.items():
             if "catalog" not in entry.descriptor["supports"] or not self.market.registry.usable(entry):
                 continue
             for item in ((entry.coverage or {}).get("rows") or ()):
                 scope = item.get("scope") or {}
                 for venue in (scope.get("venues") or ()):
-                    found.append((source_id, venue, "contracts"))
+                    contracts.add((source_id, venue, "contracts"))
                 if item["kind"] == "listings":
+                    family = entry.source.catalog_family
+                    assets = scope.get("assetClasses") or ()
                     for market in (scope.get("markets") or ()):
-                        family = entry.source.catalog_family
-                        found.append((source_id, market, family))
+                        key = (market, family)
+                        listing_candidates.setdefault(key, set()).add(source_id)
+                        if key not in listing_assets and assets:
+                            listing_assets[key] = str(assets[0])
+        found: list[tuple[str, str, str]] = list(contracts)
+        for (market, family), sources in listing_candidates.items():
+            if len(sources) == 1:
+                winner = next(iter(sources))
+            else:
+                asset_class = listing_assets.get(
+                    (market, family),
+                    "crypto" if market == "COIN" else ("fx" if market == "FX" else "equity"),
+                )
+                probe = {
+                    "identityVersion": 2,
+                    "venueId": market,
+                    "assetClass": asset_class,
+                    "marketType": "spot",
+                }
+                ranked = [
+                    sid for sid, _row in self.market.registry.rank(probe, "listings", history=False)
+                    if sid in sources
+                ]
+                winner = ranked[0] if ranked else sorted(sources)[0]
+            found.append((winner, market, family))
         return sorted(set(found))
 
     def start_loading(self, *, force: bool = False) -> None:

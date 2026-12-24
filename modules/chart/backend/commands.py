@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import uuid
 
-from vocabulary.identity import series_id
+from vocabulary.identity import is_sub_minute_timeframe, series_id
 
 from .document import PRICE_PANE, ChartDocument, group_key
 
@@ -156,8 +156,21 @@ def _apply(doc: dict, value: dict) -> None:
         doc["display"] = value["display"]
     elif kind == "selection.set":
         doc["instrument"], doc["series"] = value["instrument"], value["series"]
-        for item in doc["comparisons"]:  # same series on the new timeframe: its id follows
-            series = {**item["series"], "timeframe": value["series"]["timeframe"]}
+        target_tf = value["series"]["timeframe"]
+        sub_minute = False
+        try:
+            sub_minute = is_sub_minute_timeframe(target_tf)
+        except ValueError:
+            sub_minute = False
+        overrides = value.get("comparisonTimeframes") or {}
+        for item in doc["comparisons"]:  # same series on the new timeframe: its id follows when compatible
+            comp_tf = overrides.get(item["id"], target_tf)
+            if item["id"] not in overrides and sub_minute:
+                comp_basis = item["series"].get("priceBasis")
+                comp_asset = str((item.get("instrument") or {}).get("assetClass") or "").lower()
+                if comp_basis in ("mark", "index") or (comp_asset and comp_asset != "crypto"):
+                    comp_tf = "1m"
+            series = {**item["series"], "timeframe": comp_tf}
             item["series"] = {**series, "seriesId": series_id(series)}
     elif kind == "chart_type.set":
         doc["chartType"] = value["chartType"]

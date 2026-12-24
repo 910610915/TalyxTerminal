@@ -5,8 +5,9 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { intlLocale, TxSegmented, useThemeVersion } from "@talyx/sdk";
 import { crosshairLook, hoverMarks, hoverModel, isZoomable, plainLayout, spreadLabels, thinLine, axisUnits, type HoverPoint } from "./look";
-import { drawOrder, drawsNothing, endLabel, figureKeys, paintFigure, PLOT_COLORWAY, type ChartKey, type PlotFigure } from "./paint";
+import { drawOrder, drawsNothing, figureKeys, paintFigure, PLOT_COLORWAY, type ChartKey, type PlotFigure } from "./paint";
 import { chartGroup, chartSection, offersLog, type ChartGroup, type ChartMember } from "./group";
+import { downsampleParallelArrays } from "./downsample";
 import "./chart.css";
 
 type PlotlyModule = {
@@ -101,44 +102,6 @@ function timeExtent(traces: Record<string, any>[]): { from: unknown; to: unknown
     }
   }
   return out && out.low < out.high ? out : null;
-}
-
-/** Writes each read line's name at its end on a time axis (two or more lines; a lone line is named by the title): an end label as the figure's own are,
-    so the key leaves those lines out. Lines the figure already labels keep their labels. */
-function nameLineEnds(painted: PlotFigure, text: string): void {
-  const traces = (painted.data ?? []) as Record<string, any>[];
-  const notes = (painted.layout?.annotations ?? []) as Record<string, any>[];
-  const named = new Set(notes.filter(item => typeof item.name === "string" && item.showarrow === false).map(item => item.name as string));
-  const read = traces.filter(trace => (trace.type ?? "scatter") === "scatter" && String(trace.mode ?? "lines").includes("lines") && typeof trace.name === "string" && trace.name.trim()
-    && trace.hoverinfo !== "skip" && !trace.meta?.pad && trace.meta?.role !== "detail" && trace.showlegend !== false && !(trace.fill && trace.fill !== "none")
-    && Array.isArray(trace.y) && Array.isArray(trace.x));
-  if (read.length < 2) return;
-  const whole = timeExtent(read);
-  const added: Record<string, unknown>[] = [];
-  read.forEach((trace, order) => {
-    const key = trace.meta?.key ?? `line:${order}`;
-    trace.meta = { ...trace.meta, key };
-    if (named.has(key)) return;
-    let at = trace.y.length - 1;
-    while (at >= 0 && typeof trace.y[at] !== "number") at--;
-    if (at < 0) return;
-    const label = { name: key, showarrow: false, text: endLabel(seriesLabel(String(trace.name).trim()), String(trace.line?.color ?? text)), font: { size: 11, color: text } };
-    const end = utcTime(trace.x[at]);
-    if (whole && Number.isFinite(end) && end < whole.high - (whole.high - whole.low) * .02) {
-      // A line that stops inside the plot (the in-sample part before a held-out one, a compared run over other years) is named just before its end,
-      // on the side its own last stretch leaves free: past its end the label would sit on the line that goes on.
-      const near = whole.high - whole.low, own: number[] = [];
-      trace.x.forEach((x: unknown, index: number) => {
-        const value = trace.y[index], time = utcTime(x);
-        if (typeof value === "number" && time <= end && time >= end - near * .15) own.push(value);
-      });
-      const above = own.filter(value => value <= trace.y[at]).length * 2 >= own.length;
-      added.push({ ...label, x: trace.x[at], y: trace.y[at], xref: trace.xaxis ?? "x", yref: trace.yaxis ?? "y", xanchor: "right", yanchor: above ? "bottom" : "top", xshift: -4, yshift: above ? 4 : -4 });
-      return;
-    }
-    added.push({ ...label, x: trace.x[at], y: trace.y[at], xref: trace.xaxis ?? "x", yref: trace.yaxis ?? "y", xanchor: "left", yanchor: "middle", xshift: 6 });
-  });
-  if (added.length) painted.layout = { ...(painted.layout ?? {}), annotations: [...notes, ...added] };
 }
 
 let measurer: CanvasRenderingContext2D | null = null;
@@ -242,10 +205,19 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
     const style = getComputedStyle(node);
     const token = (name: string) => style.getPropertyValue(name).trim();
     const drawn = paintFigure(figure, token);
-    const painted = { ...drawn, data: (drawn.data ?? []).map(trace => thinLine(trace as Record<string, any>)) };
+    const painted = {
+      ...drawn,
+      data: (drawn.data ?? []).map(rawTrace => {
+        const tr = thinLine(rawTrace as Record<string, any>);
+        if ((tr.type ?? "scatter") === "scatter" && Array.isArray(tr.x) && Array.isArray(tr.y) && tr.x.length > 4000 && !tr.meta?.pad) {
+          const reduced = downsampleParallelArrays(tr.x, tr.y, 2000);
+          return { ...tr, x: reduced.x, y: reduced.y };
+        }
+        return tr;
+      }),
+    };
     const zoomable = isZoomable(painted) && !handlers.current.onRange && !handlers.current.onSelect;
-    if (zoomable && !keepTitle) nameLineEnds(painted, style.getPropertyValue("--tx-text-2").trim());
-    // The key leaves the plot: it is drawn beside the section's title (or over the chart's top left when there is no title).
+    // Keep line legends in the section header / top-left key bar instead of reserving a wide right-side end-label gutter.
     const keys = keepTitle ? [] : figureKeys(painted);
     const scales = !keepTitle && offersLog(figure);
     const slotted = Boolean(root.current && chartSection(root.current)?.slot);
@@ -326,7 +298,14 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       // A time chart zooms to the span dragged across it (the value axis stays fitted); its time axis pans when dragged.
       dragmode: zoomable || boxZoom ? "zoom" : handlers.current.onSelect || handlers.current.onRange ? (nativeLayout.dragmode ?? "zoom") : false,
       legend: { orientation: "h", x: 0, xanchor: "left", y: 1.02, yanchor: "bottom", bgcolor: token("--tx-clear"), ...(nativeLayout.legend as object ?? {}), font: { size: 11, color: token("--tx-text-2") } },
-      margin: { l: 8, r: 8, t: keepTitle ? 44 : 10, b: 8, ...(nativeLayout.margin as object ?? {}), ...(keepTitle ? { l: 52, r: 16 } : {}), ...(!keepTitle && !slotted && (keys.length || scales) ? { t: 26 } : {}) },
+      margin: {
+        ...(nativeLayout.margin as object ?? {}),
+        ...(keepTitle
+          ? { l: 52, r: 16, t: 44, b: 18 }
+          : !horizontal
+            ? { l: 2, r: 6, t: !slotted && (keys.length || scales) ? 24 : 6, b: 18 }
+            : { l: 8, r: 8, t: 6, b: 18 }),
+      },
       autosize: true,
       // Plotly's own hover box and axis labels are never shown: the read-out is the platform's.
       hoverlabel: { bgcolor: token("--tx-clear"), bordercolor: token("--tx-clear"), font: { color: token("--tx-clear") } },

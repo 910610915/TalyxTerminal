@@ -32,7 +32,7 @@ def can_drive_from_quotes(session) -> bool:
         return False
     if getattr(session.market, "quotes", None) is None:
         return False
-    ranked = session.market.registry.rank(session.instrument, "quotes")
+    ranked = session.market.registry.rank(session.instrument, "quotes", history=False)
     return bool(ranked)
 
 

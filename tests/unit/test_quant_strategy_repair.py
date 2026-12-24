@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 from talyx_sdk import ContractError
 
+from modules.market.backend.sources.precious import precious_fx_terms
 from modules.quant.backend import strategy_settings
 from modules.quant.backend.strategy_inputs import (
     _spec_from_instrument,
@@ -17,7 +18,11 @@ from modules.quant.native.strategy_engine.analysis import run_cost_sensitivity, 
 from modules.quant.native.strategy_engine.clock import ClockEngine
 from modules.quant.native.strategy_engine.market_data import build_market_data
 from modules.quant.native.strategy_engine.report import build_report
-from modules.quant.native.strategy_engine.rules import HKStockRules, USStockRules, fx_default_spec
+from modules.quant.native.strategy_engine.rules import (
+    HKStockRules,
+    USStockRules,
+    fx_spec_from_terms,
+)
 from modules.quant.native.strategy_engine.sweep import _compute_walk_windows, run_walk_forward
 from modules.quant.native.strategy_engine.types import (
     CorporateAction,
@@ -130,7 +135,7 @@ def test_volume_shared_fill_time_and_limit_quote():
         def on_start(self, ctx):
             ctx.broker.limit("FX:XAUUSD", "buy", 1, 100)
 
-    md = sample([100]*2, spec=fx_default_spec("FX:XAUUSD"))
+    md = sample([100]*2, spec=fx_spec_from_terms("FX:XAUUSD", precious_fx_terms("XAUUSD")))
     assert not ClockEngine(md, Limit(), config()).run().fills
     md.specs[0].half_spread_abs = 0
     assert ClockEngine(md, Limit(), config()).run().fills[0].price == 100
@@ -231,7 +236,17 @@ def test_combined_actions_and_trade_denominator(reverse):
 
 
 def test_stamp_per_note_and_us_default_vs_override():
-    spec = InstrumentSpec("A", market="HK", currency="HKD", tax_rounding=1)
+    spec = InstrumentSpec(
+        "A",
+        market="HK",
+        currency="HKD",
+        tax_rounding=1.0,
+        tax_schedule=(
+            ("2001-09-01", "2021-07-31", 0.001, 0.001, 1.0),
+            ("2021-08-01", "2023-11-16", 0.0013, 0.0013, 1.0),
+            ("2023-11-17", None, 0.001, 0.001, 1.0),
+        ),
+    )
     for side in (OrderSide.BUY, OrderSide.SELL):
         assert HKStockRules().commission_and_tax(spec, side, 100, 10.50, "2025-02-10")[1] == 2
         assert HKStockRules().commission_and_tax(spec, side, 100, 20, "2022-02-10")[1] == 3
@@ -407,7 +422,14 @@ def test_hk_partial_fills_pay_incremental_stamp_only():
         def on_start(self, ctx):
             ctx.broker.limit("A", "buy", 10, 10.50)
 
-    spec = InstrumentSpec("A", market="HK", currency="HKD", tax_rounding=1, volume_cap_pct=10)
+    spec = InstrumentSpec(
+        "A",
+        market="HK",
+        currency="HKD",
+        tax_rounding=1.0,
+        tax_schedule=(("2023-11-17", None, 0.001, 0.001, 1.0),),
+        volume_cap_pct=10,
+    )
     res = ClockEngine(sample([10.5]*4, spec=spec, interval=DAY//2), Buy(), config(currency="HKD")).run()
     assert [(f.qty, f.tax) for f in res.fills] == [(5, 1), (5, 0)]
 
@@ -621,7 +643,14 @@ def test_hk_tax_rounding_by_date_default_aggregation_and_multiplier():
 
     # 2 intraday bars of same day, volume=50, cap=10% -> 5 shares/bar.
     # contract_multiplier=2 -> Fill 1 notional = 5*2*80 = 800 (duty 1.0); Fill 2 cum notional = 1600 (duty 2.0, incremental 1.0).
-    hk_mult = InstrumentSpec("A", market="HK", currency="HKD", contract_multiplier=2.0, volume_cap_pct=10)
+    hk_mult = InstrumentSpec(
+        "A",
+        market="HK",
+        currency="HKD",
+        contract_multiplier=2.0,
+        volume_cap_pct=10,
+        tax_schedule=(("2023-11-17", None, 0.001, 0.001, 1.0),),
+    )
     assert hk_mult.tax_rounding is None
     res = ClockEngine(
         sample([80.0] * 4, spec=hk_mult, interval=DAY // 2),
@@ -635,7 +664,14 @@ def test_hk_tax_rounding_by_date_default_aggregation_and_multiplier():
         def on_start(self, ctx):
             ctx.broker.limit("A", "buy", 10, 10.50)
 
-    hk_small = InstrumentSpec("A", market="HK", currency="HKD", contract_multiplier=2.0, volume_cap_pct=10)
+    hk_small = InstrumentSpec(
+        "A",
+        market="HK",
+        currency="HKD",
+        contract_multiplier=2.0,
+        volume_cap_pct=10,
+        tax_schedule=(("2023-11-17", None, 0.001, 0.001, 1.0),),
+    )
     res_small = ClockEngine(
         sample([10.50] * 4, spec=hk_small, interval=DAY // 2),
         BuySmall(),

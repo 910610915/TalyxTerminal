@@ -67,7 +67,7 @@ class Services:
 
 
 def handle_actions(ctx, services: Services) -> None:
-    """Register all 25 public Quant actions onto ``ctx.handlers``."""
+    """Register all 26 public Quant actions onto ``ctx.handlers``."""
     register_object_actions(ctx, services)
     register_run_and_library_actions(ctx, services)
 

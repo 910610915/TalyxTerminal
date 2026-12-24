@@ -539,6 +539,7 @@ export function ImportWizard({
                     <option value="XNYS">XNYS (US)</option>
                     <option value="XSHG">XSHG (CN)</option>
                     <option value="XHKG">XHKG (HK)</option>
+                    <option value="XTAI">XTAI (TW)</option>
                     <option value="24_7">{t("24_7 (Crypto)")}</option>
                     <option value="FX_24_5">FX_24_5 (FX)</option>
                   </TxSelect>
@@ -564,6 +565,7 @@ export function ImportWizard({
                   <option value="US">US</option>
                   <option value="CN">CN</option>
                   <option value="HK">HK</option>
+                  <option value="TW">TW</option>
                   <option value="CRYPTO">CRYPTO</option>
                 </TxSelect>
               </TxField>

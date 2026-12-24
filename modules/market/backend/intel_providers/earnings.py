@@ -13,6 +13,7 @@ from .common import _parse_iso_or_rfc_dt, _stable_id
 # Never use substring checks like ``"revenue" in met`` which let CostOfRevenue / DeferredRevenue
 # overwrite true Revenue!
 _REVENUE_PRIORITY: dict[str, int] = {
+    "revenue_q": 0,
     "revenue": 1,
     "revenues": 2,
     "revenuefromcontractwithcustomerexcludingassessedtax": 3,
@@ -32,6 +33,7 @@ _REVENUE_YOY_EXACT: frozenset[str] = frozenset({
     "operate_income_yoy",
 })
 _NET_INCOME_PRIORITY: dict[str, int] = {
+    "net_income_q": 0,
     "net_income": 1,
     "netincome": 2,
     "netincomeloss": 3,
@@ -105,6 +107,13 @@ def financial_periods_pit(market: Any, instrument_id: str, as_of_ns: int) -> lis
     by_key: dict[tuple[int, str], dict[str, Any]] = {}
     ranks: dict[tuple[int, str], dict[str, tuple[int, int]]] = {}
     for row in doc["rows"]:
+        raw_metric_str = str(row.get("metric") or "").strip().lower()
+        if row.get("scope") == "raw" or raw_metric_str.startswith("raw:"):
+            continue
+        p_kind = str(row.get("periodKind") or "FQ")
+        # Never treat trailing-12-month (TTM) or balance-sheet (MRQ) rows as cumulative earnings periods.
+        if p_kind in ("TTM", "MRQ"):
+            continue
         p_end_ns = _parse_research_ts(row.get("periodEnd"))
         if p_end_ns is None:
             continue
@@ -112,7 +121,6 @@ def financial_periods_pit(market: Any, instrument_id: str, as_of_ns: int) -> lis
         known_ns = _parse_research_ts(raw_known) if raw_known is not None and raw_known != "" else p_end_ns
         if known_ns is None or known_ns > as_of_ns:
             continue
-        p_kind = str(row.get("periodKind") or "FQ")
         key = (p_end_ns, p_kind)
         slot = by_key.setdefault(key, {
             "periodEndNs": p_end_ns,
@@ -148,12 +156,15 @@ def financial_periods_pit(market: Any, instrument_id: str, as_of_ns: int) -> lis
                 slot[field] = value
                 slot_ranks[field] = (prio, k_ns)
 
+        is_canonical_ratio = row.get("scope") == "standard" or row.get("unit") == "ratio" or met in ("revenue_yoy", "net_income_yoy")
         if met in _REVENUE_YOY_EXACT:
-            _set_if_better("revenueYoY", 1)
+            scaled = round(val * 100.0, 2) if is_canonical_ratio else val
+            _set_if_better("revenueYoY", 0 if met == "revenue_yoy" else 1, value=scaled)
         elif met in _REVENUE_PRIORITY:
             _set_if_better("revenue", _REVENUE_PRIORITY[met])
         elif met in _NET_INCOME_YOY_EXACT:
-            _set_if_better("netIncomeYoY", 1)
+            scaled = round(val * 100.0, 2) if is_canonical_ratio else val
+            _set_if_better("netIncomeYoY", 0 if met == "net_income_yoy" else 1, value=scaled)
         elif met in _NET_INCOME_PRIORITY:
             _set_if_better("netIncome", _NET_INCOME_PRIORITY[met])
         elif met in _EPS_PRIORITY:

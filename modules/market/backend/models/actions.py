@@ -366,6 +366,14 @@ class SourceDescriptor(Model):
     """
     Connects to a program on this computer (IB Gateway, Futu OpenD) instead of the internet.
     """
+    usageBilled: bool = False
+    """
+    True when requests incur per-usage billing (always requires explicit billing='paid' confirmation; defaults to supplement role).
+    """
+    defaultRole: Literal["preferred", "supplement"] | None = None
+    """
+    Optional default single-source role for third-party data sources (defaults to supplement for usageBilled or unkeyed optional-paid sources, else preferred).
+    """
     settings: Annotated[list[Setting] | None, Field(max_length=20)] = None
     """
     Fields shown in the Market panel; secret fields are entered only there. Usage-billed sources declare their scope here (e.g. which Databento datasets may be used).
@@ -397,6 +405,24 @@ class ReadOutput(Model):
     nextAfter: str | None
 
 
+class TickBand(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    upTo: Decimal | None = None
+    increment: Decimal
+
+
+class TickSchedulePhase(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    effectiveFrom: str | None = None
+    effectiveUntil: str | None = None
+    inclusiveUpper: bool
+    bands: Annotated[list[TickBand], Field(min_length=1)]
+
+
 class StockExecutionMaterial(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -406,6 +432,7 @@ class StockExecutionMaterial(Model):
     timezone: str | None = None
     dayStart: str | None = None
     spreadTable: str | None = None
+    tickSchedule: list[TickSchedulePhase] | None = None
     orderSize: OrderSize
     settlement: Settlement
     commission: Commission
@@ -460,6 +487,7 @@ class CfdExecutionMaterial(Model):
     marginRates: dict[str, Decimal] | None = None
     marginInitial: Decimal | None = None
     marginMaintenance: Decimal | None = None
+    marginHedged: Decimal | None = None
     spread: Annotated[int | None, Field(ge=0)] = None
     spreadFloat: bool | None = None
     stopsLevel: Annotated[int | None, Field(ge=0)] = None
@@ -468,6 +496,19 @@ class CfdExecutionMaterial(Model):
     timezone: str | None = None
     dayStart: str | None = None
     observedAt: str | None = None
+
+
+class FxExecutionMaterial(Model):
+    """Default execution parameters for public spot FX & precious-metal listings."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    defaultHalfSpreadAbs: Decimal
+    defaultLeverage: Decimal
+    defaultMaintenanceMarginRate: Decimal
+    assumption: str
+    evidence: str
 
 
 class Item(Model):
@@ -489,6 +530,7 @@ class Item(Model):
     unavailable: dict[str, UnavailableAdditionalProperty]
     stock: StockExecutionMaterial | None = None
     cfd: CfdExecutionMaterial | None = None
+    fx: FxExecutionMaterial | None = None
 
 
 class ProfessionalReadOutput(RootModel[ReadOutput]):

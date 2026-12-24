@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
-import { fetchOlderHistory, type HistoryHost } from "./bindingHistory";
+import { fetchOlderHistory, getHistoryNotice, setHistoryNotice, type HistoryHost } from "./bindingHistory";
 import { ChartFeed } from "../feed";
 import { clearDataLoading, setDataLoading, store, upsertAlert, type ChartEntry } from "../store";
 import type { Alert, ChartDocument, ChartState } from "../wire";
@@ -109,5 +109,79 @@ describe("dataLoading lifecycle and alert revision upsert", () => {
     expect(store.getState().alerts.a1.revision).toBe(3);
     upsertAlert(stale);
     expect(store.getState().alerts.a1.revision).toBe(3);
+  });
+
+  it("records restrained historyNotice and invokes onNotice when Bybit/exchange ceiling stops left-scroll cleanly", async () => {
+    const { doc } = seedChart("s_bybit");
+    const onNotice = vi.fn();
+    const clearLeftEdgeReveal = vi.fn();
+    const ctx = {
+      routes: {
+        fetch: vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            loaded: 0,
+            reachedStart: false,
+            limitReached: false,
+            hasMoreAfter: false,
+            historyNotice: "Bybit only provides the latest ~1,000 trades for today's 1s chart.",
+          }),
+        })),
+      },
+    } as unknown as ModuleContext;
+    const host: HistoryHost & { disposed: boolean } = {
+      ctx,
+      chartId: "c1",
+      document: doc,
+      barsSeries: "s_bybit",
+      view: { centerOn: vi.fn(), showTimes: vi.fn(), clearLeftEdgeReveal },
+      disposed: false,
+      backfilling: false,
+      showFocus: vi.fn(),
+      fetchOlder: vi.fn(),
+      onNotice,
+    };
+
+    setHistoryNotice("c1", null);
+    fetchOlderHistory(host, { bars: 5000, direction: "backward" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(clearLeftEdgeReveal).toHaveBeenCalledTimes(1);
+    expect(onNotice).toHaveBeenCalledTimes(1);
+    expect(getHistoryNotice("c1")).toContain("Bybit");
+    expect(store.getState().charts.c1.feed.hasMoreBefore).toBe(true);
+
+    // Repeating the same left-edge nudge with identical notice does NOT spam duplicate toast alerts.
+    fetchOlderHistory(host, { bars: 5000, direction: "backward" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(onNotice).toHaveBeenCalledTimes(1);
+    setHistoryNotice("c1", null);
+  });
+
+  it("clears pending left-edge reveal flag when a backfill request rejects", async () => {
+    const { doc } = seedChart("s_err");
+    const clearLeftEdgeReveal = vi.fn();
+    const ctx = {
+      routes: {
+        fetch: vi.fn(async () => Promise.reject(new Error("network down"))),
+      },
+    } as unknown as ModuleContext;
+    const host: HistoryHost & { disposed: boolean } = {
+      ctx,
+      chartId: "c1",
+      document: doc,
+      barsSeries: "s_err",
+      view: { centerOn: vi.fn(), showTimes: vi.fn(), clearLeftEdgeReveal },
+      disposed: false,
+      backfilling: false,
+      showFocus: vi.fn(),
+      fetchOlder: vi.fn(),
+    };
+
+    expect(fetchOlderHistory(host, { bars: 5000, direction: "backward" })).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(clearLeftEdgeReveal).toHaveBeenCalledTimes(1);
+    expect(host.backfilling).toBe(false);
   });
 });

@@ -5,16 +5,22 @@ import { useMemo, useState } from "react";
 import { TxButton, TxIcon, TxKeyNumbers, TxSegmented, TxSelect } from "@talyx/sdk";
 import { TxHeatmap, type TxHeatCell } from "../../ui";
 import { Fig } from "./Fig";
-import { METRIC_LABEL, axisLabel, caseTitle, cls, metricText, nf, same, span, stateText, valueText } from "./format";
+import { METRIC_LABEL, axisLabel, caseTitle, cls, deltaMetricText, metricText, nf, same, span, stateText, valueText } from "./format";
 import type { AxisValue, Metric, SweepAxis, SweepCase, SweepDetail } from "./types";
+import type { VerifyOnTicksResult } from "../api";
 
 export interface SweepViewProps {
   detail: SweepDetail;
   pending?: boolean;
   expanding?: number | null;
+  verifying?: number | null;
+  tickVerification?: VerifyOnTicksResult | null;
+  canVerifyTicks?: boolean;
+  verifyTicksDisabledReason?: string | null;
   onCell(index: number): void;
   onUse?(index: number): void;
   onGenerate(index: number): void;
+  onVerifyTicks?(index: number): void;
   onRunCell?(index: number): void;
   onOpenResults?(index: number): void;
   onInspect?(index: number): void;
@@ -74,7 +80,61 @@ export function edgeNote(detail: SweepDetail): string | null {
   });
 }
 
-export function SweepView({detail, pending, expanding, onCell, onUse, onGenerate, onRunCell, onOpenResults, onInspect, onWiden}: SweepViewProps) {
+const VERIFY_METRICS: Metric[] = ["totalReturn", "cagr", "sharpe", "maxDrawdown", "winRate", "trades"];
+
+export function VerifyTicksComparison({result}: {result: VerifyOnTicksResult}) {
+  const kindLabel = result.tickKind === "trades" ? t("Trade ticks") : t("Quote ticks");
+  const rangeText = result.verifiedRange?.start || result.verifiedRange?.end
+    ? `${result.verifiedRange?.start ?? "—"} – ${result.verifiedRange?.end ?? "—"}`
+    : null;
+  return (
+    <div className="sv-verify">
+      <div className="sv-tablehead">
+        <b>{t("Real tick verification")}</b>
+        <span className="dim">
+          {kindLabel} · {t("{count} ticks", { count: nf(result.ticksProcessed, 0) })}
+          {rangeText ? ` · ${rangeText}` : ""}
+          {result.engineBuildId ? ` · ${result.engineBuildId}` : ""}
+        </span>
+      </div>
+      <table className="sv-table" aria-label={t("Real tick verification")}>
+        <thead>
+          <tr>
+            <th className="l">{t("Measure")}</th>
+            <th>{t("Bars")}</th>
+            <th>{t("Real ticks")}</th>
+            <th>{t("Difference")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {VERIFY_METRICS.map(m => {
+            const base = result.baselineMetrics[m] ?? null;
+            const verified = result.verifiedMetrics[m] ?? null;
+            const delta = result.deltas[m] ?? (base != null && verified != null ? verified - base : null);
+            return (
+              <tr key={m}>
+                <td className="l">{METRIC_LABEL[m]}</td>
+                <td className="dim">{metricText(m, base) || "—"}</td>
+                <td>{metricText(m, verified) || "—"}</td>
+                <td className={cls(delta)}>{delta == null ? "—" : deltaMetricText(m, delta)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {Array.isArray(result.warnings) && result.warnings.length > 0 && (
+        <p className="sv-dsr-note" role="status">
+          {result.warnings.map(w => (typeof w === "string" ? w : w?.message ?? "")).filter(Boolean).join(" · ")}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function SweepView({
+  detail, pending, expanding, verifying, tickVerification, canVerifyTicks = true, verifyTicksDisabledReason,
+  onCell, onUse, onGenerate, onVerifyTicks, onRunCell, onOpenResults, onInspect, onWiden,
+}: SweepViewProps) {
   const {axes, cases} = detail;
   const [pick, setPick] = useState<{x?: string; y?: string; metric?: Metric}>({});
   const metric: Metric = pick.metric ?? (MEASURES.includes(detail.metric) ? detail.metric : "sharpe");
@@ -170,15 +230,29 @@ export function SweepView({detail, pending, expanding, onCell, onUse, onGenerate
           {t("Sharpe {sharpe}, max DD {value}", { sharpe: nf(viewed.metrics?.sharpe, 2), value: metricText("maxDrawdown", viewed.metrics?.maxDrawdown) })}
         </span>
         {expanding === viewed.index && <span className="dim">{t("Expanding cell report…")}</span>}
+        {verifying === viewed.index && <span className="dim">{t("Verifying on real ticks…")}</span>}
         <span className="sv-grow" />
         {onInspect && viewed.reportBuilt && <TxButton size="sm" variant="quiet" onClick={() => onInspect(viewed.index)}>{t("Trades & chart")}</TxButton>}
         {onOpenResults && viewed.reportBuilt && <TxButton size="sm" variant="quiet" onClick={() => onOpenResults(viewed.index)}>{t("Cell results")}</TxButton>}
         {!pending && !viewed.reportBuilt && expanding == null && <TxButton size="sm" onClick={() => onGenerate(viewed.index)}>
           {t("Build report · rerun original code")}
         </TxButton>}
+        {onVerifyTicks && (
+          <TxButton
+            size="sm"
+            variant="quiet"
+            loading={verifying === viewed.index}
+            disabled={!canVerifyTicks || verifying != null}
+            title={!canVerifyTicks ? (verifyTicksDisabledReason ?? undefined) : t("Re-run this combination on real ticks without overwriting the bar report")}
+            onClick={() => onVerifyTicks(viewed.index)}
+          >
+            {t("Verify on real ticks")}
+          </TxButton>
+        )}
         {onUse && <TxButton size="sm" onClick={() => onUse(viewed.index)}>{t("Apply parameters")}</TxButton>}
         {onRunCell && <TxButton variant="quiet" size="sm" onClick={() => onRunCell(viewed.index)}><TxIcon name="play" />{t("Apply parameters and run")}</TxButton>}
       </div>
+      {tickVerification && tickVerification.cell === viewed.index && <VerifyTicksComparison result={tickVerification} />}
       {detail.figures.preview && <Fig fig={detail.figures.preview} label={t("Equity of the combination")} />}
     </>}
   </div>;

@@ -27,7 +27,7 @@ export interface Step extends Stamp { id: string; callId?: string; title: string
 export interface Proposal { risks: string[] }
 export type AgentCard = Stamp & {turnId?: string} & (
   | { id: string; type: "plan"; text: string; state: "waiting" | "accepted" | "skipped" }
-  | { id: string; type: "changes"; items: {callId: string; label: string; objectId: string | null; kind: string; reversible: boolean; openTarget: {module: string; panelType: string; objectId: string} | null}[]; undone: boolean }
+  | { id: string; type: "changes"; items: {callId: string; label: string; objectId: string | null; kind: string; reversible: boolean; action?: string | null; openTarget: {module: string; panelType: string; objectId: string} | null}[]; undone: boolean }
   | { id: string; type: "todos"; items: {content: string; status: "pending" | "in_progress" | "completed"}[] }
   | { id: string; type: "summary"; title: string; subtitle: string; keyNumbers: {label: string; value: string; unit: string; direction: "up" | "down" | "none"}[]; openTarget: {module: string; panelType: string; objectId: string} }
   | { id: string; type: "answer"; role: "user" | "assistant"; modelStepId?: string | null; text: string; references: Reference[]; sources: Source[]; view: Json; attachments: string[]; materials?:{id:string;name:string}[] }

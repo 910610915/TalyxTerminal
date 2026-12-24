@@ -5,13 +5,13 @@ import { t } from "../i18n";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxInput, TxMenu, TxSelect, TxTabs, type ModuleContext, type Platform } from "@talyx/sdk";
 import { createClient as marketClient, type DerivedCatalogItem } from "../../../market/public/ts/types";
-import { commit, openOverlay, refreshSignalChannels, shownZone, useStore } from "../store";
+import { commit, openOverlay, refreshCatalog, refreshSignalChannels, shownZone, useStore } from "../store";
 import { useFeedVersion } from "../chart/feedVersion";
 import { NA_COLOR } from "../engine/pinePrimitives";
-import { zoneOffset } from "../engine/timeZone";
 import { findSignalChannel, missingSignalChannelLabel, signalChannelOptionLabel } from "../signalChannels";
 import type { IndicatorInput, PlotStyle, Scalar } from "../wire";
 import { DocumentInput } from "./DocumentField";
+import { formatWallDateTime, parseWallDateTime } from "./DrawingSettings";
 import { defaultParams } from "./IndicatorsDialog";
 
 const EMPTY_META: never[] = [];
@@ -26,15 +26,15 @@ function pineHex(value: string): string {
   return `#${full.padEnd(8, "F")}`;
 }
 
-/** An input.time param (UTC ms) as a date and time on the chart's clock; 0 is none (an empty field). */
+/** An input.time param (UTC ms) as a date and time (preserving seconds) on the chart's clock; 0 is none (empty). */
 function TimeInput({ input, value, zone, onChange }: { input: IndicatorInput; value: Scalar | null | undefined; zone: string; onChange(value: Scalar): void }) {
   const ms = Number(value ?? 0);
-  const wall = ms ? new Date(ms + zoneOffset(zone, ms)).toISOString().slice(0, 16) : "";
-  return <TxInput type="datetime-local" aria-label={input.title} value={wall} onChange={event => {
+  const wall = ms ? formatWallDateTime(ms, zone) : "";
+  return <TxInput type="datetime-local" step={1} aria-label={input.title} value={wall} onChange={event => {
     const text = event.target.value;
     if (!text) { onChange(0); return; }
-    const at = Date.parse(`${text}:00Z`);
-    if (Number.isFinite(at)) onChange(at - zoneOffset(zone, at));
+    const next = parseWallDateTime(text, zone);
+    if (Number.isFinite(next)) onChange(next);
   }} />;
 }
 
@@ -132,19 +132,90 @@ export function InputControl({
   return <DocumentInput aria-label={input.title} value={value == null ? "" : String(value)} onValue={onChange} />;
 }
 
-export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx: ModuleContext; panelId: string; chartId: string; indicatorId: string }) {
-  const entry = useStore(state => state.charts[chartId]);
-  const indicator = entry?.chart?.document.indicators.find(item => item.id === indicatorId);
-  const catalogEntry = useStore(state => indicator && state.catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id));
-  useFeedVersion(entry);
-  const meta = entry?.feed.indicators.get(indicatorId)?.meta ?? EMPTY_META;
-  const zone = shownZone(entry);
-  const original = useRef(indicator);
-  const definition = catalogEntry && displayIndicator(catalogEntry);
+export type InputsAvailability =
+  | { kind: "ready"; canReset: true }
+  | { kind: "loading"; canReset: false }
+  | { kind: "catalog_error"; canReset: false; message: string | null }
+  | { kind: "entry_error"; canReset: false; message: string }
+  | { kind: "missing"; canReset: false };
+
+export function resolveInputsAvailability(params: {
+  isDerived: boolean;
+  catalogLoaded: boolean;
+  catalogStatus: "idle" | "loading" | "ready" | "error";
+  catalogError: string | null;
+  hasDefinition: boolean;
+  entryError: string | null;
+}): InputsAvailability {
+  if (params.isDerived) return { kind: "ready", canReset: true };
+  if (params.hasDefinition && !params.entryError) return { kind: "ready", canReset: true };
+  if (params.entryError) return { kind: "entry_error", canReset: false, message: params.entryError };
+  if (params.catalogStatus === "error") {
+    return { kind: "catalog_error", canReset: false, message: params.catalogError };
+  }
+  if (!params.catalogLoaded || params.catalogStatus === "loading") {
+    return { kind: "loading", canReset: false };
+  }
+  return { kind: "missing", canReset: false };
+}
+
+function MissingInputsNote({
+  state,
+  onRetry,
+}: {
+  state: Exclude<InputsAvailability, { kind: "ready" }>;
+  onRetry(): void;
+}) {
+  if (state.kind === "catalog_error") {
+    return <div className="chart-settings-note">
+      <p className="chart-alert-error" role="alert">{t("Indicator catalog could not be loaded:")} {state.message}</p>
+      <TxButton size="sm" onClick={onRetry}>{t("Retry")}</TxButton>
+    </div>;
+  }
+  if (state.kind === "loading") {
+    return <p className="chart-muted">{t("Loading indicator inputs…")}</p>;
+  }
+  if (state.kind === "entry_error") {
+    return <div className="chart-settings-note">
+      <p className="chart-alert-error" role="alert">{state.message}</p>
+      <TxButton size="sm" onClick={onRetry}>{t("Retry")}</TxButton>
+    </div>;
+  }
+  return <div className="chart-settings-note">
+    <p className="chart-muted">{t("Indicator definition is unavailable.")}</p>
+    <TxButton size="sm" onClick={onRetry}>{t("Retry")}</TxButton>
+  </div>;
+}
+
+function StyleRow({
+  source,
+  item,
+  style,
+  onChange,
+}: {
+  source: string;
+  item: { id: string; kind: string; title?: string | null; color?: string | null; linewidth?: number | null; linestyle?: string | null };
+  style: PlotStyle;
+  onChange(change: PlotStyle): void;
+}) {
+  const color = style.color ?? (item.color && item.color !== NA_COLOR ? item.color : "");
+  const label = indicatorLabel(source, item.title ?? item.id);
+  return <div className="chart-style-row">
+    <TxCheckbox label={label} checked={style.visible !== false} onCheckedChange={visible => onChange({ visible })} />
+    <TxColorInput aria-label={t("{value} color", { value: label })} value={color} onValueChange={value => onChange({ color: value })} />
+    {item.kind === "plot" || item.kind === "hline" ? <>
+      <TxSelect aria-label={t("Line width")} value={String(style.lineWidth ?? item.linewidth ?? 1)} onChange={event => onChange({ lineWidth: Number(event.target.value) })}>
+        {WIDTHS.map(width => <option key={width} value={width}>{width}{t("px")}</option>)}
+      </TxSelect>
+      <TxSelect aria-label={t("Line style")} value={style.lineStyle ?? item.linestyle ?? "solid"} onChange={event => onChange({ lineStyle: event.target.value as PlotStyle["lineStyle"] })}>
+        {LINE_STYLES.map(lineStyle => <option key={lineStyle} value={lineStyle!}>{{ solid: t("Solid"), dashed: t("Dashed"), dotted: t("Dotted") }[lineStyle!]}</option>)}
+      </TxSelect>
+    </> : null}
+  </div>;
+}
+
+function useDerivedMeta(ctx: ModuleContext, derivedId: string | null, instrumentId: string | undefined): DerivedCatalogItem | null {
   const [derivedMeta, setDerivedMeta] = useState<DerivedCatalogItem | null>(null);
-  const isDerived = indicator?.definition.source === "derived";
-  const derivedId = isDerived ? indicator.definition.id : null;
-  const instrumentId = entry?.chart?.document.instrument.instrumentId;
   useEffect(() => {
     if (!derivedId) { setDerivedMeta(null); return; }
     let cancelled = false;
@@ -165,6 +236,25 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
     void load().catch(() => { if (!cancelled) setDerivedMeta(null); });
     return () => { cancelled = true; };
   }, [ctx, derivedId, instrumentId]);
+  return derivedMeta;
+}
+
+export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx: ModuleContext; panelId: string; chartId: string; indicatorId: string }) {
+  const entry = useStore(state => state.charts[chartId]);
+  const indicator = entry?.chart?.document.indicators.find(item => item.id === indicatorId);
+  const catalog = useStore(state => state.catalog);
+  const catalogStatus = useStore(state => state.catalogStatus);
+  const catalogError = useStore(state => state.catalogError);
+  const catalogEntry = indicator && catalog?.find(item => item.source === indicator.definition.source && item.id === indicator.definition.id);
+  useFeedVersion(entry);
+  const meta = entry?.feed.indicators.get(indicatorId)?.meta ?? EMPTY_META;
+  const zone = shownZone(entry);
+  const original = useRef(indicator);
+  const definition = catalogEntry && displayIndicator(catalogEntry);
+  const isDerived = indicator?.definition.source === "derived";
+  const derivedId = isDerived ? indicator.definition.id : null;
+  const instrumentId = entry?.chart?.document.instrument.instrumentId;
+  const derivedMeta = useDerivedMeta(ctx, derivedId, instrumentId);
   const derivedInputs = useMemo<IndicatorInput[]>(() => {
     if (!isDerived) return [];
     const list: IndicatorInput[] = [{
@@ -214,8 +304,19 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
     if (JSON.stringify([before.params, before.styles]) !== JSON.stringify([indicator.params, indicator.styles])) patch({ params: before.params, styles: before.styles });
     close();
   };
+  const availability = resolveInputsAvailability({
+    isDerived,
+    catalogLoaded: catalog !== null,
+    catalogStatus,
+    catalogError,
+    hasDefinition: Boolean(definition),
+    entryError: catalogEntry?.error ?? null,
+  });
+  const definitionReady = availability.canReset;
   const inputs = isDerived ? derivedInputs : (definition?.inputs ?? []);
+  const retryCatalog = () => { void refreshCatalog(ctx, { force: true }).catch(() => undefined); };
   const resetParams = () => {
+    if (!definitionReady) return;
     const next = defaultParams(inputs);
     if (isDerived) {
       for (const keep of ["label", "unit", "binding"] as const) {
@@ -231,14 +332,16 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicatorDisplayName(indicator, definition)} draggable
     tabs={<TxTabs value={tab} onChange={setTab} label={t("Indicator settings")} options={[{ value: "inputs", label: t("Inputs") }, { value: "style", label: t("Style") }]} />}
     footer={<>
-      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), onSelect: resetParams }]}
-        trigger={<TxButton size="sm">{t("Defaults")}</TxButton>} />
+      <TxMenu label={t("Defaults")} items={[{ id: "reset", label: t("Reset settings"), disabled: !definitionReady, onSelect: resetParams }]}
+        trigger={<TxButton size="sm" disabled={!definitionReady}>{t("Defaults")}</TxButton>} />
       <span className="chart-tb-spacer" />
       <TxButton size="sm" onClick={cancel}>{t("Cancel")}</TxButton>
       <TxButton size="sm" variant="primary" onClick={close}>{t("Ok")}</TxButton>
     </>}>
     <div className="chart-form chart-settings-form">
-      {tab === "inputs" && (inputs.length ? inputs.map((input, index) => <Fragment key={input.id}>
+      {tab === "inputs" && (availability.kind !== "ready"
+        ? <MissingInputsNote state={availability} onRetry={retryCatalog} />
+        : inputs.length ? inputs.map((input, index) => <Fragment key={input.id}>
         {/* A group's title above its first input (Pine's input group). */}
         {input.group && input.group !== inputs[index - 1]?.group && <div className="chart-settings-group">{indicatorLabel(indicator.definition.source, input.group)}</div>}
         {input.type === "bool"
@@ -256,23 +359,15 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
             />
           </TxField>}
       </Fragment>) : <p className="chart-muted">{t("This indicator has no inputs.")}</p>)}
-      {tab === "style" && plots.map(item => {
-        const style = indicator.styles[item.id] ?? {};
-        // The script's colour as the picker reads it (#RRGGBBAA); none for na.
-        const color = style.color ?? (item.color && item.color !== NA_COLOR ? item.color : "");
-        return <div key={item.id} className="chart-style-row">
-          <TxCheckbox label={indicatorLabel(indicator.definition.source, item.title ?? item.id)} checked={style.visible !== false} onCheckedChange={visible => setStyle(item.id, { visible })} />
-          <TxColorInput aria-label={t("{value} color", { value: indicatorLabel(indicator.definition.source, item.title ?? item.id) })} value={color} onValueChange={value => setStyle(item.id, { color: value })} />
-          {item.kind === "plot" || item.kind === "hline" ? <>
-            <TxSelect aria-label={t("Line width")} value={String(style.lineWidth ?? item.linewidth ?? 1)} onChange={event => setStyle(item.id, { lineWidth: Number(event.target.value) })}>
-              {WIDTHS.map(width => <option key={width} value={width}>{width}{t("px")}</option>)}
-            </TxSelect>
-            <TxSelect aria-label={t("Line style")} value={style.lineStyle ?? item.linestyle ?? "solid"} onChange={event => setStyle(item.id, { lineStyle: event.target.value as PlotStyle["lineStyle"] })}>
-              {LINE_STYLES.map(lineStyle => <option key={lineStyle} value={lineStyle!}>{{ solid: t("Solid"), dashed: t("Dashed"), dotted: t("Dotted") }[lineStyle!]}</option>)}
-            </TxSelect>
-          </> : null}
-        </div>;
-      })}
+      {tab === "style" && plots.map(item => (
+        <StyleRow
+          key={item.id}
+          source={indicator.definition.source}
+          item={item}
+          style={indicator.styles[item.id] ?? {}}
+          onChange={change => setStyle(item.id, change)}
+        />
+      ))}
     </div>
   </TxDialog>;
 }

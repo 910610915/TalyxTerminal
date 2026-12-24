@@ -6,11 +6,11 @@
    - Cost Sensitivity: on-demand millisecond read_run(part="cost_sensitivity")
    - Settings: frozen run settings snapshot. */
 import { ChapterBody, Report, useReportVisit } from "../shared/Report";
+import { KeyValueTable, ReportCard, ReportFigure, ReportNotice } from "../shared/ReportPrimitives";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxInput, TxKeyNumbers, TxSegmented, TxSelect } from "@talyx/sdk";
 import { TxRegionHead } from "../ui";
-import { Plot } from "../chart/Plot";
 import { dayText, nf, pc, pct, toneClass } from "../shared/format";
 import { allocationKeyNumbers } from "./Work";
 import {
@@ -71,6 +71,8 @@ const ALLOCATION_SETTING_LABELS: Record<string, () => string> = {
   "data.listId": () => t("Research list"),
   "data.index": () => t("Index"),
   "data.universe": () => t("Universe"),
+  "data.freezeId": () => t("Pinned snapshot"),
+  freezeId: () => t("Pinned snapshot"),
   objective: () => t("Objective"),
   risk_measure: () => t("Risk measure"),
   covariance: () => t("Covariance"),
@@ -108,11 +110,9 @@ const ALLOCATION_SKIP_KEYS = new Set([
   "benchmarkColumns",
   "benchmarkLabel",
   "benchmarkUnavailable",
-  "data.freezeId",
   "data.extras",
   "data.adjustment",
   "data.byCode",
-  "freezeId",
 ]);
 
 function formatAllocationSettingValue(key: string, v: unknown): string {
@@ -482,22 +482,18 @@ export function AllocationResults({
                 </span>
               </div>
             )}
-            <section className="al-card">
-              <TxRegionHead title={t("Portfolio equity & drawdown")} sub={t("Compounded, net of costs")} />
-              <div className="al-card-pad">
-                {equityFig ? (
-                  <div className="fx-rch" data-size="l"><Plot figure={equityFig} ariaLabel={t("Portfolio equity")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No daily equity data.")}</p>
-                )}
-              </div>
-            </section>
+            <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Portfolio equity & drawdown")} sub={t("Compounded, net of costs")}>
+              <ReportFigure figure={equityFig} size="l" ariaLabel={t("Portfolio equity")} empty={t("No daily equity data.")} />
+            </ReportCard>
           </>
         ),
         weights: (
           <>
-            <section className="al-card">
-              <TxRegionHead title={t("Target weights over time")}>
+            <ReportCard
+              className="al-card"
+              bodyClassName="al-card-pad"
+              title={t("Target weights over time")}
+              actions={
                 <TxSegmented
                   size="sm"
                   label={t("Stack by")}
@@ -505,28 +501,16 @@ export function AllocationResults({
                   onChange={v => setStackBy(v as "group" | "asset")}
                   options={[{ value: "group", label: t("Group") }, { value: "asset", label: t("Asset") }]}
                 />
-              </TxRegionHead>
-              <div className="al-card-pad">
-                {flatWeightLabel(weightFig)
-              ? <p className="fx-why">{t("{name} held 100% throughout.", {name: flatWeightLabel(weightFig)!})}</p>
-              : weightFig ? (
-                  <div className="fx-rch" data-size="l"><Plot figure={weightFig} ariaLabel={t("Weights over time")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No weight history available.")}</p>
-                )}
-              </div>
-            </section>
+              }
+            >
+              {flatWeightLabel(weightFig)
+                ? <ReportNotice>{t("{name} held 100% throughout.", { name: flatWeightLabel(weightFig)! })}</ReportNotice>
+                : <ReportFigure figure={weightFig} size="l" ariaLabel={t("Weights over time")} empty={t("No weight history available.")} />}
+            </ReportCard>
 
-            <section className="al-card">
-              <TxRegionHead title={t("Turnover per rebalance")} />
-              <div className="al-card-pad">
-                {turnoverFig ? (
-                  <div className="fx-rch" data-size="s"><Plot figure={turnoverFig} ariaLabel={t("Turnover per rebalance")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No turnover history.")}</p>
-                )}
-              </div>
-            </section>
+            <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Turnover per rebalance")}>
+              <ReportFigure figure={turnoverFig} size="s" ariaLabel={t("Turnover per rebalance")} empty={t("No turnover history.")} />
+            </ReportCard>
 
             {bundle.sections.weights?.periods && (
               <section className="al-card">
@@ -574,8 +558,11 @@ export function AllocationResults({
         ),
         risk: (
           <>
-            <section className="al-card">
-              <TxRegionHead title={t("Risk share over time")}>
+            <ReportCard
+              className="al-card"
+              bodyClassName="al-card-pad"
+              title={t("Risk share over time")}
+              actions={
                 <TxSegmented
                   size="sm"
                   label={t("Stack by")}
@@ -583,15 +570,10 @@ export function AllocationResults({
                   onChange={v => setStackBy(v as "group" | "asset")}
                   options={[{ value: "group", label: t("Group") }, { value: "asset", label: t("Asset") }]}
                 />
-              </TxRegionHead>
-              <div className="al-card-pad">
-                {riskShareFig ? (
-                  <div className="fx-rch" data-size="m"><Plot figure={riskShareFig} ariaLabel={t("Risk shares over time")} /></div>
-                ) : (
-                  <p className="fx-why" role="status">{t("No risk share series available.")}</p>
-                )}
-              </div>
-            </section>
+              }
+            >
+              <ReportFigure figure={riskShareFig} size="m" ariaLabel={t("Risk shares over time")} empty={t("No risk share series available.")} />
+            </ReportCard>
 
             <div className="al-grid2">
               <section className="al-card">
@@ -764,21 +746,15 @@ export function AllocationResults({
           </section>
         ),
         settings: (
-          <section className="al-card">
-            <TxRegionHead title={t("Settings snapshot")} />
-            <div className="fx-rtable al-card-pad">
-              <table className="fx-g">
-                <tbody>
-                  {flattenAllocationSettings((bundle.sections.settings?.settings ?? {}) as Record<string, unknown>).map(([k, v], idx) => (
-                    <tr key={`${k}-${idx}`}>
-                      <td className="l fx-t3">{k}</td>
-                      <td className="l fx-num">{v}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Settings snapshot")}>
+            <KeyValueTable
+              valueAlign="left"
+              rows={flattenAllocationSettings((bundle.sections.settings?.settings ?? {}) as Record<string, unknown>).map(([k, v]) => [
+                k,
+                <span className="fx-num">{v}</span>,
+              ])}
+            />
+          </ReportCard>
         ),
       }} />
     </Report>

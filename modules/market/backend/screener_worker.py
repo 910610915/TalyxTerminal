@@ -113,6 +113,10 @@ class InstrumentView:
         return self._m.delta[self._i, self._s]
 
     @property
+    def poc(self) -> np.ndarray:
+        return self._m.poc[self._i, self._s]
+
+    @property
     def raw_open(self) -> np.ndarray:
         return self._m.raw_open[self._i, self._s]
 
@@ -219,6 +223,10 @@ class MarketView:
     @property
     def delta(self) -> np.ndarray:
         return self._field("delta.npy")
+
+    @property
+    def poc(self) -> np.ndarray:
+        return self._field("poc.npy")
 
     @property
     def raw_open(self) -> np.ndarray:

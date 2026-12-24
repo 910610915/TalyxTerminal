@@ -25,10 +25,25 @@ type Tab = "style" | "text" | "coordinates" | "visibility";
 const LINE_STYLES = ["solid", "dashed", "dotted"] as const;
 const FILLED = new Set(["rect", "rotated_rect", "ellipse", "triangle", "parallel_channel", "regression_trend", "flat_top_bottom", "gann_box", "date_range", "price_range", "date_price_range", "long_position", "short_position"]);
 const EXTENDS = new Set(["trendline", "info_line", "trend_angle", "parallel_channel", "regression_trend", "fib", "fib_extension", "fib_channel", "rect", "gann_fan"]);
-const UNITS: { key: TimeUnit; label: string; max: number }[] = [
-  { key: "minutes", label: t("Minutes"), max: 59 }, { key: "hours", label: t("Hours"), max: 24 }, { key: "days", label: t("Days"), max: 366 },
-  { key: "weeks", label: t("Weeks"), max: 52 }, { key: "months", label: t("Months"), max: 12 },
+export const DRAWING_VISIBILITY_UNITS: { key: TimeUnit; label: string; max: number }[] = [
+  { key: "seconds", label: t("Seconds"), max: 59 },
+  { key: "minutes", label: t("Minutes"), max: 59 },
+  { key: "hours", label: t("Hours"), max: 24 },
+  { key: "days", label: t("Days"), max: 366 },
+  { key: "weeks", label: t("Weeks"), max: 52 },
+  { key: "months", label: t("Months"), max: 12 },
 ];
+
+export function formatWallDateTime(ms: number, zone: string): string {
+  return new Date(ms + zoneOffset(zone, ms)).toISOString().slice(0, 19);
+}
+
+export function parseWallDateTime(text: string, zone: string): number {
+  const trimmed = text.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed) ? `${trimmed}:00` : trimmed;
+  const ms = Date.parse(`${normalized}Z`);
+  return Number.isFinite(ms) ? ms - zoneOffset(zone, ms) : Number.NaN;
+}
 
 const SLIDER_COMMIT_MS = 70;
 
@@ -124,8 +139,8 @@ export function DrawingSettings({ ctx, panelId, chartId, drawingId, tab: opened 
     if (commands.length) void commit(ctx, chartId, commands);
     close();
   };
-  const wall = (ms: number) => new Date(ms + zoneOffset(zone, ms)).toISOString().slice(0, 16);
-  const fromWall = (text: string) => { const ms = Date.parse(`${text}:00Z`); return ms - zoneOffset(zone, ms); };
+  const wall = (ms: number) => formatWallDateTime(ms, zone);
+  const fromWall = (text: string) => parseWallDateTime(text, zone);
   const levels = tool.levels ? overlayLevels(drawing.tool, drawing.settings.levels) : [];
   const tabs: { value: Tab; label: string }[] = [{ value: "style", label: t("Style") }, ...(tool.textMode !== "none" && tool.textMode !== "generated" ? [{ value: "text" as const, label: t("Text") }] : []),
     { value: "coordinates", label: t("Coordinates") }, { value: "visibility", label: t("Visibility") }];
@@ -259,10 +274,14 @@ export function DrawingSettings({ ctx, panelId, chartId, drawingId, tab: opened 
           onValue={text => { const price = Number(text); if (text !== "" && Number.isFinite(price)) update({ points: drawing.points.map((item, at) => at === index ? { ...item, price } : item) }, `price${index}`); }} />
         {bricks ? <DocumentInput numeric type="number" aria-label={t("Point {value} brick", { value: index + 1 })} value={String(point.time)} step={1}
           onValue={text => { if (text !== "") update({ points: drawing.points.map((item, at) => at === index ? { ...item, time: Math.round(Number(text)) } : item) }, `time${index}`); }} />
-        : <DocumentInput type="datetime-local" aria-label={t("Point {value} time", { value: index + 1 })} value={wall(point.time)}
-          onValue={text => { if (text) update({ points: drawing.points.map((item, at) => at === index ? { ...item, time: fromWall(text) } : item) }, `time${index}`); }} />}
+        : <DocumentInput type="datetime-local" step={1} aria-label={t("Point {value} time", { value: index + 1 })} value={wall(point.time)}
+          onValue={text => {
+            if (!text) return;
+            const nextTime = fromWall(text);
+            if (Number.isFinite(nextTime)) update({ points: drawing.points.map((item, at) => at === index ? { ...item, time: nextTime } : item) }, `time${index}`);
+          }} />}
       </div></TxField>)}
-      {tab === "visibility" && UNITS.map(({ key: unit, label, max }) => {
+      {tab === "visibility" && DRAWING_VISIBILITY_UNITS.map(({ key: unit, label, max }) => {
         const band: TimeframeBand = drawing.visibility[unit] ?? { enabled: true, from: 1, to: max };
         const set = (change: Partial<TimeframeBand>, field?: string) => update({ visibility: { ...drawing.visibility, [unit]: { ...band, ...change } } }, field);
         return <div key={unit} className="chart-style-row">

@@ -52,11 +52,12 @@ def missed_live_span(
         if cid == calendars.CONTINUOUS:
             return prev_open + step, curr_open
     lo = max(prev_open + 1, curr_open - MAX_LIVE_GAP_SPAN_NS)
-    opens, closes = calendars.bar_grid(calendar_id, timeframe, lo, curr_open, session_scope)
-    if len(opens) == 0:
+    first_bar = calendars.first_bar_opening_in(calendar_id, timeframe, lo, curr_open, session_scope)
+    if first_bar is None:
         return None
-    gap_start = int(opens[0])
-    gap_end = min(int(closes[-1]), curr_open)
+    last_bar = calendars.last_bar_opening_before(calendar_id, timeframe, lo, curr_open, session_scope)
+    gap_start = first_bar[0]
+    gap_end = min(last_bar[1], curr_open) if last_bar is not None else curr_open
     if gap_end <= gap_start:
         gap_end = curr_open
     return (gap_start, gap_end) if gap_end > gap_start else None
@@ -109,6 +110,9 @@ def find_missing_bar_spans(
     if end <= start:
         return []
     step = timeframe_nanoseconds(timeframe)
+    if step is not None and step < 60 * NS:
+        # Sub-minute bars are sparse by design (empty seconds produce no synthetic flat bars).
+        return []
     cid = calendars.canonical(calendar_id)
     if cid == calendars.CONTINUOUS and step is not None and step < DAY_NS:
         first_exp = -(-start // step) * step

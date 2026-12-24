@@ -36,6 +36,11 @@ export function formatCompact(value: number, decimals = 2): string {
   if (size >= 1e9) return `${(value / 1e9).toFixed(d)}B`;
   if (size >= 1e6) return `${(value / 1e6).toFixed(d)}M`;
   if (size >= 1e3) return `${(value / 1e3).toFixed(d)}K`;
+  if (size > 0 && size < 0.01) {
+    if (size < 1e-8) return "0";
+    const places = Math.min(8, Math.max(3, -Math.floor(Math.log10(size)) + 1));
+    return compactZeros(value.toFixed(places).replace(/\.?0+$/, ""));
+  }
   if (d > 2) return value.toFixed(d - 2);
   return size >= 100 || Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
 }

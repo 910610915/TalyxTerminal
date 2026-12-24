@@ -1,5 +1,4 @@
 {
-  "WS /bot-events": {"userOnly":"The chat or bot panel reports selection, visibility and unread state and receives UI updates from the open window."},
   "bots:create": {"actions":["agent.bot"]},
   "bots:create_group": {"actions":["agent.bot"]},
   "bots:delete": {"actions":["agent.bot"]},

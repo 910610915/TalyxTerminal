@@ -136,26 +136,97 @@ def parse_shares_extra(
     info: dict[str, Any] | None = None,
     *,
     close_times: np.ndarray | None = None,
+    ca_extra: dict[str, Any] | None = None,
 ) -> np.ndarray | None:
-    """Convert frozen ``shares`` extra (DataFrame/ndarray or ``DataFreezeStore.read_extra`` JSON) to causal ``(T, N)`` float64 array."""
+    """Convert frozen ``shares`` extra (Arrow Table, DataFrame, ndarray, or legacy JSON) to causal ``(T, N)`` float64 array.
+
+    Accepts all total share kinds (``total``, ``basic``, ``common``, ``shares_outstanding``, ``outstanding``),
+    excludes float-only rows, and applies causal split-forward adjustment via ``info['factors']`` / ``ca_extra``
+    using exchange-local date comparison (matching ``fundamentals.effective_pit_shares``).
+    """
+    from ..fundamentals import (
+        _FLOAT_SHARE_KINDS,
+        MS_TO_NS,
+        ShareObservation,
+        _extract_actions_maps,
+        _inst_timezone,
+        _parse_ts_ns,
+        compile_effective_shares_schedule,
+    )
+
     if extra is None:
         return None
     if isinstance(extra, pd.DataFrame):
-        return extra.reindex(index=dates, columns=columns).to_numpy(dtype=np.float64)
+        if "instrumentId" in extra.columns and "shares" in extra.columns:
+            by_inst_df: dict[str, list[dict[str, Any]]] = {}
+            iids = extra["instrumentId"].tolist()
+            dates_col = extra["date"].tolist() if "date" in extra.columns else [None] * len(iids)
+            shares_col = extra["shares"].tolist()
+            kinds_col = extra["kind"].tolist() if "kind" in extra.columns else ["total"] * len(iids)
+            known_col = extra["knownAt"].tolist() if "knownAt" in extra.columns else dates_col
+            for iid, dt_v, sh_v, k_v, kn_v in zip(iids, dates_col, shares_col, kinds_col, known_col, strict=True):
+                if iid is None or sh_v is None:
+                    continue
+                by_inst_df.setdefault(str(iid), []).append({
+                    "instrumentId": str(iid),
+                    "date": dt_v,
+                    "shares": sh_v,
+                    "kind": k_v,
+                    "knownAt": kn_v,
+                })
+            extra = {"kind": "shares", "byInstrument": by_inst_df}
+        else:
+            return extra.reindex(index=dates, columns=columns).to_numpy(dtype=np.float64)
     if isinstance(extra, np.ndarray):
         return np.asarray(extra, dtype=np.float64)
+    if hasattr(extra, "column_names") and hasattr(extra, "to_pydict"):
+        cols = extra.to_pydict()
+        by_inst_tbl: dict[str, list[dict[str, Any]]] = {}
+        iids = cols.get("instrumentId") or []
+        dates_col = cols.get("date") or []
+        shares_col = cols.get("shares") or []
+        kinds_col = cols.get("kind") or ["total"] * len(iids)
+        known_col = cols.get("knownAt") or dates_col
+        for iid, dt_v, sh_v, k_v, kn_v in zip(iids, dates_col, shares_col, kinds_col, known_col, strict=True):
+            if iid is None or sh_v is None:
+                continue
+            by_inst_tbl.setdefault(str(iid), []).append({
+                "instrumentId": str(iid),
+                "date": dt_v,
+                "shares": sh_v,
+                "kind": k_v,
+                "knownAt": kn_v,
+            })
+        extra = {"kind": "shares", "byInstrument": by_inst_tbl}
     if not isinstance(extra, dict):
         return None
 
     t_len, n_cols = len(dates), len(columns)
     if t_len == 0 or n_cols == 0:
         return None
-    col_map = column_aliases((info or {}).get("instruments", []), columns)
+    instruments = (info or {}).get("instruments") or []
+    calendars = (info or {}).get("calendars") or {}
+    col_map = column_aliases(instruments, columns)
+    col_iid: dict[int, str] = {}
+    inst_tz_by_id: dict[str, str] = {}
+    for inst in instruments:
+        if not isinstance(inst, dict) or not inst.get("instrumentId"):
+            continue
+        iid = str(inst["instrumentId"])
+        inst_tz_by_id[iid] = _inst_timezone(inst, calendars)
+        c_idx = col_map.get(iid)
+        if c_idx is None:
+            c_idx = col_map.get(str(inst.get("column") or ""))
+        if c_idx is not None:
+            col_iid[c_idx] = iid
+    splits_map, _ = _extract_actions_maps(ca_extra, (info or {}).get("factors"), inst_tz_by_id)
+
     bar_ms = (
         np.asarray(close_times, dtype=np.int64)
         if close_times is not None
         else (dates.as_unit("ns").asi8 // 1_000_000)
     )
+    bar_ns = bar_ms * MS_TO_NS
     rows_by_col: dict[int, list[dict[str, Any]]] = {}
     by_inst = extra.get("byInstrument")
     if isinstance(by_inst, dict) and by_inst:
@@ -179,7 +250,6 @@ def parse_shares_extra(
             if target is not None:
                 rows_by_col.setdefault(target, []).append(row)
     else:
-        # Plain {col: scalar_shares} mapping
         for key, val in extra.items():
             c_idx = col_map.get(str(key))
             if c_idx is not None and isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
@@ -187,8 +257,14 @@ def parse_shares_extra(
 
     grid = np.full((t_len, n_cols), np.nan, dtype=np.float64)
     for c_idx, items in rows_by_col.items():
-        use_items = [r for r in items if not r.get("kind") or str(r["kind"]).lower() in ("outstanding", "total")]
-        dated: list[tuple[int, float]] = []
+        use_items = [
+            r for r in items
+            if str(r.get("kind") or "").strip().lower() not in _FLOAT_SHARE_KINDS
+        ]
+        iid = col_iid.get(c_idx, "")
+        tz_name = inst_tz_by_id.get(iid, "UTC")
+        col_splits = splits_map.get(iid, ())
+        obs_list: list[ShareObservation] = []
         static_val: float | None = None
         for row in use_items:
             raw_v = row.get("shares") if row.get("shares") is not None else row.get("value")
@@ -200,22 +276,32 @@ def parse_shares_extra(
                 continue
             if not (np.isfinite(val) and val > 0.0):
                 continue
-            times = [_parse_optional_ms(row.get(key)) for key in ("knownAt", "date")]
-            eff_ms = max((v for v in times if v is not None), default=None)
-            if eff_ms is None:
+            dt_ns = _parse_ts_ns(row.get("date") or row.get("knownAt"), tz_name=tz_name)
+            k_ns = _parse_ts_ns(row.get("knownAt") or row.get("date"), tz_name=tz_name)
+            if dt_ns is None or k_ns is None:
                 static_val = val
             else:
-                dated.append((eff_ms, val))
+                obs_list.append(
+                    ShareObservation(
+                        date_ns=dt_ns,
+                        shares=val,
+                        kind=str(row.get("kind") or "total"),
+                        known_at_ns=k_ns,
+                    )
+                )
         if static_val is not None:
             grid[:, c_idx] = static_val
-        if dated:
-            dated.sort(key=lambda item: item[0])
-            eff_arr = np.array([item[0] for item in dated], dtype=np.int64)
-            val_arr = np.array([item[1] for item in dated], dtype=np.float64)
-            pos = np.searchsorted(eff_arr, bar_ms, side="right") - 1
-            valid_pos = pos >= 0
-            if valid_pos.any():
-                grid[valid_pos, c_idx] = val_arr[pos[valid_pos]]
+        if obs_list:
+            sched = compile_effective_shares_schedule(
+                obs_list, col_splits, tz_name=tz_name, reporting_cadence=None
+            )
+            if sched.starts_ns:
+                starts_arr = np.asarray(sched.starts_ns, dtype=np.int64)
+                vals_arr = np.asarray(sched.eff_shares, dtype=np.float64)
+                pos = np.searchsorted(starts_arr, bar_ns, side="right") - 1
+                valid_pos = pos >= 0
+                if valid_pos.any():
+                    grid[valid_pos, c_idx] = vals_arr[pos[valid_pos]]
 
     return grid if np.isfinite(grid).any() else None
 
@@ -301,6 +387,7 @@ class SignalPanel:
         self._cache: dict[Any, Any] = {}
         self.stale_removed: dict[str, int] = {}
         self.delisted_last_bar: dict[str, int] = {}
+        self.fundamentals_meta: dict[str, Any] | None = None
         self.member = self._build_effective_member()
         self.eligible = self.member
 
@@ -452,6 +539,16 @@ class SignalPanel:
             "mp": mp_ff,
             "mv": mv_ff,
         }
+        for bar_col, field_key in (
+            ("buyVolume", "buy_volume"),
+            ("sellVolume", "sell_volume"),
+            ("delta", "delta"),
+            ("spread", "spread"),
+        ):
+            if bar_col in bars.columns:
+                fields[field_key] = _grid(bar_col)
+        if "buy_volume" in fields and "sell_volume" in fields and "delta" not in fields:
+            fields["delta"] = fields["buy_volume"] - fields["sell_volume"]
 
         if "isMember" in bars.columns:
             member = np.zeros(shape, dtype=bool)
@@ -557,6 +654,23 @@ class SignalPanel:
                     arr = arr * split_scale
             elif fld == "$turnover":
                 arr = _slice(self.fields.get("turnover", np.full(self.shape, np.nan)))
+            elif fld in (
+                "$buy_volume",
+                "$sell_volume",
+                "$delta",
+                "$spread",
+                "$open_interest",
+                "$long_short_account_ratio",
+                "$top_trader_account_ratio",
+                "$top_trader_position_ratio",
+                "$taker_volume",
+            ):
+                key = fld[1:]
+                arr = _slice(self.fields.get(key, np.full(self.shape, np.nan)))
+            elif fld.startswith("$derived."):
+                arr = _slice(self.fields.get(fld[1:], np.full(self.shape, np.nan)))
+            elif fld in F.FUNDAMENTAL_FIELDS or fld.startswith("$raw_fin."):
+                arr = _slice(self.fields.get(fld[1:], np.full(self.shape, np.nan)))
             elif fld == "$vwap":
                 arr = _slice(self.derived("vwap"))
                 if price_scale is not None:
@@ -755,6 +869,16 @@ class SignalPanel:
             out[f"${name}"] = self.frame(self.derived(name))
         if self.shares is not None:
             out["$shares"] = self.frame(self.shares)
+        for key in (
+            "buy_volume", "sell_volume", "delta", "spread",
+            "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
+            "top_trader_position_ratio", "taker_volume",
+        ):
+            if key in self.fields:
+                out[f"${key}"] = self.frame(self.fields[key])
+        for key, arr in self.fields.items():
+            if key in F.FUNDAMENTAL_FIELDS or f"${key}" in F.FUNDAMENTAL_FIELDS or key.startswith(("raw_fin.", "derived.")):
+                out[f"${key}" if not key.startswith("$") else key] = self.frame(arr)
         for name, arr in self.library.items():
             tbl = self.frame(arr)
             out[f"$lib.{name}"] = tbl

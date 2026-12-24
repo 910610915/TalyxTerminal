@@ -7,12 +7,17 @@ without saving returns its charts to the saved revision, and charts never saved 
 """
 from __future__ import annotations
 
+import asyncio
+import threading
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+
+from vocabulary.identity import is_sub_minute_timeframe
 
 from . import research
 from .commands import CommandError, apply
@@ -21,6 +26,7 @@ from .document import (
     MAX_UNDO,
     PRICE_PANE,
     ChartDocument,
+    ChartTypeSet,
     ComparisonAdd,
     Drawing,
     DrawingAdd,
@@ -35,6 +41,7 @@ from .document import (
     drawing_group,
 )
 from .marketdata import Market
+from .orderflow import supports_footprint_timeframe
 
 
 def supports_price_basis(instrument: dict) -> bool:
@@ -245,12 +252,18 @@ class Entry:
 
 class Charts:
     def __init__(self, store: Store, market: Market, publish: Callable[[str, dict], None],
-                 layer_store: research.LayerStore | None = None):
+                 layer_store: research.LayerStore | None = None,
+                 module_data: Path | None = None):
         self.store, self.market, self.publish = store, market, publish
         self.layer_store = layer_store or research.LayerStore(store.path.parent / "research_layers")
+        self.module_data = module_data
         self.entries: dict[str, Entry] = {}
         self.listeners: dict[str, list[Callable[[Entry, ChartDocument], None]]] = {}
         self.changed: list[Callable[[str, str, ChartDocument | None], None]] = []  # alerts follow drawings
+        self._layer_prune_lock = threading.Lock()
+        self._inflight_layer_digests: dict[str, int] = {}
+        self._committed_during_prune: set[str] = set()
+        self._prune_in_progress = 0
 
     def entry(self, workspace: str, chart_id: str) -> Entry:
         entry = self.entries.get(chart_id)
@@ -288,93 +301,214 @@ class Charts:
                      layers: Sequence[ResearchLayer] = (), price_basis: str | None = None,
                      chart_type: str | None = None, adjustment: str | None = None) -> dict:
         chart_id = "chart-" + uuid.uuid4().hex[:12]
-        if copy_of is not None:
-            document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
-        else:
-            instrument = (await self.market.instrument(instrument_id))[0] if instrument_id else \
-                await self.default_instrument()
-            # An indicator drawn below the price (RSI) comes with its own pane, as when added to a chart.
-            extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
-            panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
-            saved_layers = [await self.prepare_layer(layer, instrument) for layer in layers]
-            normalized_basis = normalize_price_basis(instrument, price_basis)
-            effective_adjustment = layers[0].adjustment if layers else adjustment
-            series = self.market.default_series(instrument, timeframe or "1d", import_id=import_id,
-                                                **({"price_basis": normalized_basis} if normalized_basis else {}),
-                                                **({"adjustment": effective_adjustment} if effective_adjustment else {}))
-            if layers:
-                ids = {layer.id for layer in layers}
-                for old_id in self.store.charts(workspace):
-                    old = self.entry(workspace, old_id)
-                    if any(item.id in ids for item in old.document.layers):
-                        return self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
-                            *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
-            document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
-                                     chartType=chart_type or "candles",
-                                     layers=saved_layers,
-                                     series=series,
-                                     # TradingView's: a new chart comes with Volume, an indicator like any other.
-                                     indicators=indicators if indicators is not None else [Indicator.model_validate(
-                                         {"id": "volume", "definition": {"source": "builtin", "id": "volume"}})])
-        self.store.put_chart(chart_id, workspace, 1, document.model_dump(mode="json", by_alias=True))
-        entry = self.entries[chart_id] = Entry(chart_id, workspace, 1, document, None, None)
-        self.published(entry)
-        return self.state(entry)
+        pinned: list[str] = []
+        committed = False
+        try:
+            if copy_of is not None:
+                document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
+            else:
+                instrument = (await self.market.instrument(instrument_id))[0] if instrument_id else \
+                    await self.default_instrument()
+                # An indicator drawn below the price (RSI) comes with its own pane, as when added to a chart.
+                extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
+                panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
+                saved_layers = [await self.prepare_layer(layer, instrument, pin_into=pinned) for layer in layers]
+                normalized_basis = normalize_price_basis(instrument, price_basis)
+                effective_adjustment = layers[0].adjustment if layers else adjustment
+                effective_timeframe = timeframe or "1d"
+                effective_chart_type = chart_type or "candles"
+                if effective_chart_type == "footprint" and not supports_footprint_timeframe(effective_timeframe):
+                    raise ContractError("unsupported", t("Footprint charts require a timeframe between 1m and 1d"))
+                series = self.market.default_series(instrument, effective_timeframe, import_id=import_id,
+                                                    **({"price_basis": normalized_basis} if normalized_basis else {}),
+                                                    **({"adjustment": effective_adjustment} if effective_adjustment else {}))
+                if layers:
+                    ids = {layer.id for layer in layers}
+                    for old_id in self.store.charts(workspace):
+                        old = self.entry(workspace, old_id)
+                        if any(item.id in ids for item in old.document.layers):
+                            result = self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
+                                *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
+                            committed = True
+                            return result
+                document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
+                                         chartType=effective_chart_type,
+                                         layers=saved_layers,
+                                         series=series,
+                                         # TradingView's: a new chart comes with Volume, an indicator like any other.
+                                         indicators=indicators if indicators is not None else [Indicator.model_validate(
+                                             {"id": "volume", "definition": {"source": "builtin", "id": "volume"}})])
+            self.store.put_chart(chart_id, workspace, 1, document.model_dump(mode="json", by_alias=True))
+            committed = True
+            entry = self.entries[chart_id] = Entry(chart_id, workspace, 1, document, None, None)
+            self.published(entry)
+            return self.state(entry)
+        finally:
+            if pinned:
+                self._unpin_layer_digests(pinned, committed=committed)
 
-    async def prepare_layer(self, layer: ResearchLayer, instrument: dict) -> SavedLayer:
+    def _write_and_pin_layer(self, layer: ResearchLayer, pin_into: list[str] | None) -> tuple[str, dict, bool]:
+        with self._layer_prune_lock:
+            digest = self.layer_store.write(layer, module_data=self.module_data)
+            if pin_into is not None:
+                self._inflight_layer_digests[digest] = self._inflight_layer_digests.get(digest, 0) + 1
+                pin_into.append(digest)
+            stored = self.layer_store.read(digest)
+            has_marker_file = self.layer_store.markers_path_for(digest).is_file()
+            return digest, stored, has_marker_file
+
+    def _unpin_layer_digests(self, digests: Iterable[str], *, committed: bool = False) -> None:
+        with self._layer_prune_lock:
+            if committed and self._prune_in_progress > 0:
+                self._committed_during_prune.update(digests)
+            for digest in digests:
+                remaining = self._inflight_layer_digests.get(digest, 0) - 1
+                if remaining > 0:
+                    self._inflight_layer_digests[digest] = remaining
+                else:
+                    self._inflight_layer_digests.pop(digest, None)
+
+    async def prepare_layer(
+        self,
+        layer: ResearchLayer,
+        instrument: dict,
+        *,
+        pin_into: list[str] | None = None,
+    ) -> SavedLayer:
         start, end, count_bars = research.check_layer(layer)
         if instrument["instrumentId"] != layer.instrumentId:
             instrument, _ = await self.market.instrument(layer.instrumentId)
         if count_bars:
             series = self.market.default_series(instrument, layer.timeframe, adjustment=layer.adjustment)
             await research.history(self.market, instrument, series, start, end)
-        digest = self.layer_store.write(layer)
+        digest, stored, has_marker_file = await asyncio.to_thread(self._write_and_pin_layer, layer, pin_into)
+        marker_count = stored.get("markerCount")
+        if marker_count is None:
+            marker_count = len(stored.get("markers") or ())
         return SavedLayer(
             id=layer.id, label=layer.label, instrumentId=layer.instrumentId,
             timeframe=layer.timeframe, adjustment=layer.adjustment,
             window=layer.window, panes=layer.panes,
             symbol=instrument["displaySymbol"], version=uuid.uuid4().hex, digest=digest,
+            markerCount=marker_count, hasMarkerFile=has_marker_file,
         )
 
-    async def resolve(self, document: ChartDocument, commands: list) -> list[dict]:
+    async def _supports_sub_minute_map(self, instruments: Sequence[dict]) -> dict[str, bool]:
+        """Resolve which instruments support sub-minute bars via Market coverage, falling back to asset class."""
+        by_id = {inst["instrumentId"]: inst for inst in instruments if inst.get("instrumentId")}
+        if not by_id:
+            return {}
+        client = getattr(self.market, "client", None)
+        if client is not None and hasattr(client, "read_coverage"):
+            try:
+                resp = await client.read_coverage({"symbols": list(by_id)})
+                caps = resp.get("capabilities") if isinstance(resp, dict) else None
+                if isinstance(caps, dict):
+                    return {
+                        inst_id: bool((caps.get(inst_id) or {}).get("subMinute"))
+                        if inst_id in caps
+                        else str(inst.get("assetClass") or "").lower() == "crypto"
+                        for inst_id, inst in by_id.items()
+                    }
+            except (ContractError, AttributeError, TypeError, KeyError):
+                pass
+        return {inst_id: str(inst.get("assetClass") or "").lower() == "crypto" for inst_id, inst in by_id.items()}
+
+    async def _resolve_selection(
+        self,
+        document: ChartDocument,
+        command: SelectionSet,
+        selected_instrument: dict,
+        selected_series: dict,
+    ) -> tuple[dict, dict, dict]:
+        instrument = selected_instrument
+        if command.instrumentId and command.instrumentId != instrument["instrumentId"]:
+            instrument = (await self.market.instrument(command.instrumentId))[0]
+            # Back on a research layer's instrument, the chart takes the layer's adjustment so the layer shows.
+            choice = next(({"adjustment": layer.adjustment} for layer in document.layers
+                           if layer.instrumentId == instrument["instrumentId"]), {})
+        else:
+            choice = {"price_basis": selected_series["priceBasis"], "adjustment": selected_series["adjustment"],
+                      "adjustment_anchor": selected_series.get("adjustmentAnchor"),
+                      "import_id": selected_series.get("importId")}
+        choice.update({key: val for key, val in (
+            ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
+            ("adjustment_anchor", command.adjustmentAnchor), ("import_id", command.importId)) if val is not None})
+        if "price_basis" in choice:
+            choice["price_basis"] = normalize_price_basis(instrument, choice["price_basis"])
+        if choice.get("adjustment_anchor") == "latest":
+            choice["adjustment_anchor"] = None
+        next_tf = command.timeframe or selected_series["timeframe"]
+        series = self.market.default_series(instrument, next_tf, **choice)
+        value: dict = {"type": "selection.set", "instrument": instrument, "series": series}
+        overrides = await self._comparison_sub_minute_overrides(document, next_tf)
+        if overrides:
+            value["comparisonTimeframes"] = overrides
+        return instrument, series, value
+
+    async def _comparison_sub_minute_overrides(self, document: ChartDocument, next_tf: str) -> dict[str, str]:
+        try:
+            next_is_sub_minute = is_sub_minute_timeframe(next_tf)
+        except ValueError:
+            return {}
+        if not next_is_sub_minute or not document.comparisons:
+            return {}
+        support = await self._supports_sub_minute_map([item.instrument for item in document.comparisons])
+        return {
+            item.id: "1m"
+            for item in document.comparisons
+            if item.series.get("priceBasis") in ("mark", "index")
+            or not support.get(item.instrument.get("instrumentId", ""), False)
+        }
+
+    async def _resolve_comparison_add(self, value: dict, command: ComparisonAdd, main_tf: str) -> dict:
+        instrument = (await self.market.instrument(command.instrumentId))[0]
+        comp_tf = main_tf
+        try:
+            comp_sub = is_sub_minute_timeframe(comp_tf)
+        except ValueError:
+            comp_sub = False
+        if comp_sub:
+            support = await self._supports_sub_minute_map([instrument])
+            if not support.get(instrument["instrumentId"], False):
+                comp_tf = "1m"
+        series = self.market.default_series(instrument, comp_tf)
+        return {**value, "instrument": instrument, "series": series}
+
+    async def resolve(
+        self,
+        document: ChartDocument,
+        commands: list,
+        *,
+        pin_into: list[str] | None = None,
+    ) -> list[dict]:
         """The commands as values; ``selection.set`` and ``comparison.add`` with Market's instrument
         and default series."""
         resolved = []
         selected_instrument, selected_series = document.instrument, document.series
+        effective_chart_type = document.chartType
+        has_explicit_chart_type = any(isinstance(cmd, ChartTypeSet) for cmd in commands)
         for command in commands:
             whole = isinstance(command, (DrawingAdd, IndicatorAdd, DrawingsReplace, IndicatorsReplace))
             value = command.model_dump(mode="json", by_alias=True, exclude_unset=not whole)
             if isinstance(command, SelectionSet):
-                instrument = selected_instrument
-                instrument_changed = bool(command.instrumentId and command.instrumentId != instrument["instrumentId"])
-                if instrument_changed:
-                    instrument = (await self.market.instrument(command.instrumentId))[0]
-                    # Back on a research layer's instrument, the chart takes the layer's adjustment so the layer shows.
-                    choice = next(({"adjustment": layer.adjustment} for layer in document.layers
-                                   if layer.instrumentId == instrument["instrumentId"]), {})
-                else:
-                    current = selected_series
-                    choice = {"price_basis": current["priceBasis"], "adjustment": current["adjustment"],
-                              "adjustment_anchor": current.get("adjustmentAnchor"),
-                              "import_id": current.get("importId")}
-                choice.update({key: value for key, value in (
-                    ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
-                    ("adjustment_anchor", command.adjustmentAnchor), ("import_id", command.importId)) if value is not None})
-                if "price_basis" in choice:
-                    choice["price_basis"] = normalize_price_basis(instrument, choice["price_basis"])
-                if choice.get("adjustment_anchor") == "latest":
-                    choice["adjustment_anchor"] = None
-                series = self.market.default_series(instrument, command.timeframe or selected_series["timeframe"],
-                                                    **choice)
-                selected_instrument, selected_series = instrument, series
-                value = {"type": "selection.set", "instrument": instrument, "series": series}
+                selected_instrument, selected_series, value = await self._resolve_selection(
+                    document, command, selected_instrument, selected_series,
+                )
+                resolved.append(value)
+                if effective_chart_type == "footprint" and not supports_footprint_timeframe(selected_series["timeframe"]) and not has_explicit_chart_type:
+                    effective_chart_type = "candles"
+                    resolved.append({"type": "chart_type.set", "chartType": "candles"})
+                continue
+            if isinstance(command, ChartTypeSet):
+                if command.chartType == "footprint" and not supports_footprint_timeframe(selected_series["timeframe"]):
+                    raise ContractError("unsupported", t("Footprint charts require a timeframe between 1m and 1d"))
+                effective_chart_type = command.chartType
             elif isinstance(command, LayerSet):
-                layer = await self.prepare_layer(command.layer, selected_instrument)
+                layer = await self.prepare_layer(command.layer, selected_instrument, pin_into=pin_into)
                 value["layer"] = layer.model_dump(by_alias=True)
             elif isinstance(command, ComparisonAdd):
-                instrument = (await self.market.instrument(command.instrumentId))[0]
-                series = self.market.default_series(instrument, selected_series["timeframe"])
-                value = {**value, "instrument": instrument, "series": series}
+                value = await self._resolve_comparison_add(value, command, selected_series["timeframe"])
             resolved.append(value)
         return resolved
 
@@ -383,10 +517,18 @@ class Charts:
         entry = self.entry(workspace, chart_id)
         if base_revision != entry.revision:
             raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
-        resolved = await self.resolve(entry.document, commands)
-        if base_revision != entry.revision:
-            raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
-        return self.commit_resolved(entry, resolved, sync_chart_ids=sync_chart_ids)
+        pinned: list[str] = []
+        committed = False
+        try:
+            resolved = await self.resolve(entry.document, commands, pin_into=pinned)
+            if base_revision != entry.revision:
+                raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
+            result = self.commit_resolved(entry, resolved, sync_chart_ids=sync_chart_ids)
+            committed = True
+            return result
+        finally:
+            if pinned:
+                self._unpin_layer_digests(pinned, committed=committed)
 
     def commit_resolved(self, entry: Entry, resolved: list[dict],
                         *, sync_chart_ids: Sequence[str] = ()) -> dict:
@@ -476,11 +618,61 @@ class Charts:
         for listener in self.listeners.get(entry.id, ()):
             listener(entry, previous)
 
-    def delete(self, workspace: str, chart_id: str) -> dict:
+    def collect_referenced_layer_digests(self) -> set[str]:
+        """Collect all research-layer sidecar digests referenced by persisted charts, undo/redo stacks, or in-flight writes."""
+        digests = research.collect_referenced_layer_digests(self.store)
+        for entry in self.entries.values():
+            for doc in (*entry.undo, *entry.redo):
+                for layer in doc.layers:
+                    if layer.digest:
+                        digests.add(layer.digest)
+        with self._layer_prune_lock:
+            digests.update(self._inflight_layer_digests)
+            digests.update(self._committed_during_prune)
+        return digests
+
+    def _begin_prune_snapshot(self) -> set[str]:
+        with self._layer_prune_lock:
+            self._prune_in_progress += 1
+        try:
+            return self.collect_referenced_layer_digests()
+        except BaseException:
+            with self._layer_prune_lock:
+                self._prune_in_progress -= 1
+                if self._prune_in_progress == 0:
+                    self._committed_during_prune.clear()
+            raise
+
+    def _finish_prune_files(self, snapshot: set[str]) -> int:
+        with self._layer_prune_lock:
+            try:
+                protected = snapshot | set(self._inflight_layer_digests) | self._committed_during_prune
+                return research.prune_unreferenced_research_layers(
+                    self.layer_store.directory.parent,
+                    protected,
+                )
+            finally:
+                self._prune_in_progress -= 1
+                if self._prune_in_progress == 0:
+                    self._committed_during_prune.clear()
+
+    def prune_unreferenced_layers(self) -> int:
+        """Delete orphaned research-layer sidecar files not referenced by any surviving chart or in-flight write."""
+        snapshot = self._begin_prune_snapshot()
+        return self._finish_prune_files(snapshot)
+
+    async def prune_unreferenced_layers_async(self) -> int:
+        """Collect DB references on the event loop, then prune orphaned sidecars off the hot path under lock."""
+        snapshot = self._begin_prune_snapshot()
+        return await asyncio.to_thread(self._finish_prune_files, snapshot)
+
+    def delete(self, workspace: str, chart_id: str, *, prune: bool = True) -> dict:
         """Delete one chart document from the workspace, notify alerts and mounted panels."""
         entry = self.entry(workspace, chart_id)
         self.store.delete_chart(chart_id)
         self.entries.pop(chart_id, None)
+        if prune:
+            self.prune_unreferenced_layers()
         self.drawings_changed(workspace, chart_id, None)
         self.publish(workspace, {"type": "chart_removed", "chartId": chart_id})
         return {"chartId": chart_id, "revision": entry.revision}
@@ -521,6 +713,8 @@ class Charts:
         for chart_id in removed:
             self.entries.pop(chart_id, None)
             self.drawings_changed(workspace, chart_id, None)
+        if removed:
+            self.prune_unreferenced_layers()
         for entry in kept.values():
             entry.saved_revision = entry.revision
             entry.saved_document = entry.document
@@ -543,6 +737,7 @@ class Charts:
                     notifications.append((chart_id, ChartDocument.model_validate(stored["savedDocument"])))
         for chart_id, doc in notifications:
             self.drawings_changed(workspace, chart_id, doc)
+        self.prune_unreferenced_layers()
 
     def listen(self, chart_id: str, listener: Callable[[Entry, ChartDocument], None]) -> Callable[[], None]:
         self.listeners.setdefault(chart_id, []).append(listener)

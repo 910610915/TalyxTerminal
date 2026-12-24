@@ -18,7 +18,11 @@ import asyncio
 import csv
 import gzip
 import io
+import threading
+import time
 import zlib
+from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -29,6 +33,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from .. import bars
 from ..common import DAY_NS, NS, MarketError
 from ..routing import in_worker
+from . import _archive_io, _recent_1s, tick_agg
 from .base import History, archive, row
 from .crypto_live import trade_base_size
 
@@ -74,6 +79,222 @@ def _candles(rows: list[list[str]], step: int, size: float, *, is_spot: bool = F
     })
 
 
+from dataclasses import dataclass, field
+
+
+@dataclass
+class _GateHeaderCols:
+    checked: bool = False
+    ts: int | None = None
+    tid: int | None = None
+    px: int | None = None
+    sz: int | None = None
+    side: int | None = None
+
+
+@dataclass
+class _GateTradeBuf:
+    buf_t: list[int] = field(default_factory=list)
+    buf_p: list[float] = field(default_factory=list)
+    buf_s: list[float] = field(default_factory=list)
+    buf_side: list[int] = field(default_factory=list)
+    buf_id: list[str] = field(default_factory=list)
+    parts_t: list[np.ndarray] = field(default_factory=list)
+    parts_p: list[np.ndarray] = field(default_factory=list)
+    parts_s: list[np.ndarray] = field(default_factory=list)
+    parts_side: list[np.ndarray] = field(default_factory=list)
+    parts_id: list[np.ndarray] = field(default_factory=list)
+    has_ids: bool = False
+
+    def flush(self) -> None:
+        if not self.buf_t:
+            return
+        self.parts_t.append(np.asarray(self.buf_t, dtype=np.int64))
+        self.parts_p.append(np.asarray(self.buf_p, dtype=np.float64))
+        self.parts_s.append(np.asarray(self.buf_s, dtype=np.float64))
+        self.parts_side.append(np.asarray(self.buf_side, dtype=np.int8))
+        self.parts_id.append(np.asarray(self.buf_id, dtype=object))
+        self.buf_t.clear()
+        self.buf_p.clear()
+        self.buf_s.clear()
+        self.buf_side.clear()
+        self.buf_id.clear()
+
+
+class GateDealsStreamParser:
+    """Streaming chunked gzip/CSV parser for Gate monthly ``deals`` archives (< 80 MiB peak RAM).
+
+    Supports both raw-trade output (bounded NumPy batches) and direct streaming aggregation into
+    ``tick_agg.TradeBarAggregator`` with optional day-by-day Parquet spilling via ``DaySpillBuffer``.
+    """
+
+    def __init__(
+        self,
+        instrument: dict | None = None,
+        *,
+        start: int | None = None,
+        end: int | None = None,
+        bar_aggregator: tick_agg.TradeBarAggregator | None = None,
+        day_spill: tick_agg.DaySpillBuffer | None = None,
+    ) -> None:
+        from ..microstructure import normalize_timestamp_ns
+
+        self._normalize_ts = normalize_timestamp_ns
+        self.instrument = instrument
+        self.is_spot = (instrument or {}).get("marketType") == "spot"
+        self.start = start
+        self.end = end
+        self._bar_agg = bar_aggregator
+        self._day_spill = day_spill
+        self._streamer = _archive_io.ChunkedGzipLineStreamer(self._consume_line, auto_detect_gzip=True)
+        self._cols = _GateHeaderCols()
+        self._last_day_ns: int | None = None
+        self._trades = _GateTradeBuf()
+
+    def _maybe_spill_completed_days(self, ts_ns: int) -> None:
+        if self._day_spill is None or self._bar_agg is None:
+            return
+        cur_day = (ts_ns // DAY_NS) * DAY_NS
+        if self._last_day_ns is None:
+            self._last_day_ns = cur_day
+            return
+        if cur_day > self._last_day_ns and self._bar_agg.buffered_bars > 0:
+            flushed = self._bar_agg.drain_before(cur_day)
+            if bars.length(flushed):
+                self._day_spill.write_columns(flushed)
+            self._last_day_ns = cur_day
+        elif self._bar_agg.buffered_bars >= 86_400:
+            flushed = self._bar_agg.drain_before(cur_day)
+            if bars.length(flushed):
+                self._day_spill.write_columns(flushed)
+
+    def _detect_header(self, fields: list[str]) -> bool:
+        self._cols.checked = True
+        first_low = fields[0].strip().lower()
+        if first_low.lstrip("-").replace(".", "", 1).isdigit():
+            return False
+        cols = {c.strip().lower(): i for i, c in enumerate(fields)}
+        self._cols.ts = cols.get("timestamp", cols.get("time", cols.get("create_time", 0)))
+        self._cols.tid = cols.get("dealid", cols.get("id", cols.get("trade_id")))
+        self._cols.px = cols.get("price", 2)
+        self._cols.sz = cols.get("amount", cols.get("size", 3 if self.is_spot else 1))
+        self._cols.side = cols.get("side")
+        return True
+
+    def _parse_fields(self, fields: list[str]) -> tuple[int, str, float, float, str] | None:
+        c = self._cols
+        try:
+            if c.ts is not None:
+                ts_ns = self._normalize_ts(fields[c.ts])
+                px = float(fields[c.px]) if c.px is not None else float(fields[2])
+                raw_sz = float(fields[c.sz]) if c.sz is not None else float(fields[1])
+                tid = fields[c.tid].strip() if c.tid is not None and c.tid < len(fields) else ""
+                side_raw = fields[c.side].strip().lower() if c.side is not None and c.side < len(fields) else ""
+                return ts_ns, tid, px, raw_sz, side_raw
+            if self.is_spot or len(fields) >= 5:
+                return (
+                    self._normalize_ts(fields[0]), fields[1].strip(),
+                    float(fields[2]), float(fields[3]), fields[4].strip().lower() if len(fields) > 4 else "",
+                )
+            if len(fields) >= 4:
+                ts_ns = self._normalize_ts(fields[0])
+                if fields[3].strip().lower() in ("buy", "sell", "1", "2"):
+                    return ts_ns, "", float(fields[1]), float(fields[2]), fields[3].strip().lower()
+                return ts_ns, fields[1].strip(), float(fields[3]), float(fields[2]), ""
+            if len(fields) == 3:
+                return self._normalize_ts(fields[0]), "", float(fields[2]), float(fields[1]), ""
+        except (ValueError, IndexError):
+            return None
+        return None
+
+    def _resolve_side(self, side_raw: str, raw_sz: float) -> int:
+        if side_raw in ("buy", "1", "bid", "b"):
+            return 1
+        if side_raw in ("sell", "2", "ask", "s"):
+            return -1
+        if not self.is_spot and not side_raw:
+            return 1 if raw_sz > 0 else (-1 if raw_sz < 0 else 0)
+        return 0
+
+    def _consume_line(self, raw_line: bytes) -> None:
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        stripped = raw_line.decode("utf-8", errors="replace").strip()
+        if not stripped:
+            return
+        fields = stripped.split(",")
+        if not self._cols.checked and self._detect_header(fields):
+            return
+        parsed = self._parse_fields(fields)
+        if parsed is None:
+            return
+        ts_ns, tid, px, raw_sz, side_raw = parsed
+        if (self.start is not None and ts_ns < self.start) or (self.end is not None and ts_ns >= self.end):
+            return
+        abs_sz = abs(raw_sz)
+        if px <= 0 or abs_sz <= 0:
+            return
+        side_int = self._resolve_side(side_raw, raw_sz)
+        sz = trade_base_size(self.instrument, abs_sz, px) if self.instrument is not None else abs_sz
+        if self._bar_agg is not None:
+            self._maybe_spill_completed_days(ts_ns)
+            self._bar_agg.add(ts_ns, px, sz, side_int)
+            return
+        tb = self._trades
+        if tid:
+            tb.has_ids = True
+        tb.buf_t.append(ts_ns)
+        tb.buf_p.append(px)
+        tb.buf_s.append(sz)
+        tb.buf_side.append(side_int)
+        tb.buf_id.append(tid)
+        if len(tb.buf_t) >= _BATCH_ROWS:
+            tb.flush()
+
+    def feed(self, chunk: bytes) -> None:
+        self._streamer.feed(chunk)
+
+    def _finish_stream(self) -> None:
+        self._streamer.finish()
+
+    def finish_trades(self) -> dict[str, np.ndarray]:
+        self._finish_stream()
+        tb = self._trades
+        tb.flush()
+        if not tb.parts_t:
+            return {
+                "time": np.empty(0, dtype=np.int64),
+                "price": np.empty(0, dtype=np.float64),
+                "size": np.empty(0, dtype=np.float64),
+                "side": np.empty(0, dtype=np.int8),
+            }
+        t_arr = tb.parts_t[0] if len(tb.parts_t) == 1 else np.concatenate(tb.parts_t)
+        p_arr = tb.parts_p[0] if len(tb.parts_p) == 1 else np.concatenate(tb.parts_p)
+        s_arr = tb.parts_s[0] if len(tb.parts_s) == 1 else np.concatenate(tb.parts_s)
+        side_arr = tb.parts_side[0] if len(tb.parts_side) == 1 else np.concatenate(tb.parts_side)
+        order = np.argsort(t_arr, kind="mergesort")
+        out: dict[str, np.ndarray] = {
+            "time": t_arr[order],
+            "price": p_arr[order],
+            "size": s_arr[order],
+            "side": side_arr[order],
+        }
+        if tb.has_ids:
+            id_arr = tb.parts_id[0] if len(tb.parts_id) == 1 else np.concatenate(tb.parts_id)
+            out["trade_id"] = id_arr[order]
+        return out
+
+    def finish_bars(self) -> bars.Columns:
+        assert self._bar_agg is not None
+        self._finish_stream()
+        tail_cols = self._bar_agg.finish()
+        if self._day_spill is not None:
+            if bars.length(tail_cols):
+                self._day_spill.write_columns(tail_cols)
+            return bars.empty()
+        return tail_cols
+
+
 def parse_gate_deals_gz(
     body: bytes,
     instrument: dict | None = None,
@@ -82,153 +303,10 @@ def parse_gate_deals_gz(
     end: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Stream-parse Gate ``deals`` ``.csv.gz`` (spot or futures) into ``{time, price, size, side[, trade_id]}``."""
-    from ..microstructure import normalize_timestamp_ns
-
-    is_spot = (instrument or {}).get("marketType") == "spot"
-    parts_t: list[np.ndarray] = []
-    parts_p: list[np.ndarray] = []
-    parts_s: list[np.ndarray] = []
-    parts_side: list[np.ndarray] = []
-    parts_id: list[np.ndarray] = []
-    buf_t: list[int] = []
-    buf_p: list[float] = []
-    buf_s: list[float] = []
-    buf_side: list[int] = []
-    buf_id: list[str] = []
-    has_ids = False
-
-    def _flush() -> None:
-        if not buf_t:
-            return
-        parts_t.append(np.asarray(buf_t, dtype=np.int64))
-        parts_p.append(np.asarray(buf_p, dtype=np.float64))
-        parts_s.append(np.asarray(buf_s, dtype=np.float64))
-        parts_side.append(np.asarray(buf_side, dtype=np.int8))
-        parts_id.append(np.asarray(buf_id, dtype=object))
-        buf_t.clear()
-        buf_p.clear()
-        buf_s.clear()
-        buf_side.clear()
-        buf_id.clear()
-
-    def _consume(lines) -> None:
-        nonlocal has_ids
-        idx_ts: int | None = None
-        idx_id: int | None = None
-        idx_px: int | None = None
-        idx_sz: int | None = None
-        idx_side: int | None = None
-        checked_header = False
-        for raw_line in lines:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            fields = stripped.split(",")
-            if not checked_header:
-                checked_header = True
-                first_low = fields[0].strip().lower()
-                if not first_low.lstrip("-").replace(".", "", 1).isdigit():
-                    cols = {c.strip().lower(): i for i, c in enumerate(fields)}
-                    idx_ts = cols.get("timestamp", cols.get("time", cols.get("create_time", 0)))
-                    idx_id = cols.get("dealid", cols.get("id", cols.get("trade_id")))
-                    idx_px = cols.get("price", 2 if is_spot else 2)
-                    idx_sz = cols.get("amount", cols.get("size", 3 if is_spot else 1))
-                    idx_side = cols.get("side")
-                    continue
-            try:
-                if idx_ts is not None:
-                    ts_ns = normalize_timestamp_ns(fields[idx_ts])
-                    px = float(fields[idx_px]) if idx_px is not None else float(fields[2])
-                    raw_sz = float(fields[idx_sz]) if idx_sz is not None else float(fields[1])
-                    tid = fields[idx_id].strip() if idx_id is not None and idx_id < len(fields) else ""
-                    side_raw = fields[idx_side].strip().lower() if idx_side is not None and idx_side < len(fields) else ""
-                elif is_spot or len(fields) >= 5:
-                    # Gate spot deals: timestamp,dealid,price,amount,side
-                    ts_ns = normalize_timestamp_ns(fields[0])
-                    tid = fields[1].strip()
-                    px = float(fields[2])
-                    raw_sz = float(fields[3])
-                    side_raw = fields[4].strip().lower() if len(fields) > 4 else ""
-                elif len(fields) >= 4:
-                    # Gate futures deals (4-col): timestamp,id,size,price or timestamp,price,size,side
-                    ts_ns = normalize_timestamp_ns(fields[0])
-                    if fields[3].strip().lower() in ("buy", "sell", "1", "2"):
-                        tid = ""
-                        px = float(fields[1])
-                        raw_sz = float(fields[2])
-                        side_raw = fields[3].strip().lower()
-                    else:
-                        tid = fields[1].strip()
-                        raw_sz = float(fields[2])
-                        px = float(fields[3])
-                        side_raw = ""
-                elif len(fields) == 3:
-                    # Gate futures deals (3-col): timestamp,size(signed),price
-                    ts_ns = normalize_timestamp_ns(fields[0])
-                    tid = ""
-                    raw_sz = float(fields[1])
-                    px = float(fields[2])
-                    side_raw = ""
-                else:
-                    continue
-            except (ValueError, IndexError):
-                continue
-            if start is not None and ts_ns < start:
-                continue
-            if end is not None and ts_ns >= end:
-                continue
-            if side_raw in ("buy", "1", "bid", "b"):
-                side_int = 1
-            elif side_raw in ("sell", "2", "ask", "s"):
-                side_int = -1
-            elif raw_sz > 0 and not is_spot and not side_raw:
-                side_int = 1
-            elif raw_sz < 0 and not is_spot and not side_raw:
-                side_int = -1
-            else:
-                side_int = 0
-            abs_sz = abs(raw_sz)
-            if px <= 0 or abs_sz <= 0:
-                continue
-            sz = trade_base_size(instrument, abs_sz, px) if instrument is not None else abs_sz
-            if tid:
-                has_ids = True
-            buf_t.append(ts_ns)
-            buf_p.append(px)
-            buf_s.append(sz)
-            buf_side.append(side_int)
-            buf_id.append(tid)
-            if len(buf_t) >= _BATCH_ROWS:
-                _flush()
-
-    if body[:2] == b"\x1f\x8b":
-        with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz_fp:
-            _consume(io.TextIOWrapper(gz_fp, encoding="utf-8", errors="replace", newline=""))
-    else:
-        _consume(io.StringIO(body.decode("utf-8", errors="replace")))
-    _flush()
-    if not parts_t:
-        return {
-            "time": np.empty(0, dtype=np.int64),
-            "price": np.empty(0, dtype=np.float64),
-            "size": np.empty(0, dtype=np.float64),
-            "side": np.empty(0, dtype=np.int8),
-        }
-    t_arr = parts_t[0] if len(parts_t) == 1 else np.concatenate(parts_t)
-    p_arr = parts_p[0] if len(parts_p) == 1 else np.concatenate(parts_p)
-    s_arr = parts_s[0] if len(parts_s) == 1 else np.concatenate(parts_s)
-    side_arr = parts_side[0] if len(parts_side) == 1 else np.concatenate(parts_side)
-    order = np.argsort(t_arr, kind="mergesort")
-    out: dict[str, np.ndarray] = {
-        "time": t_arr[order],
-        "price": p_arr[order],
-        "size": s_arr[order],
-        "side": side_arr[order],
-    }
-    if has_ids:
-        id_arr = parts_id[0] if len(parts_id) == 1 else np.concatenate(parts_id)
-        out["trade_id"] = id_arr[order]
-    return out
+    parser = GateDealsStreamParser(instrument, start=start, end=end)
+    for pos in range(0, len(body), _CHUNK_BYTES):
+        parser.feed(body[pos:pos + _CHUNK_BYTES])
+    return parser.finish_trades()
 
 
 def parse_gate_orderbook_gz(body: bytes, *, price_step: float | None = None) -> dict[str, np.ndarray]:
@@ -327,26 +405,242 @@ def parse_gate_orderbook_gz(body: bytes, *, price_step: float | None = None) -> 
     }
 
 
+@dataclass
+class _SpillEntry:
+    spill: tick_agg.DaySpillBuffer
+    next_day: int
+    expires_at: float
+    mode: str = "sweep"
+    in_use: int = 0
+    evicted: bool = False
+    cleaned: bool = False
+
+
+class _ManagedSpillCache:
+    """Bounded TTL-managed, reference-counted cache for Gate monthly day-spill directories.
+
+    Entries actively read by a worker thread hold ``in_use > 0`` via ``acquire`` / ``release`` (or ``checkout``),
+    preventing concurrent ``put`` / ``evict_expired`` / ``clear`` calls from deleting an in-flight temp directory.
+    Evicted entries that are still in use defer ``cleanup()`` until the final reader releases them.
+    """
+
+    def __init__(self, *, ttl_seconds: float = 300.0, max_entries: int = 4) -> None:
+        self._ttl_seconds = float(ttl_seconds)
+        self._max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, str, str, int], _SpillEntry] = OrderedDict()
+        self._by_spill: dict[int, _SpillEntry] = {}
+
+    def _retire_locked(self, entry: _SpillEntry, to_cleanup: list[_SpillEntry]) -> None:
+        entry.evicted = True
+        if entry.in_use == 0 and not entry.cleaned:
+            entry.cleaned = True
+            self._by_spill.pop(id(entry.spill), None)
+            to_cleanup.append(entry)
+
+    def _evict_expired_locked(self, now: float, to_cleanup: list[_SpillEntry]) -> int:
+        removed = 0
+        for key in list(self._entries):
+            entry = self._entries[key]
+            if entry.expires_at <= now:
+                self._entries.pop(key, None)
+                self._retire_locked(entry, to_cleanup)
+                removed += 1
+        return removed
+
+    @staticmethod
+    def _run_cleanup(to_cleanup: list[_SpillEntry]) -> None:
+        for entry in to_cleanup:
+            entry.spill.cleanup()
+
+    def evict_expired(self, now_mono: float | None = None) -> int:
+        now = time.monotonic() if now_mono is None else now_mono
+        to_cleanup: list[_SpillEntry] = []
+        with self._lock:
+            removed = self._evict_expired_locked(now, to_cleanup)
+        self._run_cleanup(to_cleanup)
+        return removed
+
+    def get(self, key: tuple[str, str, str, int], *, now_mono: float | None = None) -> tuple[tick_agg.DaySpillBuffer, int] | None:
+        now = time.monotonic() if now_mono is None else now_mono
+        to_cleanup: list[_SpillEntry] = []
+        res: tuple[tick_agg.DaySpillBuffer, int] | None = None
+        with self._lock:
+            self._evict_expired_locked(now, to_cleanup)
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                res = (entry.spill, entry.next_day)
+        self._run_cleanup(to_cleanup)
+        return res
+
+    def acquire_with_mode(
+        self, key: tuple[str, str, str, int], *, now_mono: float | None = None
+    ) -> tuple[tick_agg.DaySpillBuffer, int, str] | None:
+        """Return ``(spill, next_day, mode)`` with ``in_use`` incremented so concurrent evictions defer cleanup."""
+        now = time.monotonic() if now_mono is None else now_mono
+        to_cleanup: list[_SpillEntry] = []
+        res: tuple[tick_agg.DaySpillBuffer, int, str] | None = None
+        with self._lock:
+            self._evict_expired_locked(now, to_cleanup)
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                entry.expires_at = now + self._ttl_seconds
+                entry.in_use += 1
+                res = (entry.spill, entry.next_day, entry.mode)
+        self._run_cleanup(to_cleanup)
+        return res
+
+    def acquire(
+        self, key: tuple[str, str, str, int], *, now_mono: float | None = None
+    ) -> tuple[tick_agg.DaySpillBuffer, int] | None:
+        """Return ``(spill, next_day)`` with ``in_use`` incremented so concurrent evictions defer cleanup."""
+        got = self.acquire_with_mode(key, now_mono=now_mono)
+        return None if got is None else (got[0], got[1])
+
+    def release(
+        self,
+        spill: tick_agg.DaySpillBuffer,
+        *,
+        retire: bool = False,
+        key: tuple[str, str, str, int] | None = None,
+    ) -> None:
+        """Decrement ``in_use`` for ``spill`` and clean up if evicted/retired and no readers remain."""
+        to_cleanup: list[_SpillEntry] = []
+        untracked_cleanup = False
+        with self._lock:
+            entry = self._by_spill.get(id(spill))
+            if entry is None:
+                untracked_cleanup = retire
+            else:
+                if entry.in_use > 0:
+                    entry.in_use -= 1
+                if retire:
+                    if key is not None and self._entries.get(key) is entry:
+                        self._entries.pop(key, None)
+                    entry.evicted = True
+                if entry.evicted and entry.in_use == 0 and not entry.cleaned:
+                    entry.cleaned = True
+                    self._by_spill.pop(id(spill), None)
+                    to_cleanup.append(entry)
+        self._run_cleanup(to_cleanup)
+        if untracked_cleanup:
+            spill.cleanup()
+
+    @contextmanager
+    def checkout(self, key: tuple[str, str, str, int], *, now_mono: float | None = None):
+        acquired = self.acquire(key, now_mono=now_mono)
+        if acquired is None:
+            yield None
+            return
+        spill, next_day = acquired
+        try:
+            yield (spill, next_day)
+        finally:
+            self.release(spill, key=key)
+
+    def put(
+        self,
+        key: tuple[str, str, str, int],
+        spill: tick_agg.DaySpillBuffer,
+        next_day: int,
+        *,
+        mode: str = "sweep",
+        now_mono: float | None = None,
+    ) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        to_cleanup: list[_SpillEntry] = []
+        with self._lock:
+            self._evict_expired_locked(now, to_cleanup)
+            existing = self._entries.pop(key, None)
+            if existing is not None and existing.spill is not spill:
+                self._retire_locked(existing, to_cleanup)
+            tracked = self._by_spill.get(id(spill))
+            if tracked is not None and not tracked.cleaned:
+                tracked.next_day = next_day
+                tracked.mode = mode
+                tracked.expires_at = now + self._ttl_seconds
+                tracked.evicted = False
+            else:
+                tracked = _SpillEntry(spill=spill, next_day=next_day, expires_at=now + self._ttl_seconds, mode=mode)
+                self._by_spill[id(spill)] = tracked
+            self._entries[key] = tracked
+            while len(self._entries) > self._max_entries:
+                victim_key = next(
+                    (k for k, ent in self._entries.items() if k != key and ent.in_use == 0),
+                    None,
+                )
+                if victim_key is None:
+                    # Never evict an actively pinned spill entry; allow bounded overflow while workers finish.
+                    break
+                old_entry = self._entries.pop(victim_key)
+                self._retire_locked(old_entry, to_cleanup)
+        self._run_cleanup(to_cleanup)
+
+    def pop(self, key: tuple[str, str, str, int]) -> tuple[tick_agg.DaySpillBuffer, int] | None:
+        with self._lock:
+            entry = self._entries.pop(key, None)
+            if entry is None:
+                return None
+            if entry.in_use == 0:
+                self._by_spill.pop(id(entry.spill), None)
+            return entry.spill, entry.next_day
+
+    def clear(self) -> None:
+        to_cleanup: list[_SpillEntry] = []
+        with self._lock:
+            for entry in list(self._entries.values()):
+                self._retire_locked(entry, to_cleanup)
+            self._entries.clear()
+        self._run_cleanup(to_cleanup)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
 class GateFiles:
-    def __init__(self, source):
+    def __init__(self, source, *, spill_ttl_seconds: float = 300.0, spill_max_entries: int = 16):
         self.source = source
         self.egress = source.egress
+        self._spills = _ManagedSpillCache(ttl_seconds=spill_ttl_seconds, max_entries=spill_max_entries)
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        self._spills.clear()
 
     def declare(self, scope: dict, periods: list[tuple]) -> list[dict]:
-        """Gate's history rows: spot and USDT perpetual K lines, trades, funding, and hourly order books."""
-        def deeper(start: str, short_until: str | None) -> list[tuple]:
-            return [(tf, depth, rows_, {"archives": [archive(
-                "month", start, "P3D", until=short_until if tf in ("1m", "5m") else None)]})
+        """Gate's history rows: spot (including post-2024-04 deep 1m/5m via deals + 1s) and USDT perpetuals."""
+        def deeper(start: str) -> list[tuple]:
+            return [(tf, depth, rows_, {"archives": [archive("month", start, "P3D")]})
                     if tf in TIMEFRAMES else (tf, depth, rows_, more) for tf, depth, rows_, more in periods]
 
         spot = {**scope, "marketTypes": ["spot"]}
         swap = {**scope, "marketTypes": ["swap"]}
         other = {**scope, "marketTypes": ["future", "option"]}
+        spot_1s = {
+            "archives": [archive("month", SPOT_START, "P3D")],
+            "synthesizedFrom": "trades",
+            "downloadBytesPerDay": 4_000_000,
+            "diskBytesPerDay": 1_500_000,
+        }
+        swap_1s = {
+            "archives": [archive("month", FUTURES_START, "P3D")],
+            "synthesizedFrom": "trades",
+            "downloadBytesPerDay": 8_000_000,
+            "diskBytesPerDay": 1_500_000,
+        }
         return [
-            row(spot, "bars", deeper(SPOT_START, SPOT_SHORT_UNTIL), live="realtime",
+            row(spot, "bars", deeper(SPOT_START), live="realtime",
                 live_periods=["1m"], price_bases=["last"]),
-            row(swap, "bars", deeper(FUTURES_START, None), live="realtime", live_periods=["1m"],
+            row(spot, "bars", [("1s", "P35D", 86_400, spot_1s)], live="realtime",
+                live_periods=["1s"], price_bases=["last"]),
+            row(swap, "bars", deeper(FUTURES_START), live="realtime", live_periods=["1m"],
                 price_bases=["last"]),
+            row(swap, "bars", [("1s", "P35D", 86_400, swap_1s)], live="realtime",
+                live_periods=["1s"], price_bases=["last"]),
             row(swap, "bars", periods, live="none", price_bases=["mark", "index"]),
             row(other, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]),
             row(other, "bars", periods, live="none", price_bases=["mark", "index"]),
@@ -363,33 +657,239 @@ class GateFiles:
                 live="realtime"),
         ]
 
+    async def _stream_deals(
+        self,
+        url: str,
+        record: dict,
+        *,
+        start: int,
+        end: int,
+        bar_aggregator: tick_agg.TradeBarAggregator | None = None,
+        day_spill: tick_agg.DaySpillBuffer | None = None,
+    ) -> tuple[bool, dict[str, np.ndarray] | None]:
+        """Stream Gate ``deals`` ``.csv.gz`` via ``egress.stream`` (never buffering whole file in RAM)."""
+        parser = GateDealsStreamParser(
+            record,
+            start=start,
+            end=end,
+            bar_aggregator=bar_aggregator,
+            day_spill=day_spill,
+        )
+        try:
+            found = await _archive_io.stream_url_chunks(
+                self.egress,
+                "gate",
+                url,
+                lambda chunk: in_worker(parser.feed, chunk),
+                timeout=300.0,
+                fallback_timeout=120.0,
+                chunk_size=_CHUNK_BYTES,
+            )
+            if not found:
+                return False, None
+            if bar_aggregator is not None:
+                return True, await in_worker(parser.finish_bars)
+            return True, await in_worker(parser.finish_trades)
+        except (gzip.BadGzipFile, zlib.error, OSError, EOFError, ValueError) as exc:
+            raise MarketError(
+                "source_unavailable",
+                t("gate file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
+                source_id="gate",
+            ) from exc
+
+    @staticmethod
+    def _read_spill_window(spill: tick_agg.DaySpillBuffer, start: int, end: int) -> bars.Columns:
+        parts: list[bars.Columns] = []
+        day_ns = (start // DAY_NS) * DAY_NS
+        while day_ns < end:
+            cols = spill.read_day(day_ns)
+            if bars.length(cols):
+                parts.append(cols)
+            day_ns += DAY_NS
+        if not parts:
+            return bars.empty()
+        merged = parts[0] if len(parts) == 1 else bars.sort_unique(bars.concat(parts))
+        return bars.window(merged, start, end)
+
+    @staticmethod
+    def _month_bounds(month_first: int) -> tuple[int, int]:
+        dt = datetime.fromtimestamp(month_first // NS, UTC)
+        nxt = datetime(dt.year + dt.month // 12, dt.month % 12 + 1, 1, tzinfo=UTC)
+        return month_first, int(nxt.timestamp()) * NS
+
+    async def _serve_cached_spill(
+        self,
+        spill_key: tuple[str, str, str, int],
+        start: int,
+        end: int,
+        *,
+        is_single_day_req: bool,
+    ) -> History | None:
+        existing_entry = self._spills.acquire_with_mode(spill_key)
+        if existing_entry is None:
+            return None
+        existing_spill, next_expected_day, mode = existing_entry
+        retire = False
+        try:
+            req_day = (start // DAY_NS) * DAY_NS
+            if mode == "month":
+                if is_single_day_req:
+                    cols = await in_worker(self._read_spill_window, existing_spill, start, end)
+                    return History(cols) if bars.length(cols) else History(bars.empty(), empty_reason="source_has_none")
+                days = [d for d in existing_spill.days() if d >= req_day and d < end]
+                if not days:
+                    return History(bars.empty(), empty_reason="source_has_none")
+                cols = bars.window(await in_worker(existing_spill.read_day, days[0]), start, end)
+                rem = [d for d in days[1:] if d < end]
+                return History(cols, next=rem[0] if rem else None)
+            if req_day >= next_expected_day:
+                days = [d for d in existing_spill.days() if d >= req_day and d < end]
+                if not days:
+                    retire = True
+                    return History(bars.empty(), empty_reason="source_has_none")
+                cols = bars.window(await in_worker(existing_spill.pop_day, days[0]), start, end)
+                rem = [d for d in existing_spill.days() if d < end]
+                if rem and not self._closed:
+                    self._spills.put(spill_key, existing_spill, rem[0], mode="sweep")
+                    return History(cols, next=rem[0])
+                retire = True
+                return History(cols)
+            retire = True
+            return None
+        finally:
+            self._spills.release(existing_spill, retire=retire, key=spill_key)
+
+    async def _finalize_new_spill(
+        self,
+        spill_key: tuple[str, str, str, int],
+        spill_buf: tick_agg.DaySpillBuffer,
+        stream_start: int,
+        start: int,
+        end: int,
+        *,
+        is_single_day_req: bool,
+    ) -> History:
+        if is_single_day_req:
+            out_cols = await in_worker(self._read_spill_window, spill_buf, start, end)
+            if not self._closed:
+                self._spills.put(spill_key, spill_buf, stream_start, mode="month")
+            else:
+                spill_buf.cleanup()
+            return History(out_cols) if bars.length(out_cols) else History(bars.empty(), empty_reason="source_has_none")
+        days = [d for d in spill_buf.days() if d < end]
+        if not days:
+            spill_buf.cleanup()
+            return History(bars.empty(), empty_reason="source_has_none")
+        first_cols = bars.window(await in_worker(spill_buf.pop_day, days[0]), start, end)
+        rem = [d for d in spill_buf.days() if d < end]
+        if rem and not self._closed:
+            self._spills.put(spill_key, spill_buf, rem[0], mode="sweep")
+            return History(first_cols, next=rem[0])
+        spill_buf.cleanup()
+        return History(first_cols)
+
+    async def _bars_from_deals(
+        self,
+        market: str,
+        record: dict,
+        timeframe: str,
+        file: tuple[str, int],
+        start: int,
+        end: int,
+        *,
+        environment: str = "production",
+    ) -> History:
+        """Synthesize Gate bars (spot 1m/5m post-2024-04 or spot/swap 1s) from monthly deals with < 80 MiB RAM."""
+        step_ns = timeframe_nanoseconds(timeframe)
+        assert step_ns is not None
+        spill_key = (market, record["nativeId"], timeframe, file[1])
+        is_single_day_req = (end - start) <= DAY_NS
+        cached = await self._serve_cached_spill(spill_key, start, end, is_single_day_req=is_single_day_req)
+        if cached is not None:
+            return cached
+
+        local_tr = await in_worker(
+            tick_agg.local_day_trades,
+            self.source.market,
+            record,
+            start,
+            end,
+            environment=environment,
+        )
+        if local_tr is not None:
+            cols = await in_worker(tick_agg.aggregate_trades_columns, local_tr, step_ns, start=start, end=end)
+            return History(cols if bars.length(cols) else bars.empty())
+
+        url = self._url(market, "deals", record, file[1])
+        # Always spill Gate sub-minute monthly archives (even when end - start <= DAY_NS) so scrolling day-by-day
+        # across a month downloads the 100MB+ monthly .csv.gz ONCE instead of re-downloading per day.
+        use_spill = step_ns < 60 * NS
+        spill_buf: tick_agg.DaySpillBuffer | None = None
+        if use_spill:
+            root = getattr(self.source.market, "root", None)
+            base_dir = (root / "tmp" / "gate-spill") if root is not None else None
+            spill_buf = tick_agg.DaySpillBuffer(base_dir)
+        stream_start, stream_end = self._month_bounds(file[1]) if (use_spill and is_single_day_req) else (start, end)
+        agg = tick_agg.TradeBarAggregator(step_ns, start=stream_start, end=stream_end)
+        try:
+            found, cols = await self._stream_deals(
+                url, record, start=stream_start, end=stream_end, bar_aggregator=agg, day_spill=spill_buf
+            )
+        except BaseException:
+            if spill_buf is not None:
+                spill_buf.cleanup()
+            raise
+        if not found:
+            if spill_buf is not None:
+                spill_buf.cleanup()
+            return History(bars.empty(), missing=True)
+        if spill_buf is not None:
+            return await self._finalize_new_spill(
+                spill_key, spill_buf, stream_start, start, end, is_single_day_req=is_single_day_req
+            )
+        assert cols is not None
+        return History(cols) if bars.length(cols) else History(bars.empty(), empty_reason="source_has_none")
+
+    async def _recent_1s_history(self, target, basis: str, start: int, end: int) -> History:
+        return await _recent_1s.synthesize_recent_1s(
+            source_id="gate",
+            market=self.source.market,
+            target=target,
+            basis=basis,
+            start=start,
+            end=end,
+            fetch_trades=lambda req_start, stop: self.source._trades_history("gate", target, req_start, stop),
+            continuous=True,
+        )
+
     async def history(self, target, kind: str, timeframe: str | None, basis: str, start: int, end: int,
                       file: tuple[str, int] | None) -> History:
         if file is None:
             if kind == "order_book":
-                # Gate has no historical order-book REST endpoint; missing/unpublished current-month archives
-                # must report missing (allowing planner's publish grace / unavailable) instead of crashing unsupported.
                 return History({}, missing=True)
+            if kind == "bars" and timeframe == "1s":
+                return await self._recent_1s_history(target, basis, start, end)
             return await self.source._rest_history("gate", target, kind, timeframe, basis, start, end)
         record = target.instrument
         market = market_of(record)
         if market is None:  # coin-settled perpetuals: Gate keeps files only for USDT ones
             return History(bars.empty(), missing=True)
+        if kind == "bars" and timeframe == "1s":
+            if basis != "last":
+                raise MarketError("unsupported", t("Gate 1s bars only support last price"), source_id="gate")
+            return await self._bars_from_deals(
+                market, record, "1s", file, start, end, environment=target.environment
+            )
         if kind == "bars" and market == "spot" and timeframe in ("1m", "5m") and file[1] >= _SPOT_SHORT_UNTIL_NS:
-            return History(bars.empty(), missing=True)
+            # Precision M1: Gate spot candlestick archives stop after 2024-03; synthesize 1m/5m from spot deals.
+            return await self._bars_from_deals(
+                market, record, timeframe, file, start, end, environment=target.environment
+            )
         if kind == "trades":
             url = self._url(market, "deals", record, file[1])
-            status, body, _headers = await self.egress.request("gate", url, accept_status=(404,), timeout=120)
-            if status == 404 or not body:
+            found, cols = await self._stream_deals(url, record, start=start, end=end)
+            if not found or cols is None:
                 return History({}, missing=True)
-            try:
-                cols = await in_worker(parse_gate_deals_gz, body, record, start=start, end=end)
-            except (gzip.BadGzipFile, zlib.error, OSError, EOFError, ValueError) as exc:
-                raise MarketError(
-                    "source_unavailable",
-                    t("gate file {value} is unreadable: {exc}", value=url.rsplit("/", 1)[-1], exc=exc),
-                    source_id="gate",
-                ) from exc
             if not len(cols["time"]):
                 return History({}, empty_reason="source_has_none")
             return History(cols)

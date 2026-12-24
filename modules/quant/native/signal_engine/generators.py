@@ -769,6 +769,19 @@ class SignalCodeData:
     @property
     def industry(self) -> pd.DataFrame | None: return self._panel.industry
 
+    @property
+    def fundamentals(self) -> dict[str, pd.DataFrame]:
+        from ..fundamentals import RAW_FIN_NAME_PREFIX, STANDARD_FINANCIAL_METRICS
+
+        out: dict[str, pd.DataFrame] = {}
+        for metric in STANDARD_FINANCIAL_METRICS:
+            if metric in self._panel.fields:
+                out[metric] = self._panel.frame(self._panel.fields[metric])
+        for key, arr in self._panel.fields.items():
+            if key.startswith(RAW_FIN_NAME_PREFIX):
+                out[key] = self._panel.frame(arr)
+        return out
+
     def formula(self, expression: str) -> pd.DataFrame:
         return self._panel.frame(self._panel.formula(expression))
 

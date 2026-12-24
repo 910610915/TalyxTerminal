@@ -4,8 +4,16 @@ import { t } from "../../i18n";
 import type {AxisValue, Metric, SweepAxis, SweepCase} from "./types";
 
 const MINUS = "−";
-export const nf = (value: number | null | undefined, digits = 2) => value == null || Number.isNaN(value) ? "" : value.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
-const signed = (value: number, digits: number) => (value > 0 ? "+" : value < 0 ? MINUS : "") + nf(Math.abs(value), digits);
+export const nf = (value: number | null | undefined, digits = 2) => {
+  if (value == null || Number.isNaN(value) || !Number.isFinite(value)) return "";
+  const text = value.toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
+  return /^-0(\.0+)?$/.test(text) ? text.slice(1) : text.replace(/^-/, MINUS);
+};
+const signed = (value: number, digits: number) => {
+  const mag = nf(Math.abs(value), digits);
+  if (/^0(\.0+)?$/.test(mag)) return mag;
+  return (value > 0 ? "+" : value < 0 ? MINUS : "") + mag;
+};
 /** One number of a combination as the heat map's cell writes it: Sharpe two digits, return signed, a fall with its minus, counts whole. */
 export function metricText(metric: Metric, value: number | null | undefined): string {
   if (value == null) return "";
@@ -16,6 +24,15 @@ export function metricText(metric: Metric, value: number | null | undefined): st
     case "maxDrawdown": return signed(value * 100, 0) + "%";
     case "winRate": return nf(value * 100, 0) + "%";
     default: return nf(value, 0);
+  }
+}
+/** Signed difference between two readings of a metric (for real-tick verification deltas). */
+export function deltaMetricText(metric: Metric, value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "";
+  switch (metric) {
+    case "sharpe": case "profitFactor": return signed(value, 2);
+    case "cagr": case "totalReturn": case "maxDrawdown": case "winRate": return signed(value * 100, 1) + "%";
+    default: return signed(value, 0);
   }
 }
 export const METRIC_LABEL: Record<Metric, string> = {sharpe: t("Sharpe"), cagr: "CAGR", totalReturn: t.c("performance", "Return"), maxDrawdown: t("Max DD"), trades: t("Trades"), profitFactor: t("Profit factor"), winRate: t("Win rate")};

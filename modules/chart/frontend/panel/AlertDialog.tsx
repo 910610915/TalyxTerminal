@@ -103,10 +103,10 @@ export function alertHasDrawingOperand(alert: Pick<Alert, "conditions">): boolea
   );
 }
 
-/** Footprint alerts support intraday and daily timeframes (<= 1 day). */
+/** Footprint alerts support intraday and daily timeframes (1m to 1d; sub-minute is unsupported). */
 export function supportsFootprintAlertTimeframe(timeframe: string): boolean {
   const ms = timeframeMs(timeframe);
-  return Number.isFinite(ms) && ms > 0 && ms <= 86_400_000;
+  return Number.isFinite(ms) && ms >= 60_000 && ms <= 86_400_000;
 }
 
 /** Update the primary alert condition while preserving any additional conditions (e.g. multi-condition AI alerts). */

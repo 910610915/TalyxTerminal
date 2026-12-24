@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   TxButton, TxDialog, TxIcon, TxIconButton, TxInput, TxPopover, TxProgress, TxRow, TxSearch, TxSegmented, TxSelect, TxSettingsGroup, TxSwitch, TxTextarea, TxTooltip,
 } from "@talyx/sdk";
-import { approvalAction } from "../chat/live";
+import { approvalAction, changeKindLabel, changeLabel } from "../chat/live";
 import { ModelButton, PermissionButton } from "../chat/Composer";
 
 import { DragEdge, useDragWidth } from "../chat/resize";
@@ -229,9 +229,9 @@ function RunList({ bot, all = false }: { bot: Bot; all?: boolean }) {
         ? <TxButton variant="row" className="bot-run bot-run-open" data-outcome={run.outcome} title={out.label} aria-expanded={open === run.id}
           onClick={() => setOpen(open === run.id ? null : run.id)}>{body}</TxButton>
         : <div className="bot-run" data-outcome={run.outcome} title={out.label}>{body}</div>}
-      {open === run.id && run.effects && <div className="bot-effects">{run.effects.map(effect => <div key={effect.id} className="bot-effect" data-undone={effect.undone || undefined}>
-        <span className="bot-line-copy"><span className="bot-line-title bot-effect-label">{effect.kind === "memory" ? t("Remembered: {label}", { label: effect.label }) : effect.label}</span>
-          {effect.what && <span className="bot-line-sub">{effect.what}</span>}</span>
+      {open === run.id && run.effects && <div className="bot-effects">{run.effects.map(effect => <div key={effect.id} className="bot-effect" data-undone={effect.undone || undefined} title={effect.reversible === false ? t("Not undoable") : undefined}>
+        <span className="bot-line-copy"><span className="bot-line-title bot-effect-label">{effect.kind === "memory" ? t("Remembered: {label}", { label: effect.label }) : effect.action ? changeLabel({ label: effect.label, objectId: null, action: effect.action }) : effect.label}</span>
+          {effect.what && <span className="bot-line-sub">{changeKindLabel(effect.what)}</span>}</span>
       </div>)}
         {run.effects.some(e=>e.reversible) && <TxButton size="sm" variant="quiet" onClick={()=>undo(run.id,run.effects!.filter(e=>e.reversible).every(e=>e.undone)?"redo":"undo")}>{run.effects.filter(e=>e.reversible).every(e=>e.undone)?t("Redo run"):t("Undo run")}</TxButton>}
       </div>}
@@ -266,6 +266,14 @@ function Members({ group, bots, onPage, onGroup }: { group: Group; bots: Map<str
   </Section>;
 }
 
+
+/** Builds the bot patch payload from ModelButton changes, preserving empty string `thinking: ""` to clear thinking. */
+export function botModelPatch(change: { model?: string; thinking?: string }): Partial<Bot> {
+  return {
+    ...(change.model ? { model: change.model } : {}),
+    ...(change.thinking !== undefined ? { thinking: change.thinking } : {}),
+  };
+}
 
 /** Grok Bot's Settings page: the picture, name, intro and duty, then what the bot is given (skills and knowledge, picked
     the way Grok Bot adds integrations), how it runs (model and thinking in the message box's own button, permission,
@@ -359,8 +367,9 @@ function Settings({ bot, onPage, onBot }: { bot: Bot; onPage: (page: RailPage) =
     </div>
 
     <TxSettingsGroup title={t("Model and permission")} className="bot-card">
-      <TxRow title={t("Model")} detail={bot.state === "unavailable" ? (bot.unavailableReason || t("The model assigned to this bot is unavailable.")) : undefined}><ModelButton models={models} choices={{ model: bot.model, thinking: bot.thinking, subagents: bot.subagents ?? true }}
-        onChoices={change => onBot({ ...change.model ? { model: change.model } : {}, ...change.thinking ? { thinking: change.thinking } : {}, ...change.subagents !== undefined ? { subagents: change.subagents } : {} })}
+      <TxRow title={t("Model")} detail={bot.state === "unavailable" ? (bot.unavailableReason || t("The model assigned to this bot is unavailable.")) : undefined}><ModelButton models={models} subagents={false}
+        choices={{ model: bot.model, thinking: bot.thinking || models.find(item => item.id === bot.model)?.defaultLevel || "", subagents: false }}
+        onChoices={change => onBot(botModelPatch(change))}
         onManageModels={manageModels} /></TxRow>
       <TxRow title={t("Permission")}><PermissionButton value={bot.permission} onChange={permission => onBot({ permission })} /></TxRow>
       <Drill title={t("Always allowed")} value={bot.allowed.length ? String(bot.allowed.length) : t("None")} onClick={() => onPage({ kind: "allowed", bot: bot.id })} />

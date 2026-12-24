@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -181,11 +182,49 @@ class WatchlistEnrichmentService:
 
         us_recs = [r for r in needed if r.get("venueId") == "US"]
         cnhk_recs = [r for r in needed if r.get("venueId") in ("CN", "HK")]
+        tw_recs = [r for r in needed if r.get("venueId") == "TW"]
         if us_recs:
             await self._fetch_us_fundamentals_batch(us_recs, ttl_seconds=ttl_seconds, timeout=timeout)
         if cnhk_recs:
             await self._fetch_cnhk_fundamentals_batch(cnhk_recs, ttl_seconds=ttl_seconds, timeout=timeout)
+        if tw_recs:
+            await self._fetch_tw_fundamentals_batch(tw_recs, ttl_seconds=ttl_seconds)
         return b._wl_fund_cache
+
+    async def _fetch_tw_fundamentals_batch(
+        self, tw_recs: list[dict[str, Any]], *, ttl_seconds: float
+    ) -> None:
+        b = self.board
+        twse_src = b._tw._twse_source()
+        if twse_src is None:
+            return
+        await asyncio.gather(
+            b._tw._ensure_valuations(twse_src),
+            b._tw._ensure_company_meta(twse_src),
+            return_exceptions=True,
+        )
+        tw_rows = {
+            str(r.get("symbol") or "").upper(): r
+            for r in (b._tw_eod_snapshot.get("rows") or b._tw_snapshot.get("rows") or [])
+        }
+        for rec in tw_recs:
+            sym = str(rec.get("symbol") or "").upper()
+            val = b._tw_valuations.get(sym) or {}
+            meta = b._tw_company_meta.get(sym) or {}
+            row_ref = tw_rows.get(sym) or {}
+            last_px = row_ref.get("last")
+            issued = meta.get("issuedShares")
+            cap = (float(last_px) * float(issued)) if (last_px and issued) else row_ref.get("cap")
+            entry = {
+                k: v for k, v in {
+                    "pe": val.get("pe") if val.get("pe") is not None else row_ref.get("pe"),
+                    "pb": val.get("pb") if val.get("pb") is not None else row_ref.get("pb"),
+                    "dy": val.get("dy") if val.get("dy") is not None else row_ref.get("dy"),
+                    "cap": cap,
+                }.items() if v is not None
+            }
+            if entry:
+                b._wl_fund_cache[rec["instrumentId"]] = {**entry, "_at": time.monotonic()}
 
     async def _fetch_us_fundamentals_batch(
         self, us_recs: list[dict[str, Any]], *, ttl_seconds: float, timeout: float

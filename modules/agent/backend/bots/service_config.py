@@ -29,7 +29,6 @@ BOT_FIELDS = {
     "knowledge",
     "model",
     "thinking",
-    "subagents",
     "permission",
     "memoryOn",
     "experienceMode",
@@ -39,6 +38,17 @@ BOT_FIELDS = {
     "limit",
     "allowed",
 }
+
+
+def _default_thinking(bots, defaults, model: str | None) -> str:
+    """Resolve the configured bot default thinking level if valid for `model`, else empty (provider default)."""
+    if not model:
+        return ""
+    configured = (defaults.get("modelThinking") or {}).get(model)
+    if not configured:
+        return ""
+    levels = bots.agent.catalogue.thinking(model)["levels"]
+    return configured if configured in levels else ""
 
 
 def make_bot(bots, ws, args, *, key=None):
@@ -54,6 +64,7 @@ def make_bot(bots, ws, args, *, key=None):
             if defaults["modelId"] in available
             else next(iter(available), None)
         )
+    thinking = _default_thinking(bots, defaults, model)
     bot = {
         "id": key or identity(),
         "name": name,
@@ -64,8 +75,7 @@ def make_bot(bots, ws, args, *, key=None):
         "knowledge": [],
         "model": model,
         "permission": defaults["defaultPermission"],
-        "thinking": "",
-        "subagents": defaults["childrenEnabled"],
+        "thinking": thinking,
         "memoryOn": defaults["memoryEnabled"],
         "experienceMode": "off",
         "experienceFolder": "/workspace",
@@ -96,6 +106,7 @@ def make_bot(bots, ws, args, *, key=None):
         if not bot["duty"]:
             bots.message(ws, bot["id"], bot["id"], t(WELCOME))
     bots.worker.ensure(ws)
+    bots.changed(ws)
     return {"id": bot["id"]}
 
 
@@ -123,6 +134,7 @@ def make_group(bots, ws, members, *, key=None):
         bots.put(ws, "group", group)
         for bot in group_bots:
             bots.line(ws, bot, group["id"])
+    bots.changed(ws)
     return {"id": group["id"]}
 
 
@@ -131,7 +143,9 @@ def _validate_basic_fields(change):
         change["name"] = text_value(change["name"], t("Enter a name"))
     if "look" in change:
         change["look"] = avatar(change["look"])
-    for name in ("pinned", "hidden", "memoryOn", "subagents", "paused"):
+    if "thinking" in change and not isinstance(change["thinking"], str):
+        raise ContractError("invalid_input", t("Thinking level must be a string"))
+    for name in ("pinned", "hidden", "memoryOn", "paused"):
         if name in change and type(change[name]) is not bool:
             raise ContractError("invalid_input", t("{name} requires a boolean", name=name))
     for name in ("skills", "knowledge", "allowed", "members"):
@@ -237,38 +251,56 @@ def _budget_paused(bots, key: str) -> bool:
         raise
 
 
+def _reconcile_bot_thinking(bots, ws: str, data: dict, change: dict) -> None:
+    """When changing a bot's model without specifying thinking, reconcile thinking to the new model's bot default."""
+    if "model" not in change or "thinking" in change or not data.get("model"):
+        return
+    levels = bots.agent.catalogue.thinking(data["model"])["levels"]
+    if not data.get("thinking") or data["thinking"] not in levels:
+        data["thinking"] = _default_thinking(bots, bots.store.defaults(ws, kind="bot"), data["model"])
+
+
+def _apply_bot_side_effects(bots, ws: str, key: str, change: dict) -> None:
+    if "limit" in change:
+        status = bots.agent.usage.group_status(key)
+        bots.agent.usage.configure_group(
+            key, ws, monthly_limit=change.pop("limit"), expected_version=status["version"]
+        )
+    if "allowed" in change:
+        remaining = change.pop("allowed")
+        for row in bots.db.execute("SELECT conversation FROM bot_lines WHERE bot=?", (key,)):
+            for rule in bots.agent.permissions.list(row[0]):
+                if rule["action"] not in remaining:
+                    bots.agent.permissions.revoke(row[0], rule["id"])
+    if change.get("paused") is False:
+        bots.agent.usage.resume_group(key)
+
+
 def apply_write(bots, ws, key, change):
     with bots.store.transaction():
         data = bots.entry(ws, key)
         group = "members" in data
         rolled_over = not group and bots.agent.usage.consume_rolled_over_group(key)
         was_paused = not group and (bool(data.get("paused")) or _budget_paused(bots, key) or rolled_over)
-        if "limit" in change:
-            status = bots.agent.usage.group_status(key)
-            bots.agent.usage.configure_group(
-                key, ws, monthly_limit=change.pop("limit"), expected_version=status["version"]
-            )
-        if "allowed" in change:
-            remaining = change.pop("allowed")
-            for row in bots.db.execute("SELECT conversation FROM bot_lines WHERE bot=?", (key,)):
-                for rule in bots.agent.permissions.list(row[0]):
-                    if rule["action"] not in remaining:
-                        bots.agent.permissions.revoke(row[0], rule["id"])
-        if change.get("paused") is False and not group:
-            bots.agent.usage.resume_group(key)
+        if not group:
+            _apply_bot_side_effects(bots, ws, key, change)
         data.update(change)
-        now_paused = not group and (bool(data.get("paused")) or _budget_paused(bots, key))
-        if was_paused and not now_paused:
-            data["failures"] = 0
-            reset_bot_routines_on_resume(bots, ws, key)
+        if not group:
+            data.pop("subagents", None)
+            _reconcile_bot_thinking(bots, ws, data, change)
+            now_paused = bool(data.get("paused")) or _budget_paused(bots, key)
+            if was_paused and not now_paused:
+                data["failures"] = 0
+                reset_bot_routines_on_resume(bots, ws, key)
         bots.put(ws, "group" if group else "bot", data)
         if group:
             for member in data["members"]:
                 bots.line(ws, bots.entry(ws, member), key)
-        elif change.keys() & {"model", "thinking", "subagents", "permission", "memoryOn"}:
+        elif change.keys() & {"model", "thinking", "permission", "memoryOn"}:
             for row in bots.db.execute("SELECT conversation FROM bot_lines WHERE bot=?", (key,)):
                 bots.apply_preferences(ws, row[0], data)
     bots.worker.ensure(ws)
+    bots.changed(ws)
 
 
 def update_section(bots, ws, old, new):
@@ -296,6 +328,7 @@ def update_section(bots, ws, old, new):
             for item in bots.entries(ws):
                 if item.get("section") == old:
                     bots.put(ws, "group" if "members" in item else "bot", {**item, "section": new})
+    bots.changed(ws)
 
 
 async def delete_entry(bots, ws, key):
@@ -329,6 +362,7 @@ async def delete_entry(bots, ws, key):
     if "duty" in item:
         bots.agent.usage.delete_groups(ws, key)
     bots.worker.signal(ws)
+    bots.changed(ws)
 
 
 async def delete_workspace(bots, ws, *, preview):

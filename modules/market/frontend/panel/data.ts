@@ -33,6 +33,7 @@ export interface Series {
   /** The stored kind as the library names it: a capability, or import:<id>. */
   storedKind: string;
   capability: string;
+  sessionScope?: string;
   timeframe: string | null;
   /** Trades (last), mark, index or premium prices: two series of one contract differ only in this. */
   priceBasis: string;
@@ -61,6 +62,7 @@ export interface Task {
   failed?: number;
   canRetry?: boolean;
   failures?: JobFailure[];
+  billing?: "free" | "paid";
   state: "running" | "waiting" | "failed" | "interrupted" | "done" | "cancelled";
   text: string;
   detail: string;
@@ -82,21 +84,75 @@ export function groupOf(venue: string, importId: string | null): Group {
   return { id, label: MARKETS[venue] ?? VENUES[venue] ?? venue };
 }
 
-const CAPABILITIES: Record<string, string> = { funding_rate: t("Funding"), open_interest: t("Open interest"), long_short_account_ratio: t("Long/short ratio"),
-  taker_volume: t("Taker volume"), option_metrics: t("Option metrics"), derived_value: t("Derived series") };
+function capabilityLabel(capability: string): string {
+  switch (capability) {
+    case "funding_rate": return t("Funding");
+    case "open_interest": return t("Open interest");
+    case "long_short_account_ratio": return t("Long/short ratio");
+    case "top_trader_account_ratio": return t("Top trader account ratio");
+    case "top_trader_position_ratio": return t("Top trader position ratio");
+    case "taker_volume": return t("Taker volume");
+    case "option_metrics": return t("Option metrics");
+    case "derived_value": return t("Derived series");
+    case "quotes": return t("Quotes");
+    case "trades": return t("Trades");
+    case "order_book": return t("Order-book snapshots");
+    case "financials": return t.c("download", "Financials");
+    case "shares": return t("Shares");
+    case "actions": return t("Corporate actions");
+    case "factors": return t("Adjustment factors");
+    case "classification": return t("Industry classification");
+    case "members": return t("Index members");
+    case "weights": return t("Index weights");
+    case "st": return t("ST status history");
+    case "dragon_tiger": return t("Dragon-Tiger list");
+    case "margin": return t("Margin trading");
+    case "earnings_dates": return t("Earnings dates");
+    case "categories": return t("Categories");
+    case "market_cap": return t("Market cap");
+    default: return capability;
+  }
+}
+
+function priceBasisLabel(basis: string): string {
+  switch (basis) {
+    case "last": return t("Last");
+    case "mark": return t("Mark price");
+    case "index": return t("Index price");
+    case "premium": return t("Premium");
+    default: return basis;
+  }
+}
 
 export function kindLabel(capability: string, timeframe: string | null): string {
-  if (capability !== "ohlcv") return CAPABILITIES[capability] ?? capability;
+  if (capability !== "ohlcv") return capabilityLabel(capability);
   if (timeframe === "1d") return t("Daily");
-  const match = /^(\d+)([mhdw])$/.exec(timeframe ?? "");
+  const match = /^(\d+)([smhdw])$/.exec(timeframe ?? "");
   if (!match) return timeframe ?? t("Bars");
   const count = match[1]!;
   switch (match[2]) {
+    case "s": return count === "1" ? t("1 second") : t("{count} seconds", { count });
     case "m": return count === "1" ? t("1 minute") : t("{count} minutes", { count });
     case "h": return count === "1" ? t("1 hour") : t("{count} hours", { count });
     case "d": return count === "1" ? t("1 day") : t("{count} days", { count });
     default: return count === "1" ? t("1 week") : t("{count} weeks", { count });
   }
+}
+
+/** Localize a job/estimate failure's raw item kind (e.g. "financials", "bars:1d", "bars:1h:mark", "identity"). */
+export function failureKindLabel(rawKind: string): string {
+  const kind = String(rawKind ?? "").trim();
+  if (!kind) return "";
+  if (kind === "identity") return t("Symbol lookup");
+  if (kind.startsWith("derived_value:")) return capabilityLabel("derived_value");
+  const parts = kind.split(":");
+  const base = parts[0]!;
+  const tf = parts[1] || null;
+  if (base === "bars" || base === "ohlcv") {
+    const label = kindLabel("ohlcv", tf);
+    return parts[2] ? `${label} (${priceBasisLabel(parts[2])})` : label;
+  }
+  return kindLabel(base, tf);
 }
 
 /* ── backend rows → panel rows ───────────────────────────────────────────── */
@@ -106,15 +162,24 @@ export interface LibraryRow {
   gaps: number; bytes: number; source: string | null; status: "current" | "behind" | "delisted"; name: string | null;
   delistedAt: string | null; importId: string | null; former: { code: string; until: string | null }[] | null;
   provider?: string | null; key?: string | null; metricLabel?: string | null;
+  capability?: string | null; sessionScope?: string | null;
 }
 export interface ImportRecord { importId: string; name: string; createdAt: string; rows: number }
+export interface EligibleSourceRow {
+  sourceId: string;
+  name: string;
+  role: SourceRole;
+  paid: boolean;
+  usageBilled: boolean;
+}
 /** One dataset as Market's library counts it: one market or venue × stored kind × period, or one import. `held` is
     [source, instruments, bytes] per source; `density` the share of its instruments with rows in each slice of the
     overview's axis (axisFrom the earliest dataset's first day). */
 export interface DatasetRow {
-  id: string; dataset: string; kind: string; timeframe: string | null; importId: string | null; instruments: number; rows: number;
+  id: string; dataset: string; kind: string; capability?: string | null; timeframe: string | null; importId: string | null; instruments: number; rows: number;
   bytes: number; fillableGaps: number; first: string; last: string; sources: string[]; statuses: Partial<Record<LibraryRow["status"], number>>;
   held: [string, number, number][]; density: number[];
+  eligibleSources?: EligibleSourceRow[];
   provider?: string | null; key?: string | null; metricLabel?: string | null;
 }
 /** The panel's library: one row a dataset. A dataset's series are read when it is opened, a page at a time
@@ -145,7 +210,7 @@ export const dateOfNs = (ns: string | null | undefined) => ns ? new Date(Number(
 export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Record<string, string>, updating: Set<string>): Series[] {
   const imports = new Map(library.imports.map(item => [item.importId, item]));
   return rows.map(row => {
-    const capability = row.importId ? "ohlcv" : row.kind;
+    const capability = row.capability ?? (row.importId ? "ohlcv" : row.kind);
     const group = groupOf(row.venue, row.importId);
     const id = row.kind === "derived_value"
       ? `${row.instrumentId}:derived_value:${row.provider ?? ""}:${row.key ?? ""}:${row.timeframe ?? ""}`
@@ -163,14 +228,14 @@ export function seriesOf(rows: LibraryRow[], library: Library, sourceNames: Reco
       source: row.importId ? imports.get(row.importId)?.name ?? row.importId : sourceNames[row.source ?? ""] ?? row.source ?? "",
       statusText: row.status === "delisted" && row.delistedAt ? t("Last traded {date}", { date: dateOfNs(row.delistedAt) }) : row.status === "behind" ? t("Newer rows are at the source") : undefined,
       identity: row.former ? row.former.map(item => ({ from: "", to: dateOfNs(item.until), code: item.code, name: "" })) : undefined,
-      instrumentId: row.instrumentId, storedKind: row.kind, capability, timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId, market: row.venue,
+      instrumentId: row.instrumentId, storedKind: row.kind, capability, ...(row.sessionScope ? { sessionScope: row.sessionScope } : {}), timeframe: row.timeframe, priceBasis: row.priceBasis, importId: row.importId, market: row.venue,
       ...(row.kind === "derived_value" ? { provider: row.provider, key: row.key, metricLabel: row.metricLabel } : {}),
     };
   });
 }
 
 export interface JobRow {
-  jobId: string; state: string; createdAt: string; request: { targets: Json[]; targetCount: number; kinds: { kind: string; timeframe?: string }[]; start?: string | null };
+  jobId: string; state: string; createdAt: string; request: { targets: Json[]; targetCount: number; kinds: { kind: string; timeframe?: string }[]; start?: string | null; billing?: string | null };
   done: number; total: number; rows: number; bytes: number; failed: number; canRetry?: boolean; failures?: JobFailure[]; waitingFor: string | null; waitingUntil: string | null; interruption: string | null;
 }
 
@@ -190,14 +255,16 @@ export function tasksOf(jobs: JobRow[], finished: Set<string> = new Set(), dismi
     // The job list names the first target and counts the rest.
     const first = job.request.targets[0] === undefined ? "" : targetText(job.request.targets[0]), count = job.request.targetCount;
     const names = count > 1 ? `${first} +${count - 1}` : first;
-    const kinds = job.request.kinds.map(kind => kind.kind === "bars" ? kindLabel("ohlcv", kind.timeframe ?? "1d") : kind.kind).join(", ");
+    const kinds = job.request.kinds.map(kind => kind.kind === "bars" ? kindLabel("ohlcv", kind.timeframe ?? "1d") : kindLabel(kind.kind, kind.timeframe ?? null)).join(", ");
     const state: Task["state"] = job.state === "waiting" ? "waiting" : job.state === "interrupted" ? "interrupted" : job.state === "failed" || (job.state === "completed" && job.failed) ? "failed"
       : job.state === "completed" ? "done" : job.state === "cancelled" ? "cancelled" : "running";
     const text = state === "waiting" ? "" : state === "interrupted" ? t("Interrupted")
       : state === "failed" ? t("Failed ({n} items)", {n: job.failed}) : state === "done" ? t("Done")
       : state === "cancelled" ? t("Cancelled") : t("Fetching");
     return { id: job.jobId, title: `${names} · ${kinds}${job.request.start ? t(" · from {date}", { date: day(job.request.start) }) : ""}`, done: job.done, total: Math.max(1, job.total),
-      rows: job.rows, bytes: job.bytes, failed: job.failed, canRetry: job.canRetry ?? job.failed > 0, failures: job.failures ?? [], state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
+      rows: job.rows, bytes: job.bytes, failed: job.failed, canRetry: job.canRetry ?? job.failed > 0, failures: job.failures ?? [],
+      billing: job.request.billing === "paid" ? "paid" : "free",
+      state, text, detail: (job.failed ? t("{done} of {total} done, {failed} failed", { done: job.done, total: job.total, failed: job.failed }) : t("{done} of {total} done", { done: job.done, total: job.total })) };
   });
 }
 
@@ -256,13 +323,28 @@ export function datasetFacts(set: Dataset): { adjustment?: string; bias?: string
 
 export type SourceStatus = "ok" | "untested" | "cooling" | "unreachable" | "needs-key" | "key-rejected" | "app-off" | "ended";
 
+export type SourceRole = "preferred" | "supplement" | "disabled";
+export type SourceCategoryId = "equities" | "crypto" | "fx_local" | "paid" | "reference";
+
+export interface StartupLaunchFailure {
+  id: string;
+  source: string;
+  sourceName: string;
+  code: string;
+  message: string;
+  openTarget: string;
+}
+
 export interface Source {
   id: string; name: string; status: SourceStatus; statusText: string; retrying?: boolean; needsAction?: boolean; key: "none" | "optional" | "required" | "local";
-  keySet?: boolean; enabled: boolean; paid: boolean; coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json>; configuredSecrets?: string[] };
+  keySet?: boolean; enabled: boolean; role?: SourceRole; defaultRole?: "preferred" | "supplement"; paid: boolean; usageBilled?: boolean;
+  hasCompetingOverlap?: boolean; category?: SourceCategoryId | null;
+  coverage: CoverageRow[]; settings: { schema: SettingSpec[]; values: Record<string, Json>; configuredSecrets?: string[] };
   lastTest: SourceTest | null;
 }
 export interface CoverageRow { scope: { markets?: string[]; venues?: string[]; assetClasses?: string[]; marketTypes?: string[] }; kind: string;
-  periods?: { timeframe: string; depth: string }[]; priceBases?: string[]; live: string; historyRole?: string; delisted?: boolean }
+  periods?: { timeframe: string; depth: string }[]; priceBases?: string[]; live: string; historyRole?: string; delisted?: boolean;
+  pointInTime?: boolean | null; statutoryLag?: boolean | null; completeness?: "full" | "partial" | null }
 export interface SettingSpec {
   name: string; label: string; type: string; secret: boolean; required: boolean;
   choices?: string[]; multiline?: boolean; default?: string | number | boolean | null;
@@ -270,13 +352,15 @@ export interface SettingSpec {
 
 export interface SourceRow {
   source: { sourceId: string; name: string }; state: string; problem: { code: string; message: string; status?: number | null; retryAt?: string | null } | null;
-  keyConfigured: boolean | null; paid: boolean; enabled: boolean; credentials: "none" | "optional" | "required"; localGateway: boolean;
+  keyConfigured: boolean | null; paid: boolean; usageBilled?: boolean; enabled: boolean; role?: SourceRole; defaultRole?: "preferred" | "supplement";
+  hasCompetingOverlap?: boolean; category?: SourceCategoryId | null;
+  credentials: "none" | "optional" | "required"; localGateway: boolean;
   coverage: CoverageRow[]; settings: Source["settings"];
   /** The last test, as write_source answered it. */
   lastTest: { tests: SourceTest[]; changed: boolean } | null;
 }
 export interface SelectionRow { market: string; kind: string; timeframes?: string; source: { sourceId: string; name: string } | null; reason: string }
-export interface SourcesAnswer { sources: SourceRow[]; selection: SelectionRow[] }
+export interface SourcesAnswer { sources: SourceRow[]; selection: SelectionRow[]; startupLaunchFailure?: StartupLaunchFailure | null }
 
 export function sourceOf(row: SourceRow): Source {
   const local = row.localGateway;
@@ -293,7 +377,9 @@ export function sourceOf(row: SourceRow): Source {
       : row.problem?.message ?? t("Unreachable");
   return { id: row.source.sourceId, name: t(row.source.name), status, statusText, retrying: Boolean(row.problem?.retryAt && status === "unreachable"),
     needsAction: status === "key-rejected" || status === "ended" || row.problem?.status === 403 || row.problem?.status === 451, key, keySet: row.keyConfigured ?? undefined, enabled: row.enabled,
-    paid: row.paid, coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null };
+    role: row.role, defaultRole: row.defaultRole, paid: row.paid, usageBilled: row.usageBilled,
+    hasCompetingOverlap: row.hasCompetingOverlap, category: row.category ?? null,
+    coverage: row.coverage, settings: row.settings, lastTest: row.lastTest?.tests[0] ?? null };
 }
 
 /** What a test answers: the round trip in milliseconds, or why it did not get through. */
@@ -413,6 +499,8 @@ export async function selectionsOf(ctx: ModuleContext, rows: Series[]): Promise<
     { series: rows.map(row => ({
       instrumentId: row.instrumentId,
       kind: row.storedKind,
+      capability: row.capability,
+      ...(row.sessionScope ? { sessionScope: row.sessionScope } : {}),
       timeframe: row.timeframe,
       priceBasis: row.priceBasis,
       importId: row.importId,
@@ -423,21 +511,45 @@ export async function selectionsOf(ctx: ModuleContext, rows: Series[]): Promise<
 }
 
 /** Market's public actions the panel calls run as platform tasks: the generated client answers the task's reference,
- *  and the panel waits for the task's own answer (platform.tasks.get), which is that action's output. */
+ *  and the panel waits for the task's own answer (platform.tasks.get), which is that action's output.
+ *  When `signal` aborts, actively cancels the backend platform task so paid downloads stop billing immediately. */
 export async function marketCall<K extends TaskAction>(ctx: ModuleContext, name: K, input: ContractTypes[K]["input"], signal?: AbortSignal): Promise<ContractTypes[K]["output"]> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const start = createClient(ctx)[name] as (value: ContractTypes[K]["input"]) => Promise<TaskRef>;
   const reference = await start(input);
+  const platform = Platform.createClient(ctx);
+  let cancelSent = false;
+  const cancelTask = async () => {
+    if (cancelSent) return;
+    cancelSent = true;
+    try {
+      await platform["tasks.cancel"]({ taskId: reference.taskId });
+    } catch (err) {
+      // Task may have already settled or backend may be unreachable while aborting.
+      console.debug("tasks.cancel failed during abort:", err);
+    }
+  };
   for (;;) {
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    const task = await Platform.createClient(ctx)["tasks.get"]({ taskId: reference.taskId });
+    if (signal?.aborted) {
+      await cancelTask();
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const task = await platform["tasks.get"]({ taskId: reference.taskId });
     if (task.state === "completed") return task.result as ContractTypes[K]["output"];
     if (task.state !== "running") throw task.error ?? { code: task.state, message: t("The {name} task was {state}", { name, state: task.state }) };
-    await new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
-      const onAbort = () => { clearTimeout(timer); reject(new DOMException("Aborted", "AbortError")); };
-      const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, 250);
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
+        const onAbort = () => { clearTimeout(timer); reject(new DOMException("Aborted", "AbortError")); };
+        const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, 250);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        await cancelTask();
+      }
+      throw err;
+    }
   }
 }
 

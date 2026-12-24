@@ -2,8 +2,8 @@
 import { language, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient } from "../../../market/public/ts/types";
 import type { ChartView } from "../engine/ChartView";
-import { drawResearch, layerPanes, matchesLayer } from "../engine/researchLayer";
-import type { ResearchLayer } from "../../public/ts/types";
+import { drawResearch, layerPanes, matchesLayer, type ResearchDrawHandle } from "../engine/researchLayer";
+import type { ResearchMarker } from "../../public/ts/types";
 import { chartColorsWith } from "../engine/theme";
 import type { FutureBars } from "../engine/timeMap";
 import {
@@ -14,8 +14,8 @@ import {
   type EventBadgeHit,
 } from "../engine/eventMarksPrimitive";
 import { post } from "../api";
-import { chartEntry, effectiveCutoff, focusChart, message, reportChartError } from "../store";
-import type { ChartDocument } from "../wire";
+import { chartEntry, clearChartError, effectiveCutoff, errorCodeOf, extractRemedyFromError, focusChart, isPaymentErrorRemedy, message, reportChartError } from "../store";
+import type { ChartDocument, StoredResearchLayer } from "../wire";
 import { isDailyOrLonger } from "./timeframes";
 
 const warmedEarningsInstruments = new Set<string>();
@@ -223,12 +223,40 @@ export class BindingEventsManager {
   }
 }
 
+export const MARKER_SLICE_LIMIT = 2_000;
+export const MARKER_SLICE_DEBOUNCE_MS = 150;
+
+export function hasExternalMarkers(layer: Pick<StoredResearchLayer, "hasMarkerFile" | "markerFile" | "markerCount" | "markers">): boolean {
+  if (layer.hasMarkerFile || layer.markerFile) return true;
+  return (layer.markerCount ?? 0) > 0 && (layer.markers?.length ?? 0) === 0;
+}
+
+export function computeViewportSliceBounds(
+  view: Pick<ChartView, "visibleBars" | "barTimes">,
+  fallbackTimes: readonly number[],
+): { start: number; end: number } | null {
+  const times = view.barTimes?.() ?? fallbackTimes;
+  if (!times.length) return null;
+  const shown = view.visibleBars();
+  const fromIdx = shown ? Math.max(0, Math.min(times.length - 1, shown.from)) : 0;
+  const toIdx = shown ? Math.max(fromIdx, Math.min(times.length - 1, shown.to)) : times.length - 1;
+  const start = times[fromIdx];
+  const end = times[toIdx];
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  const span = Math.max(60_000, end - start);
+  const pad = Math.round(span * 0.25);
+  return { start: Math.max(0, start - pad), end: end + pad };
+}
+
 export class BindingResearchManager {
-  private snapshots = new Map<string, ResearchLayer>();
+  private snapshots = new Map<string, StoredResearchLayer>();
   private researchRequest = "";
-  private clearResearch: (() => void) | null = null;
+  private clearResearch: ResearchDrawHandle | null = null;
   private researchDrawn = "";
   private readonly shownLayers = new Set<string>();
+  private markerTimer: ReturnType<typeof setTimeout> | null = null;
+  private markerSeq = 0;
+  private lastMarkerKey = "";
 
   constructor(
     private readonly ctx: ModuleContext,
@@ -241,7 +269,17 @@ export class BindingResearchManager {
     return document.layers.filter(layer => layer.visible && matchesLayer(layer, document.instrument.instrumentId, document.series.adjustment));
   }
 
+  private cancelMarkerSlice(): void {
+    if (this.markerTimer !== null) {
+      clearTimeout(this.markerTimer);
+      this.markerTimer = null;
+    }
+    this.markerSeq += 1;
+    this.lastMarkerKey = "";
+  }
+
   clearRendered(): void {
+    this.cancelMarkerSlice();
     this.clearResearch?.();
     this.clearResearch = null;
     this.researchDrawn = "";
@@ -280,13 +318,22 @@ export class BindingResearchManager {
     });
   }
 
+  private lastBarCount = 0;
+
   sync(view: ChartView, document: ChartDocument, force = false): void {
     const visible = this.visibleLayers(document);
     const entry = chartEntry(this.chartId);
     const bars = entry.feed.bars;
     const cutoffMs = effectiveCutoff(entry);
-    const key = JSON.stringify([this.researchRequest, bars.time.length, view.side, this.snapshots.size, cutoffMs]);
-    if (!force && key === this.researchDrawn) return;
+    const firstBar = bars.time.length ? bars.time[0] : null;
+    const paneLayoutKey = document.panes.map(p => p.id).join(",");
+    const shrunk = bars.time.length < this.lastBarCount;
+    const key = JSON.stringify([this.researchRequest, document.series.seriesId, firstBar, view.side, this.snapshots.size, cutoffMs, paneLayoutKey]);
+    if (!force && !shrunk && key === this.researchDrawn) {
+      this.lastBarCount = bars.time.length;
+      return;
+    }
+    this.lastBarCount = bars.time.length;
     this.clearRendered();
     this.researchDrawn = key;
     const loaded = visible.flatMap(item => (this.snapshots.has(item.version) ? [this.snapshots.get(item.version)!] : []));
@@ -295,6 +342,89 @@ export class BindingResearchManager {
         view, loaded, layerPanes(document.panes, visible),
         bars.time, bars.closeTime, chartColorsWith(document.display.appearance), cutoffMs,
       );
+      if (loaded.some(hasExternalMarkers)) {
+        this.scheduleViewportMarkers(view, document, true);
+      }
+    }
+  }
+
+  onVisibleRangeChanged(view: ChartView, document: ChartDocument | null): void {
+    if (!document || !this.clearResearch) return;
+    const visible = this.visibleLayers(document);
+    const loaded = visible.flatMap(item => (this.snapshots.has(item.version) ? [this.snapshots.get(item.version)!] : []));
+    if (!loaded.some(hasExternalMarkers)) return;
+    this.scheduleViewportMarkers(view, document, false);
+  }
+
+  private scheduleViewportMarkers(view: ChartView, document: ChartDocument, immediate: boolean): void {
+    if (this.markerTimer !== null) {
+      clearTimeout(this.markerTimer);
+      this.markerTimer = null;
+    }
+    const run = () => {
+      this.markerTimer = null;
+      void this.fetchViewportMarkers(view, document);
+    };
+    if (immediate) {
+      run();
+    } else {
+      this.markerTimer = setTimeout(run, MARKER_SLICE_DEBOUNCE_MS);
+    }
+  }
+
+  private async fetchViewportMarkers(view: ChartView, document: ChartDocument): Promise<void> {
+    if (this.isDisposed() || !this.clearResearch) return;
+    const visible = this.visibleLayers(document);
+    const externalLayers = visible
+      .map(item => this.snapshots.get(item.version))
+      .filter((layer): layer is StoredResearchLayer => Boolean(layer && hasExternalMarkers(layer) && layer.digest));
+    if (!externalLayers.length) return;
+    const entry = chartEntry(this.chartId);
+    const bounds = computeViewportSliceBounds(view, entry?.feed.bars.time ?? []);
+    if (!bounds) return;
+    const cutoffMs = effectiveCutoff(entry);
+    const sliceEnd = cutoffMs != null ? Math.min(bounds.end, cutoffMs) : bounds.end;
+    if (sliceEnd < bounds.start) {
+      this.clearResearch.setMarkers([]);
+      return;
+    }
+    const reqKey = JSON.stringify([externalLayers.map(l => l.digest), bounds.start, sliceEnd]);
+    if (reqKey === this.lastMarkerKey) return;
+    this.lastMarkerKey = reqKey;
+    const seq = ++this.markerSeq;
+    try {
+      const slices = await Promise.all(
+        externalLayers.map(layer =>
+          post(this.ctx, "/layers/markers", {
+            chartId: this.chartId,
+            digest: layer.digest!,
+            start: Math.round(bounds.start),
+            end: Math.round(sliceEnd),
+            limit: MARKER_SLICE_LIMIT,
+          }),
+        ),
+      );
+      if (this.isDisposed() || seq !== this.markerSeq || !this.clearResearch) return;
+      const merged: ResearchMarker[] = slices.flatMap(slice => slice.markers);
+      this.clearResearch.setMarkers(merged);
+      const currentEntry = chartEntry(this.chartId);
+      if (currentEntry?.error && !isPaymentErrorRemedy(currentEntry)) {
+        clearChartError(this.chartId);
+      }
+    } catch (error) {
+      if (seq === this.markerSeq) this.lastMarkerKey = "";
+      if (!this.isDisposed()) {
+        reportChartError(
+          this.chartId,
+          message(error),
+          () => {
+            this.lastMarkerKey = "";
+            void this.fetchViewportMarkers(view, document);
+          },
+          extractRemedyFromError(error),
+          errorCodeOf(error),
+        );
+      }
     }
   }
 }

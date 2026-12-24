@@ -98,13 +98,17 @@ function compact(value: number): string {
   return Math.abs(value) >= 1000 ? value.toFixed(0) : value.toFixed(2);
 }
 
-function elapsedLabel(milliseconds: number): string {
+export function elapsedLabel(milliseconds: number): string {
   const absolute = Math.abs(milliseconds);
   const days = absolute / 86_400_000;
   if (days >= 1) return `${days.toFixed(days >= 10 ? 0 : 1)}d`;
   const hours = absolute / 3_600_000;
   if (hours >= 1) return `${hours.toFixed(hours >= 10 ? 0 : 1)}h`;
-  return `${(absolute / 60_000).toFixed(0)}m`;
+  if (absolute < 60_000) return `${Math.round(absolute / 1000)}s`;
+  const totalSeconds = Math.round(absolute / 1000);
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
 function rangeReadout(type: OverlayType, points: readonly OverlayPoint[], bars: readonly Bar[] = [], settings?: OverlaySettings): OverlayReadout {

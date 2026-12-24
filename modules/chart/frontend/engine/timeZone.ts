@@ -55,13 +55,22 @@ export function dateText(zone: string, time: UtcMs): string {
 }
 
 /** What one bar's time reads as in a zone: date only for daily and longer bars, date and clock otherwise. */
-export function barTimeText(zone: string, time: UtcMs, dateOnly: boolean): string {
-  return dateOnly ? dateText(zone, time) : `${dateText(zone, time)}  ${clockText(zone, time)}`;
+export function barTimeText(zone: string, time: UtcMs, dateOnly: boolean, showSeconds = false): string {
+  return dateOnly ? dateText(zone, time) : `${dateText(zone, time)}  ${clockText(zone, time, showSeconds)}`;
 }
 
 /** Tick weights, the same scale as the engine's built-in time behaviour. */
-export const Weight = { Second: 10, Minute1: 20, Minute5: 21, Minute30: 22, Hour1: 30, Hour3: 31, Hour6: 32, Hour12: 33, Day: 50, Month: 60, Year: 70 } as const;
-const INTRADAY = [[1, Weight.Second], [60, Weight.Minute1], [300, Weight.Minute5], [1800, Weight.Minute30], [3600, Weight.Hour1], [10800, Weight.Hour3], [21600, Weight.Hour6], [43200, Weight.Hour12]] as const;
+export const Weight = {
+  Second: 10, Second5: 11, Second15: 12, Second30: 13,
+  Minute1: 20, Minute5: 21, Minute30: 22,
+  Hour1: 30, Hour3: 31, Hour6: 32, Hour12: 33,
+  Day: 50, Month: 60, Year: 70,
+} as const;
+const INTRADAY = [
+  [1, Weight.Second], [5, Weight.Second5], [15, Weight.Second15], [30, Weight.Second30],
+  [60, Weight.Minute1], [300, Weight.Minute5], [1800, Weight.Minute30],
+  [3600, Weight.Hour1], [10800, Weight.Hour3], [21600, Weight.Hour6], [43200, Weight.Hour12],
+] as const;
 
 /** How significant the step from `previous` to `current` is on the wall clock of the zone they were read in. */
 export function tickWeight(current: Date, previous: Date): number {
@@ -73,13 +82,14 @@ export function tickWeight(current: Date, previous: Date): number {
   return 0;
 }
 
-/** Tick label for a weight: year, month name, day of month, or clock. */
-export function tickText(zone: string, time: UtcMs, weight: number, dateOnly: boolean): string {
+/** Tick label for a weight: year, month name, day of month, or clock (with `:SS` on sub-minute scales). */
+export function tickText(zone: string, time: UtcMs, weight: number, dateOnly: boolean, showSeconds = false): string {
   const wall = wallClock(zone, time);
   if (weight >= Weight.Year) return String(wall.getUTCFullYear());
   if (weight >= Weight.Month) return month.format(wall);
   if (weight >= Weight.Day || dateOnly) return String(wall.getUTCDate());
-  return `${two(wall.getUTCHours())}:${two(wall.getUTCMinutes())}`;
+  const base = `${two(wall.getUTCHours())}:${two(wall.getUTCMinutes())}`;
+  return showSeconds || weight < Weight.Minute1 ? `${base}:${two(wall.getUTCSeconds())}` : base;
 }
 
 /** The zone's short name right now (`UTC−5`), for the bottom bar clock. */

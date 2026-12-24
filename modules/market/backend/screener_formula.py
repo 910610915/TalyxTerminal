@@ -13,6 +13,7 @@ import numpy as np
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
+from .financials_eval import LIVE_QUOTE_ONLY_FIELDS, STANDARD_FINANCIAL_SET
 from .screener_parts.ast_eval import eval_formula_ast as _eval_formula_ast
 from .screener_parts.ast_eval import to_bool_mask as _to_bool_mask
 from .screener_parts.presets import (
@@ -24,25 +25,6 @@ from .screener_parts.presets import (
 from .screener_parts.presets import (
     PRESETS_BY_ID as PRESETS_BY_ID,
 )
-
-# Canonical financial metric aliases -> source concepts (SEC + Eastmoney + generic)
-FINANCIAL_ALIASES: dict[str, tuple[str, ...]] = {
-    "roe": ("roe", "ROE", "return_on_equity", "ReturnOnEquity"),
-    "revenue": ("revenue", "Revenues", "us-gaap:Revenues", "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax", "TOTAL_OPERATE_INCOME"),
-    "net_income": ("net_income", "NetIncomeLoss", "us-gaap:NetIncomeLoss", "PARENT_NETPROFIT"),
-    "rev_yoy": ("rev_yoy", "revenue_yoy", "TOTAL_OPERATE_INCOME_YOY"),
-    "net_yoy": ("net_yoy", "net_income_yoy", "PARENT_NETPROFIT_YOY"),
-    "eps": ("eps", "EarningsPerShareDiluted", "us-gaap:EarningsPerShareDiluted", "BASIC_EPS"),
-    "gross_margin": ("gross_margin", "GrossMargin", "XSMLL"),
-    "net_margin": ("net_margin", "NetMargin", "XSJLL"),
-    "debt_ratio": ("debt_ratio", "DebtToAssets", "ZCFZL"),
-    "pe": ("pe", "pe_ttm", "PE"),
-    "pe_ttm": ("pe_ttm", "pe", "PE"),
-    "pb": ("pb", "pb_mrq", "PB"),
-    "pb_mrq": ("pb_mrq", "pb", "PB"),
-    "div_yield": ("div_yield", "dividend_yield", "dy"),
-    "market_cap": ("market_cap", "cap", "MARKET_CAP"),
-}
 
 PRICE_FIELDS = frozenset({"open", "high", "low", "close"})
 SERIES_FIELDS = frozenset({
@@ -184,7 +166,7 @@ def _analyze_name(name: str, req: _FormulaRequirements) -> None:
         if name not in ("open", "high", "low", "close", "volume", "turnover"):
             req.needs_history = True
             req.lookback_bars = max(req.lookback_bars, 2)
-    elif name in FINANCIAL_ALIASES or name.startswith("fin_") or ":" in name:
+    elif name in STANDARD_FINANCIAL_SET or name.startswith(("raw:", "fin_")) or ":" in name:
         req.financial_metrics.add(name)
 
 
@@ -269,9 +251,9 @@ class _EvalContext:
                 snap_f = np.asarray(snap, dtype=np.float64)
                 fin_f = np.asarray(fin, dtype=np.float64)
                 merged = (
-                    np.where(np.isfinite(fin_f), fin_f, snap_f)
+                    fin_f
                     if self.is_historical
-                    else np.where(np.isfinite(snap_f), snap_f, fin_f)
+                    else np.where(np.isfinite(fin_f), fin_f, snap_f)
                 )
                 self._merged_metrics[name] = merged
                 return merged
@@ -296,8 +278,8 @@ class _EvalContext:
 
 
 __all__ = [
-    "FINANCIAL_ALIASES",
     "INDICATOR_FUNCS",
+    "LIVE_QUOTE_ONLY_FIELDS",
     "OFFICIAL_PRESETS",
     "PRESETS",
     "PRESETS_BY_ID",
@@ -305,6 +287,7 @@ __all__ = [
     "SCRIPT_SIGNATURE_HINT",
     "SERIES_FIELDS",
     "SNAPSHOT_ONLY_FIELDS",
+    "STANDARD_FINANCIAL_SET",
     "_EvalContext",
     "_FormulaRequirements",
     "_eval_formula_ast",
