@@ -74,6 +74,8 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 
 **[Developer](modules/developer/README.md): where modules and indicators are written.** Code, documentation and examples in one place, with Node-free Python hot reload and breakpoint debugging in VS Code. See the [Module Development Guide](docs/developer-guide.md).
 
+<p align="center"><img src=".github/assets/screenshot-developer.png" alt="Developer portal home"></p>
+
 ## Community modules
 
 Community-built modules use the same public contracts as official modules. Browse all community modules and contributors — or submit your own — in [docs/community-modules.md](docs/community-modules.md).

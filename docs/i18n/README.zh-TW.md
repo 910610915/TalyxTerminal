@@ -66,13 +66,15 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="正在工作的 Bot"></p>
 
 **[Market](../../modules/market/README.md)：即時市場面板與所有行情資料的地基。** 其他模組都向 Market 要資料；資料從哪來、怎麼存，是 Market 的事。
-- 涵蓋全球、美股、A 股、港股與加密貨幣的即時總覽和熱力雲圖，含漲跌廣度、產業板塊圖、財報、異動榜與自選股
+- 涵蓋全球、美股、A 股、港股、台股與加密貨幣的即時總覽和熱力雲圖，含漲跌廣度、產業板塊圖、三大法人淨買賣、財報、異動榜與自選股
 - 支援自訂公式的全市場選股器，以及整合總經數據、財報與新聞的事件日曆
-- 開箱即用的免費資料來源，並支援連接本機 MetaTrader 5（外匯、黃金、股指與 CFD）；讀資料先讀本機、離線可用，填上付費資料來源的金鑰即可自動切換
+- 開箱即用的免費資料來源（含免金鑰台灣證交所/櫃買官方源），並支援連接本機 MetaTrader 5（外匯、黃金、股指與 CFD）；讀資料先讀本機、離線可用，填上付費資料來源的金鑰即可自動切換
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 美股總覽與標普 500 熱力雲圖"></p>
 
 **[Developer](../../modules/developer/README.md)：寫模組與指標的地方。** 程式碼、文件與範例放在一起，支援免 Node 的 Python 模組熱重載與 VS Code 中斷點除錯。詳見 [模組開發指南](../developer-guide.md)（英文）。
+
+<p align="center"><img src="../../.github/assets/screenshot-developer.png" alt="Developer 開發者首頁"></p>
 
 ## 社群模組
 

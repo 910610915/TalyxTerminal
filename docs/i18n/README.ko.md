@@ -66,13 +66,15 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="작업 중인 Bot"></p>
 
 **[Market](../../modules/market/README.md): 실시간 시장 워크스페이스이자 모든 시장 데이터의 토대.** 다른 모듈은 Market에 데이터를 요청합니다. 데이터의 출처와 저장 방식은 Market이 맡습니다.
-- 글로벌, 미국 주식, 중국 A주, 홍콩 주식, 암호화폐의 실시간 개요와 히트맵. 등락 폭, 업종 트리맵, 실적 일정, 급등락 종목, 관심종목을 한 화면에서 확인
+- 글로벌, 미국 주식, 중국 A주, 홍콩 주식, 대만 주식, 암호화폐의 실시간 개요와 히트맵. 등락 폭, 업종 트리맵, 3대 기관 순매수 동향, 실적 일정, 급등락 종목, 관심종목을 한 화면에서 확인
 - 사용자 정의 수식을 지원하는 전 시장 스크리너와 거시지표·실적·뉴스 이벤트 캘린더
-- 바로 쓸 수 있는 무료 데이터 소스와 로컬 MetaTrader 5(외환·금·지수·CFD) 연동. 로컬 저장 우선으로 오프라인에서도 사용할 수 있으며 유료 API 키를 추가하면 자동으로 전환됩니다
+- 바로 쓸 수 있는 무료 데이터 소스(API 키가 필요 없는 대만 TWSE/TPEx 공식 소스 포함)와 로컬 MetaTrader 5(외환·금·지수·CFD) 연동. 로컬 저장 우선으로 오프라인에서도 사용할 수 있으며 유료 API 키를 추가하면 자동으로 전환됩니다
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 개요와 S&P 500 히트맵"></p>
 
 **[Developer](../../modules/developer/README.md): 모듈과 지표를 작성하는 곳.** 코드, 문서, 예제가 한곳에 있고 Node.js 없이 Python 핫 리로드 및 VS Code 중단점 디버깅을 지원합니다. 자세한 내용은 [모듈 개발 가이드](../developer-guide.md)(영문)를 참고하세요.
+
+<p align="center"><img src="../../.github/assets/screenshot-developer.png" alt="Developer 홈 화면"></p>
 
 ## 커뮤니티 모듈
 

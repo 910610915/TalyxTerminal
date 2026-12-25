@@ -66,13 +66,15 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="作業中の Bot"></p>
 
 **[Market](../../modules/market/README.md)：ライブ市場ワークスペースとすべての市場データの土台。** 他のモジュールは Market にデータを求めます。データの出どころと保存方法は Market の仕事です。
-- グローバル、米国株、中国 A 株、香港株、暗号資産のライブ概況とヒートマップ。騰落レシオ、セクターツリーマップ、決算、値上がり・値下がりランキング、ウォッチリストをひとまとめに表示
+- グローバル、米国株、中国 A 株、香港株、台湾株、暗号資産のライブ概況とヒートマップ。騰落レシオ、セクターツリーマップ、三大法人売買動向、決算、値上がり・値下がりランキング、ウォッチリストをひとまとめに表示
 - カスタム数式が使える全市場スクリーナーと、経済指標・決算・ニュースを扱うイベントカレンダー
-- すぐに使える無料データソースに加え、ローカル MetaTrader 5（FX・金・株価指数・CFD）にも対応。保存済みデータはオフラインでも利用でき、有料 API キーを追加すれば自動で切り替わります
+- すぐに使える無料データソース（キー不要の台湾 TWSE/TPEx 公式ソースを含む）に加え、ローカル MetaTrader 5（FX・金・株価指数・CFD）にも対応。保存済みデータはオフラインでも利用でき、有料 API キーを追加すれば自動で切り替わります
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Market 概況と S&P 500 ヒートマップ"></p>
 
 **[Developer](../../modules/developer/README.md)：モジュールとインジケーターを書く場所。** コード、ドキュメント、サンプルが一か所に。Node.js 不要の Python ホットリロードと VS Code ブレークポイントデバッグに対応します。詳しくは [モジュール開発ガイド](../developer-guide.md)（英語）をご覧ください。
+
+<p align="center"><img src="../../.github/assets/screenshot-developer.png" alt="Developer ホーム画面"></p>
 
 ## コミュニティモジュール
 

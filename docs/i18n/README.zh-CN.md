@@ -74,6 +74,8 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 
 **[Developer](../../modules/developer/README.md)：写模块和指标的地方。** 代码、文档和示例放在一起，支持免 Node 的 Python 模块热重载和 VS Code 断点调试。详见 [模块开发指南](../developer-guide.md)（英文）。
 
+<p align="center"><img src="../../.github/assets/screenshot-developer.png" alt="Developer 开发者首页"></p>
+
 ## 社区模块
 
 社区开发者编写的模块与官方模块使用完全相同的公开契约。查看全部社区模块与作者，或提交你的模块：[docs/community-modules.md](../community-modules.md)。

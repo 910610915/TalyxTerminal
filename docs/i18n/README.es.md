@@ -66,13 +66,15 @@ El diseño se describe en [docs/architecture.md](../architecture.md) (en inglés
 <p align="center"><img src="../../.github/assets/screenshot-bot.png" alt="Un bot trabajando"></p>
 
 **[Market](../../modules/market/README.md): espacio de mercado en tiempo real y base de todos los datos.** Los demás módulos piden los datos a Market; de dónde vienen y cómo se guardan es cosa de Market.
-- Vistas generales y mapas de calor en vivo para mercados globales, EE. UU., acciones A de China, Hong Kong y criptomonedas, con amplitud de mercado, treemaps sectoriales, resultados, valores destacados y listas de seguimiento
+- Vistas generales y mapas de calor en vivo para mercados globales, EE. UU., acciones A de China, Hong Kong, Taiwán y criptomonedas, con amplitud de mercado, treemaps sectoriales, flujos de los Tres Grandes Inversores Institucionales, resultados, valores destacados y listas de seguimiento
 - Buscador de todo el mercado con fórmulas personalizadas y calendario de eventos con publicaciones macroeconómicas, resultados y noticias
-- Fuentes gratuitas desde el primer momento e integración local con MetaTrader 5 (divisas, oro, índices y CFD); lecturas locales primero para trabajar sin conexión y cambio automático al añadir claves de pago
+- Fuentes gratuitas desde el primer momento (incluidas TWSE/TPEx sin clave para Taiwán) e integración local con MetaTrader 5 (divisas, oro, índices y CFD); lecturas locales primero para trabajar sin conexión y cambio automático al añadir claves de pago
 
 <p align="center"><img src="../../.github/assets/screenshot-market.png" alt="Vista general de Market y mapa de calor del S&P 500"></p>
 
 **[Developer](../../modules/developer/README.md): donde se escriben módulos e indicadores.** Código, documentación y ejemplos en un mismo lugar, con recarga en caliente de módulos Python sin Node.js y depuración en VS Code. Consulta la [Guía de desarrollo de módulos](../developer-guide.md) (en inglés).
+
+<p align="center"><img src="../../.github/assets/screenshot-developer.png" alt="Inicio de Developer"></p>
 
 ## Módulos de la comunidad
 
