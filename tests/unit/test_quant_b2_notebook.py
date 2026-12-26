@@ -158,6 +158,11 @@ def test_q_data_cancels_task_on_keyboard_interrupt(monkeypatch):
 # ── 3. q.run() & q.backtest(): taskId polling, KeyboardInterrupt cancel, per-run staging
 
 def test_q_backtest_polls_task_stages_temp_signal_in_private_dir_and_cleans_up(tmp_path, monkeypatch):
+    # pytest's default tmp_path itself lives under the system temp directory.
+    # Keep the simulated system temp and the private run directory disjoint.
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
     staging = tmp_path / "data" / "run-staging" / "rtok-99"
     monkeypatch.setenv("TALYX_RUN_STAGING_DIR", str(staging))
 
