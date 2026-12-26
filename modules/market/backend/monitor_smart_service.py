@@ -202,6 +202,44 @@ class SmartService:
         )
         return sina_days(data)
 
+    async def review(self, data):
+        """On demand only. Reproduce a legacy event without touching live lanes or notifications."""
+        event = next((e for e in self.saved.get("events", [])
+                      if all(e.get(k) == data.get(k) for k in ("symbol", "time", "rule"))), None)
+        if not event or event.get("evidence"):
+            return {"error": "该记录不可复核"}
+        try:
+            return await asyncio.wait_for(self._review(event), 12)
+        except Exception:
+            LOG.debug("Legacy alert review unavailable", exc_info=True)
+            return {"error": "原行情源不可用或历史分钟线不足，无法复核。"}
+
+    async def _review(self, event):
+        at = datetime.fromtimestamp(event["time"] / 1000, CN)
+        i = INDEX[at.strftime("%H:%M")]
+        date = at.date().isoformat()
+        code = code_of(event["symbol"])
+        _, label, source, *_ = event["rule"].split(" · ")
+        days = await self.sina(code, 1400)
+        if source.startswith("新浪"):
+            name, rows = "sina", prefix(days[date], i)
+        elif source == "腾讯" and self.market.registry.enabled("tencent"):
+            payload = await self.market.egress.json(
+                "tencent", MINUTES_URL, params={"param": f"{code},m1,,240"}, timeout=5,
+            )
+            name, rows = "tx", tencent_rows(payload, code, date, i)
+        else:
+            return {"error": "原行情源不可用，无法复核。"}
+
+        def replay():
+            lane = Lane(baseline(days, date))
+            for hit in lane.consume(name, rows, i):
+                if hit["i"] == i and hit["label"] == label and hit["price"] == event["price"]:
+                    return {"evidence": lane.stream.base.evidence(hit)}
+            return {"error": "历史分钟线与原记录的触发价或类型不符，保留原记录。"}
+
+        return await asyncio.to_thread(replay)
+
     async def step(self, s, i, day, epoch):
         try:
             date = datetime.fromtimestamp(day / 1000, CN).date().isoformat()
@@ -297,6 +335,10 @@ class SmartService:
                     continue
                 close = minutes(day)[j] + MINUTE
                 late = j < i or now - close >= MINUTE
+                try:
+                    e["evidence"] = lane.stream.base.evidence(e)
+                except Exception:
+                    LOG.debug("Could not capture alert evidence", exc_info=True)
                 self.batch.setdefault(j, []).append(
                     dict(e, code=s, time=close, late=late)
                 )
@@ -353,6 +395,7 @@ class SmartService:
                         price=e["price"],
                         rule=label,
                         level=e["level"],
+                        evidence=e.get("evidence"),
                     )
                 )
                 delivered.append(self.saved["events"][-1])

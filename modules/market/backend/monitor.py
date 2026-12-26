@@ -126,6 +126,8 @@ class Monitor:
             return await self.push.save(data.get("config"))
         if action == "pushReceipts":
             return await self.push.receipts()
+        if action == "reviewAlert":
+            return await self.smart.review(data)
         if action == "smart":
             return self.smart.configure(data.get("mode"))
         if action == "search":

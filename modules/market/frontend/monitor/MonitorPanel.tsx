@@ -202,7 +202,7 @@ export function MonitorPanel({ctx}: {ctx: ModuleContext}) {
     {(offline || snap.error || (error && !editing)) && <em role="alert" className="mn-warning">{offline ? "行情服务断开，正在重试" : (!editing && error) || snap.error}</em>}
     <TxSplit sideLabel="提醒记录" sidePosition="end" min={300} max={535}
       mainMin={showList ? 880 : 650} width={panelWidth} onWidth={setPanelWidth} sideHidden={!history}
-      side={<AlertHistory events={events} stocks={stocks} visible={visible} close={() => toggleHistory(false)}
+      side={<AlertHistory ctx={ctx} events={events} stocks={stocks} visible={visible} close={() => toggleHistory(false)}
         focus={symbol => {
           const from = views.single ? views.symbol : leaves(tree).find(leaf => leaf.tabs.includes(symbol))?.active;
           focus(symbol);

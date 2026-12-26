@@ -77,18 +77,10 @@ class Detector:
         self.prev = (0, False)
         self.last = {}
 
-    def push(self, i, bar):
-        checked(
-            isinstance(bar, Bar) and i == len(self.rows) and 0 <= i < len(GRID),
-            "missing, duplicate or out-of-order bar",
-        )
-        self.rows.append(bar)
-        if i < 5:
-            return None
-        if i == 120:
-            self.last.clear()
-            self.prev = (0, False)
+    def measures(self, i):
+        """Use only the closed prefix ending at i, including during catch-up."""
         rows = self.rows
+        bar = rows[i]
         ref = self.normals[i]
         one, five = move(rows, i, 1), move(rows, i, 5)
         # Minimum two price increments for low-priced names.
@@ -104,6 +96,36 @@ class Detector:
         prev_vol = ref.exact if opening else sum(v.volume for v in rows[i - 5 : i]) / 5
         recent = bar.volume / prev_vol if prev_vol else None
         typical = recent if opening else (bar.volume / ref.vol if ref.vol else None)
+        return one, five, t1, t5, prev_vol, recent, typical
+
+    def evidence(self, event):
+        i = event["i"]
+        one, five, t1, t5, base, recent, typical = self.measures(i)
+        opening = 120 <= i < 125
+        history = self.normals[i].exact if opening else self.normals[i].vol
+        return dict(
+            kind=event["kind"], side=event["side"], stage=event.get("stage"),
+            one=one, two=move(self.rows, i, 2), five=five, t1=t1, t5=t5,
+            from1=self.rows[i - 1].close, from5=self.rows[i - 5].close,
+            volume=self.rows[i].volume, baseline=base, history=history,
+            recent=recent, typical=typical, opening=opening,
+            high5=max(x.close for x in self.rows[i - 5:i]),
+            low5=min(x.close for x in self.rows[i - 5:i]),
+        )
+
+    def push(self, i, bar):
+        checked(
+            isinstance(bar, Bar) and i == len(self.rows) and 0 <= i < len(GRID),
+            "missing, duplicate or out-of-order bar",
+        )
+        self.rows.append(bar)
+        if i < 5:
+            return None
+        if i == 120:
+            self.last.clear()
+            self.prev = (0, False)
+        one, five, t1, t5, prev_vol, recent, typical = self.measures(i)
+        ref = self.normals[i]
         loud = (
             recent is not None
             and typical is not None

@@ -107,6 +107,18 @@ export const styles = `
 .mn-level[data-important=true] { background:var(--tx-ember-line); color:var(--tx-ember-text) }
 .mn-detail { line-height:1.72; border-top:1px solid var(--tx-line-2); padding:10px 0 12px; display:grid; gap:6px; color:var(--tx-text-2) }
 .mn-detail b,.mn-detail a { color:var(--tx-text) }
+.mn-evidence { display:grid; gap:9px; font-size:12px; line-height:1.6 }
+.mn-evidence .mn-history-line b { font-size:13px }
+.mn-evidence .mn-moves { display:grid; grid-template-columns:repeat(3,1fr); background:var(--tx-panel); padding:9px 0; border-radius:7px; border:1px solid var(--tx-line) }
+.mn-moves span { display:grid; text-align:center; line-height:1.5 }
+.mn-moves span + span { border-left:1px solid var(--tx-line) }
+.mn-moves strong { font-size:14px; font-weight:600 }
+.mn-reason { color:var(--tx-text); font-size:13px }
+.mn-evidence dl { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 9px; padding:9px 0; margin:0; border-block:1px solid var(--tx-line) }
+.mn-evidence dd { text-align:right; margin:0; color:var(--tx-text); font-weight:500 }
+.mn-evidence small,.mn-context { font-size:12px; line-height:1.6 }
+.mn-detail .mn-evidence button { justify-self:start; border:1px solid var(--tx-ember-line); background:var(--tx-ember-wash) }
+.mn-context { border-top:1px solid var(--tx-line); padding-top:9px; margin-top:3px }
 .mn-detail .mn-clue { margin:6px 0; border-left:2px solid var(--tx-line-2); padding-left:10px }
 .mn .mn-detail button { color:var(--tx-ember-text); font-size:12px; padding:2px 7px; height:26px }
 .mn-history-foot { padding:12px 16px; font-size:12px; color:var(--tx-text-2) }

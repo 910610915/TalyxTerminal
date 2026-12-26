@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { TxButton, TxInspector, TxSegmented } from "@talyx/sdk";
+import { AlertEvidence } from "./AlertEvidence";
+import { type ModuleContext, TxButton, TxInspector, TxSegmented } from "@talyx/sdk";
 import { stamp, type Snapshot } from "./types";
 
 type Alert = Snapshot["events"][number];
@@ -12,8 +13,8 @@ function eventId(e: Alert) {
   return [e.symbol, e.time, e.rule].join("|");
 }
 
-export function AlertHistory({events, stocks, visible, close, focus}: {
-  events: Alert[]; stocks: Snapshot["config"]["stocks"]; visible: string[];
+export function AlertHistory({ctx, events, stocks, visible, close, focus}: {
+  ctx: ModuleContext; events: Alert[]; stocks: Snapshot["config"]["stocks"]; visible: string[];
   close(): void; focus(symbol: string): void;
 }) {
   const [filter, setFilter] = useState<Filter>("all");
@@ -40,7 +41,9 @@ export function AlertHistory({events, stocks, visible, close, focus}: {
           {e.failed && <em>系统通知失败</em>}
         </TxButton>
         {open && <div className="mn-detail">
+          {e.level != null && <AlertEvidence ctx={ctx} event={e}/>}
           {info ? <>
+            <small className="mn-context">同期市场与消息</small>
             <b>{info.verdict}</b>
             {info.lines.map((line, i) => <div key={i}>{line}</div>)}
             {info.clues.map((x, i) => <div className="mn-clue" key={i}>
@@ -48,7 +51,7 @@ export function AlertHistory({events, stocks, visible, close, focus}: {
               {x.url ? <a href={x.url} target="_blank" rel="noopener noreferrer">{x.title} ↗</a> : x.title}
               <div>{x.reason}</div></div>)}
             {info.clues.length > 0 && <small>仅用预警时已收录的线索。关注度不代表涨跌概率，相关性不代表因果。</small>}
-          </> : <div>触发价 {e.price.toFixed(2)} 元 · {e.rule}</div>}
+          </> : e.level == null && <div>触发价 {e.price.toFixed(2)} 元 · {e.rule}</div>}
           <div className="mn-history-line"><small>{e.symbol}</small><span className="mn-spacer"/>
             {stocks[e.symbol] ? <TxButton variant="quiet" onClick={() => focus(e.symbol)}>切换到该股 ↗</TxButton>
               : <small>已移出盯盘</small>}</div>
