@@ -19,10 +19,12 @@ import pyarrow.compute as pc
 from talyx_sdk.columns import TextColumn
 from talyx_sdk.i18n import t
 
-from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
+from vocabulary.identity import normalize_timeframe, timeframe_divides, timeframe_nanoseconds
 
 from . import calendars
-from .common import DAY_NS, MarketError
+from .common import DAY_NS, NS, MarketError
+
+MINUTE_NS = 60 * NS
 
 BAR_COLUMNS = ("time", "close_time", "open", "high", "low", "close", "volume")
 OPTIONAL_BAR_COLUMNS = ("turnover", "buyVolume", "sellVolume", "delta", "poc", "spread")
@@ -195,17 +197,9 @@ def is_intraday(timeframe: str) -> bool:
 def divides(base: str, target: str, calendar_id: str) -> bool:
     """True when bars of ``target`` are whole groups of ``base`` bars.
 
-    Days and longer are groups of days; on a 24/7 calendar a UTC day is also a group of intraday bars that
-    divide it (a venue whose own days are not cut at UTC midnight gives no daily bars).
+    Delegates divisibility and sub-minute (< 1m) isolation to ``vocabulary.identity.timeframe_divides``.
     """
-    base, target = normalize_timeframe(base), normalize_timeframe(target)
-    if base == target:
-        return True
-    b, t = timeframe_nanoseconds(base), timeframe_nanoseconds(target)
-    if not is_intraday(target):
-        return base == "1d" or (calendars.canonical(calendar_id) == calendars.CONTINUOUS and is_intraday(base)
-                                and DAY_NS % b == 0)
-    return b is not None and t is not None and b < t and t % b == 0
+    return timeframe_divides(base, target, continuous=(calendars.canonical(calendar_id) == calendars.CONTINUOUS))
 
 
 def aggregate(columns: Columns, base: str, target: str, calendar_id: str, scope: str = "regular") -> Columns:
@@ -225,13 +219,10 @@ def aggregate(columns: Columns, base: str, target: str, calendar_id: str, scope:
             keys = times - times % step
             closes = keys + step
         else:
-            opens, ends = calendars.bar_grid(calendar_id, target, int(times[0]) - step, int(times[-1]) + 1, scope)
-            if not len(opens):
+            valid, keys, closes = calendars.bar_slots(calendar_id, target, times, scope)
+            if not len(keys):
                 return take(columns, slice(0, 0))
-            slot = np.searchsorted(opens, times, "right") - 1
-            valid = (slot >= 0) & (times < ends[slot])
             columns = take(columns, valid)
-            keys, closes = opens[slot[valid]], ends[slot[valid]]
     else:
         keys = calendars.period_starts(calendar_id, target, times)
         # A day or longer closes when its period ends, not at its last base row: one still going on is not closed.
@@ -272,9 +263,11 @@ def group(columns: Columns, keys: np.ndarray, closes: np.ndarray) -> Columns:
             # Point of control (modal price level) is not additive across lower timeframes.
             result[name] = np.full(len(starts), np.nan, dtype=np.float64)
         elif name == "spread":
-            present = np.add.reduceat((~np.isnan(values)).astype(np.int64), starts) > 0
-            clean = np.where(np.isnan(values), np.inf, values)
-            result[name] = np.where(present, np.fmin.reduceat(clean, starts), np.nan)
+            valid = ~np.isnan(values)
+            counts = np.add.reduceat(valid.astype(np.int64), starts)
+            totals = np.add.reduceat(np.where(valid, values, 0.0), starts)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                result[name] = np.where(counts > 0, totals / counts, np.nan)
         elif name in ("volume", "count") or name.endswith("volume"):
             present = np.add.reduceat((~np.isnan(values)).astype(np.int64), starts) > 0
             total = np.add.reduceat(np.nan_to_num(values), starts)

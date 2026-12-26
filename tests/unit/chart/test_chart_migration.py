@@ -128,7 +128,7 @@ class _FakeCtx:
 def test_chart_migration_declaration_paths():
     spec = entry.module.migration
     assert spec is not None
-    assert entry.module.format_version == 2
+    assert entry.module.format_version == 3
     assert spec.replace_paths == (
         "data/chart.db",
         "data/pinned_code",
@@ -220,7 +220,7 @@ def test_chart_export_clears_fired_and_copies_pinned_indicators_and_both_sound_p
 
     ctx = _FakeCtx(data_dir, user_dir)
     inspected = asyncio.run(migration.inspect_export(ctx))
-    assert inspected.formatVersion == 2
+    assert inspected.formatVersion == 3
     assert inspected.estimatedBytes > 0
     assert len(inspected.extras) == 1
     assert inspected.extras[0].id == "research_layers"
@@ -229,7 +229,7 @@ def test_chart_export_clears_fired_and_copies_pinned_indicators_and_both_sound_p
 
     dest = tmp_path / "bundle"
     meta = asyncio.run(migration.export_bundle(ctx, dest, []))
-    assert meta.formatVersion == 2
+    assert meta.formatVersion == 3
     assert meta.includedExtras == []
 
     # Exported DB keeps charts, templates, alerts, clears fired/changes, and strips layers when unselected
@@ -288,14 +288,20 @@ def test_chart_inspect_import_and_v1_to_v2_upgrade(tmp_path: Path):
     v1_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 1}))
     assert v1_preview.compatible is True
     assert v1_preview.willUpgrade is True
-    assert v1_preview.currentFormatVersion == 2
+    assert v1_preview.currentFormatVersion == 3
 
     v2_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 2}))
     assert v2_preview.compatible is True
-    assert v2_preview.willUpgrade is False
+    assert v2_preview.willUpgrade is True
+    assert v2_preview.currentFormatVersion == 3
+
+    v3_preview = asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 3}))
+    assert v3_preview.compatible is True
+    assert v3_preview.willUpgrade is False
+    assert v3_preview.currentFormatVersion == 3
 
     with pytest.raises(ContractError) as exc_info:
-        asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 3}))
+        asyncio.run(migration.inspect_import(ctx, tmp_path / "stage", {"formatVersion": 4}))
     assert exc_info.value.code == "data_too_new"
 
     # Simulate an older v1 chart.db with an inline ResearchLayer upgraded to v2 on Host boot
@@ -327,7 +333,7 @@ def test_chart_inspect_import_and_v1_to_v2_upgrade(tmp_path: Path):
 
     steps = {ver: (lambda s=step: s(ctx)) for ver, step in entry.module.format_steps.items()}
     reached = asyncio.run(upgrade.bring_up_to_date(data_dir, entry.module.format_version, steps))
-    assert reached == [2]
+    assert reached == [2, 3]
 
     upgraded_store = Store(data_dir / "chart.db")
     try:
@@ -612,3 +618,109 @@ def test_chart_post_import_prunes_unreferenced_research_layers_while_preserving_
 
     asyncio.run(migration.post_import(ctx, PostImportContext(includedExtras=[])))
     assert list(layers_dir.iterdir()) == []
+
+
+def test_chart_v2_to_v3_backfills_null_alert_fired_condition_idempotently_and_enforces_required_str(tmp_path: Path):
+    """Genuine v2 chart.db with condition IS NULL alert firing rows upgrades cleanly to v3, satisfies required AlertFired.condition: str, and is idempotent."""
+    from pydantic import ValidationError
+
+    from modules.chart.backend import models
+    from modules.chart.backend.store import migrate_v2_to_v3
+
+    data_dir = tmp_path / "data" / "modules" / "chart"
+    user_dir = tmp_path / "user" / "module-files" / "chart"
+    data_dir.mkdir(parents=True)
+    user_dir.mkdir(parents=True)
+
+    # AlertFired.condition is strictly required str (None is rejected)
+    with pytest.raises(ValidationError):
+        models.AlertFired.model_validate({
+            "alertId": "al-1",
+            "instrumentId": "vi2_11111111111111111111111111111111",
+            "triggeredAt": "1700000000000000000",
+            "barOpen": "1700000000000000000",
+            "condition": None,
+            "openTarget": {"module": "chart", "panelType": "main", "objectId": "alert:al-1"},
+        })
+
+    # Construct genuine v2 chart.db where fired.condition allows NULL and has legacy NULL rows
+    db_path = data_dir / "chart.db"
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.execute(
+            "CREATE TABLE fired (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, "
+            "alert TEXT NOT NULL, workspace TEXT NOT NULL, at INTEGER NOT NULL, condition TEXT, "
+            "record TEXT NOT NULL, cleared INTEGER NOT NULL DEFAULT 0)"
+        )
+        rec_null = {"id": "fi-null", "alertId": "al-1", "at": 1700000001000, "barTime": 1700000000000,
+                    "instrumentId": "vi2_11111111111111111111111111111111", "symbol": "US:AAPL", "message": "Old", "delivered": {}}
+        rec_text = {**rec_null, "id": "fi-text", "at": 1700000002000}
+        rec_empty = {**rec_null, "id": "fi-empty", "at": 1700000003000}
+        raw.execute("INSERT INTO fired (id, alert, workspace, at, condition, record) VALUES (?,?,?,?,?,?)",
+                    ("fi-null", "al-1", "ws-1", rec_null["at"], None, json.dumps(rec_null)))
+        raw.execute("INSERT INTO fired (id, alert, workspace, at, condition, record) VALUES (?,?,?,?,?,?)",
+                    ("fi-text", "al-1", "ws-1", rec_text["at"], "Price crossed 180", json.dumps(rec_text)))
+        raw.execute("INSERT INTO fired (id, alert, workspace, at, condition, record) VALUES (?,?,?,?,?,?)",
+                    ("fi-empty", "al-1", "ws-1", rec_empty["at"], "", json.dumps(rec_empty)))
+        raw.commit()
+    finally:
+        raw.close()
+    (data_dir / "format.json").write_text(json.dumps({"version": 2}), encoding="utf-8")
+
+    ctx = _FakeCtx(data_dir, user_dir)
+    steps = {ver: (lambda s=step: s(ctx)) for ver, step in entry.module.format_steps.items()}
+    reached = asyncio.run(upgrade.bring_up_to_date(data_dir, entry.module.format_version, steps))
+    assert reached == [3]
+    assert json.loads((data_dir / "format.json").read_text(encoding="utf-8")) == {"version": 3}
+
+    # Verify NULL -> '' backfill, non-null untouched, and follow_firings validates cleanly against AlertFired
+    store = Store(db_path)
+    try:
+        rows = dict(store.db.execute("SELECT id, condition FROM fired").fetchall())
+        assert rows == {"fi-null": "", "fi-text": "Price crossed 180", "fi-empty": ""}
+
+        async def read_all():
+            stream = store.follow_firings("ws-1", None, None, 0)
+            out = []
+            try:
+                for _ in range(3):
+                    ev, _cursor = await anext(stream)
+                    parsed = models.AlertFired.model_validate(ev)
+                    out.append(parsed.condition)
+            finally:
+                await stream.aclose()
+            return out
+
+        assert asyncio.run(read_all()) == ["", "Price crossed 180", ""]
+    finally:
+        store.close()
+
+    # Repeated startup and direct re-execution are 100% idempotent
+    assert asyncio.run(upgrade.bring_up_to_date(data_dir, entry.module.format_version, steps)) == []
+    migrate_v2_to_v3(data_dir)
+    migrate_v2_to_v3(tmp_path / "nonexistent_chart_dir")
+
+    # Offline post_import of a legacy v2 dump with condition IS NULL also backfills cleanly
+    dump_dir = tmp_path / "v2_dump" / "data"
+    dump_user = tmp_path / "v2_dump" / "user"
+    dump_dir.mkdir(parents=True)
+    dump_user.mkdir(parents=True)
+    raw2 = sqlite3.connect(dump_dir / "chart.db")
+    try:
+        raw2.execute(
+            "CREATE TABLE fired (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, "
+            "alert TEXT NOT NULL, workspace TEXT NOT NULL, at INTEGER NOT NULL, condition TEXT, "
+            "record TEXT NOT NULL, cleared INTEGER NOT NULL DEFAULT 0)"
+        )
+        raw2.execute("INSERT INTO fired (id, alert, workspace, at, condition, record) VALUES (?,?,?,?,?,?)",
+                     ("fi-dump-null", "al-1", "ws-1", 1700000001000, None, json.dumps(rec_null)))
+        raw2.commit()
+    finally:
+        raw2.close()
+    asyncio.run(migration.post_import(_FakeCtx(dump_dir, dump_user), PostImportContext(archiveFormatVersion=2, currentFormatVersion=3)))
+    check = sqlite3.connect(dump_dir / "chart.db")
+    try:
+        assert check.execute("SELECT condition FROM fired WHERE id='fi-dump-null'").fetchone()[0] == ""
+    finally:
+        check.close()
+

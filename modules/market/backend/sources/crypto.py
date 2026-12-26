@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -22,7 +23,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from .. import bars, network
 from ..common import DAY_NS, NS, MarketError, now_ns
 from . import binance_files, bybit_files, crypto_derivatives, crypto_live, gate_files, okx_files
-from .base import History, Source, Target, coverage, empty_history, row
+from .base import History, SettleRule, Source, Target, coverage, empty_history, row
 from .crypto_derivatives import (
     FUNDING_DEPTH as FUNDING_DEPTH,
 )
@@ -67,7 +68,8 @@ VENUES: dict[str, dict[str, Any]] = {
                 "off_grid": ("6h", "12h", "1d")},
     "gate": {"name": "Gate", "rows": 1000, "bars_back": 10000, "concurrency": 4},
     "htx": {"name": "HTX", "rows": 2000, "depth": "2019-01-01", "concurrency": 4, "off_grid": ("1d",)},
-    "hyperliquid": {"name": "Hyperliquid", "rows": 5000, "bars_back": 5000, "concurrency": 2},
+    "hyperliquid": {"name": "Hyperliquid", "rows": 5000, "bars_back": 5000, "concurrency": 2,
+                    "market_types": ("swap",)},
     "kraken": {"name": "Kraken", "rows": 720, "bars_back": 720, "concurrency": 2},
     "kucoin": {"name": "KuCoin", "rows": 1500, "depth": "2017-09-01", "concurrency": 4},
     "mexc": {"name": "MEXC", "rows": 1000, "depth": "2019-01-01", "concurrency": 4},
@@ -114,7 +116,7 @@ def record_of(exchange_id: str, market: dict, categories: dict) -> dict:
     asset_class, underlying = "crypto", None
     if exchange_id == "binance":
         asset_class = {"EQUITY": "tokenized_equity", "HK_EQUITY": "tokenized_equity", "INDEX": "index",
-                       "COMMODITY": "commodity", "FOREX": "fx"}.get(info.get("underlyingType"), "crypto")
+                       "COMMODITY": "commodity", "FOREX": "fx"}.get(str(info.get("underlyingType") or ""), "crypto")
         if asset_class == "crypto":
             for field in ("tags", "permissions", "permissionSets"):
                 raw_tags = info.get(field)
@@ -138,7 +140,7 @@ def record_of(exchange_id: str, market: dict, categories: dict) -> dict:
             } else "commodity"
         else:
             asset_class = {"stocks": "tokenized_equity", "indices": "index", "metals": "precious_metal",
-                           "forex": "fx", "commodities": "commodity"}.get(info.get("contract_type"), "crypto")
+                           "forex": "fx", "commodities": "commodity"}.get(str(info.get("contract_type") or ""), "crypto")
         category = categories.get(market["base"])
         listed = category if isinstance(category, list) else [category]
         if market["spot"] and any(value in {"stocks", "xstocks"} for value in listed):
@@ -263,6 +265,10 @@ class CryptoSource(Source):
         self._pro: dict[tuple[str, str], Any] = {}
         self._loading: dict[tuple[str, str], asyncio.Task] = {}
         self._pools: dict[str, Any] = {}
+        self._trade_hub = crypto_live.TradeStreamHub(self)
+        # Strict sliding-window pacer for OKX /api/v5/market/history-trades (real limit: 10 req / 2s).
+        self._okx_hist_times: deque[float] = deque()
+        self._okx_hist_lock: asyncio.Lock | None = None
         # Venues whose own data files Market reads: each declares its history rows and answers from its files.
         self.files = {"binance": binance_files.BinanceFiles(self), "bybit": bybit_files.BybitFiles(self),
                       "gate": gate_files.GateFiles(self), "okx": okx_files.OkxFiles(self)}
@@ -310,8 +316,28 @@ class CryptoSource(Source):
                             {"basisRows": venue["basis_rows"]} if "basis_rows" in venue else {}))
         files = self.files.get(source_id)
         rows = files.declare(scope, periods) if files is not None else []
+    def rate_limit_scope(self, source_id: str, instrument: dict[str, Any]) -> str:
+        if source_id != "binance":
+            return "default"
+        if instrument.get("marketType") == "spot" or instrument.get("contractOrientation") == "none":
+            return "spot"
+        if instrument.get("contractOrientation") == "inverse":
+            return "futures/cm"
+        return "futures/um"
+
+    def archive_settle_rules(self, source_id: str, timeframe: str | None) -> SettleRule:
+        if source_id == "coinbase" and timeframe in ("1s", "1m"):
+            return SettleRule(always_provisional=True)
+        return SettleRule()
+
+    @staticmethod
+    def _default_coverage_rows(source_id: str, venue: dict, scope: dict, periods: list[tuple], rows: list[dict]) -> list[dict]:
         kinds = {item["kind"] for item in rows}
-        if "bars" not in kinds:
+        has_non_1s_bars = any(
+            item["kind"] == "bars" and any(p["timeframe"] != "1s" for p in (item.get("periods") or ()))
+            for item in rows
+        )
+        if not has_non_1s_bars:
             if source_id in _MARK_INDEX_REST_VENUES:
                 rows.append(row({**scope, "marketTypes": ["spot"]}, "bars", periods, live="realtime",
                                 live_periods=["1m"], price_bases=["last"]))
@@ -325,10 +351,7 @@ class CryptoSource(Source):
                 rows.append(row(scope, "bars", periods, live="realtime", live_periods=["1m"], price_bases=["last"]))
         rows.append(row(scope, "quotes", live="realtime"))
         if "trades" not in kinds:
-            if source_id in TRADES_VENUES:
-                rows.append(row(scope, "trades", [("1m", "P7D", 1000)], live="realtime"))
-            else:
-                rows.append(row(scope, "trades", live="realtime"))
+            rows.append(row(scope, "trades", [("1m", "P7D", 1000)] if source_id in TRADES_VENUES else [], live="realtime"))
         if "order_book" not in kinds:
             rows.append(row(scope, "order_book", live="realtime"))
         if source_id in FUNDING_VENUES and "funding_rate" not in kinds:
@@ -336,14 +359,36 @@ class CryptoSource(Source):
             depth = FUNDING_DEPTH.get(source_id, venue.get("depth", "2019-01-01"))
             rows.append(row({**scope, "marketTypes": ["swap"]}, "funding_rate", [(base_tf, depth, 100)], live="realtime"))
         if (source_id in OPEN_INTEREST_LIVE or source_id in OPEN_INTEREST_HISTORY) and "open_interest" not in kinds:
-            if source_id == "okx":
-                history = list(OKX_OI_PERIODS)
-            elif source_id in OPEN_INTEREST_HISTORY:
-                history = [("5m", OPEN_INTEREST_HISTORY[source_id][1], OPEN_INTEREST_HISTORY[source_id][0])]
-            else:
-                history = []
+            history = (
+                list(OKX_OI_PERIODS)
+                if source_id == "okx"
+                else [("5m", OPEN_INTEREST_HISTORY[source_id][1], OPEN_INTEREST_HISTORY[source_id][0])]
+                if source_id in OPEN_INTEREST_HISTORY
+                else []
+            )
             rows.append(row({**scope, "marketTypes": ["swap", "future"]}, "open_interest", history,
                             live="realtime" if source_id in OPEN_INTEREST_LIVE else "none"))
+        return rows
+
+    async def describe(self, source_id: str) -> dict:
+        venue = VENUES[source_id]
+        scope: dict[str, Any] = {"venues": [source_id]}
+        if venue.get("market_types"):
+            scope["marketTypes"] = list(venue["market_types"])
+        offered = _STATIC_TIMEFRAMES.get(source_id) or _TIMEFRAMES.get(source_id)
+        if offered is None:
+            offered = await asyncio.to_thread(_venue_timeframes, source_id)
+        periods = []
+        for timeframe in INTRADAY + ("1d",):
+            if timeframe not in offered or timeframe in venue.get("off_grid", ()):
+                continue
+            step = timeframe_nanoseconds(timeframe)
+            depth = f"PT{venue['bars_back'] * step // 60_000_000_000}M" if "bars_back" in venue else venue["depth"]
+            periods.append((timeframe, depth, venue["rows"],
+                            {"basisRows": venue["basis_rows"]} if "basis_rows" in venue else {}))
+        files = self.files.get(source_id)
+        rows = list(files.declare(scope, periods)) if files is not None else []
+        rows = self._default_coverage_rows(source_id, venue, scope, periods, rows)
         return coverage(rows, concurrency=venue["concurrency"], rpm=None, per_connection=200)
 
     # ── clients and catalogs ────────────────────────────────────────────────
@@ -544,6 +589,29 @@ class CryptoSource(Source):
     async def _open_interest(self, source_id: str, target: Target, timeframe: str | None, start: int, end: int) -> History:
         return await crypto_derivatives.fetch_open_interest_history(self, source_id, target, timeframe, start, end)
 
+    async def _reserve_okx_slots(self, want: int, *, deadline: float | None = None) -> int:
+        """Reserve up to ``want`` request slots within OKX's 10 req / 2s sliding window."""
+        loop = asyncio.get_running_loop()
+        okx_max_reqs = 9
+        okx_window_s = 2.05
+        if self._okx_hist_lock is None:
+            self._okx_hist_lock = asyncio.Lock()
+        while True:
+            async with self._okx_hist_lock:
+                now_t = loop.time()
+                while self._okx_hist_times and (now_t - self._okx_hist_times[0]) >= okx_window_s:
+                    self._okx_hist_times.popleft()
+                avail = okx_max_reqs - len(self._okx_hist_times)
+                if avail > 0:
+                    granted = min(want, avail)
+                    for _ in range(granted):
+                        self._okx_hist_times.append(now_t)
+                    return granted
+                wait = (self._okx_hist_times[0] + okx_window_s) - now_t
+            if deadline is not None and (loop.time() + wait) >= deadline:
+                return 0
+            await asyncio.sleep(max(0.01, wait))
+
     async def _okx_trades_history(
         self,
         target: Target,
@@ -564,9 +632,10 @@ class CryptoSource(Source):
         from ..microstructure import normalize_timestamp_ns, normalize_trade_side
 
         loop = asyncio.get_running_loop()
-        t0 = loop.time()
+        await ensure_ccxt()
         client = self.client("okx", target.environment)
         markets = await self.markets("okx", target.environment)
+        t0 = loop.time()
         symbol = target.instrument["symbol"]
         inst_id = target.instrument.get("nativeId") or markets[symbol]["id"]
         limit = 100
@@ -632,24 +701,46 @@ class CryptoSource(Source):
             and type(client).__module__.startswith("ccxt")
         )
 
-        async def _fetch_okx_page(params: dict[str, str]) -> dict:
+        from . import _archive_io
+
+        wave_start = t0
+
+        async def _fetch_okx_page(params: dict[str, str], *, is_anchor: bool = False) -> dict:
             for attempt in range(2):
-                rem = max(1.0, min(4.0, budget_s - (loop.time() - t0) + 1.2))
+                rem = (
+                    max(6.0, budget_s + 2.0)
+                    if is_anchor
+                    else max(1.5, min(5.0, budget_s - (loop.time() - wave_start) + 1.5))
+                )
                 try:
                     return await self.egress.json(
                         "okx", "https://www.okx.com/api/v5/market/history-trades", params=params, timeout=rem
                     )
                 except MarketError as exc:
-                    if exc.code == "rate_limited" and attempt == 0 and (loop.time() - t0) + 0.75 < budget_s:
-                        await asyncio.sleep(0.75)
+                    if exc.code == "rate_limited" and attempt == 0:
+                        backoff = 1.05
+                        if exc.retry_at:
+                            backoff = max(0.5, min(2.2, (exc.retry_at - now_ns()) / 1e9))
+                        if is_anchor or (loop.time() - wave_start) + backoff < budget_s:
+                            await asyncio.sleep(backoff)
+                            retry_deadline = None if is_anchor else wave_start + budget_s
+                            if await self._reserve_okx_slots(1, deadline=retry_deadline) <= 0:
+                                raise
+                            continue
+                    if is_anchor and attempt == 0 and _archive_io.is_retryable_transport_error(exc):
+                        await asyncio.sleep(0.3)
+                        await self._reserve_okx_slots(1, deadline=None)
                         continue
                     raise
             return {}
 
         params0 = {"instId": inst_id, "type": "2", "after": str((stop + MS - 1) // MS), "limit": str(limit)}
         if can_fast_wave:
-            resp0 = await _fetch_okx_page(params0)
+            await self._reserve_okx_slots(1, deadline=None)
+            resp0 = await _fetch_okx_page(params0, is_anchor=True)
+            wave_start = loop.time()
         else:
+            await self._reserve_okx_slots(1, deadline=None)
             resp0 = await self._call("okx", client.publicGetMarketHistoryTrades, params0)
         data0 = resp0.get("data") if isinstance(resp0, dict) else None
         if not isinstance(data0, list) or not data0:
@@ -663,21 +754,25 @@ class CryptoSource(Source):
                 pages_done = 1
                 if can_fast_wave and p0_oldest_id_int is not None:
                     cursor_int = p0_oldest_id_int
+                    deadline = wave_start + budget_s
                     while not exhausted and pages_done < hard_cap:
                         if pages_done >= max_pages and (oldest_ts_ns is None or oldest_ts_ns + MS < stop):
                             stopped_early = True
                             break
-                        if loop.time() - t0 >= budget_s:
+                        if loop.time() >= deadline:
                             stopped_early = True
                             break
-                        wave = min(3, hard_cap - pages_done)
+                        want_wave = min(2, hard_cap - pages_done)
                         if pages_done < max_pages:
-                            wave = min(wave, max_pages - pages_done)
-                        wave_cursors = [cursor_int - k * limit for k in range(wave) if cursor_int - k * limit > 0]
+                            want_wave = min(want_wave, max_pages - pages_done)
+                        granted = await self._reserve_okx_slots(want_wave, deadline=deadline)
+                        if granted <= 0:
+                            stopped_early = True
+                            break
+                        wave_cursors = [cursor_int - k * limit for k in range(granted) if cursor_int - k * limit > 0]
                         if not wave_cursors:
                             exhausted = True
                             break
-                        wave_t0 = loop.time()
                         results = await asyncio.gather(
                             *(
                                 _fetch_okx_page({"instId": inst_id, "type": "1", "after": str(c), "limit": str(limit)})
@@ -709,20 +804,16 @@ class CryptoSource(Source):
                             stopped_early = True
                             break
                         cursor_int = next_min_int
-                        if not exhausted and pages_done < max_pages:
-                            elapsed = loop.time() - wave_t0
-                            wait = 0.32 - elapsed
-                            if wait > 0:
-                                if (loop.time() - t0) + wait >= budget_s:
-                                    stopped_early = True
-                                    break
-                                await asyncio.sleep(wait)
                 else:
+                    seq_deadline = t0 + budget_s
                     for page in range(1, hard_cap):
                         if page >= max_pages and (oldest_ts_ns is None or oldest_ts_ns + MS < stop):
                             stopped_early = True
                             break
-                        if loop.time() - t0 >= budget_s:
+                        if loop.time() >= seq_deadline:
+                            stopped_early = True
+                            break
+                        if await self._reserve_okx_slots(1, deadline=seq_deadline) <= 0:
                             stopped_early = True
                             break
                         params = {"instId": inst_id, "type": "1", "after": prev_cursor_id, "limit": str(limit)}
@@ -777,6 +868,286 @@ class CryptoSource(Source):
         }
         return History(cols, fetched_start=fetched_start)
 
+    def _collect_binance_agg_page(
+        self,
+        raw: list[dict],
+        target: Target,
+        start: int,
+        stop: int,
+        seen_ids: set[str],
+        acc: tuple[list[int], list[float], list[float], list[int], list[str]],
+    ) -> tuple[int | None, int | None]:
+        """Append in-window Binance aggTrades from one raw CCXT page; return ``(min_ts, min_id)``."""
+        from ..microstructure import normalize_timestamp_ns, normalize_trade_side
+
+        times, prices, sizes, sides, trade_ids = acc
+        page_min_ts: int | None = None
+        page_min_id: int | None = None
+        for item in raw:
+            raw_ts = item.get("timestamp")
+            if raw_ts is None:
+                continue
+            ts_ns = normalize_timestamp_ns(raw_ts)
+            if page_min_ts is None or ts_ns < page_min_ts:
+                page_min_ts = ts_ns
+            tid = str(item.get("id") or "").strip()
+            if tid.isdigit():
+                tid_int = int(tid)
+                if page_min_id is None or tid_int < page_min_id:
+                    page_min_id = tid_int
+            if tid and tid in seen_ids:
+                continue
+            if tid:
+                seen_ids.add(tid)
+            if not (start <= ts_ns < stop):
+                continue
+            px_raw, sz_raw = item.get("price"), item.get("amount")
+            if px_raw is None or sz_raw is None:
+                continue
+            px = float(px_raw)
+            sz = crypto_live.trade_base_size(target.instrument, float(sz_raw), px)
+            raw_info = item.get("info")
+            info = raw_info if isinstance(raw_info, dict) else {}
+            is_buyer_maker = info.get("m") if isinstance(info.get("m"), bool) else None
+            side_int, _ = normalize_trade_side("binance", item.get("side"), is_buyer_maker=is_buyer_maker)
+            times.append(ts_ns)
+            prices.append(px)
+            sizes.append(sz)
+            sides.append(side_int)
+            trade_ids.append(tid)
+        return page_min_ts, page_min_id
+
+    @staticmethod
+    def _binance_page_max_id_ts(raw: list[dict]) -> tuple[int | None, int | None]:
+        from ..microstructure import normalize_timestamp_ns
+
+        max_id: int | None = None
+        max_ts: int | None = None
+        for item in raw:
+            tid = str(item.get("id") or "").strip()
+            if tid.isdigit():
+                v = int(tid)
+                max_id = v if max_id is None else max(max_id, v)
+            rts = item.get("timestamp")
+            if rts is not None:
+                v_ts = normalize_timestamp_ns(rts)
+                max_ts = v_ts if max_ts is None else max(max_ts, v_ts)
+        return max_id, max_ts
+
+    @staticmethod
+    def _finalize_backward_trades(
+        times: list[int],
+        prices: list[float],
+        sizes: list[float],
+        sides: list[int],
+        trade_ids: list[str] | None,
+        *,
+        start: int,
+        stop: int,
+        oldest_ts: int | None,
+        reached_start: bool,
+        always_fetched_start: bool = True,
+    ) -> History:
+        if reached_start:
+            covered_start = start
+        elif oldest_ts is not None:
+            # Advance past a potentially truncated oldest second so emitted 1s bars stay complete.
+            next_sec = ((oldest_ts // NS) + 1) * NS
+            covered_start = max(start, min(stop, next_sec)) if times else max(start, min(stop, oldest_ts))
+        else:
+            covered_start = stop
+
+        if not times:
+            if reached_start:
+                return History({}, empty_reason="source_has_none")
+            return History({}, fetched_start=covered_start)
+
+        t_arr = np.asarray(times, dtype=np.int64)
+        p_arr = np.asarray(prices, dtype=np.float64)
+        s_arr = np.asarray(sizes, dtype=np.float64)
+        side_arr = np.asarray(sides, dtype=np.int8)
+        id_arr = np.asarray(trade_ids, dtype=object) if trade_ids is not None else None
+        if covered_start > start:
+            mask = t_arr >= covered_start
+            t_arr, p_arr, s_arr, side_arr = t_arr[mask], p_arr[mask], s_arr[mask], side_arr[mask]
+            if id_arr is not None:
+                id_arr = id_arr[mask]
+            if not len(t_arr):
+                return History({}, fetched_start=covered_start)
+        order = np.argsort(t_arr, kind="mergesort")
+        cols: dict[str, np.ndarray] = {
+            "time": t_arr[order],
+            "price": p_arr[order],
+            "size": s_arr[order],
+            "side": side_arr[order],
+        }
+        if id_arr is not None and trade_ids and any(trade_ids):
+            cols["trade_id"] = id_arr[order]
+        fetched_start = covered_start if (always_fetched_start or covered_start > start) else None
+        return History(cols, fetched_start=fetched_start)
+
+    async def _probe_binance_backward_anchor(
+        self,
+        client: Any,
+        symbol: str,
+        target: Target,
+        start: int,
+        stop: int,
+        *,
+        limit: int,
+        max_pages: int,
+        budget_s: float,
+        t0: float,
+        seen_ids: set[str],
+        acc: tuple[list[int], list[float], list[float], list[int], list[str]],
+    ) -> tuple[int | None, int | None, bool, int]:
+        """Probe a narrow window ending at ``stop`` to anchor backward ``fromId`` traversal."""
+        loop = asyncio.get_running_loop()
+        start_ms = max(0, start // MS)
+        probe_end_ms = max(start_ms, (stop - 1) // MS)
+        probed_down_to_ns = stop
+        pages_used = 0
+        for span_ms in (5_000, 60_000, 600_000, 3_600_000):
+            if probe_end_ms < start_ms:
+                return None, start, True, pages_used
+            probe_start_ms = max(start_ms, probe_end_ms - span_ms + 1)
+            raw_probe = await self._call(
+                "binance", client.fetch_trades, symbol, None, limit, {"startTime": probe_start_ms, "endTime": probe_end_ms}
+            )
+            pages_used += 1
+            tail_target_ns = min(stop, (probe_end_ms + 1) * MS)
+            probed_down_to_ns = max(start, probe_start_ms * MS)
+            if not raw_probe:
+                if probe_start_ms <= start_ms:
+                    return None, probed_down_to_ns, True, pages_used
+                if loop.time() - t0 >= budget_s:
+                    return None, probed_down_to_ns, False, pages_used
+                probe_end_ms = probe_start_ms - 1
+                continue
+            stage_seen = set(seen_ids)
+            stage_acc: tuple[list[int], list[float], list[float], list[int], list[str]] = ([], [], [], [], [])
+            probe_min_ts, probe_min_id = self._collect_binance_agg_page(raw_probe, target, start, stop, stage_seen, stage_acc)
+            cur_raw = raw_probe
+            drained_to_tail = len(cur_raw) < limit
+            if not drained_to_tail:
+                fwd_max_id, fwd_max_ts = self._binance_page_max_id_ts(cur_raw)
+                if fwd_max_ts is not None and fwd_max_ts >= tail_target_ns:
+                    drained_to_tail = True
+                while not drained_to_tail and pages_used < max(max_pages, 6) and (loop.time() - t0) < budget_s:
+                    if fwd_max_id is None:
+                        break
+                    try:
+                        cur_raw = await self._call("binance", client.fetch_trades, symbol, None, limit, {"fromId": fwd_max_id + 1})
+                    except (TimeoutError, MarketError):
+                        break
+                    pages_used += 1
+                    if not cur_raw:
+                        drained_to_tail = True
+                        break
+                    self._collect_binance_agg_page(cur_raw, target, start, stop, stage_seen, stage_acc)
+                    fwd_max_id, fwd_max_ts = self._binance_page_max_id_ts(cur_raw)
+                    if len(cur_raw) < limit or (fwd_max_ts is not None and fwd_max_ts >= tail_target_ns):
+                        drained_to_tail = True
+                        break
+            if not drained_to_tail:
+                # Forward tail drain stopped before reaching `tail_target_ns`; do NOT commit partial staged rows
+                # or advance `fetched_start`, otherwise `data_fill` would mark an unfetched gap before `stop` as `have`.
+                return None, stop, False, pages_used
+            seen_ids.update(stage_seen)
+            for dst, src_col in zip(acc, stage_acc, strict=True):
+                dst.extend(src_col)
+            oldest_ts = min(probed_down_to_ns, probe_min_ts) if probe_min_ts is not None else probed_down_to_ns
+            if oldest_ts <= start or probe_min_id is None or probe_min_id <= 0:
+                return None, oldest_ts, oldest_ts <= start, pages_used
+            return max(0, probe_min_id - limit), oldest_ts, False, pages_used
+        return None, probed_down_to_ns, probed_down_to_ns <= start, pages_used
+
+    async def _binance_trades_history_backward(
+        self,
+        target: Target,
+        start: int,
+        stop: int,
+        *,
+        max_pages: int = 6,
+        budget_s: float = 2.0,
+    ) -> History:
+        """Fetch Binance ``aggTrades`` backward from arbitrary ``stop`` via ``fromId`` for contiguous 1s scrollback."""
+        loop = asyncio.get_running_loop()
+        await ensure_ccxt()
+        client = self.client("binance", target.environment)
+        await self.markets("binance", target.environment)
+        t0 = loop.time()
+        symbol = target.instrument["symbol"]
+        limit = 1000
+        times: list[int] = []
+        prices: list[float] = []
+        sizes: list[float] = []
+        sides: list[int] = []
+        trade_ids: list[str] = []
+        acc = (times, prices, sizes, sides, trade_ids)
+        seen_ids: set[str] = set()
+        next_from_id: int | None = None
+        oldest_ts: int | None = None
+        reached_start = False
+        pages_used = 0
+        near_now = stop >= now_ns() - 5 * NS
+
+        if not near_now:
+            next_from_id, oldest_ts, reached_start, pages_used = await self._probe_binance_backward_anchor(
+                client,
+                symbol,
+                target,
+                start,
+                stop,
+                limit=limit,
+                max_pages=max_pages,
+                budget_s=budget_s,
+                t0=t0,
+                seen_ids=seen_ids,
+                acc=acc,
+            )
+
+        if near_now or next_from_id is not None:
+            for step in range(max(0, max_pages - pages_used)):
+                if (pages_used + step) > 0 and loop.time() - t0 >= budget_s:
+                    break
+                params: dict = {"fromId": next_from_id} if next_from_id is not None else {}
+                try:
+                    raw = await self._call("binance", client.fetch_trades, symbol, None, limit, params)
+                except (TimeoutError, MarketError):
+                    if pages_used == 0 and step == 0:
+                        raise
+                    break
+                if not raw:
+                    reached_start = True
+                    break
+                page_min_ts, page_min_id = self._collect_binance_agg_page(raw, target, start, stop, seen_ids, acc)
+                if page_min_ts is not None:
+                    oldest_ts = page_min_ts if oldest_ts is None else min(oldest_ts, page_min_ts)
+                if page_min_ts is not None and page_min_ts <= start:
+                    reached_start = True
+                    break
+                if len(raw) < limit or page_min_id is None or page_min_id <= 0:
+                    reached_start = True
+                    break
+                prev_from_id = max(0, page_min_id - limit)
+                if next_from_id is not None and prev_from_id >= next_from_id:
+                    break
+                next_from_id = prev_from_id
+
+        return self._finalize_backward_trades(
+            times,
+            prices,
+            sizes,
+            sides,
+            trade_ids,
+            start=start,
+            stop=stop,
+            oldest_ts=oldest_ts,
+            reached_start=reached_start,
+            always_fetched_start=True,
+        )
+
     async def _binance_trades_history(
         self,
         target: Target,
@@ -785,14 +1156,20 @@ class CryptoSource(Source):
         *,
         max_pages: int = 6,
         budget_s: float = 2.5,
+        backward: bool = False,
     ) -> History:
-        """Paginate Binance ``aggTrades`` forward across ``[start, stop)`` via ``startTime/endTime`` then ``fromId``."""
+        """Paginate Binance ``aggTrades`` across ``[start, stop)`` (forward via ``startTime`` or backward from ``stop``)."""
+        if backward:
+            return await self._binance_trades_history_backward(
+                target, start, stop, max_pages=max_pages, budget_s=budget_s
+            )
         from ..microstructure import normalize_timestamp_ns, normalize_trade_side
 
         loop = asyncio.get_running_loop()
-        t0 = loop.time()
+        await ensure_ccxt()
         client = self.client("binance", target.environment)
         await self.markets("binance", target.environment)
+        t0 = loop.time()
         symbol = target.instrument["symbol"]
         limit = 1000
         times: list[int] = []
@@ -872,7 +1249,8 @@ class CryptoSource(Source):
                     continue
                 px = float(px_raw)
                 sz = crypto_live.trade_base_size(target.instrument, float(sz_raw), px)
-                info = item.get("info") if isinstance(item.get("info"), dict) else {}
+                raw_info = item.get("info")
+                info = raw_info if isinstance(raw_info, dict) else {}
                 is_buyer_maker = info.get("m") if isinstance(info.get("m"), bool) else None
                 side_int, _ = normalize_trade_side("binance", item.get("side"), is_buyer_maker=is_buyer_maker)
                 times.append(ts_ns)
@@ -937,8 +1315,179 @@ class CryptoSource(Source):
             cols["trade_id"] = id_arr[order]
         return History(cols, next=next_start)
 
+    def _collect_gate_trade_page(
+        self,
+        raw: list[dict],
+        target: Target,
+        start: int,
+        stop: int,
+        seen_ids: set[str],
+        acc: tuple[list[int], list[float], list[float], list[int]],
+    ) -> tuple[int | None, str | None]:
+        """Append in-window Gate trades from one CCXT page; return ``(min_ts, min_id_str)``."""
+        from ..microstructure import normalize_timestamp_ns, normalize_trade_side
+
+        times, prices, sizes, sides = acc
+        page_min_ts: int | None = None
+        page_min_id: int | None = None
+        page_min_id_str: str | None = None
+        for item in raw:
+            raw_ts = item.get("timestamp")
+            if raw_ts is None:
+                continue
+            ts_ns = normalize_timestamp_ns(raw_ts)
+            if page_min_ts is None or ts_ns < page_min_ts:
+                page_min_ts = ts_ns
+            tid = str(item.get("id") or "").strip()
+            if tid:
+                if tid.isdigit():
+                    v = int(tid)
+                    if page_min_id is None or v < page_min_id:
+                        page_min_id = v
+                        page_min_id_str = tid
+                elif page_min_id_str is None:
+                    page_min_id_str = tid
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+            if not (start <= ts_ns < stop):
+                continue
+            px_raw, sz_raw = item.get("price"), item.get("amount")
+            if px_raw is None or sz_raw is None:
+                continue
+            px = float(px_raw)
+            sz = crypto_live.trade_base_size(target.instrument, float(sz_raw), px)
+            side_int, _ = normalize_trade_side("gate", item.get("side"), normalized_taker=True)
+            times.append(ts_ns)
+            prices.append(px)
+            sizes.append(sz)
+            sides.append(side_int)
+        return page_min_ts, page_min_id_str
+
+    @staticmethod
+    def _gate_step_backward_cursor(
+        *,
+        is_spot: bool,
+        use_time_cursor: bool,
+        raw_len: int,
+        limit: int,
+        start: int,
+        until_ns: int,
+        last_id: str | None,
+        prev_oldest_ts: int | None,
+        oldest_ts: int | None,
+        page_min_ts: int | None,
+        page_min_id_str: str | None,
+    ) -> tuple[bool, bool, str | None, int, bool]:
+        """Compute next Gate backward cursor: ``(continue_loop, reached_start, last_id, until_ns, use_time_cursor)``."""
+        if not use_time_cursor:
+            no_id_progress = page_min_id_str is None or page_min_id_str == last_id
+            no_ts_progress = prev_oldest_ts is not None and (page_min_ts is None or page_min_ts >= prev_oldest_ts)
+            if not is_spot and (no_id_progress or no_ts_progress) and oldest_ts is not None and oldest_ts > start:
+                next_until_ns = ((oldest_ts // NS) + 1) * NS
+                if start < next_until_ns < until_ns:
+                    return True, False, last_id, next_until_ns, True
+                return False, False, last_id, until_ns, False
+            if raw_len < limit or no_id_progress:
+                return False, True, last_id, until_ns, False
+            return True, False, page_min_id_str, until_ns, False
+        if raw_len < limit or page_min_ts is None:
+            return False, True, last_id, until_ns, True
+        next_until_ns = ((page_min_ts // NS) + 1) * NS
+        if next_until_ns >= until_ns:
+            return False, False, last_id, until_ns, True
+        if next_until_ns <= start:
+            return False, True, last_id, until_ns, True
+        return True, False, last_id, next_until_ns, True
+
+    async def _gate_trades_history_backward(
+        self,
+        target: Target,
+        start: int,
+        stop: int,
+        *,
+        max_pages: int = 8,
+        budget_s: float = 3.0,
+    ) -> History:
+        """Paginate Gate spot/futures trades backward from ``stop`` via ``until``/``last_id``."""
+        loop = asyncio.get_running_loop()
+        await ensure_ccxt()
+        client = self.client("gate", target.environment)
+        await self.markets("gate", target.environment)
+        t0 = loop.time()
+        symbol = target.instrument["symbol"]
+        is_spot = target.instrument.get("marketType") == "spot"
+        limit = 1000
+        times: list[int] = []
+        prices: list[float] = []
+        sizes: list[float] = []
+        sides: list[int] = []
+        acc = (times, prices, sizes, sides)
+        seen_ids: set[str] = set()
+        oldest_ts: int | None = None
+        last_id: str | None = None
+        until_ns = ((stop + NS - 1) // NS) * NS
+        use_time_cursor = False
+        reached_start = False
+
+        for page in range(max(1, max_pages)):
+            if page > 0 and loop.time() - t0 >= budget_s:
+                break
+            if use_time_cursor or last_id is None:
+                params: dict[str, Any] = {"until": max(0, until_ns // MS)}
+            else:
+                params = {"last_id": last_id, **({"reverse": True} if is_spot else {})}
+            try:
+                raw = await self._call("gate", client.fetch_trades, symbol, None, limit, params)
+            except (TimeoutError, MarketError):
+                if page == 0:
+                    raise
+                next_until_ns = ((oldest_ts // NS) + 1) * NS if oldest_ts is not None else until_ns
+                if not is_spot and not use_time_cursor and start < next_until_ns < until_ns:
+                    use_time_cursor, until_ns = True, next_until_ns
+                    continue
+                break
+            if not raw:
+                reached_start = True
+                break
+            prev_oldest_ts = oldest_ts
+            page_min_ts, page_min_id_str = self._collect_gate_trade_page(raw, target, start, stop, seen_ids, acc)
+            if page_min_ts is not None:
+                oldest_ts = page_min_ts if oldest_ts is None else min(oldest_ts, page_min_ts)
+                if page_min_ts <= start:
+                    reached_start = True
+                    break
+            keep_going, reached_start, last_id, until_ns, use_time_cursor = self._gate_step_backward_cursor(
+                is_spot=is_spot,
+                use_time_cursor=use_time_cursor,
+                raw_len=len(raw),
+                limit=limit,
+                start=start,
+                until_ns=until_ns,
+                last_id=last_id,
+                prev_oldest_ts=prev_oldest_ts,
+                oldest_ts=oldest_ts,
+                page_min_ts=page_min_ts,
+                page_min_id_str=page_min_id_str,
+            )
+            if not keep_going:
+                break
+
+        return self._finalize_backward_trades(
+            times,
+            prices,
+            sizes,
+            sides,
+            None,
+            start=start,
+            stop=stop,
+            oldest_ts=oldest_ts,
+            reached_start=reached_start,
+            always_fetched_start=False,
+        )
+
     async def _trades_history(self, source_id: str, target: Target, start: int, end: int) -> History:
-        """Free historical trades via OKX ``history-trades``, Binance ``aggTrades``, or CCXT ``fetch_trades``."""
+        """Free historical trades via OKX ``history-trades``, Binance ``aggTrades``, Gate backward trades, or CCXT ``fetch_trades``."""
         from ..microstructure import normalize_timestamp_ns, normalize_trade_side
 
         stop = min(end, now_ns())
@@ -948,6 +1497,15 @@ class CryptoSource(Source):
             return await self._okx_trades_history(target, start, stop)
         if source_id == "binance":
             return await self._binance_trades_history(target, start, stop)
+        if source_id == "gate":
+            is_live_tail = stop >= now_ns() - 60 * NS
+            return await self._gate_trades_history_backward(
+                target,
+                start,
+                stop,
+                max_pages=6 if is_live_tail else 12,
+                budget_s=2.5 if is_live_tail else 4.0,
+            )
 
         client = self.client(source_id, target.environment)
         await self.markets(source_id, target.environment)
@@ -993,12 +1551,18 @@ class CryptoSource(Source):
             sizes.append(sz)
             sides.append(side_int)
         if source_id == "bybit":
-            # Bybit REST only serves /v5/market/recent-trade (ignores since): never mark earlier hours of the day "have"
-            # so tomorrow's daily archive still backfills the complete day cleanly.
+            # Bybit REST only serves /v5/market/recent-trade (~1,000 latest trades, ignores since): never mark earlier
+            # hours of the day "have" so tomorrow's daily archive still backfills cleanly, and surface a restrained hint.
             retry_at = ((stop // DAY_NS) + 1) * DAY_NS + 2 * 3600 * NS
             if retry_at <= now_ns():
                 retry_at = now_ns() + 6 * 3600 * NS
-            problem = MarketError("no_data", t("Fills in later"), source_id="bybit", retry_at=retry_at).problem()
+            problem = MarketError(
+                "no_data",
+                t("Bybit only provides the latest ~1,000 trades for today's 1s chart. Use Go to date for yesterday's archive or switch to 1m."),
+                source_id="bybit",
+                retry_at=retry_at,
+                details={"reason": "api_recent_only"},
+            ).problem()
             if not times:
                 return History({}, unavailable=[(start, stop, retry_at, problem)])
             t_arr = np.asarray(times, dtype=np.int64)
@@ -1102,6 +1666,14 @@ class CryptoSource(Source):
         symbol = target.instrument["symbol"]
         if symbol not in markets:
             raise MarketError("not_found", t("{Source} has no data for this symbol", Source=VENUES[source_id]["name"]), source_id=source_id)
+        if kind == "trades":
+            hub_iter = self._trade_hub.events(source_id, target)
+            try:
+                async for event in hub_iter:
+                    yield event
+            finally:
+                await hub_iter.aclose()
+            return
         client = self.pro_client(source_id, target.environment)
         try:
             async for event in crypto_live.ccxt_observations(client, symbol, kind, depth, instrument=target.instrument):
@@ -1166,6 +1738,22 @@ class CryptoSource(Source):
         if kind == "bars":
             _api_basis(source_id, price_basis)
         if source_id == "okx" and target.environment == "production":
+            if kind == "bars" and timeframe == "1s":
+                if price_basis != "last":
+                    raise MarketError(
+                        "unsupported",
+                        t("{Source} doesn't stream live {price_basis} bars", Source=VENUES[source_id]["name"], price_basis=price_basis),
+                        source_id=source_id,
+                    )
+                bars_iter = crypto_live.trade_stream_bars(
+                    self._trade_hub.events(source_id, target), "1s", source_id
+                )
+                try:
+                    async for event in bars_iter:
+                        yield event
+                finally:
+                    await bars_iter.aclose()
+                return
             if kind == "bars":
                 pool = self._pool("okx:business")
                 inst = _okx_index_id(market) if price_basis == "index" else native
@@ -1181,6 +1769,11 @@ class CryptoSource(Source):
             if price_basis == "last":
                 name = "binance:spot" if market["spot"] else "binance:usdm" if market["linear"] else "binance:coinm"
                 pool = self._pool(name)
+                if kind == "bars" and timeframe == "1s" and not market["spot"]:
+                    key = f"{native.lower()}@aggTrade"
+                    async for event in crypto_live.binance_agg_trade_bars(pool, key, "1s", target.instrument):
+                        yield event
+                    return
                 key = f"{native.lower()}@kline_{timeframe}" if kind == "bars" else f"{native.lower()}@ticker"
                 async for event in crypto_live.stream.events(pool, key):
                     yield event
@@ -1198,6 +1791,16 @@ class CryptoSource(Source):
                 t("{Source} doesn't stream live {price_basis} bars", Source=VENUES[source_id]["name"], price_basis=price_basis),
                 source_id=source_id,
             )
+        if kind == "bars" and timeframe == "1s":
+            bars_iter = crypto_live.trade_stream_bars(
+                self._trade_hub.events(source_id, target), "1s", source_id
+            )
+            try:
+                async for event in bars_iter:
+                    yield event
+            finally:
+                await bars_iter.aclose()
+            return
         client = self.pro_client(source_id, target.environment)
         if kind == "bars" and source_id == "coinbase" and timeframe == "1m":
             scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
@@ -1377,6 +1980,7 @@ class CryptoSource(Source):
         return enriched
 
     async def close_venue(self, venue: str) -> None:
+        await self._trade_hub.close_venue(venue)
         for key in [k for k in self._loading if k[0] == venue]:
             task = self._loading.pop(key)
             if not task.done():
@@ -1399,6 +2003,10 @@ class CryptoSource(Source):
         await self.close_venue(source_id)
 
     async def close(self) -> None:
+        await self._trade_hub.close()
+        gate_adapter = self.files.get("gate")
+        if gate_adapter is not None and hasattr(gate_adapter, "close"):
+            gate_adapter.close()
         for pool in self._pools.values():
             await pool.close()
         self._pools.clear()

@@ -115,7 +115,15 @@ adjustment: ("raw" | "split" | "split_dividend")
 window: ResearchWindow
 panes: ResearchPane[]
 series: ResearchSeries[]
-markers: ResearchMarker[]
+markers?: ResearchMarker[]
+/**
+ * Optional Parquet sidecar file for large trade markers (columns: time int64 ns/ms, side 'buy'|'sell', price float64, quantity float64, optional positionId/label).
+ */
+markerFile?: (FileRef | null)
+/**
+ * Total marker count in markerFile (or inline markers) for display and viewport slicing.
+ */
+markerCount?: (number | null)
 }
 export interface ResearchWindow {
 /**
@@ -158,6 +166,14 @@ time: string
 side: ("buy" | "sell")
 price: number
 quantity: number
+/**
+ * Optional position identifier linking entry/exit fills.
+ */
+positionId?: (string | null)
+/**
+ * Optional concise fill label.
+ */
+label?: (string | null)
 }
 export interface FileRef {
 path: string
@@ -184,6 +200,7 @@ reachedStart: boolean
 limitReached?: boolean
 hasMoreAfter?: boolean
 reattached?: boolean
+historyNotice?: (string | null)
 }
 export interface ExportChart {
 chartId: string
@@ -214,6 +231,8 @@ crosshair?: (boolean | null)
 time?: (boolean | null)
 dateRange?: (boolean | null)
 drawings?: (boolean | null)
+replay?: (boolean | null)
+timeZone?: (boolean | null)
 }
 export interface PanelLayoutState {
 panelId: string
@@ -381,18 +400,18 @@ export interface AlertCondition {
 left: Operand
 op: ("crossing" | "crossing_up" | "crossing_down" | "greater" | "less" | "entering_channel" | "exiting_channel" | "inside_channel" | "outside_channel" | "moving_up" | "moving_down" | "moving_up_percent" | "moving_down_percent" | "triggered")
 /**
- * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+ * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
  */
 right?: (Operand | null)
 /**
- * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+ * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
  */
 right2?: (Operand | null)
 amount?: (number | null)
 bars?: (number | null)
 }
 /**
- * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+ * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
  */
 export interface Operand {
 kind: ("price" | "indicator" | "drawing" | "value" | "alertcondition")
@@ -422,7 +441,7 @@ name?: (string | null)
 channels?: (AlertChannels | null)
 }
 export interface AlertConditionUpdate {
-left: Operand
+left: Operand1
 op: ("crossing" | "crossing_up" | "crossing_down" | "greater" | "less" | "entering_channel" | "exiting_channel" | "inside_channel" | "outside_channel" | "moving_up" | "moving_down" | "moving_up_percent" | "moving_down_percent" | "triggered")
 /**
  * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
@@ -434,6 +453,13 @@ right?: (Operand | null)
 right2?: (Operand | null)
 amount?: (number | null)
 bars?: (number | null)
+}
+/**
+ * price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+ */
+export interface Operand1 {
+kind: ("price" | "indicator" | "drawing" | "value" | "alertcondition")
+[k: string]: unknown
 }
 export interface AlertUpdateLatest {
 op: "update_latest"
@@ -694,9 +720,9 @@ instrumentId: string
 triggeredAt: string
 barOpen: string
 /**
- * A readable description of the condition, absent on older log entries
+ * A readable description of the condition, empty string on legacy log entries
  */
-condition: (string | null)
+condition: string
 openTarget: AlertOpenTarget
 }
 export interface AlertOpenTarget {

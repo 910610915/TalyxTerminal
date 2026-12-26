@@ -7,6 +7,9 @@ import { QuantTrail } from "./quantTrail";
 import { usePanelLabel } from "./panelLabel";
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { ContractError, TxButton, TxDialog, TxIcon, TxInput, TxPopover, TxSelect, TxToastProvider, type Json, type LeaveDecision, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import "./ui/research.css";
+import "./shared/researchLayout.css";
+import "./quantShell.css";
 import { ObjectNavigation, type FolderAction, type ObjectAction } from "./ObjectNavigation";
 import { QuantHome } from "./home/QuantHome";
 import { ObjectsPage } from "./home/ObjectsPage";
@@ -19,9 +22,6 @@ import { AllocationPage } from "./allocation/AllocationPage";
 import { KINDS, api as objectApi, legacyArchiveFromError, useEvent, useThrottled, type Kind, type LegacyArchiveInfo, type ObjectDetail, type ObjectList, type ObjectRow, type ObjectSummary, type RunView, type Preset } from "./objects";
 import { libraryApi } from "./library/api";
 import type { SweepFields } from "./sweep";
-import "./ui/research.css";
-import "./shared/researchLayout.css";
-import "./quantShell.css";
 
 /** Scheme Y panel state: clean generic keys for QuantShell and flagship pages. */
 export interface ShellState {
@@ -405,14 +405,14 @@ export function QuantShell({ctx, host, stateRef, register}: {ctx: ModuleContext;
   const title = onObjectPage
     ? <><TxButton size="sm" variant="quiet" className="qx-back" aria-label={backText} title={backText} onClick={() => { if (!requestPanelBack(ctx)) back(); }}>
         <TxIcon name="arrow-left" /><span>{backText}</span>
-      </TxButton><TxPopover open={navOpen} onOpenChange={setNavOpen} label={t("Quant navigation")} className="qx-nav-pop"
+      </TxButton><TxPopover flush open={navOpen} onOpenChange={setNavOpen} label={t("Quant navigation")} className="qx-nav-pop"
         trigger={<TxButton size="sm" variant="quiet" className="qx-title" title={tooltip}>
           <span className="qx-title-name">{displayTitle}</span><TxIcon name="chevron-down" />
         </TxButton>}>{navigation}</TxPopover></>
     : wide
     ? <TxButton size="sm" variant="quiet" className="qx-title" onClick={() => {if (detail !== null && !state.library && !state.packages) onObject("rename", detail); else if (!state.library) openObject(undefined);}}
       title={detail !== null && !state.library && !state.packages ? t("Rename") : name}>{titleText}</TxButton>
-    : <TxPopover open={navOpen} onOpenChange={setNavOpen} label={t("Quant navigation")} className="qx-nav-pop"
+    : <TxPopover flush open={navOpen} onOpenChange={setNavOpen} label={t("Quant navigation")} className="qx-nav-pop"
       trigger={<TxButton size="sm" variant="quiet" className="qx-title">{titleText}<TxIcon name="chevron" className="qx-title-chevron" /></TxButton>}>{navigation}</TxPopover>;
 
   return <FlushContext.Provider value={host.flush}><TxToastProvider><div className="qx" ref={root}>

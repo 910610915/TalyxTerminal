@@ -43,11 +43,11 @@ def matches_market_type(rec: dict[str, Any], market_type: str | None) -> bool:
 
 
 def adj_mode_for_record(rec: dict[str, Any]) -> str:
-    """Return price adjustment mode for technical indicators (CN split_dividend, US/HK split, else raw)."""
+    """Return price adjustment mode for technical indicators (CN split_dividend, US/HK/TW split, else raw)."""
     venue = str(rec.get("venueId") or "")
     if venue == "CN":
         return "split_dividend"
-    if venue in ("US", "HK") and rec.get("adjustmentEligible"):
+    if venue in ("US", "HK", "TW") and rec.get("adjustmentEligible"):
         return "split"
     return "raw"
 
@@ -106,7 +106,7 @@ def _query_market_rows(
         params = [market_code]
         if not include_inactive:
             conds.append("active = 1")
-        if market_code.upper() in ("CN", "US", "HK"):
+        if market_code.upper() in ("CN", "US", "HK", "TW"):
             conds.append("asset_class IN ('equity', 'fund')")
     return db.execute(
         f"SELECT record FROM instruments WHERE {' AND '.join(conds)} ORDER BY id",
@@ -212,6 +212,8 @@ def board_snapshot_error(board: Any, scope: dict[str, Any], pool_name: str | Non
         keys.append("cn_all")
     elif mkt == "HK":
         keys.append("hk_snapshot")
+    elif mkt == "TW":
+        keys.extend(("tw_screener_snapshot", "tw_snapshot"))
     elif mkt == "US":
         keys.append("us_top")
     elif mkt in ("CRYPTO", "CR") or venue:

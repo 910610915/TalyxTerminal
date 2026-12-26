@@ -17,7 +17,7 @@ import type { Drawing } from "../drawings/types";
 import { post } from "../api";
 import { chartAction, chartEntry, commit, message, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
 import { BRICK_TYPES, type ChartDocument, type ChartState } from "../wire";
-import { isDailyOrLonger, timeframeLabel } from "./timeframes";
+import { isDailyOrLonger, isSubMinuteTimeframe, timeframeLabel, timeframeMs } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
 import { OrderFlowController } from "./orderFlowController";
@@ -31,6 +31,7 @@ import {
   isNonNegativeAsset,
   loadCalendarFuture,
   maxDrawingFutureTime,
+  setHistoryNotice,
   showChartFocus,
   type BackfillRequest,
   type CalendarLoadOptions,
@@ -135,6 +136,7 @@ export class ChartBinding {
   private barsInstrument = "";
   private barsBrick = false;
   private partialSeriesId = "";
+  private replayLastBar: number | null = null;
   /** Visible center time captured when switching timeframes with `keepCenterOnTimeframe` enabled. */
   private keepCenterAt: number | null = null;
   private wheelZoom: number;
@@ -155,19 +157,35 @@ export class ChartBinding {
   private pendingDocument: ChartState | null = null;
 
   private readonly flushHost: FeedFlushHost;
-  private readonly clock = setInterval(() => this.tick(), 1000);
+  private clockIntervalMs = 1000;
+  private clock: ReturnType<typeof setInterval> = setInterval(() => this.tick(), 1000);
 
-  /** The countdown follows the forming bar while the market is open (hidden when closed or replaying). */
+  private ensureClockCadence(intervalMs: number): void {
+    if (this.disposed || this.clockIntervalMs === intervalMs) return;
+    this.clockIntervalMs = intervalMs;
+    clearInterval(this.clock);
+    this.clock = setInterval(() => this.tick(), intervalMs);
+  }
+
+  /** The countdown follows the forming bar while the market is open (hidden when closed, replaying, or on 1s bars). */
   private tick(): void {
     const entry = chartEntry(this.chartId), bars = entry?.feed.bars;
+    const tf = this.document?.series.timeframe;
+    const subMinute = Boolean(tf && isSubMinuteTimeframe(tf));
+    let tfDuration = 60_000;
+    if (tf) {
+      try { tfDuration = timeframeMs(tf); } catch { tfDuration = 60_000; }
+    }
+    const hideFor1s = subMinute && tfDuration <= 1_000;
+    this.ensureClockCadence(subMinute && !hideFor1s ? 200 : 1000);
     if (!this.view || !bars) return;
-    if (entry.replay?.active) {
+    if (entry.replay?.active || hideFor1s) {
       this.view.setCountdown(null);
       return;
     }
     const open = (entry.status?.state === "live" || entry.status?.state === "delayed") && this.document?.display.scales?.countdown !== false;
     const close = bars.closeTime[bars.closeTime.length - 1];
-    this.view.setCountdown(open && close !== undefined && close > Date.now() ? close : null);
+    this.view.setCountdown(open && close !== undefined && close > Date.now() ? close : null, subMinute);
   }
 
   constructor(
@@ -240,6 +258,13 @@ export class ChartBinding {
         this.keepCenterAt = null;
         this.showFocus();
       }
+      if (state.charts[chartId]?.drawingsClearedSeq !== previous.charts[chartId]?.drawingsClearedSeq) {
+        this.controller?.cancel();
+        this.controller?.select(null);
+        this.showDrawings(true);
+      } else if (state.charts[chartId]?.selectedDrawing === null && previous.charts[chartId]?.selectedDrawing !== null) {
+        this.controller?.select(null);
+      }
       if (state.alerts !== previous.alerts) this.showAlerts();
       const replayNow = state.charts[chartId]?.replay, replayBefore = previous.charts[chartId]?.replay;
       const replayToggled = replayNow?.active !== replayBefore?.active;
@@ -280,6 +305,7 @@ export class ChartBinding {
 
   dispose(): void {
     this.disposed = true;
+    setHistoryNotice(this.chartId, null);
     this.avwapPrefixes.clear();
     this.avwapInflight.clear();
     this.viewSync.dispose();
@@ -451,7 +477,7 @@ export class ChartBinding {
 
   private updateAwayFromLatest(): void {
     const entry = chartEntry(this.chartId);
-    const away = Boolean(this.view?.isAwayFromLatest()) || Boolean(entry?.feed.hasMoreAfter);
+    const away = Boolean(this.view?.isAwayFromLatest()) || (!entry?.replay?.active && Boolean(entry?.feed.hasMoreAfter));
     if (away !== this.awayFromLatest) {
       this.awayFromLatest = away;
       this.onAwayFromLatest?.(away);
@@ -489,10 +515,11 @@ export class ChartBinding {
     setViewReady(this.chartId, false);
   }
 
-  private zone(document: ChartDocument): { zone: string; dateOnly: boolean } {
-    const dateOnly = isDailyOrLonger(document.series.timeframe!);
+  private zone(document: ChartDocument): { zone: string; dateOnly: boolean; showSeconds: boolean } {
+    const tf = document.series.timeframe!;
+    const dateOnly = isDailyOrLonger(tf);
     const chosen = document.display.timeZone ?? "exchange";
-    return { zone: dateOnly || chosen === "exchange" ? this.exchangeZone : chosen, dateOnly };
+    return { zone: dateOnly || chosen === "exchange" ? this.exchangeZone : chosen, dateOnly, showSeconds: isSubMinuteTimeframe(tf) };
   }
 
   /** Whether the view's horizontal scale reads time in another zone or date mode than this document needs now (display
@@ -506,21 +533,25 @@ export class ChartBinding {
     const document = this.document!, feed = chartEntry(this.chartId).feed;
     const hasBars = feed.bars.time.length > 0;
     const readyWindow = hasBars && !feed.partial;
+    const emptyJumpReady = !hasBars && feed.loaded && !feed.partial && feed.hasMoreBefore;
     const brickNow = BRICK_CHART_TYPES.has(document.chartType);
-    const brickChanged = readyWindow && this.barsSeries !== "" && this.barsBrick !== brickNow;
-    const seriesChanged = readyWindow && this.barsSeries !== "" && this.barsSeries !== document.series.seriesId;
-    const keepCenter = readyWindow && !brickChanged && keepsCenterOnTimeframe(document, {
+    const brickChanged = (readyWindow || emptyJumpReady) && this.barsSeries !== "" && this.barsBrick !== brickNow;
+    const seriesChanged = (readyWindow || emptyJumpReady) && this.barsSeries !== "" && this.barsSeries !== document.series.seriesId;
+    const keepCenter = (readyWindow || emptyJumpReady) && !brickChanged && keepsCenterOnTimeframe(document, {
       instrumentId: this.barsInstrument,
       timeframe: this.barsTimeframe,
     });
-    const pendingCenter = readyWindow && !seriesChanged && !brickChanged ? this.keepCenterAt : null;
+    const pendingCenter = (readyWindow || emptyJumpReady) && !seriesChanged && !brickChanged ? this.keepCenterAt : null;
     const center = keepCenter ? (this.keepCenterAt ?? visibleCenterTime(this.view)) : pendingCenter;
-    const awaitingBackfill = center !== null && readyWindow && (
-      (center < feed.bars.time[0] && feed.hasMoreBefore)
-      || (center > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+    const awaitingBackfill = center !== null && (
+      emptyJumpReady
+      || (readyWindow && (
+        (center < feed.bars.time[0] && feed.hasMoreBefore)
+        || (center > feed.bars.time[feed.bars.time.length - 1] && feed.hasMoreAfter)
+      ))
     );
     this.teardown();
-    if (readyWindow) {
+    if (readyWindow || (emptyJumpReady && awaitingBackfill)) {
       this.barsSeries = document.series.seriesId;
       this.barsTimeframe = document.series.timeframe ?? "";
       this.barsInstrument = document.series.instrumentId;
@@ -564,8 +595,7 @@ export class ChartBinding {
     this.syncIndicators(true);
     const latest = feed.bars.time[feed.bars.time.length - 1];
     const centered = center !== null && readyWindow && !awaitingBackfill
-      && (view.centerOn(Math.max(center, feed.bars.time[0]), false)
-        || (latest !== undefined && center > latest && view.centerOn(latest, false)));
+      && view.centerOn(Math.min(Math.max(center, feed.bars.time[0]), latest), false);
     if (centered) {
       setAutoScale(this.chartId, true);
     } else if ((resetAfterBuild || seriesChanged || brickChanged) && !awaitingBackfill) {
@@ -704,6 +734,7 @@ export class ChartBinding {
 
   private wireViewEvents(view: ChartView): void {
     view.onReadout(index => setHover(this.chartId, index));
+    view.onAutoScaleChange?.(auto => setAutoScale(this.chartId, auto));
     view.onCrosshair(at => {
       const price = at && at.paneIndex === view.pricePane ? view.priceAt(at.y) : null;
       if (this.pointerInside) {
@@ -777,13 +808,18 @@ export class ChartBinding {
         if (this.clickGesture) this.clickGesture.moved = true;
         if (!this.pointerPressed && this.dragCoasting) this.lastCoastRangeAt = Date.now();
       }
-      if (range && range.from < 30) this.backfill();
+      if (range && range.from < 30 && (interactive || range.from >= 0)) {
+        if (this.backfill(interactive) && interactive && range.from <= 1.5) {
+          view.markLeftEdgeBackfill?.();
+        }
+      }
       const totalBars = chartEntry(this.chartId)?.feed.bars.time.length ?? 0;
       if (range && totalBars > 0 && range.to > totalBars - 30) this.backfillForward();
       setAtStart(this.chartId, range !== null && range.from < 1);
       this.updateAwayFromLatest();
       this.viewSync.send(this.view);
       this.orderFlow?.onVisibleRangeChanged();
+      this.research.onVisibleRangeChanged(view, this.document);
       if (interactive && range && this.events.visibleRange) {
         const fromTime = view.timeMap.toTime(range.from);
         const toTime = view.timeMap.toTime(range.to);
@@ -792,6 +828,11 @@ export class ChartBinding {
           this.events.visibleRange({ fromTime, toTime, centerTime });
         }
       }
+    });
+    view.onLeftEdgeDemand?.(() => {
+      if (this.ui.tool !== null || this.controller?.isInteracting()) return;
+      this.keepCenterAt = null;
+      if (this.backfill(true)) view.markLeftEdgeBackfill?.();
     });
   }
 
@@ -877,6 +918,8 @@ export class ChartBinding {
       this.onLabelHover?.(null);
     }
     if (seriesChanged) {
+      setHistoryNotice(this.chartId, null);
+      this.view?.clearLeftEdgeReveal?.();
       this.calendarExhaustedKey = null;
       this.partialSeriesId = "";
       this.avwapPrefixes.clear();
@@ -887,6 +930,14 @@ export class ChartBinding {
       }) ? (visibleCenterTime(this.view) ?? this.keepCenterAt) : null;
       void chartAction(this.chartId, () => this.loadCalendar(document));
     } else if (document.drawings !== previous?.drawings) {
+      const group = chart.drawingGroup;
+      const prevCount = previous?.drawings[group]?.length ?? 0;
+      const nextCount = document.drawings[group]?.length ?? 0;
+      if (prevCount > 0 && nextCount === 0) {
+        this.controller?.cancel();
+        this.controller?.select(null);
+        selectDrawing(this.chartId, null);
+      }
       this.ensureFutureCoverage();
     }
     if (!this.view) { if (chartEntry(this.chartId).feed.loaded && this.futureFor === document.series.seriesId) this.build(); return; }
@@ -989,10 +1040,10 @@ export class ChartBinding {
   }
 
   /** The drawing group shown now, split by pane and filtered by per-timeframe visibility; hidden when toolbar hides all. */
-  showDrawings(): void {
+  showDrawings(clearPreview = false): void {
     const chart = chartEntry(this.chartId)?.chart;
     if (!this.view || !chart) return;
-    this.series.showDrawings(this.view, this.ui, this.research.visibleLayers(chart.document));
+    this.series.showDrawings(this.view, this.ui, this.research.visibleLayers(chart.document), clearPreview);
   }
 
   // ── stream flush & history ────────────────────────────────────────────
@@ -1019,6 +1070,7 @@ export class ChartBinding {
       get barsInstrument() { return self.barsInstrument; }, set barsInstrument(v) { self.barsInstrument = v; },
       get barsBrick() { return self.barsBrick; }, set barsBrick(v) { self.barsBrick = v; },
       get partialSeriesId() { return self.partialSeriesId; }, set partialSeriesId(v) { self.partialSeriesId = v ?? ""; },
+      get replayLastBar() { return self.replayLastBar; }, set replayLastBar(v) { self.replayLastBar = v ?? null; },
       get backfilling() { return self.backfilling; }, set backfilling(v) { self.backfilling = v; },
       get keepCenterAt() { return self.keepCenterAt; },
       setKeepCenter: (time: number | null) => { self.keepCenterAt = time; },
@@ -1108,7 +1160,7 @@ export class ChartBinding {
   }
 
   private showFocus(): void { showChartFocus(this.historyHost()); }
-  private backfill(): void { backfillChartHistory(this.historyHost()); }
+  private backfill(interactive = true): boolean { return backfillChartHistory(this.historyHost(), interactive); }
   private backfillForward(): void { backfillChartForward(this.historyHost()); }
-  private fetchOlder(range: BackfillRequest): void { fetchOlderHistory(this.historyHost(), range); }
+  private fetchOlder(range: BackfillRequest): boolean { return fetchOlderHistory(this.historyHost(), range); }
 }

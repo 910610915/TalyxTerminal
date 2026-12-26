@@ -333,6 +333,8 @@
   "Local ({count})": "本机（{count}）",
   "Module API": "模块能力",
   "No local projects yet.": "暂无本机项目。",
+  "Back": "返回",
+  "Open in editor": "在编辑器中打开",
   "Reference": "参考文档",
   "Scripts & extensions": "脚本与扩展"
 }

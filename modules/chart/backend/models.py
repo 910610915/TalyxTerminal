@@ -26,7 +26,7 @@ class AlertFired(Model):
     instrumentId: str
     triggeredAt: str
     barOpen: str
-    condition: str | None = Field(description="A readable description of the condition, absent on older log entries")
+    condition: str = Field(description="A readable description of the condition, empty string on legacy log entries")
     openTarget: AlertOpenTarget
 
 
@@ -117,6 +117,8 @@ class ResearchMarker(Model):
     side: Literal["buy", "sell"]
     price: float
     quantity: float
+    positionId: str | None = Field(default=None, description="Optional position identifier linking entry/exit fills.")
+    label: str | None = Field(default=None, description="Optional concise fill label.")
 
 
 class ResearchLayer(Model):
@@ -128,7 +130,15 @@ class ResearchLayer(Model):
     window: ResearchWindow
     panes: list[ResearchPane]
     series: list[ResearchSeries]
-    markers: list[ResearchMarker]
+    markers: list[ResearchMarker] = Field(default_factory=list)
+    markerFile: FileRef | None = Field(
+        default=None,
+        description="Optional Parquet sidecar file for large trade markers (columns: time int64 ns/ms, side 'buy'|'sell', price float64, quantity float64, optional positionId/label).",
+    )
+    markerCount: Annotated[int | None, Field(ge=0)] = Field(
+        default=None,
+        description="Total marker count in markerFile (or inline markers) for display and viewport slicing.",
+    )
 
 
 class ChartChange(Model):
@@ -273,6 +283,8 @@ class PanelSyncPatch(Model):
     time: bool | None = None
     dateRange: bool | None = None
     drawings: bool | None = None
+    replay: bool | None = None
+    timeZone: bool | None = None
 
 
 class ChartSlotId(RootModel[str]):
@@ -523,7 +535,7 @@ class AlertTarget(Model):
 
 class Operand(Model):
     """
-    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
     """
 
     model_config = ConfigDict(extra="allow")
@@ -537,16 +549,16 @@ class AlertCondition(Model):
     )
     left: Operand
     """
-    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
     """
     op: Literal["crossing", "crossing_up", "crossing_down", "greater", "less", "entering_channel", "exiting_channel", "inside_channel", "outside_channel", "moving_up", "moving_down", "moving_up_percent", "moving_down_percent", "triggered"]
     right: Operand | None = None
     """
-    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
     """
     right2: Operand | None = None
     """
-    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, params, output} (output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
+    price {field: close|open|high|low|hl2|hlc3|ohlc4|volume}; indicator {name, source, params, output} (source is builtin|user|derived; output is the output id read_data lists); drawing {chartId, drawingId}; value {value}; alertcondition {name, params, condition} (with op triggered).
     """
     amount: float | None = None
     bars: Annotated[int | None, Field(ge=1, le=5000)] = None

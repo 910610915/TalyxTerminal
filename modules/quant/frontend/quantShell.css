@@ -2,7 +2,6 @@
 .qx { --qx-bottom: 240px; --qx-side: 360px; display: flex; height: 100%; min-height: 0; min-width: 0; background: var(--tx-panel); color: var(--tx-text); font-size: var(--tx-size); }
 .qx-muted { color: var(--tx-text-3); font-size: var(--tx-size-sm); white-space: nowrap; }
 .qx-error { color: var(--tx-ember-text); font-size: var(--tx-size-sm); margin: 0; }
-.qx-warn { color: var(--tx-ember-text); }
 .qx-count { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-4); margin-left: var(--tx-space-1-half); }
 .qx-click { cursor: pointer; }
 .qx-nowrap { white-space: nowrap; }
@@ -17,7 +16,6 @@
 /* Navigation: a column when the panel is wide, the title's menu when narrow. */
 .qx-nav { width: 236px; flex: none; display: flex; flex-direction: column; min-height: 0; border-right: var(--tx-hairline) solid var(--tx-line-2); }
 .qx-nav-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
-.qx-nav-pop { padding: 0; }
 .qx-navbtn { flex: none; margin-right: 2px; }
 .qx-nav-pop .qx-nav-body { width: 300px; max-height: min(640px, 75vh); }
 .qx-nav-head { height: 40px; flex: none; display: flex; align-items: center; gap: var(--tx-space-half); padding: 0 var(--tx-space-1-half) 0 var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }

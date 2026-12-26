@@ -34,7 +34,7 @@ function GroupButton({ panelId, group, last, armed, favorites, onLast }: {
       <TxButton variant="tool" size="sm" aria-pressed={armed === shown} aria-label={OVERLAY_TOOL_REGISTRY.find(tool => tool.id === shown)!.label}
         onClick={() => arm(armed === shown ? null : shown)}><DrawingToolGlyph type={shown} /></TxButton>
     </TxTooltip>
-    <TxPopover open={open} onOpenChange={setOpen} label={GROUP_NAMES[group]} side="right"
+    <TxPopover flush open={open} onOpenChange={setOpen} label={GROUP_NAMES[group]} side="right"
       trigger={<TxButton variant="tool" size="sm" className="chart-dt-more" aria-label={t("{value} tools", { value: GROUP_NAMES[group] })}><TxIcon name="chevron" /></TxButton>}>
       <div className="chart-dt-menu" role="menu">
         <div className="chart-dt-menu-title">{GROUP_NAMES[group]}</div>

@@ -33,3 +33,4 @@
 .sv-rangeerror { font-size: var(--tx-size-sm); color: var(--tx-ember-text); }
 .sv-combos { font-size: var(--tx-size-sm); color: var(--tx-text-3); padding: 0 12px 4px; }
 .sv-walknote { margin: 4px 14px 8px; color: var(--tx-text-3); font-size: var(--tx-size-xs); }
+.sv-verify { border-bottom: 1px solid var(--tx-line); padding-bottom: 6px; }

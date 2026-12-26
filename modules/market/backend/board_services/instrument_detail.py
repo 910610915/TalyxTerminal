@@ -16,7 +16,7 @@ from vocabulary.instruments import MarketInstrument, ohlcv_series
 from .. import bars, calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..intel import parse_eastmoney_financial_summary
-from ..routing import BILLING, in_worker
+from ..routing import FREE_BILLING, in_worker
 from ..sources.precious import (
     canonical_precious_code,
     precious_point_scale,
@@ -30,13 +30,13 @@ from .global_overview import _annualized_volatility_pct, _daily_date_text
 logger = logging.getLogger(__name__)
 
 _REV_METRICS = frozenset({
-    "revenue", "revenues", "revenuefromcontractwithcustomerexcludingassessedtax",
+    "revenue_q", "revenue", "revenues", "revenuefromcontractwithcustomerexcludingassessedtax",
     "salesrevenuenet", "salesrevenuegoodsnet", "revenuefromcontractwithcustomerincludingassessedtax",
     "total_operate_income", "operate_income",
 })
 _REV_YOY_METRICS = frozenset({"rev_yoy", "revenue_yoy", "totaloperaterevetz", "operate_income_yoy"})
 _NET_METRICS = frozenset({
-    "net_income", "netincomeloss", "profitloss",
+    "net_income_q", "net_income", "netincomeloss", "profitloss",
     "netincomelossavailabletocommonstockholdersbasic", "parent_netprofit", "netprofit",
 })
 _NET_YOY_METRICS = frozenset({"net_yoy", "net_income_yoy", "parentnetprofittz", "netprofit_yoy"})
@@ -104,7 +104,7 @@ class InstrumentDetailService:
         v = (
             "CN" if raw_s.endswith((".SH", ".SZ", ".BJ"))
             else "HK" if raw_s.endswith(".HK")
-            else "TW" if raw_s.endswith((".TW", ".TWO"))
+            else "TW" if (raw_s.endswith((".TW", ".TWO")) or raw_s.upper() in ("^TWII", "^TPEX"))
             else "FX" if raw_s.endswith("=X") or raw_s.upper() == "DX-Y.NYB"
             else "US"
         )
@@ -267,7 +267,6 @@ class InstrumentDetailService:
         now_t = now_ns()
         cal = str(rec.get("calendarId") or "24_7")
         session_open, _expected_day = self._latest_session_bounds(cal, now_t)
-        token = BILLING.set("free")
         try:
             model = MarketInstrument.from_wire(rec)
             for tf in ("1m", "5m", "15m"):
@@ -290,7 +289,7 @@ class InstrumentDetailService:
                     continue
                 try:
                     await asyncio.wait_for(
-                        b.market.data.fill(plan, session_open, now_t, limit=4),
+                        b.market.data.fill(plan, session_open, now_t, billing=FREE_BILLING, limit=4),
                         timeout=4.0,
                     )
                 except (MarketError, TimeoutError, OSError, ValueError, RuntimeError):
@@ -302,21 +301,26 @@ class InstrumentDetailService:
                         return clipped, fresh
         except (MarketError, ValueError, TypeError, RuntimeError):
             return [], False
-        finally:
-            BILLING.reset(token)
         return [], False
 
     def _load_local_financials(self, iid: str) -> list[dict[str, Any]]:
-        fin_doc = self.board.market.research.stored(iid, "financials")
+        fin_doc = self.board.market.research.stored(iid, "financials", pit_mode="statutory_lag")
         if not (fin_doc and fin_doc.get("rows")):
             return []
         by_period: dict[tuple[str, str], dict[str, Any]] = {}
+        ranks: dict[tuple[str, str], dict[str, int]] = {}
         for r in fin_doc["rows"]:
             raw_met = str(r.get("metric") or "").strip().lower()
+            if r.get("scope") == "raw" or raw_met.startswith("raw:"):
+                continue
+            p_kind = str(r.get("periodKind") or "FQ")
+            if p_kind in ("TTM", "MRQ"):
+                continue
             if ":" in raw_met:
-                prefix, _, met = raw_met.partition(":")
-                if prefix == "dei":
+                parts = raw_met.split(":")
+                if "dei" in parts:
                     continue
+                met = parts[-1]
             else:
                 met = raw_met
             val = _opt_float(r.get("value"))
@@ -331,20 +335,35 @@ class InstrumentDetailService:
             p_end = iso_of_ns(int(r["periodEnd"]))[:10] if str(r.get("periodEnd", "")).isdigit() else str(r.get("periodEnd") or "")[:10]
             if not p_end:
                 continue
-            scope = "single_quarter" if str(r.get("periodKind") or "FQ") == "FQ" else "cumulative"
-            slot = by_period.setdefault((p_end, scope), {
-                "periodEnd": p_end, "periodLabel": p_end, "periodScope": scope,
+            p_scope = "single_quarter" if p_kind == "FQ" else "cumulative"
+            key = (p_end, p_scope)
+            slot = by_period.setdefault(key, {
+                "periodEnd": p_end, "periodLabel": p_end, "periodScope": p_scope,
                 "reportedDate": iso_of_ns(int(r["knownAt"]))[:10] if str(r.get("knownAt", "")).isdigit() else p_end,
                 "revenue": None, "revenueYoY": None, "netIncome": None, "netIncomeYoY": None,
             })
-            if is_rev and (slot["revenue"] is None or met in ("revenue", "revenues")):
-                slot["revenue"] = val
+            slot_rank = ranks.setdefault(key, {})
+            is_canonical_ratio = r.get("scope") == "standard" or r.get("unit") == "ratio" or met in ("revenue_yoy", "net_income_yoy")
+            if is_rev:
+                prio = 0 if met == "revenue_q" else (1 if met in ("revenue", "revenues") else 2)
+                if prio < slot_rank.get("revenue", 99):
+                    slot["revenue"] = val
+                    slot_rank["revenue"] = prio
             elif is_rev_yoy:
-                slot["revenueYoY"] = val
-            elif is_net and (slot["netIncome"] is None or met in ("net_income", "netincomeloss")):
-                slot["netIncome"] = val
+                prio = 0 if met == "revenue_yoy" else 1
+                if prio < slot_rank.get("revenueYoY", 99):
+                    slot["revenueYoY"] = round(val * 100.0, 2) if is_canonical_ratio else val
+                    slot_rank["revenueYoY"] = prio
+            elif is_net:
+                prio = 0 if met == "net_income_q" else (1 if met in ("net_income", "netincomeloss") else 2)
+                if prio < slot_rank.get("netIncome", 99):
+                    slot["netIncome"] = val
+                    slot_rank["netIncome"] = prio
             elif is_net_yoy:
-                slot["netIncomeYoY"] = val
+                prio = 0 if met == "net_income_yoy" else 1
+                if prio < slot_rank.get("netIncomeYoY", 99):
+                    slot["netIncomeYoY"] = round(val * 100.0, 2) if is_canonical_ratio else val
+                    slot_rank["netIncomeYoY"] = prio
         return sorted(by_period.values(), key=lambda x: x["periodEnd"], reverse=True)[:8]
 
     def _query_local_filings(self, rec: dict[str, Any], iid: str, is_crypto: bool) -> list[dict[str, Any]]:
@@ -473,6 +492,13 @@ class InstrumentDetailService:
         ys = _to_yahoo_symbol(sym, venue)
         if ys and b._source_enabled("yfinance") and b._can_refresh(b.yahoo_chart_url):
             await self._enrich_yahoo_detail(rec, ys, result, need_intraday=(not intraday_fresh and not result["intraday"]))
+
+        if venue == "TW":
+            mis_q = await b._tw.enrich_detail_instrument(rec, inst)
+            if sym.upper() == "^TPEX" and not intraday_fresh:
+                tpex_s = b._tw.record_tpex_mis_sample(mis_q)
+                if not result["intraday"] and tpex_s.get("points"):
+                    result["intraday"] = tpex_s["points"]
 
     @staticmethod
     def _apply_tencent_quote(inst: dict[str, Any], src: dict[str, Any]) -> None:

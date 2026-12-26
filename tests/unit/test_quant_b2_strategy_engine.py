@@ -28,6 +28,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+from modules.market.backend import terms as market_terms
+from modules.market.backend.sources.precious import precious_fx_terms
+from modules.quant.backend.strategy_specs import _parse_tick_schedule
 from modules.quant.native.strategy_engine.clock import ClockEngine
 from modules.quant.native.strategy_engine.market_data import (
     build_market_data,
@@ -37,8 +40,7 @@ from modules.quant.native.strategy_engine.market_data import (
 )
 from modules.quant.native.strategy_engine.rules import (
     HKStockRules,
-    fx_default_spec,
-    hk_tick_size,
+    fx_spec_from_terms,
     round_to_tick,
 )
 from modules.quant.native.strategy_engine.sweep import slice_market_data
@@ -363,7 +365,9 @@ def test_c3_cn_mainboard_star_bse_lots_fees_zero_spread_and_odd_lot_full_close()
         price_tick=0.01,
         commission_rate=0.0003,
         commission_min=5.0,
+        sell_after_trading_days=1,
         stamp_duty_enabled=True,
+        tax_schedule=(("2008-09-19", "2023-08-27", 0.0, 0.001, None), ("2023-08-28", None, 0.0, 0.0005, None)),
         half_spread_bps=5.0,  # CNStockRules enforces ZERO spread regardless!
     )
     px = np.full((5, 1), 10.0, dtype=np.float64)
@@ -455,15 +459,6 @@ def test_c3_cn_mainboard_star_bse_lots_fees_zero_spread_and_odd_lot_full_close()
 
 def test_c3_hk_board_lot_3phase_tick_and_historical_stamp_duty():
     """C3: HK per-stock board_lot, 3-phase dynamic tick table, and historical stamp duty (0.1%/0.13%/0.1%)."""
-    # 3-phase HKEX tick table (Spread Table 01)
-    assert hk_tick_size(15.0, "2025-07-01") == pytest.approx(0.02)   # Phase 0 (<2025-08-04): [10, 20) -> 0.02
-    assert hk_tick_size(15.0, "2025-08-04") == pytest.approx(0.01)   # Phase 1 (>=2025-08-04): [10, 20) -> 0.01
-    assert hk_tick_size(30.0, "2025-07-01") == pytest.approx(0.05)   # Phase 0: [20, 100) -> 0.05
-    assert hk_tick_size(30.0, "2025-08-04") == pytest.approx(0.02)   # Phase 1: [20, 50) -> 0.02
-    assert hk_tick_size(5.0, "2025-08-04") == pytest.approx(0.01)    # Phase 1: [0.5, 10) -> 0.01
-    assert hk_tick_size(5.0, "2026-08-03") == pytest.approx(0.005)   # Phase 2 (>=2026-08-03): [0.5, 10) -> 0.005
-
-    # Historical stamp duty across 3 eras (both buy and sell!)
     hk_rules = HKStockRules()
     hk_spec = InstrumentSpec(
         symbol="HK:00005.HK",
@@ -478,8 +473,24 @@ def test_c3_hk_board_lot_3phase_tick_and_historical_stamp_duty():
         odd_lot_sell_all=True,
         commission_rate=0.0003,
         commission_min=18.0,
+        tick_schedule=_parse_tick_schedule(market_terms.tick_schedule("HK", "01")),
         stamp_duty_enabled=True,
+        tax_rounding=1.0,
+        tax_schedule=(
+            ("2001-09-01", "2021-07-31", 0.001, 0.001, 1.0),
+            ("2021-08-01", "2023-11-16", 0.0013, 0.0013, 1.0),
+            ("2023-11-17", None, 0.001, 0.001, 1.0),
+        ),
     )
+    # 3-phase HKEX tick table (Spread Table 01) driven by Market tickSchedule
+    assert hk_rules.tick_size(hk_spec, 15.0, "2025-07-01") == pytest.approx(0.02)   # Phase 0 (<2025-08-04): [10, 20) -> 0.02
+    assert hk_rules.tick_size(hk_spec, 15.0, "2025-08-04") == pytest.approx(0.01)   # Phase 1 (>=2025-08-04): [10, 20) -> 0.01
+    assert hk_rules.tick_size(hk_spec, 30.0, "2025-07-01") == pytest.approx(0.05)   # Phase 0: [20, 100) -> 0.05
+    assert hk_rules.tick_size(hk_spec, 30.0, "2025-08-04") == pytest.approx(0.02)   # Phase 1: [20, 50) -> 0.02
+    assert hk_rules.tick_size(hk_spec, 5.0, "2025-08-04") == pytest.approx(0.01)    # Phase 1: [0.5, 10) -> 0.01
+    assert hk_rules.tick_size(hk_spec, 5.0, "2026-08-03") == pytest.approx(0.005)   # Phase 2 (>=2026-08-03): [0.5, 10) -> 0.005
+
+    # Historical stamp duty across 3 eras (both buy and sell!)
     notional = 400.0 * 50.0  # 20,000 HKD
     _, tax_2020 = hk_rules.commission_and_tax(hk_spec, OrderSide.BUY, 400.0, 50.0, "2020-06-01")
     _, tax_2022 = hk_rules.commission_and_tax(hk_spec, OrderSide.BUY, 400.0, 50.0, "2022-06-01")
@@ -516,7 +527,7 @@ def test_c3_asia_shanghai_zero_day_shift():
 
 def test_c3_fx_metal_spread_and_currency_mismatch():
     """C3: FX:XAUUSD executes +/- half_spread symmetrically; mismatched quote currency raises ValueError."""
-    spec = fx_default_spec("FX:XAUUSD", currency="USD")
+    spec = fx_spec_from_terms("FX:XAUUSD", precious_fx_terms("XAUUSD"), currency="USD")
     spec.half_spread_abs = 0.25
     spec.commission_rate = 0.0
     days = [date(2025, 3, d) for d in (3, 4, 5, 6)]
@@ -550,7 +561,7 @@ def test_c3_fx_metal_spread_and_currency_mismatch():
     assert res.final_equity == pytest.approx(100_000.0 + expected_pnl, abs=1e-8)
 
     # Quote currency mismatch (USDJPY quote=JPY with USD account) MUST raise ValueError
-    jpy_spec = fx_default_spec("FX:USDJPY", currency="JPY")
+    jpy_spec = fx_spec_from_terms("FX:USDJPY", precious_fx_terms("USDJPY"), currency="JPY")
     md_jpy = build_market_data(
         specs=[jpy_spec],
         open_times_ns=open_ns,
@@ -602,6 +613,7 @@ def test_c4_cn_15m_intraday_t_plus_1_locks_bracket_sl_and_manual_sell_until_day2
         qty_step=100.0,
         odd_lot_sell_only=True,
         odd_lot_sell_all=True,
+        sell_after_trading_days=1,
         commission_rate=0.0,
         commission_min=0.0,
         stamp_duty_enabled=False,
@@ -1117,12 +1129,15 @@ def test_c6_101_shares_same_day_split_1_5_and_2cny_div_plus_gtc_reanchor(side_la
     eq_after = float(res.equity_curve[2])
     assert abs(eq_after - eq_before) < 1e-10
 
-    # Invariant 2: Pre-split cash dividend (+202 long / -202 short) & fractional 0.5 * P_ex cash-in-lieu
+    # Invariant 2: Pre-split cash dividend (+202 long / -202 short) & fractional 0.5 cash-in-lieu.
+    # For StockMargin short, fractional liquidation proportionally releases locked_short_proceeds
+    # (`0.5 * (p_prev / split_r)`) minus buyback (`0.5 * p_ex`) so short proceeds are never trapped.
     div_entry = next(e for e in res.ledger if e.kind in ("dividend", "short_dividend"))
     cil_entry = next(e for e in res.ledger if e.kind in ("cash_in_lieu", "short_cash_in_lieu"))
     expected_sign = 1.0 if side_label == "long" else -1.0
     assert div_entry.amount == pytest.approx(expected_sign * 202.0, abs=1e-10)
-    assert cil_entry.amount == pytest.approx(expected_sign * 0.5 * p_ex, abs=1e-10)
+    expected_cil = 0.5 * p_ex if side_label == "long" else 0.5 * (p_prev / split_r - p_ex)
+    assert cil_entry.amount == pytest.approx(expected_cil, abs=1e-10)
 
     # Invariant 3: Position qty truncated toward zero (+151 long / -151 short) & MAE re-anchored to 0.0!
     open_tr = res.trades[0]

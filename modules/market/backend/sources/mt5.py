@@ -23,14 +23,17 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
+import tempfile
 from collections import Counter, deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow.parquet as pq
 from talyx_sdk.i18n import mark, t
 from talyx_sdk.jobs import spawn
 
@@ -40,7 +43,10 @@ from .. import bar_gaps, bars, calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..routing import in_worker
 from ..store import DocumentStore
-from .base import History, Source, Target, coverage, row
+from . import tick_agg
+from ._fanout import CLOSED as _CLOSED
+from ._fanout import BoundedFanoutHub, BoundedSubscriberQueue
+from .base import History, SettleRule, Source, Target, coverage, row
 from .mt5_helpers import (
     _ATHENS as _ATHENS,
 )
@@ -64,6 +70,9 @@ from .mt5_helpers import (
 )
 from .mt5_helpers import (
     MT5_HISTORY_PAGE_BARS as MT5_HISTORY_PAGE_BARS,
+)
+from .mt5_helpers import (
+    MT5_TICK_CHUNK_NS as MT5_TICK_CHUNK_NS,
 )
 from .mt5_helpers import (
     TICK_FLAG_BUY as TICK_FLAG_BUY,
@@ -127,6 +136,9 @@ from .mt5_helpers import (
     server_to_utc_sec as server_to_utc_sec,
 )
 from .mt5_helpers import (
+    spread_points_to_price_diff as spread_points_to_price_diff,
+)
+from .mt5_helpers import (
     symbol_to_cfd_material as symbol_to_cfd_material,
 )
 from .mt5_helpers import (
@@ -137,7 +149,6 @@ from .quotes import make_quote
 
 logger = logging.getLogger(__name__)
 _LIVE_OPS = frozenset({"rates_last", "ticks_last", "ticks_from"})
-_CLOSED = object()
 
 
 class _PriorityGate:
@@ -409,22 +420,25 @@ class _WorkerClient:
 
 
 class _Mt5QuotePoller:
-    """Single batched ``ticks_last`` poller shared by all live MT5 quote subscriptions."""
+    """Single batched ``ticks_last`` poller using bounded fanout across live MT5 quote and 1s bar subscriptions."""
 
-    def __init__(self, source: Mt5Source):
+    def __init__(self, source: Mt5Source, *, maxsize: int = 256):
         self.source = source
-        self._subscribers: dict[str, set[asyncio.Queue]] = {}
+        self._hub = BoundedFanoutHub(maxsize=maxsize, policy="drop_oldest", sentinel=_CLOSED)
         self._rules: dict[str, str] = {}
         self._servers: dict[str, str | None] = {}
-        self._subscribed_queues: set[asyncio.Queue] = set()
+        self._subscribed_queues: set[BoundedSubscriberQueue] = set()
         self._last_msc: dict[str, int] = {}
         self._task: asyncio.Task | None = None
         self._closed = False
 
-    def subscribe(self, symbol: str, rule: str, *, server: str | None = None) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue()
+    @property
+    def _subscribers(self):
+        return self._hub._subscribers
+
+    def subscribe(self, symbol: str, rule: str, *, server: str | None = None) -> BoundedSubscriberQueue:
         self._closed = False
-        self._subscribers.setdefault(symbol, set()).add(queue)
+        queue = self._hub.subscribe(symbol)
         self._rules[symbol] = rule
         self._servers[symbol] = server
         if self._task is None or self._task.done():
@@ -439,30 +453,24 @@ class _Mt5QuotePoller:
                 self._rules[sym] = eff
         self._last_msc.clear()
 
-    def unsubscribe(self, symbol: str, queue: asyncio.Queue) -> None:
+    def unsubscribe(self, symbol: str, queue: BoundedSubscriberQueue) -> None:
         self._subscribed_queues.discard(queue)
-        listeners = self._subscribers.get(symbol)
-        if listeners is not None:
-            listeners.discard(queue)
-            if not listeners:
-                self._subscribers.pop(symbol, None)
-                self._rules.pop(symbol, None)
-                self._servers.pop(symbol, None)
-                self._last_msc.pop(symbol, None)
-        if not self._subscribers and self._task is not None and not self._task.done():
+        if self._hub.unsubscribe(symbol, queue):
+            self._rules.pop(symbol, None)
+            self._servers.pop(symbol, None)
+            self._last_msc.pop(symbol, None)
+        if not self._hub.has_subscribers() and self._task is not None and not self._task.done():
             self._task.cancel()
             self._task = None
 
     def _broadcast_all(self, event: dict) -> None:
-        for listeners in tuple(self._subscribers.values()):
-            for queue in tuple(listeners):
-                queue.put_nowait(event)
+        self._hub.broadcast_all(event)
 
     async def _poll(self) -> None:
         # Let sibling Feeds attached in the same quotes.open() batch register before the first IPC call.
         await asyncio.sleep(0)
         degraded = False
-        while self._subscribers and not self._closed:
+        while self._hub.has_subscribers() and not self._closed:
             path = self.source._resolved_terminal_path()
             if not path:
                 err = _off_error("mt5_not_found")
@@ -472,7 +480,7 @@ class _Mt5QuotePoller:
                     self._broadcast_all({"type": "gap", "problem": err.problem()})
                 await asyncio.sleep(min(2.0, max(self.source.poll_seconds * 20, 0.02)))
                 continue
-            symbols = sorted(self._subscribers)
+            symbols = sorted(self._hub.keys())
             try:
                 res = await self.source.worker.call("ticks_last", path=path, symbols=symbols)
             except MarketError as exc:
@@ -490,8 +498,8 @@ class _Mt5QuotePoller:
                 await asyncio.sleep(min(2.0, max(self.source.poll_seconds * 10, 0.02)))
                 continue
             degraded = False
-            for listeners in tuple(self._subscribers.values()):
-                for queue in tuple(listeners):
+            for sym_key in self._hub.keys():
+                for queue in self._hub.subscribers(sym_key):
                     if queue not in self._subscribed_queues:
                         self._subscribed_queues.add(queue)
                         queue.put_nowait({"type": "subscribed", "mode": "live"})
@@ -523,8 +531,7 @@ class _Mt5QuotePoller:
                         delayed=False,
                     ),
                 }
-                for queue in tuple(self._subscribers.get(sym, ())):
-                    queue.put_nowait(event)
+                self._hub.broadcast(sym, event)
             await asyncio.sleep(self.source.poll_seconds)
 
     async def close(self) -> None:
@@ -535,10 +542,7 @@ class _Mt5QuotePoller:
             task.cancel()
             with contextlib.suppress(BaseException):
                 await task
-        for listeners in tuple(self._subscribers.values()):
-            for queue in tuple(listeners):
-                queue.put_nowait(_CLOSED)
-        self._subscribers.clear()
+        self._hub.close_all()
         self._rules.clear()
         self._servers.clear()
         self._subscribed_queues.clear()
@@ -549,6 +553,8 @@ class Mt5Source(Source):
     """Local MetaTrader 5 source (subprocess IPC, server timezone inference, bars + ticks)."""
 
     id = "mt5"
+    estimated_rows_per_sec = 80_000.0
+    status_detail_key = "mt5"
     descriptor = {
         "name": "MetaTrader 5",
         "sourceIds": ["mt5"],
@@ -562,8 +568,60 @@ class Mt5Source(Source):
             {"name": "terminalPath", "label": mark("Terminal"), "type": "string", "secret": False, "required": False},
             {"name": "timezoneRule", "label": mark("Server timezone rule"), "type": "choice",
              "choices": list(TZ_CHOICES), "secret": False, "required": False, "default": "auto"},
+            {"name": "autoLaunchOnStartup", "label": mark("Launch MetaTrader 5 when TALYX starts"),
+             "type": "boolean", "secret": False, "required": False, "default": False},
         ],
     }
+
+    def archive_settle_rules(self, source_id: str, timeframe: str | None) -> SettleRule:
+        # 100ms-polled live 1s bars can miss intra-poll ticks; mark provisional so real copy_ticks_range history settles them.
+        if timeframe == "1s":
+            return SettleRule(always_provisional=True)
+        return SettleRule()
+
+    def status_detail(self, source_id: str) -> dict[str, Any] | None:
+        return self.cached_status()
+
+    def gap_calendar(self, source_id: str, instrument: dict[str, Any]) -> str | None:
+        return instrument.get("calendarId") if mt5_uses_24_5_gap_calendar(instrument) else None
+
+    def _allows_real_trades_for_instrument(self, instrument: dict[str, Any]) -> bool:
+        venue = str(instrument.get("venueId") or "")
+        if not venue.lower().startswith("mt5:"):
+            return True
+        server = venue.split(":", 1)[1] if ":" in venue else None
+        if server == "*":
+            server = None
+        symbol = str(instrument.get("nativeId") or instrument.get("symbol") or "").strip()
+        if symbol:
+            return bool(self.supports_real_trades(server, symbol))
+        target_srv = server or self._state.get("server")
+        if not target_srv:
+            return False
+        doc = self.cached_specs(target_srv)
+        if not isinstance(doc, dict):
+            return False
+        return any(int((sym_spec or {}).get("chartMode") or 0) == 1 for sym_spec in (doc.get("symbols") or {}).values())
+
+    def supports_historical_download(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        if kind == "trades":
+            return self._allows_real_trades_for_instrument(instrument)
+        return True
+
+    def supports_live_recording(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        if kind == "trades":
+            return self._allows_real_trades_for_instrument(instrument)
+        return True
+
+    def extra_capability_probes(self, source_id: str) -> list[tuple[str, list[tuple[dict[str, Any], str]]]]:
+        server = self._state.get("server")
+        if not server:
+            return []
+        srv_key = f"mt5:{server}"
+        return [(
+            srv_key,
+            [({"identityVersion": 2, "venueId": srv_key, "assetClass": "fx", "marketType": "cfd"}, calendars.FX_24_5)],
+        )]
 
     poll_seconds = 0.1  # 100ms live tick polling -> tick-to-screen p95 well under 0.5s
 
@@ -807,12 +865,69 @@ class Mt5Source(Source):
         rows = [
             row(scope, "listings"),
             row(scope, "bars", periods, live="realtime", live_periods=list(_TIMEFRAMES), price_bases=["last"]),
-            row(scope, "quotes", [("1m", "2020-01-01", 100000)], live="realtime"),
+            row(
+                scope,
+                "bars",
+                [("1s", "2020-01-01", 86400, {
+                    "synthesizedFrom": "quotes",
+                    "downloadBytesPerDay": 7_500_000,
+                    "diskBytesPerDay": 2_000_000,
+                })],
+                live="realtime",
+                live_periods=["1s"],
+                price_bases=["last"],
+            ),
+            row(
+                scope,
+                "quotes",
+                [("1m", "2020-01-01", 100000, {
+                    "downloadBytesPerDay": 7_500_000,
+                    "diskBytesPerDay": 6_000_000,
+                })],
+                live="realtime",
+            ),
         ]
         specs = self.cached_specs(server) if server else None
         if mt5_server_has_real_trades(specs):
             rows.append(row(scope, "trades", [("1m", "2020-01-01", 100000)], live="realtime"))
         return coverage(rows, concurrency=1, rpm=None)
+
+    def _ipc_tmp_dir(self) -> Path:
+        root = getattr(self.market, "root", None)
+        base = (Path(root) / "tmp" / "mt5-ipc") if root is not None else (Path(tempfile.gettempdir()) / "mt5-ipc")
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _symbol_point(self, server: str | None, symbol: str) -> float | None:
+        srv = server or self._state.get("server")
+        if not srv:
+            return None
+        doc = self._specs.get(srv) or self.cache.read(f"specs-{srv}")
+        if not doc:
+            return None
+        symbols = doc.get("symbols") or {}
+        raw = symbols.get(symbol)
+        if raw is None:
+            upper = symbol.upper()
+            raw = next((v for k, v in symbols.items() if k.upper() == upper), None)
+        if not raw:
+            return None
+        pt = float(raw.get("point") or 0.0)
+        if pt > 0.0 and math.isfinite(pt):
+            return pt
+        digits = int(raw.get("digits") or 0)
+        if digits > 0:
+            return 10.0 ** -digits
+        return None
+
+    @staticmethod
+    def _read_and_unlink_parquet(path_str: str) -> dict[str, np.ndarray]:
+        p = Path(path_str)
+        try:
+            table = pq.read_table(p)
+            return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
+        finally:
+            p.unlink(missing_ok=True)
 
     async def _on_connected(self, server: str, *, wait_catalog: bool = False) -> None:
         """Refresh coverage, clear stale ``mt5:*`` catalog failure, and load broker listings."""
@@ -1029,6 +1144,8 @@ class Mt5Source(Source):
             raise MarketError("unsupported", t("MetaTrader 5 only provides last price bars"), source_id=self.id)
 
         tf = timeframe or "1m"
+        if tf == "1s":
+            return await self._bars_1s_history(path, server, native, target, rule, start, end)
         step = timeframe_nanoseconds(tf)
         maxbars = int(self._state.get("maxbars") or 100000)
         page_bars = max(500, min(MT5_HISTORY_PAGE_BARS, maxbars - 100))
@@ -1039,6 +1156,7 @@ class Mt5Source(Source):
         # Chunk large ranges so live 100ms polls can preempt between IPC chunks via _PriorityGate.
         chunk_span = min(page_bars, MT5_CHUNK_BARS) * step
         raw_rows: list[list[float]] = []
+        worker_point: float | None = None
         chunk_start = start
         try:
             while chunk_start < stop:
@@ -1047,6 +1165,8 @@ class Mt5Source(Source):
                 req_end_s = utc_to_server_sec(max(chunk_stop, 0) // NS, rule)
                 res = await self.worker.call("rates_range", path=path, symbol=native, timeframe=tf,
                                              start=req_start_s, end=req_end_s)
+                if res.get("point") and float(res["point"]) > 0:
+                    worker_point = float(res["point"])
                 raw_rows.extend(res.get("rows") or [])
                 chunk_start = chunk_stop
         except MarketError:
@@ -1095,7 +1215,9 @@ class Mt5Source(Source):
             "volume": vol,
         }
         if arr.shape[1] > 7:
-            cols_dict["spread"] = arr[:, 7]
+            point = worker_point or self._symbol_point(server, native)
+            if point is not None and point > 0.0:
+                cols_dict["spread"] = spread_points_to_price_diff(arr[:, 7], point)
         cols = bars.sort_unique(cols_dict)
         cols = bars.window(cols, start, stop)
         if not bars.length(cols) and start < maxbars_horizon and not is_weekend:
@@ -1113,51 +1235,203 @@ class Mt5Source(Source):
             return History(bars.empty(), next=nxt, empty_reason="source_has_none")
         return History(cols, next=nxt, partial_holes=holes)
 
-    async def _ticks_history(self, path: str, native: str, rule: str, start: int, end: int) -> History:
-        # Page ticks one day at a time to keep IPC frames bounded.
-        stop = min(end, start + DAY_NS)
-        nxt = stop if stop < end else None
-        req_start_s = utc_to_server_sec(max(start, 0) // NS, rule)
-        req_end_s = utc_to_server_sec(max(stop, 0) // NS, rule)
+    async def _fetch_ticks_chunk(
+        self, path: str, native: str, rule: str, chunk_start: int, chunk_stop: int
+    ) -> dict[str, np.ndarray]:
+        """Fetch one <=6h tick slice using temporary Parquet IPC (falling back to inline JSON for legacy mocks)."""
+        req_start_s = utc_to_server_sec(max(chunk_start, 0) // NS, rule)
+        req_end_s = utc_to_server_sec(max(chunk_stop, 0) // NS, rule)
+        out_dir = str(self._ipc_tmp_dir())
         try:
-            res = await self.worker.call("ticks_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
+            res = await self.worker.call(
+                "ticks_range", path=path, symbol=native, start=req_start_s, end=req_end_s, out_dir=out_dir
+            )
         except MarketError:
             self._connected_path = None
             raise
-        t_msc = res.get("time_msc") or []
-        if not t_msc:
-            return History({}, next=nxt, empty_reason=None if nxt else "source_has_none")
-        server_ms = np.asarray(t_msc, dtype=np.int64)
+        if "parquetPath" in res:
+            pq_path = res.get("parquetPath")
+            if not pq_path:
+                return {}
+            raw = await in_worker(self._read_and_unlink_parquet, pq_path)
+            t_msc = raw.get("time_msc")
+            if t_msc is None or len(t_msc) == 0:
+                return {}
+            server_ms = np.asarray(t_msc, dtype=np.int64)
+            bids = np.asarray(raw["bid"], dtype=np.float64)
+            asks = np.asarray(raw["ask"], dtype=np.float64)
+            flags = np.asarray(raw["flags"], dtype=np.int32)
+        else:
+            t_msc = res.get("time_msc") or []
+            if not t_msc:
+                return {}
+            server_ms = np.asarray(t_msc, dtype=np.int64)
+            bids = np.asarray(res["bid"], dtype=np.float64)
+            asks = np.asarray(res["ask"], dtype=np.float64)
+            flags = np.asarray(res["flags"], dtype=np.int32)
         times = server_to_utc_ns_array(server_ms, rule)
-        cols = {
-            "time": times,
-            "bid": np.asarray(res["bid"], dtype=np.float64),
-            "ask": np.asarray(res["ask"], dtype=np.float64),
-            "flags": np.asarray(res["flags"], dtype=np.int32),
-        }
-        # Keep rows strictly inside [start, stop) sorted by time (preserving duplicate-ms tick order!).
-        mask = (times >= start) & (times < stop)
+        mask = (times >= chunk_start) & (times < chunk_stop)
         if not mask.any():
+            return {}
+        return {
+            "time": times[mask],
+            "bid": bids[mask],
+            "ask": asks[mask],
+            "flags": flags[mask],
+        }
+
+    async def _fetch_trades_chunk(
+        self, path: str, native: str, rule: str, chunk_start: int, chunk_stop: int
+    ) -> dict[str, np.ndarray]:
+        """Fetch one <=6h trade-tick slice using temporary Parquet IPC (falling back to inline JSON for mocks)."""
+        req_start_s = utc_to_server_sec(max(chunk_start, 0) // NS, rule)
+        req_end_s = utc_to_server_sec(max(chunk_stop, 0) // NS, rule)
+        out_dir = str(self._ipc_tmp_dir())
+        try:
+            res = await self.worker.call(
+                "trades_range", path=path, symbol=native, start=req_start_s, end=req_end_s, out_dir=out_dir
+            )
+        except MarketError:
+            self._connected_path = None
+            raise
+        if "parquetPath" in res:
+            pq_path = res.get("parquetPath")
+            if not pq_path:
+                return {}
+            raw = await in_worker(self._read_and_unlink_parquet, pq_path)
+            if not raw or len(raw.get("time_msc", ())) == 0:
+                return {}
+            return parse_mt5_trade_ticks(raw, rule, chunk_start, chunk_stop)
+        return parse_mt5_trade_ticks(res, rule, chunk_start, chunk_stop)
+
+    async def _ticks_history(self, path: str, native: str, rule: str, start: int, end: int) -> History:
+        # Page one UTC day at a time and transfer <=6h slices over temp Parquet to stay far below 64 MiB IPC limit.
+        stop = min(end, start + DAY_NS)
+        nxt = stop if stop < end else None
+        parts: list[dict[str, np.ndarray]] = []
+        cursor = start
+        while cursor < stop:
+            c_stop = min(stop, cursor + MT5_TICK_CHUNK_NS)
+            part = await self._fetch_ticks_chunk(path, native, rule, cursor, c_stop)
+            if part and len(part["time"]):
+                parts.append(part)
+            cursor = c_stop
+        if not parts:
             return History({}, next=nxt, empty_reason=None if nxt else "source_has_none")
-        cols = {k: v[mask] for k, v in cols.items()}
+        if len(parts) == 1:
+            cols = parts[0]
+        else:
+            cols = {
+                "time": np.concatenate([p["time"] for p in parts]),
+                "bid": np.concatenate([p["bid"] for p in parts]),
+                "ask": np.concatenate([p["ask"] for p in parts]),
+                "flags": np.concatenate([p["flags"] for p in parts]),
+            }
         order = np.argsort(cols["time"], kind="mergesort")
         cols = {k: v[order] for k, v in cols.items()}
         return History(cols, next=nxt)
 
     async def _trades_history(self, path: str, native: str, rule: str, start: int, end: int) -> History:
-        """Page exchange trade ticks (``COPY_TICKS_TRADE``) one day at a time."""
+        """Page exchange trade ticks (``COPY_TICKS_TRADE``) one day at a time in <=6h Parquet IPC slices."""
         stop = min(end, start + DAY_NS)
         nxt = stop if stop < end else None
-        req_start_s = utc_to_server_sec(max(start, 0) // NS, rule)
-        req_end_s = utc_to_server_sec(max(stop, 0) // NS, rule)
-        try:
-            res = await self.worker.call("trades_range", path=path, symbol=native, start=req_start_s, end=req_end_s)
-        except MarketError:
-            self._connected_path = None
-            raise
-        cols = parse_mt5_trade_ticks(res, rule, start, stop)
-        if not cols:
+        parts: list[dict[str, np.ndarray]] = []
+        cursor = start
+        while cursor < stop:
+            c_stop = min(stop, cursor + MT5_TICK_CHUNK_NS)
+            part = await self._fetch_trades_chunk(path, native, rule, cursor, c_stop)
+            if part and len(part["time"]):
+                parts.append(part)
+            cursor = c_stop
+        if not parts:
             return History({}, next=nxt, empty_reason=None if nxt else "source_has_none")
+        if len(parts) == 1:
+            cols = parts[0]
+        else:
+            cols = {
+                "time": np.concatenate([p["time"] for p in parts]),
+                "price": np.concatenate([p["price"] for p in parts]),
+                "size": np.concatenate([p["size"] for p in parts]),
+                "side": np.concatenate([p["side"] for p in parts]),
+            }
+        order = np.argsort(cols["time"], kind="mergesort")
+        cols = {k: v[order] for k, v in cols.items()}
+        return History(cols, next=nxt)
+
+    async def _bars_1s_history(
+        self,
+        path: str,
+        server: str,
+        native: str,
+        target: Target,
+        rule: str,
+        start: int,
+        end: int,
+    ) -> History:
+        """Synthesize MT5 1s bars: exchange mode uses trade prices; FX/CFD mode uses Bid + mean price spread."""
+        stop = min(end, start + DAY_NS)
+        nxt = stop if stop < end else None
+        exchange_mode = self.supports_real_trades(server, native)
+        if exchange_mode:
+            local_tr = await in_worker(
+                tick_agg.local_day_trades,
+                self.market,
+                target.instrument,
+                start,
+                stop,
+                environment=target.environment,
+            )
+            if local_tr is not None:
+                cols = await in_worker(tick_agg.aggregate_trades_columns, local_tr, NS, start=start, end=stop)
+                if not bars.length(cols):
+                    return History(bars.empty(), next=nxt, empty_reason=None if nxt else "source_has_none")
+                return History(cols, next=nxt)
+            agg = tick_agg.TradeBarAggregator(NS, start=start, end=stop)
+            cursor = start
+            while cursor < stop:
+                c_stop = min(stop, cursor + MT5_TICK_CHUNK_NS)
+                part = await self._fetch_trades_chunk(path, native, rule, cursor, c_stop)
+                if part and len(part["time"]):
+                    await in_worker(agg.add_arrays, part["time"], part["price"], part["size"], part["side"])
+                cursor = c_stop
+            cols = await in_worker(agg.finish)
+        else:
+            point = self._symbol_point(server, native)
+            sp_dec = min(10, max(2, -int(math.floor(math.log10(point))) + 2)) if point else 10
+            local_q = await in_worker(
+                tick_agg.local_day_quotes,
+                self.market,
+                target.instrument,
+                start,
+                stop,
+                environment=target.environment,
+            )
+            if local_q is not None:
+                cols = await in_worker(
+                    tick_agg.aggregate_quotes_columns,
+                    local_q,
+                    NS,
+                    price_mode="bid",
+                    spread_decimals=sp_dec,
+                    start=start,
+                    end=stop,
+                )
+                if not bars.length(cols):
+                    return History(bars.empty(), next=nxt, empty_reason=None if nxt else "source_has_none")
+                return History(cols, next=nxt)
+            agg_q = tick_agg.QuoteBarAggregator(
+                NS, price_mode="bid", spread_decimals=sp_dec, start=start, end=stop
+            )
+            cursor = start
+            while cursor < stop:
+                c_stop = min(stop, cursor + MT5_TICK_CHUNK_NS)
+                part = await self._fetch_ticks_chunk(path, native, rule, cursor, c_stop)
+                if part and len(part["time"]):
+                    await in_worker(agg_q.add_arrays, part["time"], part["bid"], part["ask"])
+                cursor = c_stop
+            cols = await in_worker(agg_q.finish)
+        if not bars.length(cols):
+            return History(bars.empty(), next=nxt, empty_reason=None if nxt else "source_has_none")
         return History(cols, next=nxt)
 
     async def quotes(self, source_id: str, targets: list[Target], basis: str) -> dict[str, dict]:
@@ -1216,6 +1490,48 @@ class Mt5Source(Source):
         finally:
             self._quote_poller.unsubscribe(native, queue)
 
+    async def _live_1s_bars(self, native: str, rule: str, *, server: str | None = None, exchange_mode: bool = False):
+        """Drive live 1s bars by reusing ``_Mt5QuotePoller`` without opening a second IPC loop."""
+        queue = self._quote_poller.subscribe(native, rule, server=server)
+        # In exchange mode without real trade volumes, never fabricate volume=1.0 per polled quote.
+        tracker = tick_agg.LiveQuoteBarTracker(tick_volume=0.0 if exchange_mode else 1.0)
+        try:
+            while True:
+                wait_s = tracker.rollover_timeout(now_ns())
+                try:
+                    event = await (asyncio.wait_for(queue.get(), timeout=wait_s) if wait_s is not None else queue.get())
+                except TimeoutError:
+                    closed_evt = tracker.flush_closed(now_ns())
+                    if closed_evt is not None:
+                        yield closed_evt
+                    continue
+                if event is _CLOSED:
+                    return
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype != "ticker":
+                    continue
+                q = event.get("quote") or {}
+                raw_ts = q.get("asOf")
+                if not raw_ts:
+                    continue
+                ts = int(raw_ts)
+                tracker.observe_time(ts, now_ns())
+                bid = float(q["bid"]) if q.get("bid") not in (None, "") else 0.0
+                ask = float(q["ask"]) if q.get("ask") not in (None, "") else 0.0
+                last_px = float(q["last"]) if q.get("last") not in (None, "") else 0.0
+                px = (last_px if last_px > 0.0 else bid) if exchange_mode else (bid if bid > 0.0 else last_px)
+                if px <= 0.0 or not math.isfinite(px):
+                    continue
+                sp = (ask - bid) if (bid > 0.0 and ask > 0.0) else None
+                bucket = ts - (ts % NS)
+                for bar_event in tracker.update(bucket, bucket + NS, px, sp):
+                    yield bar_event
+        finally:
+            self._quote_poller.unsubscribe(native, queue)
+
     async def live(self, source_id: str, target: Target, kind: str, timeframe: str | None,
                    price_basis: str = "last", depth: int | None = None):
         path = self._resolved_terminal_path()
@@ -1226,6 +1542,13 @@ class Mt5Source(Source):
             server = await self._ensure_session(path)
             rule = await self._ensure_timezone(path, server)
             async for event in self._live_quotes(native, rule, server=server):
+                yield event
+            return
+        if kind == "bars" and timeframe == "1s":
+            server = await self._ensure_session(path)
+            rule = await self._ensure_timezone(path, server)
+            exchange_mode = self.supports_real_trades(server, native)
+            async for event in self._live_1s_bars(native, rule, server=server, exchange_mode=exchange_mode):
                 yield event
             return
         info = await self._connect()
@@ -1340,6 +1663,11 @@ class Mt5Source(Source):
                     tick_vol = arr[:, 5]
                     vols = np.where(real_vol > 0, real_vol, tick_vol)
 
+                    live_point = (
+                        float(res["point"]) if res.get("point") and float(res["point"]) > 0
+                        else self._symbol_point(server, native)
+                    )
+
                     def _bar_dict(idx: int) -> dict[str, Any]:
                         out: dict[str, Any] = {
                             "time": int(times[idx]),
@@ -1350,8 +1678,8 @@ class Mt5Source(Source):
                             "close": float(arr[idx, 4]),
                             "volume": float(vols[idx]),
                         }
-                        if arr.shape[1] > 7:
-                            out["spread"] = float(arr[idx, 7])
+                        if arr.shape[1] > 7 and live_point is not None and live_point > 0.0:
+                            out["spread"] = float(spread_points_to_price_diff(float(arr[idx, 7]), live_point))
                         return out
 
                     latest_open = int(times[-1])
@@ -1402,3 +1730,9 @@ class Mt5Source(Source):
         self._connected_path = None
         await self._quote_poller.close()
         await self.worker.close()
+        root = getattr(self.market, "root", None)
+        if root is not None:
+            ipc_dir = Path(root) / "tmp" / "mt5-ipc"
+            if ipc_dir.is_dir():
+                for stale in ipc_dir.glob("mt5_*.parquet"):
+                    stale.unlink(missing_ok=True)

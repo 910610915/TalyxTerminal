@@ -190,7 +190,6 @@ class UsEquitiesService:
         b = self.board
         extra_rows: list[dict[str, Any]] = []
         mc_docs = b.market.research.documents["market_cap"]
-        fin_docs = b.market.research.documents["financials"]
         for tk in SP500_CANONICAL_TICKERS:
             if tk in existing_codes:
                 continue
@@ -202,7 +201,7 @@ class UsEquitiesService:
             vol_raw = _opt_float(sp.get("volume"))
             vol_v = vol_raw if (vol_raw is not None and vol_raw > 0) else None
             iid = b.market.identity.find_code("US", tk)
-            cap_v = self._resolve_sp500_cap(tk, iid, last_v, prev_caps, mc_docs, fin_docs)
+            cap_v = self._resolve_sp500_cap(tk, iid, last_v, prev_caps, mc_docs)
             extra_rows.append({
                 "instrumentId": iid, "symbol": tk, "code": tk, "name": tk,
                 "venue": "US", "market": "US", "kind": "equity", "ccy": "USD", "dp": 2,
@@ -216,7 +215,7 @@ class UsEquitiesService:
 
     def _resolve_sp500_cap(
         self, tk: str, iid: str | None, last_v: float,
-        prev_caps: dict[str, float], mc_docs: Any, fin_docs: Any,
+        prev_caps: dict[str, float], mc_docs: Any,
     ) -> float | None:
         cap_v = prev_caps.get(tk.upper())
         if cap_v is not None or not iid:
@@ -229,13 +228,18 @@ class UsEquitiesService:
             cap_v = _opt_float(mc_doc["rows"][-1].get("value"))
             if cap_v is not None:
                 return cap_v
-        fin_doc = fin_docs.read(iid)
+        sh_doc = self.board.market.research.stored(iid, "shares", pit_mode=None)
+        if sh_doc and sh_doc.get("rows"):
+            sh_v = _opt_float(sh_doc["rows"][-1].get("shares"))
+            if sh_v is not None and sh_v > 0:
+                return sh_v * last_v
+        fin_doc = self.board.market.research.stored(iid, "financials", pit_mode="statutory_lag")
         if not (fin_doc and fin_doc.get("rows")):
             return None
         best_shares: tuple[int, float] | None = None
         for fr in fin_doc["rows"]:
             raw_met = str(fr.get("metric") or "").strip().lower()
-            local_met = raw_met.partition(":")[2] if ":" in raw_met else raw_met
+            local_met = raw_met.rsplit(":", 1)[-1] if ":" in raw_met else raw_met
             if local_met not in _SHARES_METRICS:
                 continue
             sv = _opt_float(fr.get("value"))

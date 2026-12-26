@@ -9,7 +9,7 @@ import { logicalToX } from "../engine/timeMap";
 import { chartEntry, setHeatmapState, store, type InstrumentCapabilities } from "../store";
 import type { ChartDocument } from "../wire";
 import { parseTimeMs } from "./footprintController";
-import { isDailyOrLonger, timeframeMs } from "./timeframes";
+import { isDailyOrLonger, isSubMinuteTimeframe, timeframeMs } from "./timeframes";
 
 export function parseBookPairs(raw: unknown): [number, number][] {
   if (typeof raw === "string") {
@@ -161,7 +161,8 @@ export class HeatmapController {
     const ind = document.indicators.find(
       item => item.visible && item.definition.source === "builtin" && item.definition.id === "liquidity_heatmap",
     );
-    return Boolean(ind && caps?.loaded && caps.orderBook && caps.liveOrderBook && !isDailyOrLonger(document.series.timeframe ?? "1d"));
+    const tf = document.series.timeframe ?? "1d";
+    return Boolean(ind && caps?.loaded && caps.orderBook && caps.liveOrderBook && !isDailyOrLonger(tf) && !isSubMinuteTimeframe(tf));
   }
 
   updateNote(): void {
@@ -188,6 +189,10 @@ export class HeatmapController {
     const tf = this.document.series.timeframe ?? "1d";
     if (isDailyOrLonger(tf)) {
       setHeatmapState(this.chartId, "daily");
+      return;
+    }
+    if (isSubMinuteTimeframe(tf)) {
+      setHeatmapState(this.chartId, "subminute");
       return;
     }
     if (!this.hmKey) {
@@ -234,8 +239,10 @@ export class HeatmapController {
     );
     const hmVisible = hmAny?.visible ? hmAny : undefined;
     const obAllowed = capsLoaded && Boolean(caps?.orderBook);
-    const hmDaily = isDailyOrLonger(document.series.timeframe ?? "1d");
-    const hmOn = Boolean(hmVisible && obAllowed && !hmDaily);
+    const tf = document.series.timeframe ?? "1d";
+    const hmDaily = isDailyOrLonger(tf);
+    const hmSubMinute = isSubMinuteTimeframe(tf);
+    const hmOn = Boolean(hmVisible && obAllowed && !hmDaily && !hmSubMinute);
     const hmStep = typeof hmAny?.params?.price_step === "number" ? hmAny.params.price_step : 0;
     const hmIntensity = typeof hmAny?.params?.intensity === "number" ? hmAny.params.intensity : 1;
     const nextCacheKey = JSON.stringify([document.instrument.instrumentId, document.series.timeframe, this.sessionScope]);
@@ -272,6 +279,11 @@ export class HeatmapController {
     if (hmDaily) {
       this.stop(false, false);
       setHeatmapState(this.chartId, "daily");
+      return;
+    }
+    if (hmSubMinute) {
+      this.stop(false, false);
+      setHeatmapState(this.chartId, "subminute");
       return;
     }
 

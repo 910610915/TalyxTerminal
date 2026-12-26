@@ -47,13 +47,13 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 ## Official modules
 
 **[Chart](modules/chart/README.md): charting and watching the market.** A TradingView-style chart whose indicators are written in Python.
-- Dozens of built-in indicators, more than a dozen chart types including Heikin Ashi, Renko, Kagi and point & figure, unlimited historical browsing via a 50,000-bar sliding window, and up to eight linked charts in a workspace
+- Dozens of built-in indicators, more than a dozen chart types including Heikin Ashi, Renko, Kagi and point & figure, sub-minute (`1s`–`30s`) through daily timeframes, unlimited historical browsing via a 50,000-bar sliding window, draggable multi-chart splitters, independent price-axis wheel zoom, and up to eight linked charts in a workspace
 - Indicators are Python: anything Pine can express, plus libraries such as scikit-learn or PyTorch, so a machine-learning model can be drawn straight onto the chart
 - Order-flow footprint charts, liquidity heatmap and depth of market (DOM), plus on-chart earnings, macro and news marks; alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
 
 **[Quant](modules/quant/README.md): quantitative research and backtesting.** The whole path from an idea to a strategy you can trust, running in one unified Python 3.13 environment.
-- Signals: test one-line formulas, multi-factor blends, tabular ML models (LightGBM, XGBoost, CatBoost, scikit-learn) or custom Python with Rank IC, ICIR, quantile spreads and simulated long-short portfolios
-- Strategy backtesting: multi-market, multi-currency bar-level simulation (equities, crypto spot/perpetuals, FX and MT5 CFDs) with fees, stamp duty, spread, borrow, swap and funding costs, parameter sweeps, continuous carried-position walk-forward validation, lookahead checks and full reports covering equity, drawdowns, crisis periods, style attribution, costs and capacity
+- Signals: test one-line formulas (including 37 standardized point-in-time financial and valuation metrics), batch formula screening, multi-factor blends, tabular ML models (LightGBM, XGBoost, CatBoost, scikit-learn) or custom Python with Rank IC, ICIR, quantile spreads and simulated long-short portfolios
+- Strategy backtesting: compiled native Rust strategy engine covering 8 market rule sets (US, China A-shares, Hong Kong, Taiwan, crypto spot/perpetuals, FX/precious metals and MT5 CFDs) across bar, intrabar magnifier, and tick-level execution with fees, stamp duty, spread, borrow, swap and funding costs, parameter sweeps, continuous carried-position walk-forward validation, tick verification, lookahead checks and full reports covering equity, drawdowns, crisis periods, style attribution, costs and capacity
 - Portfolio allocation (14 built-in methods via skfolio/CVXPY or custom Python), interactive Python notebooks, and a snapshot library that versions research outputs for downstream strategies
 
 <p align="center"><img src=".github/assets/screenshot-quant-results.png" alt="Quant strategy results"></p>
@@ -66,9 +66,9 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 <p align="center"><img src=".github/assets/screenshot-bot.png" alt="A bot at work"></p>
 
 **[Market](modules/market/README.md): live market workspace and the foundation for all market data.** Other modules ask Market for data; where it comes from and how it is stored is Market's job.
-- Live overviews and heatmaps across Global, US, China A-shares, Hong Kong and crypto, with breadth, sector treemaps, earnings, movers and watchlists
-- Full-market screener with custom formulas and an events calendar covering macro releases, earnings and news
-- Free sources out of the box (including free CN/HK intraday data), built-in Futu OpenAPI (without OpenD) and local MetaTrader 5 support for forex, gold, indices and CFDs; reads come from your machine first so stored data stays available offline, and adding a paid API key switches automatically
+- Live overviews and heatmaps across Global, US, China A-shares, Hong Kong, Taiwan and crypto, with breadth, sector treemaps, Three Major Institutional Investors flow, earnings, movers and watchlists
+- Full-market screener with standardized point-in-time financials and custom formulas, streaming local data import (CSV/TSV/Parquet, MT5/Tickstory, sub-minute and tick series), and an events calendar covering macro releases, earnings and news
+- Free sources out of the box (including keyless TWSE/TPEx for Taiwan, free SEC EDGAR/Eastmoney/BaoStock financials, and free CN/HK intraday data), built-in Futu OpenAPI (without OpenD) and local MetaTrader 5 support for forex, gold, indices and CFDs; reads come from your machine first so stored data stays available offline, and adding a paid API key switches automatically
 
 <p align="center"><img src=".github/assets/screenshot-market.png" alt="Market overview and S&P 500 heatmap"></p>
 
@@ -88,6 +88,7 @@ Download the installer from [Releases](https://github.com/talyxterminal/TalyxTer
 
 ```powershell
 uv sync --python 3.13 --locked
+.\.venv\Scripts\python.exe -B scripts/build_quant_engine.py --build
 npm --prefix web ci
 .\.venv\Scripts\python.exe -m host.desktop
 ```

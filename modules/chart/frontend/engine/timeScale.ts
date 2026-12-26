@@ -11,6 +11,8 @@ export interface TimeScaleZone {
   /** The zone labels and day boundaries are read in: the display zone, or the exchange's for daily and longer bars. */
   zone: string;
   dateOnly: boolean;
+  /** True on sub-minute timeframes (`< 1m`) so axis ticks and crosshair show `HH:MM:SS`. */
+  showSeconds?: boolean;
 }
 
 type Item = { t: UtcMs };
@@ -32,10 +34,12 @@ export class ZonedTimeScale implements IHorzScaleBehavior<UtcMs> {
   key(value: InternalHorzScaleItem | UtcMs) { return (typeof value === "number" ? value : item(value)) as InternalHorzScaleItemKey; }
   cacheKey(value: InternalHorzScaleItem) { const time = item(value); return this.fits(time) ? time : -time - 1; }
   updateFormatter(_options: LocalizationOptions<UtcMs>) {}
-  formatHorzItem(value: InternalHorzScaleItem) { return barTimeText(this.config.zone, item(value), this.config.dateOnly); }
+  formatHorzItem(value: InternalHorzScaleItem) {
+    return barTimeText(this.config.zone, item(value), this.config.dateOnly, Boolean(this.config.showSeconds));
+  }
   formatTickmark(mark: TickMark, _options: LocalizationOptions<UtcMs>) {
     if (!this.fits(item(mark.time))) return "";
-    return tickText(this.config.zone, item(mark.time), mark.weight, this.config.dateOnly);
+    return tickText(this.config.zone, item(mark.time), mark.weight, this.config.dateOnly, Boolean(this.config.showSeconds));
   }
   maxTickMarkWeight(marks: TimeMark[]) {
     let weight = marks.reduce((top, mark) => (mark.weight > top ? mark.weight : top), marks[0].weight) as number;

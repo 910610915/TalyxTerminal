@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .symbols import iter_project_py_files
+
 _local = threading.local()
 _uses_cache: dict[str, bool] = {}
 _literals_cache: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
@@ -115,7 +117,7 @@ def _na_value() -> Any:
 def _source_files(path: Path, root: Path | None) -> list[Path]:
     if root is None:
         return [path] if path.is_file() else []
-    return [item for item in sorted(root.rglob("*.py")) if "__pycache__" not in item.parts]
+    return iter_project_py_files(root)
 
 
 def _collect_signal_imports(tree: ast.AST) -> dict[str, Any]:

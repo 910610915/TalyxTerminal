@@ -42,6 +42,17 @@ from ..common import DAY_NS, NS, MarketError, now_ns, ns_of_iso
 from ..network import source_name
 from .base import History, MeteredSource, coverage, empty_history, row, rpm_setting
 from .quotes import make_quote
+from .tw_industries import classify_tw_security
+
+_CANONICAL_TO_FUGLE = {"^TWII": "IX0001", "^TPEX": "IX0043"}
+_FUGLE_TO_CANONICAL = {"IX0001": "^TWII", "IX0043": "^TPEX"}
+
+
+def _fugle_symbol(code: str) -> str:
+    upper = code.strip().upper()
+    if upper in _CANONICAL_TO_FUGLE:
+        return _CANONICAL_TO_FUGLE[upper]
+    return upper.split(".", 1)[0]
 
 URL = "https://api.fugle.tw/marketdata/v1.0/stock"
 SCOPE = {"markets": ["TW"]}
@@ -89,6 +100,82 @@ class FugleSource(MeteredSource):
         ],
     }
     secret_settings = ("apiKey",)
+
+    def __init__(self, market):
+        super().__init__(market)
+        self._snapshot_support: dict[str, bool] = {}
+
+    async def configure(self, source_id: str, values: dict) -> dict:
+        result = await super().configure(source_id, values)
+        if "apiKey" in values:
+            self._snapshot_support.clear()
+        return result
+
+    async def close(self) -> None:
+        self._snapshot_support.clear()
+        await super().close()
+
+    async def fetch_snapshot_quotes(self, market: str = "TSE") -> list[dict] | None:
+        """Private paid-plan probe/fetch for ``/snapshot/quotes/{TSE,OTC}``.
+
+        Bypasses ``registry.call()`` so HTTP 403 on a free Fugle key is cached locally per
+        ``secret_digest`` and NEVER calls ``registry.set_rejected('fugle', 'unsubscribed')``.
+        """
+        if not self.key_configured:
+            return None
+        digest = self.secret_digest
+        if digest and self._snapshot_support.get(digest) is False:
+            return None
+        key = await self.secret(self.id, "apiKey")
+        if not key:
+            return None
+        try:
+            status, body, _headers = await self.request(
+                self.egress.request,
+                f"{URL}/snapshot/quotes/{market}",
+                headers={"X-API-KEY": key},
+                timeout=20,
+                accept_status=(403,),
+            )
+        except MarketError as exc:
+            if exc.code == "rate_limited" or exc.status == 429:
+                self.market.registry.entry(self.id).gate.cool(exc.retry_at or now_ns() + 60 * NS, exc.message)
+            return None
+        if status == 403:
+            try:
+                payload = json.loads(body)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and (payload.get("statusCode") == 403 or isinstance(payload.get("message"), str)):
+                if digest:
+                    self._snapshot_support[digest] = False
+            return None
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+            if digest:
+                self._snapshot_support[digest] = True
+            top_date = parsed.get("date")
+            rows = parsed["data"]
+            if top_date:
+                return [
+                    ({**item, "date": top_date} if isinstance(item, dict) and not item.get("date") else item)
+                    for item in rows
+                ]
+            return rows
+        return None
+
+    async def supports_snapshot_quotes(self) -> bool:
+        """Return whether the configured Fugle key supports paid full-market ``/snapshot/quotes``."""
+        if not self.key_configured:
+            return False
+        digest = self.secret_digest
+        if digest and digest in self._snapshot_support:
+            return self._snapshot_support[digest]
+        rows = await self.fetch_snapshot_quotes("TSE")
+        return rows is not None
 
     async def describe(self, source_id: str) -> dict:
         intraday = [(timeframe, _INTRADAY_FROM, rows) for timeframe, rows in _INTRADAY_ROWS.items()]
@@ -174,7 +261,7 @@ class FugleSource(MeteredSource):
         if stop <= start:
             return empty_history("source_has_none")
         calendar = target.instrument["calendarId"]
-        code = target.code_at(start).split(".", 1)[0]
+        code = _fugle_symbol(target.code_at(start))
         if timeframe == "1d":
             return await self._daily(code, calendar, start, stop)
         # Intraday volume counts lots for listed stocks and funds; an index's is the traded amount already.
@@ -262,7 +349,7 @@ class FugleSource(MeteredSource):
     async def quotes(self, source_id: str, targets: list, basis: str) -> dict[str, dict]:
         async def one(target):
             try:
-                data = await self._get(f"/intraday/quote/{target.code_at().split('.', 1)[0]}")
+                data = await self._get(f"/intraday/quote/{_fugle_symbol(target.code_at())}")
                 return target.instrument["instrumentId"], {"quote": _quote(data)}
             except MarketError as exc:
                 # Source-wide failures propagate so Registry cools the 60 RPM gate or records auth/plan rejection.
@@ -297,20 +384,28 @@ def _forbidden_error(source_id: str, body: bytes) -> MarketError:
 
 def _listing(kind: str, exchange: str, symbol: str, name: str | None) -> dict:
     suffix = ".TW" if exchange == "TWSE" else ".TWO"
+    upper = symbol.strip().upper()
+    currency = "TWD"
     if kind == "INDEX":
         asset, security = "index", "index"
-    elif symbol.startswith("00"):  # the exchange's funds and exchange traded products
-        asset, security = "fund", "etf"
+        code = _FUGLE_TO_CANONICAL.get(upper, upper + suffix)
     else:
-        asset, security = "equity", "common_stock"
+        classified = classify_tw_security(upper, name)
+        if classified is not None:
+            asset, security, currency = classified
+        elif upper.startswith("00"):
+            asset, security = "fund", "etf"
+        else:
+            asset, security = "equity", "common_stock"
+        code = upper + suffix
     return {
         "type": "listing",
         "market": "TW",
-        "code": symbol + suffix,
+        "code": code,
         "name": name or None,
         "assetClass": asset,
         "securityType": security,
-        "currency": "TWD",
+        "currency": currency,
         "mic": "XTAI" if suffix == ".TW" else "ROCO",
         "calendarId": CALENDAR,
     }

@@ -505,10 +505,10 @@ def test_precious_dukascopy_write_only_clears_current_timeframe_key(tmp_path: Pa
             market.store.write(key_1d, old_1d, fetched=[(t0, t0 + DAY_NS)], source="yfinance")
             market.store.write(key_1m, old_1m, fetched=[(t0, t0 + 60 * NS)], source="yfinance")
 
-            # Write Dukascopy 1m bars: MUST replace ONLY 1m and MUST NOT delete 1d!
+            # Explicit replaceSource=True on 1m switches ONLY 1m to Dukascopy and leaves 1d intact!
             s_1m = ohlcv_series(MarketInstrument.from_wire(rec), "1m")
-            plan_1m = market.data.plan(rec, s_1m, None)
-            assert plan_1m.source_id == "dukascopy" and plan_1m.key == key_1m
+            plan_1m = market.data.plan(rec, s_1m, None, source_override="dukascopy", replace_source=True)
+            assert plan_1m.source_id == "dukascopy" and plan_1m.replace_source == "yfinance" and plan_1m.key == key_1m
             t1 = t0 + 60 * NS
             new_1m = {
                 "time": np.asarray([t1], dtype=np.int64),
@@ -516,7 +516,7 @@ def test_precious_dukascopy_write_only_clears_current_timeframe_key(tmp_path: Pa
                 "open": np.asarray([2610.0]), "high": np.asarray([2612.0]),
                 "low": np.asarray([2609.0]), "close": np.asarray([2611.0]), "volume": np.asarray([25.0]),
             }
-            market.data._store_answer(plan_1m, History(columns=new_1m), t1, t1 + 60 * NS, 1)
+            market.store.replace(key_1m, new_1m, [[t1, t1 + 60 * NS, "have"]], "dukascopy")
 
             assert market.store.pointer(key_1m)["source"] == "dukascopy"
             assert market.store.read(key_1m, None, None)["time"].tolist() == [t1]
@@ -524,6 +524,12 @@ def test_precious_dukascopy_write_only_clears_current_timeframe_key(tmp_path: Pa
             ptr_1d = market.store.pointer(key_1d)
             assert ptr_1d is not None and ptr_1d["source"] == "yfinance"
             assert market.store.read(key_1d, None, None)["close"][0] == pytest.approx(2605.0)
+            # And the one-time v8 migration purges legacy yfinance precious-metal series without touching dukascopy.
+            from modules.market.backend.entry import purge_legacy_yfinance_precious_series
+
+            assert purge_legacy_yfinance_precious_series(market.root, market.store) == 1
+            assert market.store.pointer(key_1d) is None
+            assert market.store.pointer(key_1m)["source"] == "dukascopy"
         finally:
             await market.close()
 

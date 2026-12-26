@@ -18,9 +18,12 @@ import re
 import threading
 from pathlib import Path
 
+from .symbols import iter_project_py_files
+
 VIEW = "@visibleRange"  # the params key; never a script input's id
 MAX_BARS = 50_000
 NAMES = re.compile(r"\b(?:left|right)_visible_bar_time\b")
+
 _local = threading.local()
 _uses: dict[str, bool] = {}
 _lib = None  # pynecore.lib, once installed
@@ -92,6 +95,6 @@ def use(visible: Range | None) -> None:
 def uses(digest: str, path: Path, root: Path | None) -> bool:
     """Whether the code reads the visible range: its main file, or any file of its project."""
     if digest not in _uses:
-        files = sorted(root.rglob("*.py")) if root is not None else [path]
+        files = iter_project_py_files(root) if root is not None else [path]
         _uses[digest] = any(NAMES.search(file.read_text(encoding="utf-8", errors="replace")) for file in files)
     return _uses[digest]

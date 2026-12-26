@@ -60,7 +60,7 @@ export interface WalkWindow {
   failed?: string;
 }
 
-export type WalkUnit = "day" | "week" | "month";
+export type WalkUnit = "hour" | "day" | "week" | "month";
 
 export interface Walk {
   windowType: "anchored" | "rolling";
@@ -70,6 +70,7 @@ export interface Walk {
   trainLength?: number;
   testLength?: number;
   warmupBars?: number;
+  warmupDuration?: string | null;
   pickBy: string;
   handoff?: string;
   reportBuilt?: boolean;

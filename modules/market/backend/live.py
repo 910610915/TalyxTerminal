@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace as dc_replace
 
 import numpy as np
@@ -40,7 +41,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bar_gaps, bars, calendars
-from .common import DAY_NS, NS, MarketError, now_ns
+from .common import DAY_NS, MarketError, now_ns
 from .data import WINDOW_FILL_LIMIT, Fill, Plan
 from .live_parts import (
     APPEND_BYTES as APPEND_BYTES,
@@ -64,16 +65,21 @@ from .live_parts import (
     ROW_BYTES as ROW_BYTES,
 )
 from .live_parts import (
+    SUB_MINUTE_WRITE_EVERY as SUB_MINUTE_WRITE_EVERY,
+)
+from .live_parts import (
     WRITE_EVERY as WRITE_EVERY,
 )
 from .live_parts import (
     QuoteBarDriver,
     fill_holes,
+    is_sub_minute,
     lacking_all,
     lacking_for,
     mend_loop,
     poll_history_loop,
     record_missed_spans,
+    same_granularity_band,
 )
 from .live_parts import (
     _merge_spans as _merge_spans,
@@ -94,7 +100,6 @@ from .live_parts import (
     log as log,
 )
 from .routing import LIVE, PRIORITY, in_worker
-from .sources.mt5_helpers import mt5_uses_24_5_gap_calendar
 from .store import SeriesKey
 
 # ── consumer ───────────────────────────────────────────────────────────────
@@ -749,6 +754,30 @@ class SeriesSession:
 # ── upstream (one source live stream) ──────────────────────────────────────
 
 
+def _split_sub_minute_flush_spans(
+    intervals: Sequence[tuple[int, int]],
+    step: int | None,
+    cutoff: int,
+    always_prov: bool,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Align sub-minute observed intervals to bar boundaries and partition into authoritative vs provisional spans."""
+    spans: list[tuple[int, int]] = []
+    prov_spans: list[tuple[int, int]] = []
+    for raw_lo, raw_hi in intervals:
+        lo = (raw_lo // step) * step if step else raw_lo
+        hi = (((raw_hi + step - 1) // step) * step if raw_hi > lo else lo) if step else raw_hi
+        if hi <= lo:
+            continue
+        if always_prov or lo >= cutoff:
+            prov_spans.append((lo, hi))
+        elif hi <= cutoff:
+            spans.append((lo, hi))
+        else:
+            spans.append((lo, cutoff))
+            prov_spans.append((cutoff, hi))
+    return spans, prov_spans
+
+
 class Upstream:
     def __init__(self, live: Sessions, key, source_id: str, instrument: dict, plan: Plan, environment: str):
         self.live, self.key = live, key
@@ -759,6 +788,9 @@ class Upstream:
         self.last_closed: int | None = int(pointer["last"]) if pointer and pointer.get("last") is not None else None
         self.unwritten: bars.Columns = bars.empty()
         self.provisional: bars.Columns = bars.empty()  # rows sent before the source's publish cutoff
+        self.observed_start: int | None = None
+        self.observed_end: int | None = None
+        self.observed_spans: list[tuple[int, int]] = []
         self.state, self.problem = "connecting", None
         self.delay_minutes = None
         self.mode = "live"
@@ -824,6 +856,33 @@ class Upstream:
         for session in tuple(self.sessions):
             session.set_status(state, problem)
 
+    def _close_observed(self) -> None:
+        if self.observed_start is not None and self.observed_end is not None and self.observed_end > self.observed_start:
+            self.observed_spans.append((self.observed_start, self.observed_end))
+        self.observed_start = None
+        self.observed_end = None
+
+    def covered_spans(self) -> list[tuple[int, int]]:
+        """Contiguous time intervals covered by this live upstream (including quiet empty seconds and unwritten/provisional rows)."""
+        step = timeframe_nanoseconds(self.plan.base) if is_sub_minute(self.plan.base) else None
+        out = list(self.observed_spans)
+        if self.observed_start is not None:
+            raw_hi = now_ns() if self.subscribed else (self.observed_end or self.observed_start)
+            if step:
+                raw_hi = (raw_hi // step) * step
+            hi = max(self.observed_end or self.observed_start, raw_hi)
+            if hi > self.observed_start:
+                out.append((self.observed_start, hi))
+        if bars.length(self.unwritten):
+            lo, hi = int(self.unwritten["time"][0]), int(self.unwritten["close_time"][-1])
+            if hi > lo:
+                out.append((lo, hi))
+        if bars.length(self.provisional):
+            lo, hi = int(self.provisional["time"][0]), int(self.provisional["close_time"][-1])
+            if hi > lo:
+                out.append((lo, hi))
+        return out
+
     async def _handle_run_error(self, exc: Exception, attempt: int) -> bool:
         """Handle a run() error: return True if fatal (caller should exit), else sleep backoff and return False."""
         if not isinstance(exc, MarketError):
@@ -831,6 +890,7 @@ class Upstream:
             exc = MarketError("source_unavailable", t("Can't reach {Source}. Check your network or proxy.",
                                   Source=self.market.source_ref(self.source_id)["name"]),
                               source_id=self.source_id)
+        self._close_observed()
         self.subscribed = False
         if exc.code in FATAL:
             if self.writer is not None and not self.writer.done():
@@ -865,8 +925,16 @@ class Upstream:
                         self.mode = "delayed" if event.get("mode") == "delayed" else "live"
                         await self.catch_up()
                         self.subscribed = True
+                        if self.observed_start is None:
+                            now = now_ns()
+                            if is_sub_minute(self.plan.base):
+                                step = timeframe_nanoseconds(self.plan.base)
+                                now = (now // step) * step if step else now
+                            self.observed_start = now
+                            self.observed_end = now
                         self.set_state(self.mode)
                     elif kind == "gap":
+                        self._close_observed()
                         self.subscribed = False
                         problem = event.get("problem")
                         if problem is not None and problem["code"] in FATAL:  # a reconnect the source refused
@@ -896,7 +964,11 @@ class Upstream:
         base = self.plan.base
         if not base or curr_open <= prev_closed:
             return None
-        if not mt5_uses_24_5_gap_calendar(self.instrument):
+        if is_sub_minute(base):
+            # Sub-minute bars (< 1m) are sparse on empty seconds: silence between bars is normal, not a gap.
+            return None
+        entry = self.market.registry.entries.get(self.source_id)
+        if entry is not None and entry.source.gap_calendar(self.source_id, self.instrument) is None:
             return None
         step = timeframe_nanoseconds(base)
         if step is not None and step < DAY_NS:
@@ -919,6 +991,13 @@ class Upstream:
                 return
             prev_closed = self.last_closed
             self.last_closed = row["time"]
+            r_start = int(row["time"])
+            r_end = int(row["close_time"])
+            if self.observed_start is None:
+                self.observed_start = r_start
+            else:
+                self.observed_start = min(self.observed_start, r_start)
+            self.observed_end = max(self.observed_end or r_end, r_end)
             self.unwritten = bars.merge(self.unwritten, _row_columns(row))
             # Advance sessions (finalizing any completed higher-TF period) BEFORE scheduling gap holes
             # so a missing midnight/tail bar never leaves session.period stale and drops the daily bar.
@@ -971,9 +1050,15 @@ class Upstream:
         for session in tuple(self.sessions):
             await session.on_filled()
 
+    def _write_interval(self) -> float:
+        """Batch sub-minute (1s) writes at ~60s intervals instead of rewriting Parquet every 2s."""
+        if is_sub_minute(self.plan.base):
+            return SUB_MINUTE_WRITE_EVERY
+        return WRITE_EVERY
+
     async def write_loop(self) -> None:
         while True:
-            await asyncio.sleep(WRITE_EVERY)
+            await asyncio.sleep(self._write_interval())
             for session in tuple(self.sessions):
                 session._recheck_market_open()
             await self.flush()
@@ -985,21 +1070,48 @@ class Upstream:
 
     async def flush(self) -> None:
         rows = self.unwritten
+        now = now_ns()
+        sub_step = timeframe_nanoseconds(self.plan.base) if is_sub_minute(self.plan.base) else None
+        if self.subscribed and self.observed_start is not None:
+            obs_now = (now // sub_step) * sub_step if sub_step else now
+            self.observed_end = max(self.observed_end or obs_now, obs_now)
         if not bars.length(rows):
             return
         # Rows not yet past the publish cutoff are stored but not counted as fetched: once past it, the next read
         # fetches them from history and the final values replace them.
-        cutoff = self.market.data.published_through(self.plan, now_ns())
-        # Coinbase WebSocket builds 1m from trades (may start mid-minute); Dukascopy live builds 1m from
-        # Swissquote BBO (volume=0). Keep both provisional so official REST / daily .bi5 archives always replace them.
+        cutoff = self.market.data.published_through(self.plan, now)
+        if sub_step:
+            cutoff = (cutoff // sub_step) * sub_step
         provisional = rows["close_time"] > cutoff
-        if (self.source_id == "coinbase" or self.source_id == "dukascopy") and self.plan.base == "1m":
+        entry = self.market.registry.entries.get(self.source_id)
+        rule = entry.source.archive_settle_rules(self.source_id, self.plan.base) if entry is not None else None
+        always_prov = bool(rule is not None and rule.always_provisional)
+        if always_prov:
             provisional[:] = True
-        spans = [(int(a), int(b)) for a, b in zip(rows["time"][~provisional], rows["close_time"][~provisional], strict=True)]
+        prov_spans: list[tuple[int, int]] = []
+        if is_sub_minute(self.plan.base):
+            # Sub-minute streams are sparse on quiet seconds: record contiguous bar-aligned live-observed
+            # intervals so 5s/15s/30s aggregation and Library gap checks never see sub-second false holes.
+            intervals = list(self.observed_spans)
+            if self.observed_start is not None and self.observed_end is not None and self.observed_end > self.observed_start:
+                intervals.append((self.observed_start, self.observed_end))
+            if not intervals:
+                intervals = [(int(rows["time"][0]), int(rows["close_time"][-1]))]
+            spans, prov_spans = _split_sub_minute_flush_spans(intervals, sub_step, cutoff, always_prov)
+            self.observed_spans.clear()
+            if self.subscribed and self.observed_end is not None:
+                carry = ((self.observed_end // sub_step) * sub_step) if sub_step else self.observed_end
+                self.observed_start = carry
+                self.observed_end = carry
+            else:
+                self.observed_start = None
+                self.observed_end = None
+        else:
+            spans = [(int(a), int(b)) for a, b in zip(rows["time"][~provisional], rows["close_time"][~provisional], strict=True)]
         def write():  # the revision lists the instrument's stored series (a directory): in the worker too
             revision = self.market.next_revision(self.instrument["instrumentId"])
-            self.market.store.write(self.plan.key, rows, fetched=spans, none=[], source=self.source_id,
-                                    revision=revision)
+            self.market.store.write(self.plan.key, rows, fetched=spans, none=[], provisional_spans=prov_spans,
+                                    source=self.source_id, revision=revision)
         await in_worker(write)
         self.provisional = bars.merge(self.provisional, bars.take(rows, provisional))
         written = rows["time"]
@@ -1016,9 +1128,10 @@ class Upstream:
             return None
         data = self.market.data
         now = now_ns()
-        if self.source_id == "dukascopy" and self.plan.base == "1m":
-            # Dukascopy publishes a UTC day's .bi5 archive ~2h after UTC midnight.
-            day_publish = (((rows["close_time"] - 1) // DAY_NS) + 1) * DAY_NS + 2 * 3600 * NS
+        entry = self.market.registry.entries.get(self.source_id)
+        rule = entry.source.archive_settle_rules(self.source_id, self.plan.base) if entry is not None else None
+        if rule is not None and rule.settle_delay_after_utc_day_ns is not None:
+            day_publish = (((rows["close_time"] - 1) // DAY_NS) + 1) * DAY_NS + rule.settle_delay_after_utc_day_ns
             due = day_publish <= now
         else:
             due = rows["close_time"] <= data.published_through(self.plan, now)
@@ -1382,10 +1495,13 @@ class Sessions:
             return None
         periods = live_periods(row)
         target = session.target
-        if plan.base in periods:
+        if plan.base and plan.base in periods and same_granularity_band(plan.base, target):
             base = plan.base
         else:
-            dividing = [tf for tf in periods if bars.divides(tf, target, session.instrument["calendarId"])]
+            dividing = [
+                tf for tf in periods
+                if same_granularity_band(tf, target) and bars.divides(tf, target, session.instrument["calendarId"])
+            ]
             if not dividing:
                 return None
             base = min(dividing, key=lambda tf: timeframe_nanoseconds(tf) or 0)
@@ -1452,6 +1568,14 @@ class Sessions:
             if isinstance(session, SeriesSession) and (session.holes or session.live_holes):
                 session._mend_wake.set()
 
+    def live_covered_spans(self, key: SeriesKey) -> list[tuple[int, int]]:
+        """Return active live-observed time spans for ``key`` across all running upstreams."""
+        spans: list[tuple[int, int]] = []
+        for upstream in list(self.upstreams.values()):
+            if upstream.plan.key == key:
+                spans.extend(upstream.covered_spans())
+        return spans
+
     def fail_aux_source(self, source_id: str, code: str, message: str) -> None:
         """Terminate active auxiliary/derived_value sessions bound to a disabled or removed source."""
         from .live_aux import AuxSession
@@ -1462,6 +1586,27 @@ class Sessions:
                 session.set_status("failed", problem)
                 self.sessions.pop(key, None)
                 self.market.track_task(asyncio.ensure_future(session.end()))
+
+    def fail_source(self, source_id: str, code: str, message: str) -> None:
+        """Terminate ALL active live streams (both bar Upstreams and AuxSessions) bound to a disabled or removed source."""
+        self.fail_aux_source(source_id, code, message)
+        problem = MarketError(code, message, source_id=source_id).problem()
+        for ukey, upstream in list(self.upstreams.items()):
+            if upstream.source_id != source_id:
+                continue
+            self.upstreams.pop(ukey, None)
+            if upstream.closer is not None:
+                upstream.closer.cancel()
+                upstream.closer = None
+            upstream.set_state("failed", problem)
+            for session in tuple(upstream.sessions):
+                session.upstream = None
+                session.live_plan = None
+                if self.sessions.get(session.key) is session:
+                    self.sessions.pop(session.key, None)
+                self.market.track_task(asyncio.ensure_future(session.end()))
+            upstream.sessions.clear()
+            self.market.track_task(asyncio.ensure_future(upstream.stop()))
 
     def forming(self, series: MarketSeries, environment: str) -> dict | None:
         # Keys start with the series id: (series, environment) for bars, plus the book depth for observations.

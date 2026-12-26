@@ -211,7 +211,7 @@ def test_okx_daily_trades_zip_and_backfill_match_kline_volume(tmp_path: Path):
             assert len(trade_rows) == 1
             archives = trade_rows[0]["periods"][0]["archives"]
             assert [a["unit"] for a in archives] == ["day"]
-            assert archives[0]["publishDelay"] == "PT2H"
+            assert archives[0]["publishDelay"] == "P1D"
             assert archives[0]["dayZone"] == "+08:00"
             assert trade_rows[0]["periods"][0]["depth"] == "P30D"
 
@@ -383,7 +383,7 @@ def test_bybit_files_streaming_spot_linear_and_inverse_csv_gz(tmp_path: Path):
             for r in bybit_rows:
                 if r["periods"]:
                     assert [a["unit"] for a in r["periods"][0]["archives"]] == ["day"]
-                    assert r["periods"][0]["archives"][0]["publishDelay"] == "PT2H"
+                    assert r["periods"][0]["archives"][0]["publishDelay"] == "P1D"
                     assert r["periods"][0]["archives"][0]["dayZone"] == "+00:00"
 
             day_start = int(datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp()) * NS

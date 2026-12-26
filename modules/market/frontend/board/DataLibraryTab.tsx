@@ -4,18 +4,21 @@ import { MarketPanel } from "../panel/MarketPanel";
 import { marketPanelStyles } from "../panel/styles";
 import { useContext, useEffect, useMemo, useState, type MutableRefObject } from "react";
 import {
-  ModuleContextProvider, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxProgress,
+  ModuleContextProvider, ModuleView, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton,
+  TxInput, TxSelect, type Json,
 } from "@talyx/sdk";
-import type { ContractTypes } from "../../public/ts/types";
+import { createClient, type ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
 import {
-  errorText, formatBytes, listOf, marketCall, panelCall, tasksOf,
-  type DatasetRow, type DeleteKinds, type JobRow, type Library,
+  errorText, formatBytes, listOf, marketCall, panelCall, readSeries, tasksOf,
+  type DatasetRow, type DeleteKinds, type FetchInput, type FetchKind, type JobRow, type Library,
 } from "../panel/data";
 import {
-  buildChartObjectId, computeLibraryYearAxis, datasetKindLabel, marketLabel,
+  buildChartObjectId, canSwitchDatasetSource, computeLibraryYearAxis, controlDownloadJob, datasetEligibleSources,
+  datasetKindLabel, marketLabel, sourceRoleLabel,
   type LiveSourceRow, type RecordingRow,
 } from "./dataPanelShared";
+import { DownloadJobCard } from "./DownloadJobCard";
 import { compact, num } from "./format";
 import { QuoteTable, type Column, type Group } from "./QuoteTable";
 
@@ -73,8 +76,71 @@ function buildDeleteDatasetOp(entry: LibEntry): Extract<ContractTypes["write_dat
   };
 }
 
+const MAX_SYMBOLS_PER_FETCH = 10_000;
+
+/** Build 1 or more replaceSource=true fetch requests, safely chunking datasets with >10,000 stored symbols. */
+export function buildReplaceSourceRequests(
+  entry: Pick<LibEntry, "dataset" | "priceBasis" | "first">,
+  sourceId: string,
+  startDate: string,
+  storedSymbols?: readonly string[],
+): FetchInput[] {
+  const uniqueSymbols = storedSymbols ? [...new Set(storedSymbols.filter(Boolean))] : [];
+  if (uniqueSymbols.length > MAX_SYMBOLS_PER_FETCH) {
+    const out: FetchInput[] = [];
+    for (let i = 0; i < uniqueSymbols.length; i += MAX_SYMBOLS_PER_FETCH) {
+      const req = buildReplaceSourceRequest(entry, sourceId, startDate, uniqueSymbols.slice(i, i + MAX_SYMBOLS_PER_FETCH));
+      if (req) out.push(req);
+    }
+    return out;
+  }
+  const single = buildReplaceSourceRequest(entry, sourceId, startDate, uniqueSymbols);
+  return single ? [single] : [];
+}
+
+export function buildReplaceSourceRequest(
+  entry: Pick<LibEntry, "dataset" | "priceBasis" | "first">,
+  sourceId: string,
+  startDate: string,
+  storedSymbols?: readonly string[],
+): FetchInput | null {
+  const ds = entry.dataset;
+  if (!ds || ds.importId || ds.kind === "derived_value") return null;
+  const kindRef: FetchKind = ds.kind === "ohlcv"
+    ? {
+        kind: "bars",
+        ...(ds.timeframe ? { timeframe: ds.timeframe } : {}),
+        ...(entry.priceBasis && entry.priceBasis !== "last"
+          ? { priceBasis: entry.priceBasis as "last" | "mark" | "index" | "premium" }
+          : {}),
+      }
+    : {
+        kind: ds.kind,
+        ...(ds.timeframe ? { timeframe: ds.timeframe } : {}),
+      };
+  const uniqueSymbols = storedSymbols ? [...new Set(storedSymbols.filter(Boolean))] : [];
+  if (uniqueSymbols.length > 0) {
+    return {
+      symbols: [uniqueSymbols[0]!, ...uniqueSymbols.slice(1)],
+      data: listOf<NonNullable<FetchInput["data"]>>([kindRef], 1, 20),
+      source: sourceId,
+      replaceSource: true,
+      start: startDate.trim() || null,
+    };
+  }
+  const isMarketScope = MARKET_VENUES.has(ds.dataset) || ds.dataset.toLowerCase().startsWith("mt5:");
+  const marketTarget = isMarketScope ? ds.dataset : `crypto:${ds.dataset.toLowerCase()}`;
+  return {
+    market: marketTarget,
+    data: listOf<NonNullable<FetchInput["data"]>>([kindRef], 1, 20),
+    source: sourceId,
+    replaceSource: true,
+    start: startDate.trim() || null,
+  };
+}
+
 export function DataLibraryTab({
-  library, loaded, loadError, jobs, recordings, sources, autoUpdate, narrow,
+  library, loaded, loadError, jobs, recordings, sources, autoUpdate, narrow, active = true,
   onOpenGet, onRefresh, onExport, onUpdateAll, busyUpdate, onEscapeRef,
 }: {
   library: Library | null;
@@ -85,6 +151,7 @@ export function DataLibraryTab({
   sources: LiveSourceRow[];
   autoUpdate: boolean;
   narrow: boolean;
+  active?: boolean;
   onOpenGet: () => void;
   onRefresh: () => void;
   onExport: (entry: DatasetRow) => void;
@@ -96,16 +163,40 @@ export function DataLibraryTab({
   const [manage, setManage] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [axisWidth, setAxisWidth] = useState(188);
+  const [axisEl, setAxisEl] = useState<HTMLDivElement | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<LibEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [switchEntry, setSwitchEntry] = useState<LibEntry | null>(null);
+  const [switchSourceId, setSwitchSourceId] = useState("");
+  const [switchStart, setSwitchStart] = useState("");
+  const [switching, setSwitching] = useState(false);
+  const [fetchConfirmProps, setFetchConfirmProps] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     if (narrow) setDrawerOpen(false);
   }, [narrow]);
 
   useEffect(() => {
+    if (!axisEl || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      const w = Math.floor(axisEl.getBoundingClientRect().width);
+      if (w > 0) setAxisWidth(prev => (Math.abs(prev - w) >= 4 ? w : prev));
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(axisEl);
+    return () => { ro.disconnect(); };
+  }, [axisEl]);
+
+  useEffect(() => {
+    if (!active) return;
     onEscapeRef.current = () => {
+      if (switchEntry && !switching) {
+        setSwitchEntry(null);
+        return true;
+      }
       if (confirmDelete) {
         setConfirmDelete(null);
         return true;
@@ -118,7 +209,7 @@ export function DataLibraryTab({
       return false;
     };
     return () => { onEscapeRef.current = null; };
-  }, [manage, narrow, drawerOpen, confirmDelete, onEscapeRef]);
+  }, [active, narrow, drawerOpen, confirmDelete, switchEntry, switching, onEscapeRef]);
 
   const sourceNames = useMemo(
     () => Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)])),
@@ -136,6 +227,7 @@ export function DataLibraryTab({
           provider: ds.provider,
           key: ds.key,
           metricLabel: ds.metricLabel,
+          capability: ds.capability,
         }),
         instruments: ds.instruments,
         rows: ds.rows,
@@ -169,7 +261,7 @@ export function DataLibraryTab({
     return list;
   }, [library, recordings, sourceNames]);
 
-  const yearAxis = useMemo(() => computeLibraryYearAxis(entries), [entries]);
+  const yearAxis = useMemo(() => computeLibraryYearAxis(entries, undefined, axisWidth), [entries, axisWidth]);
 
   const groups = useMemo<Group<LibEntry>[]>(() => {
     const byVenue = new Map<string, LibEntry[]>();
@@ -183,7 +275,8 @@ export function DataLibraryTab({
   }, [entries]);
 
   const chosen = entries.find(e => e.id === selectedId) ?? (!narrow ? entries[0] ?? null : null);
-  const showSide = !narrow || drawerOpen;
+  const showSide = !narrow || (drawerOpen && Boolean(chosen));
+  const inplaceDetail = narrow && showSide;
   const activeTasks = useMemo(() => tasksOf(jobs).filter(task => task.state !== "done" && task.state !== "cancelled"), [jobs]);
 
   const openInChart = (entry: LibEntry) => {
@@ -213,13 +306,73 @@ export function DataLibraryTab({
     }
   };
 
-  const controlJob = async (op: "cancel" | "resume" | "retry_failed", jobId: string) => {
+  const jobById = useMemo(() => new Map(jobs.map(j => [j.jobId, j])), [jobs]);
+
+  const controlJob = async (op: "cancel" | "resume" | "retry_failed", jobId: string, billing?: "free" | "paid") => {
     setProblem(null);
     try {
-      await panelCall(ctx, op, { jobId });
+      const done = await controlDownloadJob(ctx, op, jobId, jobById.get(jobId), billing, setFetchConfirmProps);
+      if (done) onRefresh();
+    } catch (err) {
+      setProblem(errorText(err));
+    }
+  };
+
+  const canSwitchChosen = useMemo(
+    () => canSwitchDatasetSource(chosen?.dataset),
+    [chosen],
+  );
+
+  const openSwitchSource = (entry: LibEntry) => {
+    if (!entry.dataset || !canSwitchDatasetSource(entry.dataset)) return;
+    const candidates = datasetEligibleSources(entry.dataset);
+    if (candidates.length === 0) return;
+    const currentIds = new Set(entry.dataset.sources);
+    const preferredAlt = candidates.find(c => !currentIds.has(c.sourceId)) ?? candidates[0]!;
+    setSwitchEntry(entry);
+    setSwitchSourceId(preferredAlt.sourceId);
+    setSwitchStart(entry.first || "");
+    setProblem(null);
+  };
+
+  const submitSwitchSource = async () => {
+    if (!switchEntry?.dataset || !switchSourceId) return;
+    setSwitching(true);
+    setProblem(null);
+    try {
+      const series = await readSeries(ctx, { dataset: switchEntry.dataset.id });
+      const matching = series.filter(row => !switchEntry.priceBasis || row.priceBasis === switchEntry.priceBasis);
+      const storedSymbols = (matching.length > 0 ? matching : series).map(row => row.instrumentId);
+      const reqs = buildReplaceSourceRequests(switchEntry, switchSourceId, switchStart, storedSymbols);
+      if (reqs.length === 0) return;
+      const client = createClient(ctx);
+      const firstEst = await client.estimate_fetch({
+        ...reqs[0]!,
+        includeCost: false,
+      } as ContractTypes["estimate_fetch"]["input"]);
+      if (firstEst.paidRequired) {
+        const chosenSrc = sources.find(s => s.source.sourceId === switchSourceId);
+        const paidLabels = (firstEst.paidSources ?? []).map(id => sourceNames[id] ?? id);
+        setSwitchEntry(null);
+        setFetchConfirmProps({
+          ...(reqs.length === 1
+            ? { request: reqs[0] as unknown as Record<string, unknown> }
+            : { requests: reqs as unknown as Record<string, unknown>[] }),
+          sourceId: switchSourceId,
+          paidSources: paidLabels.length > 0 ? paidLabels : (chosenSrc ? [t(chosenSrc.source.name)] : [switchSourceId]),
+        });
+        return;
+      }
+      // Submit free re-fetch asynchronously so the modal closes immediately and progress appears in "Getting now".
+      for (const req of reqs) {
+        await client.fetch({ ...req, billing: "free" } as FetchInput);
+      }
+      setSwitchEntry(null);
       onRefresh();
     } catch (err) {
       setProblem(errorText(err));
+    } finally {
+      setSwitching(false);
     }
   };
 
@@ -246,9 +399,9 @@ export function DataLibraryTab({
     ...(narrow ? [] : [{
       key: "cv",
       label: (
-        <div className="mkb-dp-axis">
-          {yearAxis.ticks.map(y => (
-            <span key={y} style={{ left: `${((y - yearAxis.startYear) / Math.max(1, yearAxis.endYear - yearAxis.startYear)) * 100}%` }}>{y}</span>
+        <div className="mkb-dp-axis" ref={setAxisEl}>
+          {yearAxis.tickItems.map(item => (
+            <span key={item.year} data-edge={item.edge} style={{ left: `${item.pct}%` }}>{item.year}</span>
           ))}
         </div>
       ),
@@ -297,44 +450,16 @@ export function DataLibraryTab({
     <style>{marketPanelStyles}</style><MarketPanel />
   </div>;
   return <div className="mkb-dp">
-    <div className="mkb-dp-main">
+    <div className="mkb-dp-main" hidden={inplaceDetail}>
       {problem && <div className="mkb-fail"><span className="mkb-fixing">{problem}</span></div>}
       <div><TxButton size="sm" onClick={() => setManage(true)}>{t("Manage instruments")}</TxButton></div>
       {renderBody()}
     </div>
-    {narrow && showSide && <div className="mkb-dp-backdrop" onClick={() => setDrawerOpen(false)} />}
-    {showSide && <aside className="mkb-dp-side" data-drawer={narrow ? "true" : undefined} data-empty={!chosen && activeTasks.length === 0 ? "" : undefined}>
+    {showSide && <aside className="mkb-dp-side" data-inplace={inplaceDetail ? "true" : undefined} data-empty={!chosen && activeTasks.length === 0 ? "" : undefined}>
       {activeTasks.length > 0 && <div className="mkb-dp-jobs">
         <h3>{t("Getting now")}</h3>
         {activeTasks.map(task => (
-          <div key={task.id} className="mkb-dp-job">
-            <div className="l1">
-              <span className="what">{task.title}</span>
-              {task.state === "interrupted" && (
-                <TxButton size="sm" variant="quiet" onClick={() => void controlJob("resume", task.id)}><span>{t("Resume")}</span></TxButton>
-              )}
-              {(task.canRetry ?? (task.failed ?? 0) > 0) && task.state !== "running" && task.state !== "waiting" && (
-                <TxButton size="sm" variant="quiet" onClick={() => void controlJob("retry_failed", task.id)}><span>{t("Retry failed")}</span></TxButton>
-              )}
-              {task.state !== "failed" && (
-                <TxButton size="sm" variant="quiet" onClick={() => void controlJob("cancel", task.id)}><span>{t("Cancel")}</span></TxButton>
-              )}
-            </div>
-            <TxProgress value={(task.done / Math.max(1, task.total)) * 100} />
-            <div className="l3">
-              <span className="mkb-num">{task.done} / {task.total}</span>
-              <span className="jst">{task.text || task.detail}</span>
-            </div>
-            {task.failures && task.failures.length > 0 && (
-              <div className="mkb-dp-job-fails">
-                {task.failures.slice(0, 3).map((f, idx) => (
-                  <span key={`${f.target}-${f.kind}-${idx}`} className="mkb-dp-job-fail-line">
-                    {f.target} · {f.kind}: {f.problem?.message || f.problem?.code || t("Failed")}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
+          <DownloadJobCard key={task.id} task={task} onControl={(op, id, billing) => void controlJob(op, id, billing)} />
         ))}
       </div>}
       {!autoUpdate && <div className="mkb-dp-jobs">
@@ -347,29 +472,36 @@ export function DataLibraryTab({
       </div>}
       {chosen ? <>
         <div className="mkb-f-head">
+          {inplaceDetail && <TxIconButton size="sm" icon="arrow-left" label={t("Close detail")} onClick={() => setDrawerOpen(false)} />}
           <h2>{marketLabel(chosen.venue)} · {chosen.kindLabel}</h2>
           <span className="where" />
           {chosen.recording?.active && <TxButton size="sm" variant="quiet" onClick={() => void stopRecording(chosen.recording!.id)}>
             <span>{t("Stop recording")}</span>
           </TxButton>}
-          {chosen.sampleInstrumentId && <TxButton size="sm" variant="quiet" onClick={() => openInChart(chosen)}>
-            <TxIcon name="line-chart" /><span>{t("Open in Chart")}</span>
-          </TxButton>}
-          {narrow && <TxIconButton size="sm" icon="arrow-left" label={t("Back")} onClick={() => setDrawerOpen(false)} />}
+          {chosen.sampleInstrumentId && (!chosen.dataset?.importId || (chosen.dataset.capability ?? "ohlcv") === "ohlcv") && (
+            <TxButton size="sm" variant="quiet" onClick={() => openInChart(chosen)}>
+              <TxIcon name="line-chart" /><span>{t("Open in Chart")}</span>
+            </TxButton>
+          )}
         </div>
         <div className="mkb-f-body">
           <div className="mkb-f-stats mkb-dp-stats">
             <div><span>{t("Instruments")}</span><span className="mkb-num">{num(chosen.instruments, 0)}</span></div>
-            <div><span>{t("rows")}</span><span className="mkb-num">{compact(chosen.rows)}</span></div>
+            <div><span>{t("Rows")}</span><span className="mkb-num">{compact(chosen.rows)}</span></div>
             <div><span>{t("Size")}</span><span className="mkb-num">{chosen.bytes ? formatBytes(chosen.bytes) : "—"}</span></div>
             <div><span>{t("From")}</span><span className="mkb-num">{chosen.first || "—"}</span></div>
             <div><span>{t("To")}</span><span className="mkb-num">{chosen.last || "—"}</span></div>
-            <div><span>{t("Source")}</span><span>{chosen.source}</span></div>
+            <div><span>{t("Source")}</span><span title={chosen.source}>{chosen.source}</span></div>
           </div>
           {chosen.recording?.error && <div className="mkb-dp-fail"><span className="mkb-fixing">{t("Failed")}</span><p>{chosen.recording.error}</p></div>}
           {chosen.dataset && <div className="mkb-f-sec">
             <div className="mkb-dp-acts">
               <TxButton size="sm" onClick={() => onExport(chosen.dataset!)}><span>{t("Export")}</span></TxButton>
+              {canSwitchChosen && (
+                <TxButton size="sm" variant="quiet" onClick={() => openSwitchSource(chosen)}>
+                  <span>{t("Switch source & re-fetch")}</span>
+                </TxButton>
+              )}
               <TxButton size="sm" variant="quiet" onClick={() => setConfirmDelete(chosen)}><span>{t("Delete dataset")}</span></TxButton>
             </div>
           </div>}
@@ -399,5 +531,84 @@ export function DataLibraryTab({
         </p>
       )}
     </TxDialog>
+    <TxDialog
+      open={Boolean(switchEntry)}
+      onOpenChange={next => { if (!next && !switching) setSwitchEntry(null); }}
+      title={t("Switch source & re-fetch")}
+      size="compact"
+      footer={<>
+        <TxButton size="sm" variant="quiet" disabled={switching} onClick={() => setSwitchEntry(null)}>
+          <span>{t("Cancel")}</span>
+        </TxButton>
+        <TxButton size="sm" variant="primary" loading={switching} disabled={switching || !switchSourceId} onClick={() => void submitSwitchSource()}>
+          <span>{t("Replace & re-fetch")}</span>
+        </TxButton>
+      </>}
+    >
+      {switchEntry && switchEntry.dataset && (
+        <div className="mkb-dp-confirm-body">
+          <div className="mkb-dp-cfg-field">
+            <label className="mkb-dp-cfg-label" htmlFor="mkb-lib-switch-src">{t("Target source")}</label>
+            <TxSelect
+              id="mkb-lib-switch-src"
+              aria-label={t("Target source")}
+              value={switchSourceId}
+              disabled={switching}
+              onChange={e => setSwitchSourceId(e.target.value)}
+            >
+              {datasetEligibleSources(switchEntry.dataset).map(src => {
+                const isCurrent = switchEntry.dataset!.sources.includes(src.sourceId);
+                const meta = [
+                  sourceRoleLabel(src.role),
+                  src.usageBilled ? t("Usage-billed") : "",
+                  isCurrent ? t("Current") : "",
+                ].filter(Boolean).join(" · ");
+                return (
+                  <option key={src.sourceId} value={src.sourceId}>
+                    {`${t(src.name)} (${meta})`}
+                  </option>
+                );
+              })}
+            </TxSelect>
+          </div>
+          <div className="mkb-dp-cfg-field">
+            <label className="mkb-dp-cfg-label" htmlFor="mkb-lib-switch-start">{t("From (optional)")}</label>
+            <TxInput
+              id="mkb-lib-switch-start"
+              type="date"
+              className="mkb-num"
+              disabled={switching}
+              value={switchStart}
+              onChange={e => setSwitchStart(e.target.value)}
+            />
+          </div>
+          <p className="mkb-w-confirm">
+            {t("Replaces stored data for \"{name}\" with data from the selected source.", {
+              name: `${marketLabel(switchEntry.venue)} · ${switchEntry.kindLabel}`,
+            })}
+          </p>
+        </div>
+      )}
+    </TxDialog>
+
+    {fetchConfirmProps && (
+      <ModuleView
+        context={ctx}
+        id="market.fetch_confirm"
+        props={fetchConfirmProps as Json}
+        on={{
+          completed: () => {
+            setFetchConfirmProps(null);
+            onRefresh();
+          },
+          cancelled: () => setFetchConfirmProps(null),
+          failed: payload => {
+            const msg = payload && typeof payload === "object" && "message" in payload
+              ? String((payload as { message?: unknown }).message) : null;
+            if (msg) setProblem(msg);
+          },
+        }}
+      />
+    )}
   </div>;
 }

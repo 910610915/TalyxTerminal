@@ -54,13 +54,7 @@ def source_supports_free_history(market, source_id: str | None, *, require_bars:
         return False
     if require_bars and "bars" not in entry.descriptor.get("kinds", ()):
         return False
-    if (
-        entry.descriptor.get("paid")
-        and entry.descriptor.get("credentials") == "optional"
-        and not getattr(entry.source, "key_configured", False)
-    ):
-        return False
-    return True
+    return not market.registry.is_unkeyed_paid(entry)
 
 
 def _clip_cn_today_fill_start(record: dict[str, Any], fill_start: int, end_ns: int, now: int) -> int | None:

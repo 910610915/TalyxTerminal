@@ -1,9 +1,9 @@
 ﻿import { t } from "../i18n";
 /* A Chart panel is one TradingView layout: one top bar, the drawing toolbar on the left, the charts edge to edge, the
    right rail, the bottom bar; separators are 1px lines. The one overlay a panel has open is rendered here. */
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { ModuleContext } from "@talyx/sdk";
-import { chartEntry, openOverlay, registerChartNavigator, registerPanelCommander, setLayout, setUi, store, undo, useStore, chartAction } from "../store";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { TxButton, type ModuleContext } from "@talyx/sdk";
+import { chartEntry, openOverlay, refreshCatalog, registerChartNavigator, registerPanelCommander, setLayout, setUi, store, undo, useStore, chartAction } from "../store";
 import { executeChartNavigation, executePanelCommand } from "./panelCommands";
 import { ChartCell } from "../chart/ChartCell";
 import { FavoriteTools } from "../chart/FavoriteTools";
@@ -11,7 +11,18 @@ import { watchWheelZoom } from "../chart/wheelZoomSetting";
 import { DEFAULT_WHEEL_ZOOM } from "../engine/ChartView";
 import type { ChartBinding, BindingEvents } from "../chart/binding";
 import { createLayoutSyncDispatcher } from "../chart/layoutSync";
-import { arrangement } from "../chart/layouts";
+import {
+  MIN_GRID_COL_PX,
+  MIN_GRID_ROW_PX,
+  arrangement,
+  computeResizedWeights,
+  dividerOffsetsFraction,
+  dividerPositionCss,
+  dividerSegments,
+  gridTemplateForWeights,
+  normalizeWeights,
+  trackSpanInsetsCss,
+} from "../chart/layouts";
 import { useInstrumentCapabilities } from "../chart/capabilities";
 import { timeframeLabel } from "../chart/timeframes";
 import type { OverlayType } from "../drawings/registry";
@@ -35,6 +46,18 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
   const syncDispatch = useMemo(() => createLayoutSyncDispatcher(bindings, () => current.current.sync), [bindings]);
   useEffect(() => () => syncDispatch.dispose(), [syncDispatch]);
   const shape = layout ? arrangement(layout.arrangement) : arrangement("1");
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [dragState, setDragState] = useState<{
+    axis: "col" | "row";
+    index: number;
+    weights: number[];
+  } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => { dragCleanupRef.current?.(); }, []);
+  useEffect(() => {
+    dragCleanupRef.current?.();
+    setDragState(null);
+  }, [layout?.arrangement]);
   const [menu, setMenu] = useState<ChartMenuAt | null>(null);
   // Bindings keep the events they were made with, so these read the layout through a ref.
   const events = useMemo(() => (chartId: string): BindingEvents => ({
@@ -56,6 +79,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     for (const binding of bindings.values()) binding.syncCrosshair(null);
   }, [layout?.sync.crosshair, bindings]);
   const workspaceError = useStore(state => state.workspaceError);
+  const catalogError = useStore(state => state.catalogError);
   const domOpen = useStore(state => Boolean(state.ui[panelId]?.dom));
   const drawingsHidden = useStore(state => Boolean(state.ui[panelId]?.drawingsHidden));
   const caps = useInstrumentCapabilities(ctx, document?.instrument.instrumentId);
@@ -154,15 +178,130 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
       openOverlay(panelId, { kind: "symbol", mode: "symbol", query: event.key });
     }
   };
+  const colWeights = dragState?.axis === "col" ? dragState.weights : normalizeWeights(layout.colWeights, shape.cols);
+  const rowWeights = dragState?.axis === "row" ? dragState.weights : normalizeWeights(layout.rowWeights, shape.rowsCount);
+  const colTemplate = dragState?.axis === "col"
+    ? gridTemplateForWeights(shape.cols, dragState.weights)
+    : gridTemplateForWeights(shape.cols, layout.colWeights);
+  const rowTemplate = dragState?.axis === "row"
+    ? gridTemplateForWeights(shape.rowsCount, dragState.weights)
+    : gridTemplateForWeights(shape.rowsCount, layout.rowWeights);
+  const colDividers = shape.cols > 1 ? dividerOffsetsFraction(colWeights) : [];
+  const rowDividers = shape.rowsCount > 1 ? dividerOffsetsFraction(rowWeights) : [];
+  const resizerSegments = useMemo(() => dividerSegments(shape), [shape]);
+
+  const startTrackDrag = (axis: "col" | "row", trackIndex: number, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const gridEl = gridRef.current;
+    if (!gridEl) return;
+    const containerSizePx = axis === "col"
+      ? (gridEl.clientWidth || gridEl.getBoundingClientRect().width)
+      : (gridEl.clientHeight || gridEl.getBoundingClientRect().height);
+    if (!(containerSizePx > 0)) return;
+    dragCleanupRef.current?.();
+    const target = event.currentTarget;
+    const pointerId = event.pointerId;
+    if (typeof target.setPointerCapture === "function" && Number.isFinite(pointerId)) {
+      target.setPointerCapture(pointerId);
+    }
+    const startPos = axis === "col" ? event.clientX : event.clientY;
+    const startWeights = axis === "col"
+      ? normalizeWeights(current.current.colWeights, shape.cols)
+      : normalizeWeights(current.current.rowWeights, shape.rowsCount);
+    const minCellPx = axis === "col" ? MIN_GRID_COL_PX : MIN_GRID_ROW_PX;
+    let latestWeights = startWeights;
+    let moved = false;
+    let rafId = 0;
+
+    setDragState({ axis, index: trackIndex, weights: startWeights });
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== undefined && pointerId !== undefined && moveEvent.pointerId !== pointerId) return;
+      moveEvent.stopPropagation();
+      const deltaPx = (axis === "col" ? moveEvent.clientX : moveEvent.clientY) - startPos;
+      if (!moved && Math.abs(deltaPx) < 1) return;
+      moved = true;
+      latestWeights = computeResizedWeights({
+        weights: startWeights,
+        trackIndex,
+        deltaPx,
+        containerSizePx,
+        minCellPx,
+      });
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          setDragState({ axis, index: trackIndex, weights: latestWeights });
+        });
+      }
+    };
+
+    const finish = (commitChanges: boolean) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      if (typeof target.releasePointerCapture === "function" && target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+      dragCleanupRef.current = null;
+      setDragState(null);
+      if (commitChanges && moved) {
+        setLayout(panelId, value => (
+          axis === "col" ? { ...value, colWeights: latestWeights } : { ...value, rowWeights: latestWeights }
+        ));
+      }
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== undefined && pointerId !== undefined && upEvent.pointerId !== pointerId) return;
+      upEvent.stopPropagation();
+      finish(true);
+    };
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== undefined && pointerId !== undefined && cancelEvent.pointerId !== pointerId) return;
+      finish(false);
+    };
+
+    dragCleanupRef.current = () => finish(false);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+  };
+
+  const resetTrackAxis = (axis: "col" | "row", event: ReactMouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setLayout(panelId, value => {
+      if (axis === "col") {
+        if (!value.colWeights) return value;
+        const { colWeights: _resetCols, ...rest } = value;
+        return rest;
+      }
+      if (!value.rowWeights) return value;
+      const { rowWeights: _resetRows, ...rest } = value;
+      return rest;
+    });
+  };
+
   return <div className="chart-panel" onKeyDown={onKey}>
     <TopBar ctx={ctx} panelId={panelId} chartId={layout.active} binding={() => bindings.get(current.current.active)} />
     {workspaceError && <p className="chart-alert-error chart-panel-note" role="alert">{t("Watchlists, alerts and indicators are unavailable:")} {workspaceError}</p>}
+    {!workspaceError && catalogError && <div className="chart-alert-error chart-panel-note chart-panel-note-row" role="alert">
+      <span>{t("Indicator catalog is unavailable:")} {catalogError}</span>
+      <TxButton size="sm" onClick={() => void refreshCatalog(ctx, { force: true }).catch(() => undefined)}>{t("Retry")}</TxButton>
+    </div>}
     <div className="chart-body">
       <RightPanelSplit ctx={ctx} panelId={panelId}>
         <div className="chart-main">
           <div className="chart-main-row">
             <DrawingToolbar ctx={ctx} panelId={panelId} />
-            <div className="chart-grid" style={{ gridTemplateColumns: shape.columns, gridTemplateRows: shape.rows }} data-count={layout.charts.length}>
+            <div ref={gridRef} className="chart-grid" style={{ gridTemplateColumns: colTemplate, gridTemplateRows: rowTemplate }} data-count={layout.charts.length}>
               {layout.charts.map((chartId, index) => <div key={chartId} className="chart-grid-cell" style={{ gridArea: shape.areas[index] }}>
                 <ChartCell ctx={ctx} panelId={panelId} chartId={chartId}
                   active={chartId === layout.active}
@@ -172,6 +311,50 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
                   onJumpToLatest={() => jumpToLatest(chartId)}
                   onIndicatorSettings={(id, indicatorId) => openOverlay(panelId, { kind: "indicatorSettings", chartId: id, indicatorId })} />
               </div>)}
+              {resizerSegments.map(segment => {
+                if (segment.axis === "col") {
+                  const insets = trackSpanInsetsCss(segment.spanStart, segment.spanEnd, rowWeights);
+                  return (
+                    <div
+                      key={`col-${segment.trackIndex}-${segment.spanStart}-${segment.spanEnd}`}
+                      className="chart-grid-resizer"
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={t("Resize column {index}", { index: segment.trackIndex + 1 })}
+                      data-axis="col"
+                      data-index={segment.trackIndex}
+                      data-dragging={dragState?.axis === "col" && dragState.index === segment.trackIndex ? "true" : undefined}
+                      style={{
+                        left: dividerPositionCss(segment.trackIndex, colDividers[segment.trackIndex], shape.cols),
+                        top: insets.start,
+                        bottom: insets.end,
+                      }}
+                      onPointerDown={event => startTrackDrag("col", segment.trackIndex, event)}
+                      onDoubleClick={event => resetTrackAxis("col", event)}
+                    />
+                  );
+                }
+                const insets = trackSpanInsetsCss(segment.spanStart, segment.spanEnd, colWeights);
+                return (
+                  <div
+                    key={`row-${segment.trackIndex}-${segment.spanStart}-${segment.spanEnd}`}
+                    className="chart-grid-resizer"
+                    role="separator"
+                    aria-orientation="horizontal"
+                    aria-label={t("Resize row {index}", { index: segment.trackIndex + 1 })}
+                    data-axis="row"
+                    data-index={segment.trackIndex}
+                    data-dragging={dragState?.axis === "row" && dragState.index === segment.trackIndex ? "true" : undefined}
+                    style={{
+                      top: dividerPositionCss(segment.trackIndex, rowDividers[segment.trackIndex], shape.rowsCount),
+                      left: insets.start,
+                      right: insets.end,
+                    }}
+                    onPointerDown={event => startTrackDrag("row", segment.trackIndex, event)}
+                    onDoubleClick={event => resetTrackAxis("row", event)}
+                  />
+                );
+              })}
               <FavoriteTools panelId={panelId} />
             </div>
             {domOpen && !domUnsupported && <DomPanel ctx={ctx} panelId={panelId} chartId={layout.active} />}

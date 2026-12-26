@@ -4,7 +4,7 @@
  "deleteWorkspace": true,
  "actions": {
   "analyze_run": {
-   "description": "Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, or sweep expand_cell) with neutral reporting.",
+   "description": "Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, sweep expand_cell, or verify_on_ticks) with neutral reporting.",
    "effects": [
     "code",
     "write"
@@ -26,11 +26,18 @@
      "runId": "run-1234567890abcdef",
      "kind": "expand_cell",
      "cell": 0
+    },
+    {
+     "runId": "run-1234567890abcdef",
+     "kind": "verify_on_ticks",
+     "tickKind": "quotes"
     }
    ],
    "errors": [
     "not_found",
     "invalid_input",
+    "payment_required",
+    "no_data",
     "conflict",
     "execution_failed",
     "unavailable"
@@ -130,6 +137,52 @@
     "busy",
     "conflict",
     "unavailable"
+   ]
+  },
+  "evaluate_formulas": {
+   "description": "Read-only batch formula screener and library correlation check (creates no objects, runs, or persisted reports).",
+   "effects": [
+    "read"
+   ],
+   "task": true,
+   "input": {
+    "$ref": "#/$defs/EvaluateFormulas"
+   },
+   "output": {
+    "$ref": "#/$defs/EvaluateFormulasResult"
+   },
+   "examples": [
+    {
+     "freezeId": "frz_1234567890abcdef",
+     "formulas": [
+      "CSRank($close / Ref($close, 20) - 1)",
+      "-CSRank($close / Ref($close, 5) - 1)"
+     ],
+     "compareAllLibrarySignals": true
+    },
+    {
+     "data": {
+      "symbols": [
+       "US:AAPL",
+       "US:MSFT",
+       "US:NVDA",
+       "US:GOOGL"
+      ],
+      "timeframe": "1d",
+      "start": "2024-01-01"
+     },
+     "formulas": [
+      "CSRank($close / Ref($close, 10) - 1)"
+     ],
+     "cacheOnly": true
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "no_data",
+    "unavailable",
+    "conflict"
    ]
   },
   "freeze_research_bars": {
@@ -754,7 +807,7 @@
    ]
   },
   "read_run_table": {
-   "description": "Read a paginated or Parquet-exported table of a run (trades, orders, rebalances, daily, log, crossSection, values, windows, periods, cells).",
+   "description": "Read a paginated or Parquet-exported table of a run (trades, orders, fills, ledger, rebalances, daily, log, crossSection, values, windows, periods, cells).",
    "effects": [
     "read"
    ],
@@ -886,6 +939,7 @@
    "errors": [
     "not_found",
     "invalid_input",
+    "payment_required",
     "permission_denied",
     "value_outside_declared",
     "too_few_windows",
@@ -1145,7 +1199,10 @@
      "strategy_momentum",
      "strategy_mean_reversion",
      "strategy_signal_long_only",
-     "strategy_funding_carry"
+     "strategy_allocation_rebalance",
+     "strategy_funding_carry",
+     "strategy_quote_spread_scalper",
+     "strategy_trade_flow_momentum"
     ],
     "type": "string"
    },
@@ -1155,7 +1212,10 @@
     "strategy_momentum": "Cross-Sectional Momentum",
     "strategy_mean_reversion": "Mean Reversion Band",
     "strategy_signal_long_only": "Snapshot Signal Strategy",
-    "strategy_funding_carry": "Perpetual Trend & Funding"
+    "strategy_allocation_rebalance": "Allocation Rebalance Strategy",
+    "strategy_funding_carry": "Perpetual Trend & Funding",
+    "strategy_quote_spread_scalper": "Quote Tick Spread Scalper",
+    "strategy_trade_flow_momentum": "Trade Tick Order-Flow Momentum"
    }
   },
   "defaultSignal": {
@@ -1284,7 +1344,8 @@
       "lookahead",
       "by_year",
       "strategy_cost_sensitivity",
-      "expand_cell"
+      "expand_cell",
+      "verify_on_ticks"
      ],
      "title": "Kind",
      "type": "string"
@@ -1331,6 +1392,120 @@
      ],
      "default": null,
      "title": "Capitals"
+    },
+    "tickKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "trades",
+        "quotes"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Tickkind"
+    },
+    "autoFillTicks": {
+     "default": false,
+     "title": "Autofillticks",
+     "type": "boolean"
+    },
+    "autoFillFinancials": {
+     "default": false,
+     "title": "Autofillfinancials",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
+    },
+    "start": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Start"
+    },
+    "end": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "End"
     }
    },
    "required": [
@@ -1352,7 +1527,8 @@
       "lookahead",
       "by_year",
       "strategy_cost_sensitivity",
-      "expand_cell"
+      "expand_cell",
+      "verify_on_ticks"
      ],
      "title": "Kind",
      "type": "string"
@@ -1879,6 +2055,499 @@
    "title": "Empty",
    "type": "object"
   },
+  "EvaluateFormulas": {
+   "additionalProperties": false,
+   "properties": {
+    "formulas": {
+     "items": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "$ref": "#/$defs/FormulaCandidate"
+       }
+      ]
+     },
+     "maxItems": 200,
+     "minItems": 1,
+     "title": "Formulas",
+     "type": "array"
+    },
+    "names": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Names"
+    },
+    "freezeId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Freezeid"
+    },
+    "data": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Data"
+    },
+    "run": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Run"
+    },
+    "filters": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filters"
+    },
+    "adjustment": {
+     "anyOf": [
+      {
+       "enum": [
+        "raw",
+        "split",
+        "split_dividend"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Adjustment"
+    },
+    "holding": {
+     "default": 5,
+     "maximum": 252,
+     "minimum": 1,
+     "title": "Holding",
+     "type": "integer"
+    },
+    "delay": {
+     "default": 1,
+     "maximum": 20,
+     "minimum": 0,
+     "title": "Delay",
+     "type": "integer"
+    },
+    "returnClock": {
+     "default": "close_to_close",
+     "enum": [
+      "close_to_close",
+      "next_open_to_next_open"
+     ],
+     "title": "Returnclock",
+     "type": "string"
+    },
+    "nGroups": {
+     "default": 5,
+     "maximum": 20,
+     "minimum": 2,
+     "title": "Ngroups",
+     "type": "integer"
+    },
+    "costBps": {
+     "anyOf": [
+      {
+       "maximum": 500.0,
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Costbps"
+    },
+    "borrowPct": {
+     "anyOf": [
+      {
+       "maximum": 200.0,
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Borrowpct"
+    },
+    "neutralize": {
+     "default": "none",
+     "enum": [
+      "none",
+      "industry",
+      "size",
+      "industry+size"
+     ],
+     "title": "Neutralize",
+     "type": "string"
+    },
+    "winsorize": {
+     "anyOf": [
+      {
+       "maximum": 20.0,
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Winsorize"
+    },
+    "standardize": {
+     "default": false,
+     "title": "Standardize",
+     "type": "boolean"
+    },
+    "extremes": {
+     "anyOf": [
+      {
+       "enum": [
+        "none",
+        "pct1",
+        "mad3"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Extremes"
+    },
+    "scale": {
+     "anyOf": [
+      {
+       "enum": [
+        "none",
+        "zscore",
+        "rank"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Scale"
+    },
+    "sortBy": {
+     "default": "abs_icir",
+     "enum": [
+      "abs_icir",
+      "icir",
+      "abs_rankIc",
+      "rankIc",
+      "longShortNet",
+      "nwT"
+     ],
+     "title": "Sortby",
+     "type": "string"
+    },
+    "topK": {
+     "default": 50,
+     "maximum": 200,
+     "minimum": 1,
+     "title": "Topk",
+     "type": "integer"
+    },
+    "compareLibraryVersionIds": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Comparelibraryversionids"
+    },
+    "compareAllLibrarySignals": {
+     "default": false,
+     "title": "Comparealllibrarysignals",
+     "type": "boolean"
+    },
+    "correlationThreshold": {
+     "default": 0.7,
+     "maximum": 1.0,
+     "minimum": 0.0,
+     "title": "Correlationthreshold",
+     "type": "number"
+    },
+    "includePairwiseCorrelation": {
+     "default": false,
+     "title": "Includepairwisecorrelation",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
+    }
+   },
+   "required": [
+    "formulas"
+   ],
+   "title": "EvaluateFormulas",
+   "type": "object"
+  },
+  "EvaluateFormulasResult": {
+   "additionalProperties": true,
+   "properties": {
+    "freezeId": {
+     "title": "Freezeid",
+     "type": "string"
+    },
+    "symbols": {
+     "title": "Symbols",
+     "type": "integer"
+    },
+    "bars": {
+     "title": "Bars",
+     "type": "integer"
+    },
+    "start": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Start"
+    },
+    "end": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "End"
+    },
+    "evaluated": {
+     "title": "Evaluated",
+     "type": "integer"
+    },
+    "succeeded": {
+     "title": "Succeeded",
+     "type": "integer"
+    },
+    "failed": {
+     "title": "Failed",
+     "type": "integer"
+    },
+    "redundantCount": {
+     "default": 0,
+     "title": "Redundantcount",
+     "type": "integer"
+    },
+    "returned": {
+     "title": "Returned",
+     "type": "integer"
+    },
+    "truncated": {
+     "default": false,
+     "title": "Truncated",
+     "type": "boolean"
+    },
+    "sortBy": {
+     "title": "Sortby",
+     "type": "string"
+    },
+    "topK": {
+     "title": "Topk",
+     "type": "integer"
+    },
+    "correlationThreshold": {
+     "title": "Correlationthreshold",
+     "type": "number"
+    },
+    "results": {
+     "default": [],
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Results",
+     "type": "array"
+    },
+    "pairwiseCorrelation": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pairwisecorrelation"
+    },
+    "pairwiseTruncated": {
+     "default": false,
+     "title": "Pairwisetruncated",
+     "type": "boolean"
+    },
+    "libraryCompared": {
+     "default": [],
+     "items": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "type": "object"
+     },
+     "title": "Librarycompared",
+     "type": "array"
+    },
+    "libraryComparedCount": {
+     "default": 0,
+     "title": "Librarycomparedcount",
+     "type": "integer"
+    },
+    "libraryTruncated": {
+     "default": false,
+     "title": "Librarytruncated",
+     "type": "boolean"
+    },
+    "libraryComparedTruncated": {
+     "default": false,
+     "title": "Librarycomparedtruncated",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "freezeId",
+    "symbols",
+    "bars",
+    "evaluated",
+    "succeeded",
+    "failed",
+    "returned",
+    "sortBy",
+    "topK",
+    "correlationThreshold"
+   ],
+   "title": "EvaluateFormulasResult",
+   "type": "object"
+  },
   "FileRef": {
    "additionalProperties": false,
    "properties": {
@@ -1903,6 +2572,33 @@
     "bytes"
    ],
    "title": "FileRef",
+   "type": "object"
+  },
+  "FormulaCandidate": {
+   "additionalProperties": false,
+   "properties": {
+    "formula": {
+     "minLength": 1,
+     "title": "Formula",
+     "type": "string"
+    },
+    "name": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Name"
+    }
+   },
+   "required": [
+    "formula"
+   ],
+   "title": "FormulaCandidate",
    "type": "object"
   },
   "FreezeBarsResult": {
@@ -2033,12 +2729,23 @@
     "timeframe": {
      "default": "1d",
      "enum": [
+      "1s",
+      "5s",
+      "10s",
+      "15s",
+      "30s",
       "1m",
+      "2m",
       "5m",
+      "10m",
       "15m",
+      "20m",
       "30m",
       "1h",
       "4h",
+      "6h",
+      "8h",
+      "12h",
       "1d"
      ],
      "title": "Timeframe",
@@ -2061,6 +2768,35 @@
      "default": null,
      "title": "End"
     },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "filingDateMode": {
+     "default": "strict",
+     "enum": [
+      "strict",
+      "statutory_lag"
+     ],
+     "title": "Filingdatemode",
+     "type": "string"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
+    },
     "extras": {
      "anyOf": [
       {
@@ -2069,10 +2805,19 @@
          "industry",
          "shares",
          "corporate_actions",
+         "financials",
          "st",
          "limits",
          "funding",
-         "fx"
+         "mark",
+         "index",
+         "fx",
+         "open_interest",
+         "long_short_account_ratio",
+         "top_trader_account_ratio",
+         "top_trader_position_ratio",
+         "taker_volume",
+         "derived_value"
         ],
         "type": "string"
        },
@@ -4636,6 +5381,15 @@
      "default": null,
      "title": "Resolutions"
     },
+    "onUnmatched": {
+     "default": "error",
+     "enum": [
+      "error",
+      "skip"
+     ],
+     "title": "Onunmatched",
+     "type": "string"
+    },
     "skipUnmatched": {
      "default": false,
      "title": "Skipunmatched",
@@ -4944,6 +5698,58 @@
     "publishedAt"
    ],
    "title": "PublishSnapshotResult",
+   "type": "object"
+  },
+  "RawFinancialSpec": {
+   "additionalProperties": false,
+   "properties": {
+    "alias": {
+     "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+     "title": "Alias",
+     "type": "string"
+    },
+    "metric": {
+     "minLength": 1,
+     "title": "Metric",
+     "type": "string"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "periodKind": {
+     "anyOf": [
+      {
+       "enum": [
+        "TTM",
+        "FQ",
+        "FY",
+        "MRQ",
+        "YTD"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Periodkind"
+    }
+   },
+   "required": [
+    "alias",
+    "metric"
+   ],
+   "title": "RawFinancialSpec",
    "type": "object"
   },
   "ReadLibrary": {
@@ -5380,6 +6186,46 @@
     },
     "part": {
      "default": "summary",
+     "enum": [
+      "summary",
+      "chartLayer",
+      "materials",
+      "code",
+      "work",
+      "results",
+      "lookahead",
+      "equity",
+      "periods",
+      "rolling",
+      "longShort",
+      "trades",
+      "orders",
+      "account",
+      "sectors",
+      "instruments",
+      "style",
+      "costs",
+      "crisis",
+      "settings",
+      "sweep",
+      "walk_forward",
+      "monte_carlo",
+      "by_year",
+      "strategy_cost_sensitivity",
+      "verify_on_ticks",
+      "returns",
+      "ic",
+      "turnover",
+      "industrySize",
+      "styles",
+      "overlay",
+      "windows",
+      "weights",
+      "risk",
+      "brinson",
+      "shock_preview",
+      "cost_sensitivity"
+     ],
      "title": "Part",
      "type": "string"
     },
@@ -5553,7 +6399,20 @@
      "type": "string"
     },
     "table": {
-     "minLength": 1,
+     "enum": [
+      "trades",
+      "orders",
+      "fills",
+      "ledger",
+      "daily",
+      "rebalances",
+      "log",
+      "cells",
+      "windows",
+      "crossSection",
+      "values",
+      "periods"
+     ],
      "title": "Table",
      "type": "string"
     },
@@ -6394,6 +7253,18 @@
      "title": "Reportbuilt",
      "type": "boolean"
     },
+    "engineBuildId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Enginebuildid"
+    },
     "summary": {
      "anyOf": [
       {
@@ -6489,6 +7360,80 @@
       }
      ],
      "default": null
+    },
+    "autoFillTicks": {
+     "default": false,
+     "title": "Autofillticks",
+     "type": "boolean"
+    },
+    "autoFillFinancials": {
+     "default": false,
+     "title": "Autofillfinancials",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
     }
    },
    "required": [
@@ -6511,6 +7456,80 @@
      "minLength": 1,
      "title": "Objectid",
      "type": "string"
+    },
+    "autoFillTicks": {
+     "default": false,
+     "title": "Autofillticks",
+     "type": "boolean"
+    },
+    "autoFillFinancials": {
+     "default": false,
+     "title": "Autofillfinancials",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
     }
    },
    "required": [
@@ -6563,6 +7582,80 @@
      ],
      "default": null,
      "title": "Ofrunid"
+    },
+    "autoFillTicks": {
+     "default": false,
+     "title": "Autofillticks",
+     "type": "boolean"
+    },
+    "autoFillFinancials": {
+     "default": false,
+     "title": "Autofillfinancials",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
     }
    },
    "required": [
@@ -6605,6 +7698,7 @@
     "unit": {
      "default": "month",
      "enum": [
+      "hour",
       "day",
       "week",
       "month"
@@ -6677,6 +7771,18 @@
      "default": null,
      "title": "Warmupbars"
     },
+    "warmupDuration": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Warmupduration"
+    },
     "pickBy": {
      "default": "sharpe",
      "enum": [
@@ -6686,6 +7792,80 @@
      ],
      "title": "Pickby",
      "type": "string"
+    },
+    "autoFillTicks": {
+     "default": false,
+     "title": "Autofillticks",
+     "type": "boolean"
+    },
+    "autoFillFinancials": {
+     "default": false,
+     "title": "Autofillfinancials",
+     "type": "boolean"
+    },
+    "cacheOnly": {
+     "default": false,
+     "title": "Cacheonly",
+     "type": "boolean"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Source"
+    },
+    "depthConflictResolution": {
+     "anyOf": [
+      {
+       "enum": [
+        "shrink_start_keep_preferred",
+        "use_deeper_free_source"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Depthconflictresolution"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Filingdatemode"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
     }
    },
    "required": [
@@ -7181,6 +8361,21 @@
      ],
      "default": null,
      "title": "Targetkind"
+    },
+    "rawFinancials": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/RawFinancialSpec"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rawfinancials"
     }
    },
    "required": [
@@ -7223,6 +8418,7 @@
     "unit": {
      "default": "month",
      "enum": [
+      "hour",
       "day",
       "week",
       "month"
@@ -7294,6 +8490,18 @@
      ],
      "default": null,
      "title": "Warmupbars"
+    },
+    "warmupDuration": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Warmupduration"
     }
    },
    "title": "WalkWindow",
@@ -7567,7 +8775,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 6,
+  "formatVersion": 7,
   "replacePaths": [
    "data/work-records.sqlite3",
    "data/objects",

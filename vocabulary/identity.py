@@ -14,6 +14,9 @@ ASSIGNED_ID = re.compile(r"vi2_[a-f0-9]{32}")
 
 # Timeframe units in nanoseconds; months and years are calendar periods.
 _UNIT_NS = {"s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9, "d": 86400 * 10**9, "w": 7 * 86400 * 10**9}
+_APPROX_CALENDAR_MS = {"mo": 30 * 86_400_000, "y": 365 * 86_400_000}
+_MINUTE_NS = 60 * 10**9
+_DAY_NS = 86400 * 10**9
 
 
 def _identity(prefix, payload):
@@ -63,6 +66,43 @@ def timeframe_nanoseconds(value):
     value = normalize_timeframe(value)
     count, unit = int(re.match(r"[0-9]+", value).group()), re.sub(r"^[0-9]+", "", value)
     return None if unit in {"mo", "y"} else count * _UNIT_NS[unit]
+
+
+def timeframe_ms(value, *, approximate_calendar: bool = False) -> int | None:
+    """Length of a timeframe in milliseconds; preserves case for monthly '1M' vs minute '1m'."""
+    tf = normalize_timeframe(value)
+    count = int(re.match(r"[0-9]+", tf).group())
+    unit = re.sub(r"^[0-9]+", "", tf)
+    if unit in _APPROX_CALENDAR_MS:
+        return count * _APPROX_CALENDAR_MS[unit] if approximate_calendar else None
+    return (count * _UNIT_NS[unit]) // 1_000_000
+
+
+def is_sub_minute_timeframe(value) -> bool:
+    """True when ``value`` is a fixed timeframe strictly shorter than 1 minute."""
+    ns = timeframe_nanoseconds(value)
+    return ns is not None and ns < _MINUTE_NS
+
+
+def timeframe_divides(base: str, target: str, *, continuous: bool = False) -> bool:
+    """True when ``target`` bars are exact whole-number groups of ``base`` bars.
+
+    Sub-minute (< 1m) and minute-or-longer (>= 1m) granularities are strictly isolated and
+    never cross-aggregate.
+    """
+    b_tf, t_tf = normalize_timeframe(base), normalize_timeframe(target)
+    if b_tf == t_tf:
+        return True
+    b_ns, t_ns = timeframe_nanoseconds(b_tf), timeframe_nanoseconds(t_tf)
+    if b_ns is not None and b_ns < _MINUTE_NS:
+        return t_ns is not None and t_ns < _MINUTE_NS and b_ns < t_ns and t_ns % b_ns == 0
+    if t_ns is not None and t_ns < _MINUTE_NS:
+        return False
+    target_intraday = t_ns is not None and t_ns < _DAY_NS
+    base_intraday = b_ns is not None and b_ns < _DAY_NS
+    if not target_intraday:
+        return b_tf == "1d" or (continuous and base_intraday and b_ns is not None and _DAY_NS % b_ns == 0)
+    return b_ns is not None and t_ns is not None and b_ns < t_ns and t_ns % b_ns == 0
 
 
 def instrument_id(record):

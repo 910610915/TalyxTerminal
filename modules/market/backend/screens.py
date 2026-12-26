@@ -9,6 +9,8 @@ via ``ast.literal_eval`` without executing any user code.
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 import uuid
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
 from .public_identity import fits, offset
+from .screener_formula import conditions_to_formula
 from .workspace_store import WorkspaceStore, now_ms
 
 DEFAULT_SCRIPT_META = {
@@ -26,8 +29,202 @@ DEFAULT_SCRIPT_META = {
     "adjusted": True,
 }
 
+LEGACY_FIELD_RENAMES: dict[str, str] = {
+    "rev_yoy": "revenue_yoy",
+    "net_yoy": "net_income_yoy",
+    "debt_ratio": "debt_to_assets",
+    "div_yield": "dividend_yield",
+    "gross_margin": "gross_margin_ttm",
+    "net_margin": "net_margin_ttm",
+    "revenue": "revenue_ttm",
+    "net_income": "net_income_ttm",
+    "roe": "roe_ttm",
+    "eps": "eps_ttm",
+}
+LEGACY_PCT_FIELDS: frozenset[str] = frozenset({
+    "roe",
+    "gross_margin",
+    "net_margin",
+    "debt_ratio",
+    "rev_yoy",
+    "net_yoy",
+})
+
 _VALID_SCOPE_POOLS = frozenset({"limit_up", "broken", "limit_down", "yesterday_limit_up", "margin"})
 _VALID_SCOPE_MARKET_TYPES = frozenset({"spot", "swap", "perpetual", "perp", "future", "futures", "option"})
+
+
+def _divide_pct_value(raw: Any) -> Any:
+    if isinstance(raw, bool) or raw is None:
+        return raw
+    if isinstance(raw, list):
+        return [_divide_pct_value(item) for item in raw]
+    if isinstance(raw, tuple):
+        return [_divide_pct_value(item) for item in raw]
+    if isinstance(raw, (int, float)):
+        return round(float(raw) / 100.0, 10)
+    if isinstance(raw, str):
+        text = raw.strip()
+        try:
+            return round(float(text) / 100.0, 10)
+        except ValueError:
+            return raw
+    return raw
+
+
+def _rewrite_formula_tokens(expr: str) -> tuple[str, bool, bool]:
+    """Rename standalone legacy financial identifiers in a formula without touching string literals.
+
+    Returns ``(rewritten_expr, renamed_any, touched_pct_field)``.
+    """
+    if not expr or not expr.strip():
+        return expr, False, False
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(expr).readline))
+    except (tokenize.TokenError, IndentationError):
+        return expr, False, False
+    out_parts: list[str] = []
+    last_end = (1, 0)
+    prev_tok_str = ""
+    renamed_any = False
+    touched_pct = False
+    lines = expr.splitlines(keepends=True)
+
+    def _slice_between(start_pos: tuple[int, int], end_pos: tuple[int, int]) -> str:
+        s_line, s_col = start_pos
+        e_line, e_col = end_pos
+        if s_line == e_line:
+            return lines[s_line - 1][s_col:e_col] if s_line - 1 < len(lines) else ""
+        chunks: list[str] = []
+        if s_line - 1 < len(lines):
+            chunks.append(lines[s_line - 1][s_col:])
+        for ln in range(s_line + 1, e_line):
+            if ln - 1 < len(lines):
+                chunks.append(lines[ln - 1])
+        if e_line - 1 < len(lines):
+            chunks.append(lines[e_line - 1][:e_col])
+        return "".join(chunks)
+
+    for tok in tokens:
+        if tok.type in (tokenize.ENDMARKER, tokenize.NEWLINE, tokenize.NL):
+            continue
+        out_parts.append(_slice_between(last_end, tok.start))
+        tok_str = tok.string
+        if tok.type == tokenize.NAME and prev_tok_str != "." and tok_str in LEGACY_FIELD_RENAMES:
+            if tok_str in LEGACY_PCT_FIELDS:
+                touched_pct = True
+            tok_str = LEGACY_FIELD_RENAMES[tok_str]
+            renamed_any = True
+        out_parts.append(tok_str)
+        last_end = tok.end
+        prev_tok_str = tok.string
+    if lines:
+        out_parts.append(_slice_between(last_end, (len(lines), len(lines[-1]))))
+    return "".join(out_parts), renamed_any, touched_pct
+
+
+def _script_references_legacy_financials(source: str | None) -> bool:
+    """Detect legacy renamed financial field names in a user Python screen script without executing it."""
+    if not source or not source.strip():
+        return False
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return False
+    prev_str = ""
+    for tok in tokens:
+        if tok.type == tokenize.NAME and prev_str == "." and tok.string in LEGACY_FIELD_RENAMES:
+            return True
+        if tok.type == tokenize.STRING:
+            unquoted = tok.string.strip("\"'")
+            if unquoted in LEGACY_FIELD_RENAMES:
+                return True
+        prev_str = tok.string
+    return False
+
+
+def migrate_legacy_screen_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Migrate legacy saved user screens on read: rename old financial fields, convert structured
+    condition percentage thresholds (e.g. ``roe > 15`` -> ``roe_ttm > 0.15``), and attach a
+    migration note when freeform formulas or Python screen scripts reference legacy fields."""
+    already = bool(record.get("financialsMigrated"))
+    out = {k: v for k, v in record.items() if k != "financialsMigrated"}
+    if already:
+        return out
+
+    migrated_structured = False
+    touched_freeform_pct = False
+    touched_script_legacy = False
+    conds = out.get("conditions")
+    if isinstance(conds, list):
+        new_conds: list[dict[str, Any]] = []
+        for raw_cond in conds:
+            if not isinstance(raw_cond, dict):
+                new_conds.append(raw_cond)
+                continue
+            cond = dict(raw_cond)
+            op = str(cond.get("op") or "").strip().lower()
+            if op == "expr":
+                expr_val = str(cond.get("field") or "")
+                rewritten, changed, has_pct = _rewrite_formula_tokens(expr_val)
+                if changed:
+                    cond["field"] = rewritten
+                    migrated_structured = True
+                if has_pct:
+                    touched_freeform_pct = True
+            else:
+                raw_field = str(cond.get("field") or "").strip()
+                if raw_field in LEGACY_FIELD_RENAMES:
+                    cond["field"] = LEGACY_FIELD_RENAMES[raw_field]
+                    migrated_structured = True
+                    if raw_field in LEGACY_PCT_FIELDS:
+                        for key in ("rhs", "lo", "hi"):
+                            if key in cond and cond[key] is not None:
+                                cond[key] = _divide_pct_value(cond[key])
+            new_conds.append(cond)
+        out["conditions"] = new_conds
+
+    formula = out.get("formula")
+    if isinstance(formula, str) and formula.strip():
+        if out.get("mode") == "conditions" and migrated_structured and isinstance(out.get("conditions"), list):
+            try:
+                out["formula"] = conditions_to_formula(out["conditions"])
+            except ContractError:
+                rewritten, _changed, has_pct = _rewrite_formula_tokens(formula)
+                out["formula"] = rewritten
+                touched_freeform_pct = touched_freeform_pct or has_pct
+        else:
+            rewritten, changed, has_pct = _rewrite_formula_tokens(formula)
+            if changed:
+                out["formula"] = rewritten
+            if has_pct:
+                touched_freeform_pct = True
+
+    if out.get("mode") == "script":
+        script_meta = out.get("scriptMeta")
+        meta_fields = script_meta.get("fields") if isinstance(script_meta, dict) else None
+        has_legacy_meta_field = isinstance(meta_fields, list) and any(
+            isinstance(f, str) and f in LEGACY_FIELD_RENAMES for f in meta_fields
+        )
+        if has_legacy_meta_field or _script_references_legacy_financials(out.get("script")):
+            touched_script_legacy = True
+
+    sort_by = out.get("sortBy")
+    if isinstance(sort_by, str) and sort_by in LEGACY_FIELD_RENAMES:
+        out["sortBy"] = LEGACY_FIELD_RENAMES[sort_by]
+    cols = out.get("columns")
+    if isinstance(cols, list):
+        out["columns"] = [LEGACY_FIELD_RENAMES.get(c, c) if isinstance(c, str) else c for c in cols]
+
+    if touched_script_legacy and not out.get("migrationNote"):
+        out["migrationNote"] = t(
+            "Legacy financial field names in this script were renamed and now use decimal units (e.g. roe_ttm with 0.15 for 15%). Please review and save the updated script."
+        )
+    elif touched_freeform_pct and not out.get("migrationNote"):
+        out["migrationNote"] = t(
+            "Financial ratio and growth fields were renamed and now use decimal units (e.g. 0.15 for 15%). Please review thresholds in this formula."
+        )
+    return out
 
 
 def _validate_screen_header(value: Any, meta: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +293,7 @@ def screen_summary(screen: dict[str, Any]) -> dict[str, Any]:
         "scriptPath": screen.get("scriptPath"),
         "scriptMeta": screen.get("scriptMeta"),
         "draftNote": screen.get("draftNote"),
+        "migrationNote": screen.get("migrationNote"),
         "updatedAt": screen.get("updatedAt"),
     }
 
@@ -136,30 +334,29 @@ class Screens:
             path.unlink(missing_ok=True)
 
     def _hydrate(self, record: dict[str, Any]) -> dict[str, Any]:
-        """Attach script source & parsed SCREEN metadata from ``userDir/screens/<id>.py`` when mode == script."""
-        if record.get("mode") != "script":
-            return record
+        """Attach script source & parsed SCREEN metadata and migrate legacy financial fields on read."""
         out = dict(record)
-        path = self.script_file(record["id"])
-        if path.is_file():
-            source = path.read_text(encoding="utf-8")
-            out["script"] = source
-            out["scriptPath"] = f"screens/{path.name}"
-            if not out.get("scriptMeta"):
-                try:
-                    out["scriptMeta"] = parse_script_header(source)
-                except ContractError:
-                    out["scriptMeta"] = dict(DEFAULT_SCRIPT_META)
-        elif out.get("script"):
-            # Migrate legacy inline SQLite script lazily onto disk.
-            rel = self._write_script_file(record["id"], out["script"])
-            out["scriptPath"] = rel
-            if not out.get("scriptMeta"):
-                try:
-                    out["scriptMeta"] = parse_script_header(out["script"])
-                except ContractError:
-                    out["scriptMeta"] = dict(DEFAULT_SCRIPT_META)
-        return out
+        if out.get("mode") == "script":
+            path = self.script_file(out["id"])
+            if path.is_file():
+                source = path.read_text(encoding="utf-8")
+                out["script"] = source
+                out["scriptPath"] = f"screens/{path.name}"
+                if not out.get("scriptMeta"):
+                    try:
+                        out["scriptMeta"] = parse_script_header(source)
+                    except ContractError:
+                        out["scriptMeta"] = dict(DEFAULT_SCRIPT_META)
+            elif out.get("script"):
+                # Migrate legacy inline SQLite script lazily onto disk.
+                rel = self._write_script_file(out["id"], out["script"])
+                out["scriptPath"] = rel
+                if not out.get("scriptMeta"):
+                    try:
+                        out["scriptMeta"] = parse_script_header(out["script"])
+                    except ContractError:
+                        out["scriptMeta"] = dict(DEFAULT_SCRIPT_META)
+        return migrate_legacy_screen_record(out)
 
     def all(self, workspace: str) -> list[dict[str, Any]]:
         return [self._hydrate(item) for item in self.store.list_screens(workspace)]
@@ -202,6 +399,8 @@ class Screens:
                 "revision": revision + 1,
                 "updatedAt": now,
             }
+        # User explicitly saved the screen: clear any transient legacy migration banner.
+        record.pop("migrationNote", None)
         script_source: str | None = None
         if record.get("mode") == "script":
             script_source = str(record.get("script") or "")
@@ -212,10 +411,10 @@ class Screens:
             record["scriptPath"] = rel_path
             record["scriptMeta"] = meta
             # Store metadata & path in SQLite; keep source on disk as the canonical file.
-            stored_record = {**record, "script": None}
+            stored_record = {**record, "script": None, "financialsMigrated": True}
             self.store.put_screen(workspace, stored_record, call=call)
             return {**record, "script": script_source}
-        self.store.put_screen(workspace, record, call=call)
+        self.store.put_screen(workspace, {**record, "financialsMigrated": True}, call=call)
         return record
 
     def delete(self, workspace: str, screen_id: str, *, call=None) -> None:
@@ -269,7 +468,7 @@ class Screens:
             scope = dict(screen.get("scope") or {})
             if scope.get("kind") == "watchlist" and scope.get("watchlistId") in watchlist_id_map:
                 scope["watchlistId"] = watchlist_id_map[scope["watchlistId"]]
-            copied = {**screen, "id": new_id, "revision": 1, "scope": scope}
+            copied = {**screen, "id": new_id, "revision": 1, "scope": scope, "financialsMigrated": True}
             if copied.get("mode") == "script":
                 src_code = copied.get("script")
                 if src_code is None:

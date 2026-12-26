@@ -3,12 +3,24 @@ import { allPages } from "../shared/pages";
    Supports all 4 modes: formula | multi_factor | tabular_ml | code, plus 6+1 tabs and Plot figure builders. */
 import { t } from "../i18n";
 import type { ModuleContext } from "@talyx/sdk";
-import { createClient as createQuantClient } from "../../public/ts/types";
-import { at, route } from "../types";
-import { normalizeDataSettings, type DataSettings, type ObjectDetail, type ObjectRef, type Parameter, type ParameterError, type RunState } from "../objects";
+import { normalizeDataSettings, type DataSettings, type ObjectDetail, type ObjectRef, type Parameter, type ParameterError, type RawFinancialSpec, type RunState } from "../objects";
+import type { FundamentalsMeta, FundamentalsNotice } from "../shared/FundamentalsControls";
 import type { PlotFigure } from "../chart/Plot";
-import { waitQuantTask, cancelQuantTask, type TaskProgress } from "../shared/tasks";
+import type { CapabilityOption } from "../shared/CapabilityOptionList";
+import {
+  ACTIVE_RUN_STATES,
+  createRunLifecycleApi,
+  extractRunMessage,
+  formatLookaheadBadge,
+  isLookaheadLeak,
+  isRunActive,
+  isRunCompleted,
+  toFiniteNumber,
+} from "../shared/runApi";
+import type { TaskProgress } from "../shared/tasks";
 import { dataDiffEntries, refDiffEntries, type DiffEntry } from "../shared/Workbench";
+
+export { isLookaheadLeak };
 
 export type SignalMode = "formula" | "multi_factor" | "tabular_ml" | "code";
 
@@ -21,6 +33,14 @@ export interface OperatorSpec {
   help: string;
 }
 
+export interface FieldSpec {
+  name: string;
+  group: string;
+  label: string;
+  cadence?: string;
+  help: string;
+}
+
 export interface SignalOptions {
   effective: {run: Record<string, unknown>; params: Record<string, unknown>};
   mode: SignalMode;
@@ -28,12 +48,14 @@ export interface SignalOptions {
   operators: string[];
   operatorSpecs: OperatorSpec[];
   fields: string[];
+  fieldSpecs?: FieldSpec[];
   alpha158Count: number;
   returnClocks: ("close_to_close" | "next_open_to_next_open")[];
   algorithms: ("lightgbm" | "xgboost" | "catboost" | "ridge" | "lasso" | "linear")[];
   minNames: number;
   parameters: Parameter[];
   codeErrors: ParameterError[];
+  timeframes?: CapabilityOption[];
 }
 
 export interface FormulaError {
@@ -91,10 +113,6 @@ export interface LookaheadBadge {
   offendingDays?: string[];
   cutoffs?: unknown[];
   description?: string;
-}
-
-export function isLookaheadLeak(badge: { status?: string } | null | undefined): boolean {
-  return badge?.status === "leak_detected" || badge?.status === "mismatch";
 }
 
 export interface SignalMetrics {
@@ -184,6 +202,7 @@ export interface SignalReturnsTab {
   longShortNetAnnualized: number | null;
   sharpe: number | null;
   maxDrawdown: number | null;
+  fundamentalsNotice?: FundamentalsNotice | null;
 }
 
 export interface SignalIcTab {
@@ -244,6 +263,7 @@ export interface SignalOverlayTab {
   settings: Record<string, unknown>;
   staleRemoved: Record<string, unknown>;
   delistedSymbols: string[];
+  fundamentalsMeta?: FundamentalsMeta | null;
 }
 
 export interface SignalWindowsTab {
@@ -316,15 +336,9 @@ export interface MultiFactorInput {
 
 export type SignalTabId = "returns" | "ic" | "turnover" | "industrySize" | "styles" | "overlay" | "windows";
 
-export const ACTIVE_STATES = ["queued", "preparing", "running", "cancel_requested"];
-export const isSignalActive = (run: { state: string } | null | undefined) => Boolean(run && ACTIVE_STATES.includes(run.state));
-export const isSignalUsable = (run: { state: string } | null | undefined) => Boolean(run && run.state === "completed");
-
-/** Signal Runs bottom dock is collapsed at <= 1 run, auto-expands at >= 2 runs unless user toggled it. */
-export function shouldAutoExpandSignalRuns(runCount: number, userOverride: boolean | null): boolean {
-  if (userOverride !== null) return userOverride;
-  return runCount >= 2;
-}
+export const ACTIVE_STATES: readonly string[] = ACTIVE_RUN_STATES;
+export const isSignalActive = isRunActive;
+export const isSignalUsable = isRunCompleted;
 
 /** Report order: 6 common sections + 1 conditional section (windows) for multi-feature / ML runs. */
 export function signalResultTabs(sections: SignalSections | null | undefined): { value: SignalTabId; label: string }[] {
@@ -366,17 +380,9 @@ export function signalModeLabel(mode: SignalMode): string {
   }
 }
 
-export function lookaheadPlainText(badge: LookaheadBadge | null | undefined): string {
-  if (!badge || !badge.status) return "";
-  if (badge.status === "clean") return t("Code lookahead: clean");
-  if (isLookaheadLeak(badge)) return t("Code lookahead: mismatch detected");
-  if (badge.status === "inconclusive") return t("Code lookahead: inconclusive");
-  return t("Code lookahead: {status}", { status: badge.status });
-}
+export const lookaheadPlainText = formatLookaheadBadge;
 
-function toNum(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
+const toNum = toFiniteNumber;
 
 function normalizeMetrics(raw: Record<string, unknown> | null | undefined): SignalMetrics | null {
   if (!raw || typeof raw !== "object") return null;
@@ -419,12 +425,7 @@ function normalizeWarnings(raw: unknown): SignalWarning[] {
 export function normalizeSignalRunRow(raw: Record<string, unknown>): SignalRunRow {
   const settings = (raw.settings && typeof raw.settings === "object" ? raw.settings : {}) as Record<string, unknown>;
   const nums = (raw.numbers ?? raw.metrics ?? null) as Record<string, unknown> | null;
-  const errObj = raw.error as Record<string, unknown> | null | undefined;
-  const msg = typeof raw.message === "string" && raw.message
-    ? raw.message
-    : errObj && typeof errObj === "object" && typeof errObj.message === "string"
-      ? errObj.message
-      : null;
+  const msg = extractRunMessage(raw);
   return {
     id: String(raw.runId ?? raw.id ?? ""),
     number: typeof raw.number === "number" ? raw.number : 0,
@@ -633,7 +634,8 @@ export function buildFeatureImportanceFigure(items: { feature: string; importanc
 
 // ---------------------------------------------------------------- Signal API client
 export const signalApi = (ctx: ModuleContext) => {
-  const quant = createQuantClient(ctx);
+  const lifecycle = createRunLifecycleApi(ctx);
+  const { quant } = lifecycle;
 
   return {
     readOptions: async (objectId: string): Promise<SignalOptions> => {
@@ -645,17 +647,26 @@ export const signalApi = (ctx: ModuleContext) => {
         operators: Array.isArray(res.operators) ? res.operators.map(String) : [],
         operatorSpecs: Array.isArray(res.operatorSpecs) ? (res.operatorSpecs as OperatorSpec[]) : [],
         fields: Array.isArray(res.fields) ? res.fields.map(String) : [],
+        fieldSpecs: Array.isArray(res.fieldSpecs) ? (res.fieldSpecs as FieldSpec[]) : undefined,
         alpha158Count: typeof res.alpha158Count === "number" ? res.alpha158Count : 157,
         returnClocks: (Array.isArray(res.returnClocks) ? res.returnClocks : ["close_to_close", "next_open_to_next_open"]) as SignalOptions["returnClocks"],
         algorithms: res.algorithms as SignalOptions["algorithms"],
         minNames: typeof res.minNames === "number" ? res.minNames : 3,
         parameters: Array.isArray(res.parameters) ? (res.parameters as Parameter[]) : [],
         codeErrors: Array.isArray(res.codeErrors) ? (res.codeErrors as ParameterError[]) : [],
+        timeframes: Array.isArray(res.timeframes) ? (res.timeframes as CapabilityOption[]) : undefined,
       };
     },
 
-    validateFormula: async (formula: string, objectId?: string): Promise<FormulaValidation> => {
-      const res = (await quant.validate_object({ mode: "formula", formula, ...(objectId ? { objectId } : {}) })) as Record<string, unknown>;
+    validateFormula: async (formula: string, objectId?: string, rawFinancials?: RawFinancialSpec[] | null): Promise<FormulaValidation> => {
+      const hasRawOverride = rawFinancials !== undefined;
+      const cappedRaw = Array.isArray(rawFinancials) ? rawFinancials.slice(0, 20) : [];
+      const res = (await quant.validate_object({
+        mode: "formula",
+        formula,
+        ...(objectId ? { objectId } : {}),
+        ...(hasRawOverride ? { rawFinancials: cappedRaw } : {}),
+      })) as Record<string, unknown>;
       return {
         valid: Boolean(res.valid),
         errors: Array.isArray(res.errors) ? (res.errors as FormulaError[]) : [],
@@ -731,23 +742,23 @@ export const signalApi = (ctx: ModuleContext) => {
     },
 
     runs: async (objectId: string): Promise<{ items: SignalRunRow[]; total: number }> => {
-      const items = await allPages(cursor => quant.list_runs({objectId, limit: 100, cursor, scope: "all"}));
+      const items = await lifecycle.listRunsRaw(objectId);
       return {
-        items: items.map(item => normalizeSignalRunRow(item as Record<string, unknown>)),
+        items: items.map(item => normalizeSignalRunRow(item)),
         total: items.length,
       };
     },
 
     runSummary: async (runId: string, signal?: AbortSignal): Promise<SignalRunSummary> => {
-      const raw = await route<Record<string, unknown>>(ctx, "GET", at`/runs/${runId}`, { part: "summary" }, signal ? { signal } : undefined);
+      const raw = await lifecycle.readRunPart<Record<string, unknown>>(runId, { part: "summary" }, signal);
       return normalizeSignalRunSummary(raw);
     },
 
     results: async (runId: string, compareTo?: string, signal?: AbortSignal): Promise<SignalResultsBundle> => {
-      const raw = await route<{ data?: Record<string, unknown> }>(ctx, "GET", at`/runs/${runId}`, {
+      const raw = await lifecycle.readRunPart<{ data?: Record<string, unknown> }>(runId, {
         part: "results",
         ...(compareTo ? { compareTo } : {}),
-      }, signal ? { signal } : undefined);
+      }, signal);
       const data = raw.data ?? {};
       const rawWork = (data.work && typeof data.work === "object" ? data.work : null) as Record<string, unknown> | null;
       return {
@@ -772,58 +783,40 @@ export const signalApi = (ctx: ModuleContext) => {
       table: "crossSection" | "values" | "windows" | "daily",
       opts: { date?: string; filter?: Record<string, string>; cursor?: string | null; limit?: number } = {},
     ): Promise<{ rows: Record<string, unknown>[]; total: number; nextCursor: string | null }> => {
-      const res = await route<{ columns?: { name: string }[]; rows?: unknown[][]; total?: number; nextCursor?: string | null }>(
-        ctx,
-        "POST",
-        at`/runs/${runId}/table`,
-        {
-          table,
-          format: "rows",
-          ...(opts.date ? { date: opts.date } : {}),
-          ...(opts.filter ? { filter: opts.filter } : {}),
-          ...(opts.cursor ? { cursor: opts.cursor } : {}),
-          limit: opts.limit ?? 100,
-        },
-      );
-      const cols = (res.columns ?? []).map(c => c.name);
-      const rows = (res.rows ?? []).map(arr => {
-        const rec: Record<string, unknown> = {};
-        for (let i = 0; i < cols.length; i += 1) rec[cols[i]] = arr[i];
-        return rec;
+      const page = await lifecycle.readRunTableRaw<Record<string, unknown>>(runId, table, {
+        date: opts.date,
+        filter: opts.filter,
+        cursor: opts.cursor,
+        limit: opts.limit ?? 100,
       });
-      return { rows, total: typeof res.total === "number" ? res.total : rows.length, nextCursor: res.nextCursor ?? null };
+      return { rows: page.rows, total: page.total, nextCursor: page.nextCursor ?? null };
     },
 
-    startRun: async (objectId: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.start_run({ mode: "single", objectId });
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, { onProgress }),
-      };
-    },
+    startRun: (
+      objectId: string,
+      onProgress?: (progress: TaskProgress) => void,
+      overrides?: {
+        source?: string;
+        depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source";
+        autoFillFinancials?: boolean;
+      },
+    ) =>
+      lifecycle.startRunTask({
+        mode: "single",
+        objectId,
+        ...(overrides?.source ? { source: overrides.source } : {}),
+        ...(overrides?.depthConflictResolution ? { depthConflictResolution: overrides.depthConflictResolution } : {}),
+        ...(overrides?.autoFillFinancials ? { autoFillFinancials: true } : {}),
+      }, onProgress),
 
-    analyzeLookahead: async (runId: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.analyze_run({ runId, kind: "lookahead" });
-      return waitQuantTask<Record<string, unknown>>(ctx, ref, { onProgress });
-    },
-
-    cancelRun: (runId: string) => quant.manage_run({ op: "cancel", runId }),
-    cancelTask: (taskId: string) => cancelQuantTask(ctx, taskId),
-    annotate: (runId: string, input: { starred?: boolean; note?: string }) => quant.manage_run({ op: "annotate", runId, ...input }),
-    deleteRun: (runId: string) => quant.manage_run({ op: "delete", runId }),
-
-    publishSnapshot: async (runId: string, name?: string, note?: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.publish_snapshot({
-        source: "from_run",
-        runId,
-        ...(name?.trim() ? { name: name.trim() } : {}),
-        ...(note?.trim() ? { note: note.trim() } : {}),
-      });
-      return waitQuantTask<{ itemId: string; versionId: string; name: string; version: number; rowCount: number }>(ctx, ref, { onProgress });
-    },
-
-    switchRef: (fromVersionId: string, toVersionId: string, objectId: string) =>
-      quant.manage_library({ op: "switch_refs", fromVersionId, toVersionId, objectIds: [objectId] }),
+    analyzeLookahead: lifecycle.analyzeLookahead,
+    cancelRun: lifecycle.cancelRun,
+    cancelTask: lifecycle.cancelTask,
+    annotate: lifecycle.annotateRun,
+    deleteRun: lifecycle.deleteRun,
+    publishSnapshot: (runId: string, name?: string, note?: string, onProgress?: (progress: TaskProgress) => void) =>
+      lifecycle.publishRunSnapshot(runId, name, note, null, onProgress),
+    switchRef: lifecycle.switchLibraryRef,
   };
 };
 

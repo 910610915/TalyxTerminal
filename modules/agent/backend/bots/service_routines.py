@@ -197,6 +197,7 @@ def save_routine(bots, ws, args, *, key=None):
         else:
             bots.worker.clear_routine_backoff(ws, rule["id"])
     bots.worker.ensure(ws)
+    bots.changed(ws)
     return {"id": rule["id"]}
 
 
@@ -267,6 +268,7 @@ async def test_routine(bots, ws, key, *, run=None):
             key=run,
         )
     bots.worker.ensure(ws)
+    bots.changed(ws)
     return {"id": result}
 
 
@@ -314,6 +316,7 @@ def toggle_routine(bots, ws, key, active):
         else:
             bots.worker.clear_routine_backoff(ws, key)
     bots.worker.ensure(ws)
+    bots.changed(ws)
 
 
 def list_schedules(bots, ws):

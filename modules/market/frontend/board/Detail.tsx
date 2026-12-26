@@ -182,14 +182,14 @@ export interface DownloadSymbolTarget {
 
 export const BoardDownloadContext = createContext<((target: DownloadSymbolTarget) => void) | null>(null);
 
-function buildDownloadTarget(item: BoardInstrument, k: InstrumentKind): DownloadSymbolTarget {
+export function buildDownloadTarget(item: BoardInstrument, k: InstrumentKind): DownloadSymbolTarget {
   const sym = item.symbol || item.code || "";
   const persisted = persistentInstrumentId(item.instrumentId);
   const rawVenue = item.venue || "";
   const isMt5 = rawVenue.toLowerCase().startsWith("mt5:");
   const market = isMt5
     ? "mt5"
-    : rawVenue === "TW"
+    : rawVenue === "TW" || item.market === "TW"
       ? "tw"
       : item.market === "CN"
         ? "cn"
@@ -205,7 +205,7 @@ function buildDownloadTarget(item: BoardInstrument, k: InstrumentKind): Download
     ? rawVenue
     : isCrypto
       ? (rawVenue || (sym.includes(":") ? sym.split(":")[0] : undefined))
-      : rawVenue || undefined;
+      : rawVenue || (market === "tw" ? "TW" : undefined);
   const marketType = isCrypto ? (k === "perp" ? "swap" : "spot") : undefined;
   const label = item.name && item.name !== sym ? `${sym} · ${item.name}` : sym;
   return {
@@ -291,6 +291,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
         volume: r.crypto ? (r.volume ?? loadedInst.volume) : (loadedInst.volume ?? r.volume),
         pe: loadedInst.pe ?? r.pe,
         pb: loadedInst.pb ?? r.pb,
+        dy: loadedInst.dy ?? r.dy,
         roe: loadedInst.roe ?? r.roe,
         cap: loadedInst.cap ?? r.cap,
         revenue: loadedInst.revenue ?? r.revenue,
@@ -422,6 +423,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
       ] : []),
       ...(item.cap != null ? [SItem("c", t("Mkt cap"), compact(item.cap))] : []),
       ...(item.pe != null ? [SItem("pe", t("P/E"), num(item.pe, 1))] : []),
+      ...(item.dy != null ? [SItem("dy", t("Div yield"), `${num(item.dy, 2)}%`)] : []),
       ...vol20,
     ];
   };
@@ -516,15 +518,16 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
       ) : (
         <div className="mkb-f-stats" data-two={item.crypto ? "" : undefined}>{!off && renderStats()}</div>
       )}
-      {k === "equity" && (financials.length > 0 || item.pe != null || item.pb != null || item.roe != null || item.revenue != null || item.netIncome != null) && <div className="mkb-f-sec">
+      {k === "equity" && (financials.length > 0 || item.pe != null || item.pb != null || item.dy != null || item.roe != null || item.revenue != null || item.netIncome != null) && <div className="mkb-f-sec">
         <h3>
           {t.c("detail", "Financials")}
           {financials.length > 0 && <span>{finScope} · {t("Reported")} {financials[0].reportedDate}</span>}
         </h3>
-        {(item.pe != null || item.pb != null || item.roe != null || (financials.length === 0 && (item.revenue != null || item.netIncome != null))) && (
+        {(item.pe != null || item.pb != null || item.dy != null || item.roe != null || (financials.length === 0 && (item.revenue != null || item.netIncome != null))) && (
           <div className="mkb-f-stats">
             {item.pe != null && <Stat label={t("P/E")} value={num(item.pe, 1)} />}
             {item.pb != null && <Stat label={t("P/B")} value={num(item.pb, 2)} />}
+            {item.dy != null && <Stat label={t("Div yield")} value={`${num(item.dy, 2)}%`} />}
             {item.roe != null && <Stat label={t("ROE")} value={`${num(item.roe, 1)}%`} />}
             {financials.length === 0 && item.revenue != null && <Stat label={t("Revenue")} value={compact(item.revenue)} />}
             {financials.length === 0 && item.netIncome != null && <Stat label={t("Net profit")} value={compact(item.netIncome)} />}

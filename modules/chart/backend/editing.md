@@ -6,7 +6,7 @@
   - `arrangement`: `"1"`, `"2h"`, `"2v"`, `"3h"`, `"3v"`, `"3l"`, `"3r"`, `"3t"`, `"3b"`, `"4"`, `"4h"`, `"4v"`, `"4l"`, `"4t"`, `"5"`, `"5h"`, `"5l"`, `"6"`, `"6v"`, `"6h"`, `"7"`, `"8"`, `"8v"`.
   - `charts`: ordered list of 1–8 chart ids to place into the grid slots (if `arrangement` is omitted, picks the default layout for that count).
   - `activeChartId`: focus one chart slot in the panel.
-  - `sync`: partial patch `{symbol?, interval?, crosshair?, time?, dateRange?}`.
+  - `sync`: partial patch `{symbol?, interval?, crosshair?, time?, dateRange?, drawings?, replay?, timeZone?}`.
   - `lockedCharts`: `{chartId: true|false}` locks slots against external symbol jumps.
   - `dom`: `true|false` toggles the DOM ladder; `rightPanel`: `"watchlist"|"alerts"|"objects"|null`.
   - Omit `panelId` to target the workspace's open Chart panel.

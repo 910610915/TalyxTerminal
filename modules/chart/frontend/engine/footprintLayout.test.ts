@@ -346,13 +346,19 @@ describe("footprintLayout pure math", () => {
 });
 
 describe("chartViewScale pure helpers", () => {
-  it("builds future whitespace for continuous & calendar schedules and skips snapshot/brick projections", () => {
+  it("builds bounded future whitespace for tiny bar counts, scales up to FUTURE_AHEAD on full windows, and skips snapshot/brick projections", () => {
     const bars = [1000, 2000, 3000];
     const continuous = computeFutureWhitespaceTimes(bars, 1, { kind: "continuous", step: 1000 }, false, false);
-    expect(continuous).toHaveLength(1 + FUTURE_AHEAD);
+    // Tiny bar counts (3 bars) cap future whitespace to 20 slots (not 500 = +8m20s on 1s).
+    expect(continuous).toHaveLength(1 + 20);
     expect(continuous[0]).toEqual({ time: 1000 });
     expect(continuous[1]).toEqual({ time: 4000 });
-    expect(continuous[continuous.length - 1]).toEqual({ time: 3000 + FUTURE_AHEAD * 1000 });
+    expect(continuous[continuous.length - 1]).toEqual({ time: 3000 + 20 * 1000 });
+
+    const fullBars = Array.from({ length: 300 }, (_, i) => (i + 1) * 1000);
+    const fullContinuous = computeFutureWhitespaceTimes(fullBars, 1, { kind: "continuous", step: 1000 }, false, false);
+    expect(fullContinuous).toHaveLength(1 + FUTURE_AHEAD);
+    expect(fullContinuous[fullContinuous.length - 1]).toEqual({ time: 300_000 + FUTURE_AHEAD * 1000 });
 
     const calendar = computeFutureWhitespaceTimes(
       bars,

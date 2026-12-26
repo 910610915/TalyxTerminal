@@ -38,6 +38,7 @@ from .workspace import Workspaces
 class ChartApp:
     def __init__(self, ctx, data: Path, user_indicators: Path, user_sounds: Path | None = None):
         self.ctx = ctx
+        self.data_dir = data
         self.defaults: dict[str, dict] = {}   # workspace → what its new alerts start with (Chart's settings)
         self.store = Store(data / "chart.db")
         self.layer_store = research.LayerStore(data / "research_layers")
@@ -50,7 +51,13 @@ class ChartApp:
         self.catalog = Catalog(self.engine, user_indicators)
         self.indicators = Indicators(self.engine, self.catalog, self.hub)
         self.workspaces = Workspaces(self.snapshot)
-        self.charts = Charts(self.store, self.market, self.workspaces.publish, layer_store=self.layer_store)
+        self.charts = Charts(
+            self.store,
+            self.market,
+            self.workspaces.publish,
+            layer_store=self.layer_store,
+            module_data=self.module_data,
+        )
         self.watchlists = Watchlists(self.market)
         sounds_dir = user_sounds if user_sounds is not None else (user_indicators.parent / "module-files" / "chart" / "sounds")
         self.sound_library = SoundLibrary(sounds_dir)
@@ -73,6 +80,11 @@ class ChartApp:
         self.sent_health: dict | None = None
         self.engine.health_listeners.append(lambda _health: self.health_changed())
         self.store.failure_listeners.append(self.health_changed)
+        self.prune_unreferenced_layers()
+
+    def prune_unreferenced_layers(self) -> int:
+        """Prune orphaned research-layer sidecar files not referenced by any surviving chart."""
+        return self.charts.prune_unreferenced_layers()
 
     def warm(self) -> None:
         async def warming():
@@ -178,6 +190,7 @@ class ChartApp:
         with self.store.transaction():
             for table in ("charts", "objects", "fired", "changes"):
                 self.store.write(f"DELETE FROM {table} WHERE workspace=?", (workspace,))
+        await self.charts.prune_unreferenced_layers_async()
         return []
 
     def flow(self, workspace: str, chart_id: str) -> ChartFlow:
@@ -212,8 +225,39 @@ class ChartApp:
         doc = self.charts.entry(workspace, body.chartId).document
         for layer in doc.layers:
             if layer.id == body.id:
-                return await asyncio.to_thread(self.layer_store.read, layer.digest)
+                data = await asyncio.to_thread(self.layer_store.read, layer.digest)
+                has_marker_file = self.layer_store.markers_path_for(layer.digest).is_file()
+                if has_marker_file:
+                    marker_count = data.get("markerCount")
+                    if marker_count is None:
+                        marker_count = len(data.get("markers") or ())
+                    return {**data, "digest": layer.digest, "hasMarkerFile": True, "markerCount": marker_count}
+                return data
         raise ContractError("not_found", t("No layer {id} on this chart", id=body.id))
+
+    async def slice_layer_markers(self, workspace, body):
+        """Unified viewport marker slicing for persisted chart layers (chartId + digest) or embedded FileRefs."""
+        if body.chartId and body.digest:
+            doc = self.charts.entry(workspace, body.chartId).document
+            if not any(layer.digest == body.digest for layer in doc.layers):
+                raise ContractError("not_found", t("No research layer with digest {digest} on this chart", digest=body.digest))
+            return await asyncio.to_thread(
+                self.layer_store.slice_markers,
+                body.digest,
+                start_ms=body.start,
+                end_ms=body.end,
+                limit=body.limit,
+            )
+        if body.markerFile is not None:
+            path = await asyncio.to_thread(research.resolve_marker_file, body.markerFile, self.module_data)
+            return await asyncio.to_thread(
+                research.slice_marker_parquet,
+                path,
+                start_ms=body.start,
+                end_ms=body.end,
+                limit=body.limit,
+            )
+        raise ContractError("invalid_input", t("Provide chartId and digest, or markerFile"))
 
     async def research_file(self, ref):
         return await asyncio.to_thread(research.load_reference, ref, self.module_data)
@@ -221,7 +265,14 @@ class ChartApp:
     async def file_layer(self, workspace, body):
         layer = await self.research_file(body)
         research.check_layer(layer)
-        return layer.model_dump(mode="json", by_alias=True)
+        payload = layer.model_dump(mode="json", by_alias=True)
+        if layer.markerFile is not None:
+            path = await asyncio.to_thread(research.resolve_marker_file, layer.markerFile, self.module_data)
+            if payload.get("markerCount") is None:
+                import pyarrow.parquet as pq
+                payload["markerCount"] = int(await asyncio.to_thread(lambda: pq.ParquetFile(path).metadata.num_rows))
+            payload["hasMarkerFile"] = True
+        return payload
 
     async def layer_history(self, workspace, body):
         instrument, _ = await self.market.instrument(body.instrumentId)
@@ -364,15 +415,16 @@ class ChartApp:
             self._ui_acks.pop(request_id, None)
 
     async def delete_chart(self, workspace: str, chart_id: str) -> dict:
-        deleted = self.charts.delete(workspace, chart_id)
+        deleted = self.charts.delete(workspace, chart_id, prune=False)
         for flow in list(self.flows.pop((workspace, chart_id), ())):
             self._fail_ui_acks(workspace, flow=flow)
             await flow.close()
+        await self.charts.prune_unreferenced_layers_async()
         return deleted
 
     async def refresh_chart(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
-        await self.flow(workspace, body.chartId).refresh()
+        await self.flow(workspace, body.chartId).refresh(force=bool(getattr(body, "force", False)))
         return {}
 
     async def retry_indicator(self, workspace, body):
@@ -428,14 +480,23 @@ class ChartApp:
         peers = self._peer_flows(workspace, body.chartId, getattr(body, "syncChartIds", ()))
         peers.sort(key=self._flow_tf_ms)
         started_raws = [primary_raw]
+        warnings: list[str] = []
         for peer in peers:
             sub_source = self._pick_sub_source(peer, started_raws)
             try:
                 peer_raw = await peer.start_replay(clock_ms, clock_ms=clock_ms, sub_source=sub_source)
                 started_raws.append(peer_raw)
             except ContractError as exc:
-                logging.getLogger("talyx.chart").debug("Skipped synced replay peer %s: %s", peer.chart_id, exc.message)
-        return {}
+                logging.getLogger("talyx.chart").warning("Skipped synced replay peer %s: %s", peer.chart_id, exc.message)
+                doc = peer.document or peer.latest_document
+                if doc is not None:
+                    sym = doc.instrument.get("displaySymbol") or doc.instrument.get("symbol") or peer.chart_id
+                    tf = doc.series.get("timeframe") or ""
+                    label = f"{sym} ({tf})" if tf else sym
+                else:
+                    label = peer.chart_id
+                warnings.append(t("Synced chart {label} could not start replay: {reason}", label=label, reason=exc.message))
+        return {"warnings": warnings}
 
     async def step_replay(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
@@ -644,8 +705,9 @@ class ChartApp:
         return {"folder": str(self.catalog.user_dir.resolve()), "entries": await self.catalog.entries()}
 
     def notify_indicators_changed(self) -> None:
-        """Broadcast catalog refresh, hot-reload open charts, and refresh alert outdated flags."""
+        """Broadcast catalog refresh, evict stale warm user indicator caches, hot-reload open charts, and refresh alert outdated flags."""
         self._indicator_fingerprint = self._indicator_dir_fingerprint()
+        self.indicators.evict_warm_user_indicators()
         self.workspaces.publish_all({"type": "catalog"})
         for flows in list(self.flows.values()):
             for flow in list(flows):
@@ -661,7 +723,8 @@ class ChartApp:
         await self.indicators.derived.on_modules_changed()
 
     def handlers(self) -> dict:
-        return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
+        return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer,
+                "/layers/file": self.file_layer, "/layers/markers": self.slice_layer_markers,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
                 "/charts/backfill": self.backfill, "/charts/jump-latest": self.jump_latest,
@@ -720,6 +783,9 @@ class ChartApp:
         self.alerts.workspace_closed(workspace)
         self.watchlists.workspace_closed(workspace)
         self.charts.workspace_closed(workspace)
+        if not self.flows:
+            self.indicators.flush_warm()
+            self.hub.schedule_flush_warm()
 
     def watch_platform(self, changes, follow) -> None:
         task = asyncio.create_task(follow(changes), name=changes.name)
@@ -756,6 +822,7 @@ class ChartApp:
             self.migration_task.cancel()
             await asyncio.gather(self.migration_task, return_exceptions=True)
         await self.alerts.close()
+        self.indicators.flush_warm()
         await self.indicators.derived.close()
         await self.signals.close()
         self.sound_player.close()

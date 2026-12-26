@@ -266,37 +266,59 @@ def test_merged_store_write_path_sync_and_rebuild_identity(tmp_path):
             )
 
             as_of_ns = int(bars_a["time"][-1])
+            last_close_a = float(bars_a["close"][-1])
             p_end = int(datetime(2024, 12, 31, tzinfo=UTC).timestamp()) * NS
             k_at = int(datetime(2025, 1, 20, tzinfo=UTC).timestamp()) * NS
             market.research.write_financials(
                 iid_a,
                 {
                     "revision": 1,
+                    "source": "baostock",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
                     "rows": [
-                        {"metric": "roe", "periodEnd": p_end, "periodKind": "FY", "value": 0.31, "knownAt": k_at, "currency": "CNY"},
-                        {"metric": "pe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": 22.5, "knownAt": k_at, "currency": "CNY"},
+                        {"metric": "roe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": 0.31, "knownAt": k_at, "currency": "CNY", "scope": "standard"},
+                        {"metric": "net_income_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": 1_000_000_000.0, "knownAt": k_at, "currency": "CNY", "scope": "standard"},
                     ],
                 },
+                source="baostock",
+            )
+            market.research.write_shares(
+                iid_a,
+                {
+                    "revision": 1,
+                    "source": "baostock",
+                    "pointInTime": True,
+                    "rows": [
+                        {"date": p_end, "shares": 100_000_000.0, "kind": "outstanding", "knownAt": k_at},
+                    ],
+                },
+                source="baostock",
             )
             market.research.write_financials(
                 iid_b,
                 {
                     "revision": 1,
+                    "source": "baostock",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
                     "rows": [
-                        {"metric": "roe", "periodEnd": p_end, "periodKind": "FY", "value": 0.11, "knownAt": k_at, "currency": "CNY"},
+                        {"metric": "roe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": 0.11, "knownAt": k_at, "currency": "CNY", "scope": "standard"},
                     ],
                 },
+                source="baostock",
             )
 
             market.merged.ensure_synced()
             assert market.merged.financials_path.exists()
+            assert market.merged.shares_path.exists()
             assert market.merged.factors_path.exists()
 
             req = {
                 "mode": "formula",
                 "scope": {"kind": "market", "market": "CN"},
-                "formula": "close > 100 and roe > 0.20 and buyVolume > 0",
-                "columns": ["close", "roe", "pe_ttm", "buyVolume", "sellVolume", "delta"],
+                "formula": "close > 100 and roe_ttm > 0.20 and buyVolume > 0",
+                "columns": ["close", "roe_ttm", "pe_ttm", "buyVolume", "sellVolume", "delta"],
                 "asOf": datetime.fromtimestamp(as_of_ns / NS, tz=UTC).isoformat(),
                 "fill": "none",
             }
@@ -304,8 +326,8 @@ def test_merged_store_write_path_sync_and_rebuild_identity(tmp_path):
             rows_before = _rows(res_before)
             assert res_before["total"] == 1
             assert rows_before[0]["instrumentId"] == iid_a
-            assert rows_before[0]["roe"] == pytest.approx(0.31, rel=1e-6)
-            assert rows_before[0]["pe_ttm"] == pytest.approx(22.5, rel=1e-6)
+            assert rows_before[0]["roe_ttm"] == pytest.approx(0.31, rel=1e-6)
+            assert rows_before[0]["pe_ttm"] == pytest.approx(last_close_a / 10.0, rel=1e-5)
 
             # Delete entire merged replica and rebuild — results MUST be 100% identical
             shutil.rmtree(market.merged.root)
@@ -493,15 +515,20 @@ def test_pit_financials_property_zero_lookahead(tmp_path):
                     val = round(0.05 + 0.08 * q + rng.uniform(0.0, 0.03), 5)
                     known_ns = int(known_dt.timestamp()) * NS
                     rows.append({
-                        "metric": "roe",
+                        "metric": "roe_ttm",
                         "periodEnd": int(period_dt.timestamp()) * NS,
-                        "periodKind": "FQ",
+                        "periodKind": "TTM",
                         "value": val,
                         "knownAt": known_ns,
                         "currency": "CNY",
+                        "scope": "standard",
                     })
                     pairs.append((known_ns, val))
-                market.research.write_financials(iid, {"revision": 1, "rows": rows})
+                market.research.write_financials(
+                    iid,
+                    {"revision": 1, "source": "baostock", "pointInTime": True, "filingDateMode": "strict", "rows": rows},
+                    source="baostock",
+                )
                 truth[iid] = sorted(pairs, key=lambda x: x[0])
 
             for _ in range(15):
@@ -512,11 +539,11 @@ def test_pit_financials_property_zero_lookahead(tmp_path):
                     "mode": "formula",
                     "scope": {"kind": "market", "market": "CN"},
                     "formula": "close > 0",
-                    "columns": ["roe"],
+                    "columns": ["roe_ttm"],
                     "asOf": as_of_iso,
                     "fill": "none",
                 })
-                seen = {row["instrumentId"]: row.get("roe") for row in _rows(res)}
+                seen = {row["instrumentId"]: row.get("roe_ttm") for row in _rows(res)}
                 for iid, pairs in truth.items():
                     eligible = [val for k_ns, val in pairs if k_ns <= as_of_ns]
                     expected = eligible[-1] if eligible else None
@@ -1035,13 +1062,35 @@ def test_screener_live_snapshots_not_shadowed_by_nan_financials(tmp_path: Path):
             rows_val = _rows(res_val)
             assert len(rows_val) == 1 and rows_val[0]["instrumentId"] == id_a[0] and rows_val[0]["pe"] == pytest.approx(12.5) and rows_val[0]["pb"] == pytest.approx(1.8)
 
-            # Historical asOf prioritizes finite historical financials over live snapshot
+            # Historical asOf blanks live-only `pe` (no live-quote lookahead) and computes canonical `pe_ttm` from PIT financials + shares + historical price
             known_t = int(datetime(2025, 4, 1, tzinfo=UTC).timestamp()) * NS
             period_t = int(datetime(2025, 3, 31, tzinfo=UTC).timestamp()) * NS
-            m.research.documents["financials"].write(id_a[0], {"rows": [{"periodEnd": period_t, "periodKind": "FQ", "knownAt": known_t, "metric": "pe", "value": 8.0}]})
+            bar_t = int(datetime(2025, 4, 30, tzinfo=UTC).timestamp()) * NS
+            _write_daily(m, id_a[0], {
+                "time": np.asarray([bar_t], dtype=np.int64),
+                "close_time": np.asarray([bar_t + DAY_NS - 1], dtype=np.int64),
+                "open": np.asarray([40.0]),
+                "high": np.asarray([40.0]),
+                "low": np.asarray([40.0]),
+                "close": np.asarray([40.0]),
+                "volume": np.asarray([1000.0]),
+                "turnover": np.asarray([40000.0]),
+            })
+            m.research.write_financials(
+                id_a[0],
+                {"source": "sec", "pointInTime": True, "filingDateMode": "strict", "rows": [{"periodEnd": period_t, "periodKind": "TTM", "knownAt": known_t, "metric": "net_income_ttm", "value": 5_000_000.0, "currency": "USD", "scope": "standard"}]},
+                source="sec",
+            )
+            m.research.write_shares(
+                id_a[0],
+                {"source": "sec", "pointInTime": True, "rows": [{"date": period_t, "shares": 1_000_000.0, "kind": "outstanding", "knownAt": known_t}]},
+                source="sec",
+            )
             m.merged.rebuild()
-            res_hist = await m.screener.run({"mode": "formula", "scope": {"kind": "market", "market": "US"}, "formula": "pe < 10", "asOf": "2025-05-01", "fill": "none", "liveQuotes": {"VALA": {"price": 50.0, "pe": 30.0}}}, None)
-            assert len(res_hist["rows"]) == 1 and _rows(res_hist)[0]["pe"] == pytest.approx(8.0)
+            res_live_leak = await m.screener.run({"mode": "formula", "scope": {"kind": "market", "market": "US"}, "formula": "pe < 40", "asOf": "2025-05-01", "fill": "none", "liveQuotes": {"VALA": {"price": 50.0, "pe": 30.0}}}, None)
+            assert res_live_leak["total"] == 0
+            res_hist = await m.screener.run({"mode": "formula", "scope": {"kind": "market", "market": "US"}, "formula": "pe_ttm < 10", "asOf": "2025-05-01", "fill": "none", "liveQuotes": {"VALA": {"price": 50.0, "pe": 30.0}}}, None)
+            assert len(res_hist["rows"]) == 1 and _rows(res_hist)[0]["pe_ttm"] == pytest.approx(8.0)
         finally:
             await m.close()
 

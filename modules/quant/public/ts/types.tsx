@@ -29,6 +29,10 @@ delete_object: {
 input: DeleteObject
 output: ObjectDeleted
 }
+evaluate_formulas: {
+input: EvaluateFormulas
+output: EvaluateFormulasResult
+}
 freeze_research_bars: {
 input: FreezeResearchBars
 output: FreezeBarsResult
@@ -126,14 +130,30 @@ item: ResearchFact
 }
 export interface AnalyzeRun {
 runId: string
-kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell")
+kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell" | "verify_on_ticks")
 cell?: (number | null)
 costMultiples?: (number[] | null)
 capitals?: (number[] | null)
+tickKind?: (("trades" | "quotes") | null)
+autoFillTicks?: boolean
+autoFillFinancials?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
+start?: (string | null)
+end?: (string | null)
+}
+export interface RawFinancialSpec {
+alias: string
+metric: string
+source?: (string | null)
+periodKind?: (("TTM" | "FQ" | "FY" | "MRQ" | "YTD") | null)
 }
 export interface AnalyzeRunResult {
 runId: string
-kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell")
+kind: ("lookahead" | "by_year" | "strategy_cost_sensitivity" | "expand_cell" | "verify_on_ticks")
 cell?: (number | null)
 data?: {
 [k: string]: unknown
@@ -260,14 +280,92 @@ kind: ("signal" | "allocation" | "strategy" | "notebook")
 deleted?: boolean
 [k: string]: unknown
 }
+export interface EvaluateFormulas {
+/**
+ * @minItems 1
+ * @maxItems 200
+ */
+formulas: [(string | FormulaCandidate), ...((string | FormulaCandidate))[]]
+names?: (string[] | null)
+freezeId?: (string | null)
+data?: ({
+[k: string]: unknown
+} | null)
+run?: ({
+[k: string]: unknown
+} | null)
+filters?: ({
+[k: string]: unknown
+} | null)
+adjustment?: (("raw" | "split" | "split_dividend") | null)
+holding?: number
+delay?: number
+returnClock?: ("close_to_close" | "next_open_to_next_open")
+nGroups?: number
+costBps?: (number | null)
+borrowPct?: (number | null)
+neutralize?: ("none" | "industry" | "size" | "industry+size")
+winsorize?: (number | null)
+standardize?: boolean
+extremes?: (("none" | "pct1" | "mad3") | null)
+scale?: (("none" | "zscore" | "rank") | null)
+sortBy?: ("abs_icir" | "icir" | "abs_rankIc" | "rankIc" | "longShortNet" | "nwT")
+topK?: number
+compareLibraryVersionIds?: (string[] | null)
+compareAllLibrarySignals?: boolean
+correlationThreshold?: number
+includePairwiseCorrelation?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
+}
+export interface FormulaCandidate {
+formula: string
+name?: (string | null)
+}
+export interface EvaluateFormulasResult {
+freezeId: string
+symbols: number
+bars: number
+start?: (string | null)
+end?: (string | null)
+evaluated: number
+succeeded: number
+failed: number
+redundantCount?: number
+returned: number
+truncated?: boolean
+sortBy: string
+topK: number
+correlationThreshold: number
+results?: {
+[k: string]: unknown
+}[]
+pairwiseCorrelation?: ({
+[k: string]: unknown
+} | null)
+pairwiseTruncated?: boolean
+libraryCompared?: {
+[k: string]: string
+}[]
+libraryComparedCount?: number
+libraryTruncated?: boolean
+libraryComparedTruncated?: boolean
+[k: string]: unknown
+}
 export interface FreezeResearchBars {
 symbols?: (Symbol[] | null)
 list?: (string | null)
 index?: (IndexSpec | null)
-timeframe?: ("1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d")
+timeframe?: ("1s" | "5s" | "10s" | "15s" | "30s" | "1m" | "2m" | "5m" | "10m" | "15m" | "20m" | "30m" | "1h" | "4h" | "6h" | "8h" | "12h" | "1d")
 start: string
 end?: (string | null)
-extras?: (("industry" | "shares" | "corporate_actions" | "st" | "limits" | "funding" | "fx")[] | null)
+cacheOnly?: boolean
+filingDateMode?: ("strict" | "statutory_lag")
+rawFinancials?: (RawFinancialSpec[] | null)
+extras?: (("industry" | "shares" | "corporate_actions" | "financials" | "st" | "limits" | "funding" | "mark" | "index" | "fx" | "open_interest" | "long_short_account_ratio" | "top_trader_account_ratio" | "top_trader_position_ratio" | "taker_volume" | "derived_value")[] | null)
 }
 export interface IndexSpec {
 symbol: string
@@ -517,6 +615,7 @@ itemId?: (string | null)
 resolutions?: ({
 [k: string]: string
 } | null)
+onUnmatched?: ("error" | "skip")
 skipUnmatched?: boolean
 note?: (string | null)
 }
@@ -667,7 +766,7 @@ part: ("presets" | "common_code" | "packages" | "research_lists")
 }
 export interface ReadRun {
 runId: string
-part?: string
+part?: ("summary" | "chartLayer" | "materials" | "code" | "work" | "results" | "lookahead" | "equity" | "periods" | "rolling" | "longShort" | "trades" | "orders" | "account" | "sectors" | "instruments" | "style" | "costs" | "crisis" | "settings" | "sweep" | "walk_forward" | "monte_carlo" | "by_year" | "strategy_cost_sensitivity" | "verify_on_ticks" | "returns" | "ic" | "turnover" | "industrySize" | "styles" | "overlay" | "windows" | "weights" | "risk" | "brinson" | "shock_preview" | "cost_sensitivity")
 cell?: (number | null)
 compareTo?: (string | string[] | null)
 chartAdjustment?: (("raw" | "split" | "split_dividend") | null)
@@ -719,6 +818,7 @@ publishedVersions?: {
 [k: string]: unknown
 }[]
 reportBuilt?: boolean
+engineBuildId?: (string | null)
 summary?: (Summary | null)
 [k: string]: unknown
 }
@@ -773,7 +873,7 @@ data?: unknown
 }
 export interface ReadRunTable {
 runId: string
-table: string
+table: ("trades" | "orders" | "fills" | "ledger" | "daily" | "rebalances" | "log" | "cells" | "windows" | "crossSection" | "values" | "periods")
 cell?: (number | null)
 start?: (string | null)
 end?: (string | null)
@@ -819,6 +919,13 @@ outputs?: {
 export interface StartSingleRun {
 mode?: "single"
 objectId: string
+autoFillTicks?: boolean
+autoFillFinancials?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
 }
 export interface StartSweepRun {
 mode: "sweep"
@@ -829,6 +936,13 @@ objectId: string
 axes: [Axis, ...(Axis)[]]
 metric?: (string | null)
 ofRunId?: (string | null)
+autoFillTicks?: boolean
+autoFillFinancials?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
 }
 export interface Axis {
 name: string
@@ -845,13 +959,21 @@ objectId: string
  */
 axes: [Axis, ...(Axis)[]]
 windowType: ("anchored" | "rolling")
-unit?: ("day" | "week" | "month")
+unit?: ("hour" | "day" | "week" | "month")
 trainLength?: (number | null)
 testLength?: (number | null)
 trainMonths?: (number | null)
 testMonths?: (number | null)
 warmupBars?: (number | null)
+warmupDuration?: (string | null)
 pickBy?: ("sharpe" | "cagr" | "calmar")
+autoFillTicks?: boolean
+autoFillFinancials?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
 }
 export interface StartNotebookBacktest {
 mode: "notebook_backtest"
@@ -860,6 +982,13 @@ params?: ({
 [k: string]: unknown
 } | null)
 tempSignal?: (TempSignalSpec | null)
+autoFillTicks?: boolean
+autoFillFinancials?: boolean
+cacheOnly?: boolean
+source?: (string | null)
+depthConflictResolution?: (("shrink_start_keep_preferred" | "use_deeper_free_source") | null)
+filingDateMode?: (("strict" | "statutory_lag") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
 }
 export interface TempSignalSpec {
 param: string
@@ -931,15 +1060,17 @@ axes?: (Axis[] | null)
 window?: (WalkWindow | null)
 cells?: (string[] | null)
 targetKind?: (("signal" | "allocation" | "strategy") | null)
+rawFinancials?: (RawFinancialSpec[] | null)
 }
 export interface WalkWindow {
 windowType?: ("anchored" | "rolling")
-unit?: ("day" | "week" | "month")
+unit?: ("hour" | "day" | "week" | "month")
 trainLength?: (number | null)
 testLength?: (number | null)
 trainMonths?: (number | null)
 testMonths?: (number | null)
 warmupBars?: (number | null)
+warmupDuration?: (string | null)
 }
 export interface ValidationResult {
 mode: string
@@ -1053,9 +1184,9 @@ listId: string
 }
 
 export const MODULE = "quant";
-export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
+export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "evaluate_formulas", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
-export const TASKS = ["analyze_run", "freeze_research_bars", "install_packages", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
+export const TASKS = ["analyze_run", "evaluate_formulas", "freeze_research_bars", "install_packages", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };
 export function createClient(ctx: Parameters<typeof client>[0]): TypedClient<Actions, (typeof TASKS)[number]> {
   return client<Actions, (typeof TASKS)[number]>(ctx, "quant");

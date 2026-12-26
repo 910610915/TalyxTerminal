@@ -54,11 +54,12 @@
    ]
   },
   "downloads": {
-   "description": "List downloads in this workspace, newest first, or cancel a download or resume an interrupted one by jobId.\nThe list includes progress and items already stored. Follow nextCursor for older jobs.",
+   "description": "List downloads in this workspace, newest first, inspect remaining work/cost for an interrupted job\n(inspect_resume), cancel a download, resume a free interrupted job (resume), or resume a paid interrupted job\nwith cost confirmation (resume_paid). Follow nextCursor for older jobs.",
    "effects": [
     "read",
+    "external",
     "write",
-    "external"
+    "funds"
    ],
    "effectBranches": {
     "path": "operation.op",
@@ -67,6 +68,13 @@
       "effects": [
        "read"
       ]
+     },
+     "inspect_resume": {
+      "effects": [
+       "read",
+       "external"
+      ],
+      "target": "operation.jobId"
      },
      "cancel": {
       "effects": [
@@ -78,6 +86,14 @@
       "effects": [
        "write",
        "external"
+      ],
+      "target": "operation.jobId"
+     },
+     "resume_paid": {
+      "effects": [
+       "write",
+       "external",
+       "funds"
       ],
       "target": "operation.jobId"
      }
@@ -94,6 +110,9 @@
      },
      {
       "$ref": "#/$defs/DownloadState"
+     },
+     {
+      "$ref": "#/$defs/DownloadResumeInspection"
      }
     ]
    },
@@ -108,7 +127,20 @@
       "op": "resume",
       "jobId": "job_..."
      }
+    },
+    {
+     "operation": {
+      "op": "inspect_resume",
+      "jobId": "job_..."
+     }
     }
+   ],
+   "errors": [
+    "invalid_input",
+    "not_found",
+    "conflict",
+    "payment_required",
+    "cost_exceeded"
    ]
   },
   "estimate_fetch": {
@@ -118,7 +150,7 @@
    ],
    "task": false,
    "input": {
-    "$ref": "#/$defs/Fetch"
+    "$ref": "#/$defs/EstimateFetch"
    },
    "output": {
     "$ref": "#/$defs/FetchEstimate"
@@ -252,7 +284,8 @@
     "invalid_input",
     "not_found",
     "insufficient_space",
-    "payment_required"
+    "payment_required",
+    "cost_exceeded"
    ]
   },
   "instruments.get": {
@@ -366,7 +399,7 @@
    ]
   },
   "read_coverage": {
-   "description": "What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers,\nthe first available date, gaps and why something cannot be fetched (refused, not covered, rate limited).\ndata:\"members\" lists the indexes with member history. Without symbols: the local data library, filtered by\ngroup, market, venue, status or query.",
+   "description": "What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers,\nthe first available date, gaps and why something cannot be fetched (refused, not covered, rate limited), plus\na top-level structured capabilities summary keyed by instrumentId. data:\"members\" lists the indexes with member\nhistory. Without symbols: the local data library, filtered by group, market, venue, status or query.",
    "effects": [
     "read"
    ],
@@ -375,7 +408,7 @@
     "$ref": "#/$defs/Coverage"
    },
    "output": {
-    "$ref": "#/$defs/MarketTable"
+    "$ref": "#/$defs/CoverageResult"
    },
    "examples": [
     {
@@ -721,7 +754,7 @@
    ]
   },
   "read_research": {
-   "description": "Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and\npayDate are exchange-local dates), members of an index (code at the time, current symbol, name, start and end of\neach membership, both inclusive; index.at for one day's members, start/end for everyone who was in the index in\nthat window; weight is percent when published), classification (sector, industry; with start/end or at, where\na source keeps dated answers (A shares) each row runs from when it was known until it changed, read on the\nwindow's first day and each quarter end, so a change shows at most a quarter late; elsewhere the source's rows,\nstart empty when the source gives none), shares,\nfinancials (source concept names in metrics; FY or FQ),\nmarket_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,\nor one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),\ncrypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.\nEach meta item has the revision of what it read, which moves when the source answered differently or more was\nstored (as a series' revision does). Pages by size: follow nextCursor.",
+   "description": "Reference data as one table (format='rows') or Parquet handoff (format='file'): actions (splits with ratio,\ncash dividends with amount; exDate, recordDate and payDate are exchange-local dates), members of an index (code\nat the time, current symbol, name, start and end of each membership, both inclusive; index.at for one day's\nmembers, start/end for everyone who was in the index in that window; weight is percent when published),\nclassification (sector, industry; with start/end or at, where a source keeps dated answers (A shares) each row\nruns from when it was known until it changed, read on the window's first day and each quarter end, so a change\nshows at most a quarter late; elsewhere the source's rows, start empty when the source gives none), shares,\nfinancials (29 canonical standard metrics with scope='standard', or source-native concepts with scope='raw'/'all';\nperiodKinds TTM/FQ/FY/MRQ/YTD; pitMode='strict' vs 'statutory_lag'; includeRevisions for full restatement chains;\nformat='file' writes deterministic Arrow Parquet with per-instrument coverage in talyx.research.meta),\nmarket_cap, earnings_dates, factors, dragon_tiger, margin, sectors (CN industry/concept boards via boardKind,\nor one board's constituent stocks via sector), breadth (advancing/declining/flat & turnover for market),\ncrypto_categories, crypto_global (total cap & BTC dominance). asOf hides what was published after that time.\nEach meta item has the revision of what it read, which moves when the source answered differently or more was\nstored (as a series' revision does). Pages by size: follow nextCursor.",
    "effects": [
     "read"
    ],
@@ -730,7 +763,14 @@
     "$ref": "#/$defs/Research-Input"
    },
    "output": {
-    "$ref": "#/$defs/Research-Output"
+    "anyOf": [
+     {
+      "$ref": "#/$defs/Research-Output"
+     },
+     {
+      "$ref": "#/$defs/ResearchFile"
+     }
+    ]
    },
    "examples": [
     {
@@ -754,7 +794,8 @@
       "MSFT"
      ],
      "periodKinds": [
-      "FQ"
+      "TTM",
+      "MRQ"
      ],
      "start": "2024-01-01"
     },
@@ -913,7 +954,7 @@
    ]
   },
   "screen": {
-   "description": "Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical\nindicators run on adjusted series (CN split_dividend, US/HK split); direct price levels use raw prices;\nfinancials enforce knownAt <= asOf. Supported fields include OHLCV/liquidity, order flow (buyVolume,\nsellVolume, delta), valuation/margin (market_cap, float_cap, pe, pb, roe, financing_net_buy), and crypto\nderivatives/supply (funding_8h, oi, fdv). Returns compact paged rows (<= 20,000 chars) or a Parquet file\nreference when format='file'.",
+   "description": "Run a full-market screen by conditions, formula, or Python script (or presetId/screenId). Technical\nindicators run on adjusted series (CN split_dividend, US/HK split); direct price levels use raw prices;\nfinancials enforce knownAt <= asOf. Supported fields include OHLCV/liquidity, order flow (buyVolume,\nsellVolume, delta), canonical 37-metric fundamentals & dynamic valuation (market_cap, pe_ttm, pb_mrq,\nroe_ttm, revenue_yoy, fcf_yield, dividend_yield), CN margin (financing_net_buy), and crypto\nderivatives/supply (funding_8h, oi, fdv). Returns compact paged rows (<= 20,000 chars) or a Parquet file\nreference when format='file'.",
    "effects": [
     "read",
     "code"
@@ -960,7 +1001,7 @@
       "kind": "market",
       "market": "CN"
      },
-     "formula": "close > sma(close, 200) and roe > 15"
+     "formula": "close > sma(close, 200) and roe_ttm > 0.15"
     },
     {
      "mode": "conditions",
@@ -1114,6 +1155,13 @@
       "target": "operation.source"
      },
      "disable": {
+      "effects": [
+       "write",
+       "external"
+      ],
+      "target": "operation.source"
+     },
+     "set_role": {
       "effects": [
        "write",
        "external"
@@ -2414,6 +2462,17 @@
      ],
      "default": null
     },
+    "marginHedged": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
     "spread": {
      "anyOf": [
       {
@@ -2542,7 +2601,9 @@
     "op": {
      "enum": [
       "cancel",
-      "resume"
+      "resume",
+      "resume_paid",
+      "inspect_resume"
      ],
      "title": "Op",
      "type": "string"
@@ -2550,6 +2611,20 @@
     "jobId": {
      "title": "Jobid",
      "type": "string"
+    },
+    "maxCostUsd": {
+     "anyOf": [
+      {
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "With op='resume_paid': review/confirm USD ceiling (+10% tolerance) before resuming a paid job.",
+     "title": "Maxcostusd"
     }
    },
    "required": [
@@ -3011,6 +3086,74 @@
     }
    },
    "title": "Coverage",
+   "type": "object"
+  },
+  "CoverageResult": {
+   "additionalProperties": false,
+   "properties": {
+    "columns": {
+     "items": {
+      "$ref": "#/$defs/TableColumn"
+     },
+     "title": "Columns",
+     "type": "array"
+    },
+    "rows": {
+     "items": {
+      "items": {},
+      "type": "array"
+     },
+     "title": "Rows",
+     "type": "array"
+    },
+    "total": {
+     "minimum": 0,
+     "title": "Total",
+     "type": "integer"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Nextcursor"
+    },
+    "meta": {
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Meta",
+     "type": "array"
+    },
+    "capabilities": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "$ref": "#/$defs/InstrumentCoverageSummary"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Capabilities"
+    }
+   },
+   "required": [
+    "columns",
+    "rows",
+    "total",
+    "nextCursor",
+    "meta"
+   ],
+   "title": "CoverageResult",
    "type": "object"
   },
   "DataKindRef": {
@@ -3851,6 +3994,128 @@
    "title": "Download",
    "type": "object"
   },
+  "DownloadResumeInspection": {
+   "additionalProperties": false,
+   "description": "Real remaining workload and live upstream cost estimate for resuming an interrupted download job.",
+   "properties": {
+    "jobId": {
+     "title": "Jobid",
+     "type": "string"
+    },
+    "state": {
+     "title": "State",
+     "type": "string"
+    },
+    "billing": {
+     "enum": [
+      "free",
+      "paid"
+     ],
+     "title": "Billing",
+     "type": "string"
+    },
+    "done": {
+     "title": "Done",
+     "type": "integer"
+    },
+    "total": {
+     "title": "Total",
+     "type": "integer"
+    },
+    "remainingSeries": {
+     "title": "Remainingseries",
+     "type": "integer"
+    },
+    "remainingBytes": {
+     "title": "Remainingbytes",
+     "type": "integer"
+    },
+    "remainingDownloadBytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Remainingdownloadbytes"
+    },
+    "freeBytes": {
+     "title": "Freebytes",
+     "type": "integer"
+    },
+    "estimatedSeconds": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Estimatedseconds"
+    },
+    "estimatedCostUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Estimatedcostusd"
+    },
+    "paidSources": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Paidsources",
+     "type": "array"
+    },
+    "interruption": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Interruption"
+    },
+    "maxCostUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Maxcostusd"
+    }
+   },
+   "required": [
+    "jobId",
+    "state",
+    "billing",
+    "done",
+    "total",
+    "remainingSeries",
+    "remainingBytes",
+    "freeBytes",
+    "paidSources"
+   ],
+   "title": "DownloadResumeInspection",
+   "type": "object"
+  },
   "DownloadState": {
    "additionalProperties": false,
    "properties": {
@@ -3913,6 +4178,205 @@
     "nextCursor"
    ],
    "title": "Downloads",
+   "type": "object"
+  },
+  "EstimateFetch": {
+   "additionalProperties": false,
+   "properties": {
+    "start": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.",
+     "title": "Start"
+    },
+    "end": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:\\d{2}))?$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Last day included; none means up to the latest.",
+     "title": "End"
+    },
+    "symbols": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/Symbol"
+       },
+       "maxItems": 10000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Market symbols (AAPL, 600519.SH, US:DASH, binance:BTC/USDT, okx:BTC/USDT:USDT) or instrumentIds.",
+     "title": "Symbols"
+    },
+    "index": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Index"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "series": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/ExactSeries"
+       },
+       "maxItems": 10000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "For modules: exact Market series instead of symbols.",
+     "title": "Series"
+    },
+    "market": {
+     "anyOf": [
+      {
+       "maxLength": 32,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Whole market or venue code (e.g. CN, US, HK, binance) to fetch.",
+     "title": "Market"
+    },
+    "includeInactive": {
+     "default": false,
+     "description": "With market: include delisted / inactive instruments.",
+     "title": "Includeinactive",
+     "type": "boolean"
+    },
+    "data": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/DataKindRef"
+       },
+       "maxItems": 20,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "What to download: [{kind:\"bars\", timeframe:\"1d\"}, {kind:\"funding_rate\"}, {kind:\"actions\"} ...].",
+     "title": "Data"
+    },
+    "billing": {
+     "default": "free",
+     "description": "free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests.",
+     "enum": [
+      "free",
+      "paid"
+     ],
+     "title": "Billing",
+     "type": "string"
+    },
+    "maxCostUsd": {
+     "anyOf": [
+      {
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "With billing='paid': hard USD ceiling (+10% tolerance); fails with cost_exceeded before billing if exceeded.",
+     "title": "Maxcostusd"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional explicit data source ID to use for this download.",
+     "title": "Source"
+    },
+    "pitMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional PIT routing mode for financials/shares downloads (strict vs statutory_lag).",
+     "title": "Pitmode"
+    },
+    "replaceSource": {
+     "default": false,
+     "description": "When true with source (or a new preferred source), atomically replace stored series rows from that source.",
+     "title": "Replacesource",
+     "type": "boolean"
+    },
+    "environment": {
+     "default": "production",
+     "enum": [
+      "production",
+      "testnet",
+      "demo"
+     ],
+     "title": "Environment",
+     "type": "string"
+    },
+    "includeCost": {
+     "default": true,
+     "description": "When false, performs a fast local routing check without querying upstream cost APIs.",
+     "title": "Includecost",
+     "type": "boolean"
+    }
+   },
+   "title": "EstimateFetch",
    "type": "object"
   },
   "EventBody": {
@@ -4623,6 +5087,58 @@
      "title": "Billing",
      "type": "string"
     },
+    "maxCostUsd": {
+     "anyOf": [
+      {
+       "minimum": 0.0,
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "With billing='paid': hard USD ceiling (+10% tolerance); fails with cost_exceeded before billing if exceeded.",
+     "title": "Maxcostusd"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional explicit data source ID to use for this download.",
+     "title": "Source"
+    },
+    "pitMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional PIT routing mode for financials/shares downloads (strict vs statutory_lag).",
+     "title": "Pitmode"
+    },
+    "replaceSource": {
+     "default": false,
+     "description": "When true with source (or a new preferred source), atomically replace stored series rows from that source.",
+     "title": "Replacesource",
+     "type": "boolean"
+    },
     "environment": {
      "default": "production",
      "enum": [
@@ -4643,6 +5159,18 @@
     "estimatedBytes": {
      "title": "Estimatedbytes",
      "type": "integer"
+    },
+    "estimatedDownloadBytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Estimateddownloadbytes"
     },
     "freeBytes": {
      "title": "Freebytes",
@@ -4695,6 +5223,48 @@
      "default": false,
      "title": "Paidrequired",
      "type": "boolean"
+    },
+    "paidSources": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Paidsources"
+    },
+    "conflicts": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Conflicts"
+    },
+    "remedy": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Remedy"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "required": [
@@ -4868,6 +5438,59 @@
      ],
      "description": "Set when the export went to a destination folder.",
      "title": "Path"
+    },
+    "layout": {
+     "default": "canonical_long",
+     "description": "canonical_long: standard multi-instrument long table; raw_partition: single-instrument partition file with raw store columns.",
+     "enum": [
+      "canonical_long",
+      "raw_partition"
+     ],
+     "title": "Layout",
+     "type": "string"
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Set on raw_partition files to identify the single instrument stored in the partition.",
+     "title": "Instrumentid"
+    },
+    "timeframe": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Set on raw_partition bar files to identify the stored bar timeframe.",
+     "title": "Timeframe"
+    },
+    "timeUnit": {
+     "anyOf": [
+      {
+       "enum": [
+        "ns",
+        "ms"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Timestamp unit of the ``time`` column on raw_partition files (``ns`` for epoch nanoseconds).",
+     "title": "Timeunit"
     }
    },
    "required": [
@@ -5909,6 +6532,38 @@
    "title": "FundamentalsResult",
    "type": "object"
   },
+  "FxExecutionMaterial": {
+   "additionalProperties": false,
+   "description": "Default execution parameters for public spot FX & precious-metal listings.",
+   "properties": {
+    "defaultHalfSpreadAbs": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "defaultLeverage": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "defaultMaintenanceMarginRate": {
+     "$ref": "#/$defs/Decimal"
+    },
+    "assumption": {
+     "title": "Assumption",
+     "type": "string"
+    },
+    "evidence": {
+     "title": "Evidence",
+     "type": "string"
+    }
+   },
+   "required": [
+    "defaultHalfSpreadAbs",
+    "defaultLeverage",
+    "defaultMaintenanceMarginRate",
+    "assumption",
+    "evidence"
+   ],
+   "title": "FxExecutionMaterial",
+   "type": "object"
+  },
   "Gap": {
    "additionalProperties": false,
    "properties": {
@@ -6741,6 +7396,52 @@
    "title": "Instrument",
    "type": "object"
   },
+  "InstrumentCoverageSummary": {
+   "additionalProperties": false,
+   "description": "Structured per-instrument capability summary computed once by Market from real source coverage and local data.",
+   "properties": {
+    "supportsSubMinute": {
+     "title": "Supportssubminute",
+     "type": "boolean"
+    },
+    "supportsQuotesHistory": {
+     "title": "Supportsquoteshistory",
+     "type": "boolean"
+    },
+    "supportsTradesHistory": {
+     "title": "Supportstradeshistory",
+     "type": "boolean"
+    },
+    "supportsFootprint": {
+     "title": "Supportsfootprint",
+     "type": "boolean"
+    },
+    "barTimeframes": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Bartimeframes",
+     "type": "array"
+    },
+    "subMinuteTimeframes": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Subminutetimeframes",
+     "type": "array"
+    }
+   },
+   "required": [
+    "supportsSubMinute",
+    "supportsQuotesHistory",
+    "supportsTradesHistory",
+    "supportsFootprint",
+    "barTimeframes",
+    "subMinuteTimeframes"
+   ],
+   "title": "InstrumentCoverageSummary",
+   "type": "object"
+  },
   "InstrumentId": {
    "maxLength": 256,
    "minLength": 1,
@@ -6867,6 +7568,17 @@
      "anyOf": [
       {
        "$ref": "#/$defs/CfdExecutionMaterial"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "fx": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FxExecutionMaterial"
       },
       {
        "type": "null"
@@ -8212,6 +8924,36 @@
    "title": "Operation7",
    "type": "object"
   },
+  "Operation8": {
+   "additionalProperties": false,
+   "properties": {
+    "op": {
+     "const": "set_role",
+     "title": "Op",
+     "type": "string"
+    },
+    "source": {
+     "title": "Source",
+     "type": "string"
+    },
+    "role": {
+     "enum": [
+      "preferred",
+      "supplement",
+      "disabled"
+     ],
+     "title": "Role",
+     "type": "string"
+    }
+   },
+   "required": [
+    "op",
+    "source",
+    "role"
+   ],
+   "title": "Operation8",
+   "type": "object"
+  },
   "OptionChain-Input": {
    "additionalProperties": false,
    "properties": {
@@ -8567,6 +9309,65 @@
      "default": null,
      "description": "Files the source keeps for this period. Market asks month files, then day files, then the API (depth and requestRows describe the API); history is then asked with archive naming one file.",
      "title": "Archives"
+    },
+    "synthesizedFrom": {
+     "anyOf": [
+      {
+       "enum": [
+        "trades",
+        "quotes"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional: indicates this period is synthesized on-the-fly from a tick stream rather than natively served.",
+     "title": "Synthesizedfrom"
+    },
+    "downloadBytesPerDay": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional: estimated upstream download traffic in bytes per day (used to separate traffic from disk size and estimate ETA).",
+     "title": "Downloadbytesperday"
+    },
+    "diskBytesPerDay": {
+     "anyOf": [
+      {
+       "minimum": 0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional: estimated on-disk Parquet storage size in bytes per day after aggregation/compression.",
+     "title": "Diskbytesperday"
+    },
+    "requestsPerDay": {
+     "anyOf": [
+      {
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional: estimated HTTP requests required per archived day (e.g. 24 hourly files/day for Dukascopy).",
+     "title": "Requestsperday"
     }
    },
    "required": [
@@ -8593,7 +9394,8 @@
       "disk_full",
       "cancelled",
       "local_program_off",
-      "payment_required"
+      "payment_required",
+      "cost_exceeded"
      ],
      "title": "Code",
      "type": "string"
@@ -9749,6 +10551,21 @@
      "title": "Fill",
      "type": "string"
     },
+    "source": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional explicit data source ID to use for this read.",
+     "title": "Source"
+    },
     "environment": {
      "default": "production",
      "enum": [
@@ -9990,6 +10807,32 @@
      "additionalProperties": true,
      "title": "Input",
      "type": "object"
+    },
+    "view": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "View"
+    },
+    "props": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Props"
     }
    },
    "required": [
@@ -10108,6 +10951,7 @@
         "US",
         "CN",
         "HK",
+        "TW",
         "crypto"
        ],
        "type": "string"
@@ -10178,6 +11022,17 @@
      "description": "Hide what was published after this time (point in time).",
      "title": "Asof"
     },
+    "scope": {
+     "default": "standard",
+     "description": "financials only: standard (29 canonical metrics, default), raw (source-native concepts), or all. Auto-widens to all when metrics contains raw:* and scope is omitted.",
+     "enum": [
+      "standard",
+      "raw",
+      "all"
+     ],
+     "title": "Scope",
+     "type": "string"
+    },
     "metrics": {
      "anyOf": [
       {
@@ -10191,7 +11046,7 @@
       }
      ],
      "default": null,
-     "description": "financials only: the source's concept names, e.g. us-gaap:Revenues.",
+     "description": "financials only: canonical metric names (e.g. revenue_ttm, roe_ttm) or raw source concepts (raw:sec:us-gaap:Revenues).",
      "title": "Metrics"
     },
     "periodKinds": {
@@ -10199,8 +11054,11 @@
       {
        "items": {
         "enum": [
+         "TTM",
+         "FQ",
          "FY",
-         "FQ"
+         "MRQ",
+         "YTD"
         ],
         "type": "string"
        },
@@ -10211,12 +11069,66 @@
       }
      ],
      "default": null,
-     "description": "financials only: fiscal years, fiscal quarters or both.",
+     "description": "financials only: period types to keep (TTM, FQ, FY, MRQ, YTD).",
      "title": "Periodkinds"
+    },
+    "includeRevisions": {
+     "default": false,
+     "description": "financials only: true returns all restatement revisions uncollapsed; false returns latest knownAt/revision per period.",
+     "title": "Includerevisions",
+     "type": "boolean"
+    },
+    "includePrior": {
+     "default": false,
+     "description": "shares and financials only: when true and start is set, also include the latest baseline row prior to start so day-1 carry-forward works without dropping start.",
+     "title": "Includeprior",
+     "type": "boolean"
+    },
+    "pitMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "financials defaults to strict; shares omitted allows non-PIT fallback (e.g. HK / legacy market cap), while explicit strict or statutory_lag rejects non-PIT sources.",
+     "title": "Pitmode"
+    },
+    "source": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional explicit data source ID to read/fetch from.",
+     "title": "Source"
+    },
+    "format": {
+     "default": "rows",
+     "description": "rows: paged JSON table (default); file: full selection as one Arrow Parquet file with coverage metadata in talyx.research.meta.",
+     "enum": [
+      "rows",
+      "file"
+     ],
+     "title": "Format",
+     "type": "string"
     },
     "fill": {
      "default": "await",
-     "description": "none: only what is stored locally.",
+     "description": "none: only what is stored locally; await: fetch missing data up to the 60-second guard (else fill_too_large).",
      "enum": [
       "none",
       "await"
@@ -10304,6 +11216,56 @@
     "note"
    ],
    "title": "Research",
+   "type": "object"
+  },
+  "ResearchFile": {
+   "additionalProperties": false,
+   "description": "Full research selection as one Parquet file; per-instrument coverage metadata is stored in\nParquet schema KV metadata under ``talyx.research.meta``.",
+   "properties": {
+    "file": {
+     "$ref": "#/$defs/FileRef"
+    },
+    "columns": {
+     "items": {
+      "$ref": "#/$defs/TableColumn"
+     },
+     "title": "Columns",
+     "type": "array"
+    },
+    "total": {
+     "minimum": 0,
+     "title": "Total",
+     "type": "integer"
+    },
+    "data": {
+     "title": "Data",
+     "type": "string"
+    },
+    "unmapped": {
+     "title": "Unmapped",
+     "type": "integer"
+    },
+    "note": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Note"
+    }
+   },
+   "required": [
+    "file",
+    "columns",
+    "total",
+    "data",
+    "unmapped"
+   ],
+   "title": "ResearchFile",
    "type": "object"
   },
   "Row": {
@@ -10408,6 +11370,36 @@
      "description": "Research kinds: publishes rows with their own publication times rather than only the current values.",
      "title": "Pointintime"
     },
+    "statutoryLag": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": false,
+     "description": "Research kinds: source lacks reliable historical announcement timestamps and applies statutory filing deadlines.",
+     "title": "Statutorylag"
+    },
+    "completeness": {
+     "anyOf": [
+      {
+       "enum": [
+        "full",
+        "partial"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Financials: whether the source supplies full 3-statement coverage or a partial subset.",
+     "title": "Completeness"
+    },
     "livePeriods": {
      "anyOf": [
       {
@@ -10473,7 +11465,7 @@
   },
   "RunScreen": {
    "additionalProperties": false,
-   "description": "Run a screen using conditions, formula, or an isolated Python script.\n\nSupported fields across conditions, formula, columns, and sortBy:\n- Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.\n- Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).\n- Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.\n- Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.",
+   "description": "Run a screen using conditions, formula, or an isolated Python script.\n\nSupported fields across conditions, formula, columns, and sortBy:\n- Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.\n- Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).\n- Valuation & financials: 37 canonical equity metrics (market_cap, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, ev_ebitda, fcf_yield, dividend_yield, revenue_ttm, revenue_q, gross_profit_ttm, operating_income_ttm, ebitda_ttm, net_income_ttm, net_income_q, eps_ttm, ocf_ttm, fcf_ttm, rd_expense_ttm, dividends_paid_ttm, revenue_yoy, net_income_yoy, eps_yoy, total_assets_mrq, total_liabilities_mrq, book_value_mrq, cash_mrq, net_debt_mrq, roe_ttm, roa_ttm, gross_margin_ttm, net_margin_ttm, operating_margin_ttm, rd_to_revenue_ttm, debt_to_assets, debt_to_equity, current_ratio), live-quote-only pe/pb/dy, and CN margin (financing_balance, financing_net_buy).\n- Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), market_cap, fdv, circulating_supply, total_supply.",
    "properties": {
     "limit": {
      "default": 100,
@@ -10561,7 +11553,7 @@
       }
      ],
      "default": null,
-     "description": "Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv).",
+     "description": "Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, 37 canonical equity metrics, CN margin, crypto: market_cap/funding_8h/oi/fdv).",
      "title": "Conditions"
     },
     "formula": {
@@ -10574,7 +11566,7 @@
       }
      ],
      "default": null,
-     "description": "Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi.",
+     "description": "Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, pe_ttm, pb_mrq, roe_ttm, revenue_ttm, fdv, financing_net_buy, funding_8h, oi.",
      "title": "Formula"
     },
     "script": {
@@ -10604,6 +11596,23 @@
      ],
      "default": null,
      "title": "Asof"
+    },
+    "pitMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional financial PIT mode: historical asOf screens default to strict; live screens default to statutory_lag (fullest source).",
+     "title": "Pitmode"
     },
     "fill": {
      "default": "none",
@@ -10775,6 +11784,18 @@
      "default": null,
      "title": "Draftnote"
     },
+    "migrationNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Migrationnote"
+    },
     "updatedAt": {
      "anyOf": [
       {
@@ -10924,6 +11945,18 @@
      ],
      "default": null,
      "title": "Draftnote"
+    },
+    "migrationNote": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Migrationnote"
     },
     "updatedAt": {
      "anyOf": [
@@ -12375,6 +13408,18 @@
      },
      "title": "Gaps",
      "type": "array"
+    },
+    "sourceReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcereason"
     }
    },
    "required": [
@@ -13047,6 +14092,68 @@
      "title": "Enabled",
      "type": "boolean"
     },
+    "role": {
+     "anyOf": [
+      {
+       "enum": [
+        "preferred",
+        "supplement",
+        "disabled"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Role"
+    },
+    "defaultRole": {
+     "anyOf": [
+      {
+       "enum": [
+        "preferred",
+        "supplement"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Defaultrole"
+    },
+    "usageBilled": {
+     "default": false,
+     "title": "Usagebilled",
+     "type": "boolean"
+    },
+    "hasCompetingOverlap": {
+     "default": false,
+     "title": "Hascompetingoverlap",
+     "type": "boolean"
+    },
+    "category": {
+     "anyOf": [
+      {
+       "enum": [
+        "equities",
+        "crypto",
+        "fx_local",
+        "paid",
+        "reference"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Category"
+    },
     "openTarget": {
      "description": "objectId for the Market panel: source:<sourceId>.",
      "title": "Opentarget",
@@ -13473,6 +14580,29 @@
      "default": false,
      "description": "Connects to a program on this computer (IB Gateway, Futu OpenD) instead of the internet.",
      "title": "Localgateway"
+    },
+    "usageBilled": {
+     "default": false,
+     "description": "True when requests incur per-usage billing (always requires explicit billing='paid' confirmation; defaults to supplement role).",
+     "title": "Usagebilled",
+     "type": "boolean"
+    },
+    "defaultRole": {
+     "anyOf": [
+      {
+       "enum": [
+        "preferred",
+        "supplement"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional default single-source role for third-party data sources (defaults to supplement for usageBilled or unkeyed optional-paid sources, else preferred).",
+     "title": "Defaultrole"
     },
     "settings": {
      "anyOf": [
@@ -14369,6 +15499,21 @@
      "default": null,
      "title": "Spreadtable"
     },
+    "tickSchedule": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/TickSchedulePhase"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Tickschedule"
+    },
     "orderSize": {
      "$ref": "#/$defs/OrderSize"
     },
@@ -14807,6 +15952,77 @@
     "failed"
    ],
    "title": "Test",
+   "type": "object"
+  },
+  "TickBand": {
+   "additionalProperties": false,
+   "properties": {
+    "upTo": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Decimal"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "increment": {
+     "$ref": "#/$defs/Decimal"
+    }
+   },
+   "required": [
+    "increment"
+   ],
+   "title": "TickBand",
+   "type": "object"
+  },
+  "TickSchedulePhase": {
+   "additionalProperties": false,
+   "properties": {
+    "effectiveFrom": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Effectivefrom"
+    },
+    "effectiveUntil": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Effectiveuntil"
+    },
+    "inclusiveUpper": {
+     "title": "Inclusiveupper",
+     "type": "boolean"
+    },
+    "bands": {
+     "items": {
+      "$ref": "#/$defs/TickBand"
+     },
+     "minItems": 1,
+     "title": "Bands",
+     "type": "array"
+    }
+   },
+   "required": [
+    "inclusiveUpper",
+    "bands"
+   ],
+   "title": "TickSchedulePhase",
    "type": "object"
   },
   "TimeRange": {
@@ -16152,6 +17368,9 @@
       },
       {
        "$ref": "#/$defs/Operation7"
+      },
+      {
+       "$ref": "#/$defs/Operation8"
       }
      ],
      "title": "Operation"
@@ -16553,7 +17772,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 7,
+  "formatVersion": 9,
   "replacePaths": [
    "data/workspace.sqlite",
    "data/source-settings.sqlite3",

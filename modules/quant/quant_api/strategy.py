@@ -1,12 +1,14 @@
-"""Native Strategy protocol and stateless strategy helpers for ``talyx_quant`` (E4).
+"""Native Strategy protocol and stateless strategy helpers for ``talyx_quant`` (E4, v0.4.0).
 
-Zero module-level mutable state and zero Nautilus references.
+Zero module-level mutable state.
 Strategies implement the duck-typed ``Strategy`` protocol (or inherit ``Strategy``):
   - ``on_start(ctx)``
   - ``on_bars(ctx, bars)`` and/or ``on_bar(ctx, bar)``
+  - ``on_tick(ctx, tick)`` / ``on_trade(ctx, trade)`` / ``on_timer(ctx, timer_id, fire_ns)``
+  - ``on_aggregated_bar(ctx, timeframe_rank, bar)``
   - ``on_fill(ctx, fill)``
-  - ``on_order_status(ctx, order)``
-  - ``on_order_rejected(ctx, order)``
+  - ``on_order_accepted(ctx, order)`` / ``on_order_modified(ctx, order)`` / ``on_order_cancelled(ctx, order)``
+  - ``on_order_status(ctx, order)`` / ``on_order_rejected(ctx, order)``
   - ``on_corporate_action(ctx, event)``
 """
 from __future__ import annotations
@@ -32,7 +34,9 @@ if __package__ and "." in __package__:
         OrderType,
         Position,
         PositionSide,
+        TickView,
         TimeInForce,
+        TradeTickView,
         TriggerBasis,
     )
 else:
@@ -54,7 +58,9 @@ else:
         OrderType,
         Position,
         PositionSide,
+        TickView,
         TimeInForce,
+        TradeTickView,
         TriggerBasis,
     )
 
@@ -89,6 +95,41 @@ class Strategy:
     @_base_noop
     def on_bar(self, ctx: StrategyContext, bar: BarView) -> None:
         """Alternative to ``on_bars`` for single-symbol strategies (called per valid symbol if ``on_bars`` is omitted)."""
+        return None
+
+    @_base_noop
+    def on_tick(self, ctx: StrategyContext, tick: TickView) -> None:
+        """Called on each real Bid/Ask quote tick in ``eventMode='quotes'`` or ``intrabar='tick'``."""
+        return None
+
+    @_base_noop
+    def on_trade(self, ctx: StrategyContext, trade: TradeTickView) -> None:
+        """Called on each real trade print in ``eventMode='trades'``."""
+        return None
+
+    @_base_noop
+    def on_timer(self, ctx: StrategyContext, timer_id: int, fire_ns: int) -> None:
+        """Called when a scheduled timer registered via ``ctx.schedule_timer(...)`` fires."""
+        return None
+
+    @_base_noop
+    def on_aggregated_bar(self, ctx: StrategyContext, timeframe_rank: int, bar: BarView) -> None:
+        """Called strictly after a subscribed aggregated bar closes in tick/trade mode."""
+        return None
+
+    @_base_noop
+    def on_order_accepted(self, ctx: StrategyContext, order: Order) -> None:
+        """Called when an order is accepted by the venue (after latency delay when configured)."""
+        return None
+
+    @_base_noop
+    def on_order_modified(self, ctx: StrategyContext, order: Order) -> None:
+        """Called when a pending order's price/trigger/quantity is modified."""
+        return None
+
+    @_base_noop
+    def on_order_cancelled(self, ctx: StrategyContext, order: Order) -> None:
+        """Called when an open order is cancelled."""
         return None
 
     @_base_noop
@@ -185,7 +226,9 @@ __all__ = [
     "SignalsView",
     "Strategy",
     "StrategyContext",
+    "TickView",
     "TimeInForce",
+    "TradeTickView",
     "TriggerBasis",
     "fit_size",
     "rebalance_period_key",

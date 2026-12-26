@@ -101,16 +101,19 @@ export async function executePanelCommand(
     const keptSet = new Set(requested);
     const removed = initial.charts.filter(id => !keptSet.has(id));
     setLayout(panelId, current => {
-      const { lockedCharts: previousLocked, ...rest } = current;
+      const { lockedCharts: previousLocked, colWeights: previousCols, rowWeights: previousRows, ...rest } = current;
       const lockedCharts = previousLocked
         ? Object.fromEntries(Object.entries(previousLocked).filter(([id, locked]) => locked && keptSet.has(id)))
         : null;
+      const keepWeights = current.arrangement === nextArr.id;
       return {
         ...rest,
         arrangement: nextArr.id,
         charts: [...requested],
         active: keptSet.has(current.active) ? current.active : requested[0],
         ...(lockedCharts && Object.keys(lockedCharts).length ? { lockedCharts } : {}),
+        ...(keepWeights && previousCols ? { colWeights: previousCols } : {}),
+        ...(keepWeights && previousRows ? { rowWeights: previousRows } : {}),
       };
     });
     const uiNow = store.getState().ui[panelId];

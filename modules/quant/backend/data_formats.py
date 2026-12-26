@@ -676,3 +676,67 @@ async def upgrade_v039_compat(ctx) -> dict:
     """v6 non-destructive upgrade hook registered on ``Module.data_format(6)``."""
     dirs = await ctx.platform.storage()
     return run_v039_compat_upgrade(Path(dirs["dataDir"]))
+
+
+# ── Step 7 (v0.4.0 Strategy execution defaults; preserves all freezes/reports/snapshots) ──
+
+_V040_STRATEGY_RUN_DEFAULTS: dict[str, object] = {
+    "eventMode": "bars",
+    "intrabar": "ohlc",
+    "positionMode": "net",
+    "latencyMs": 0,
+}
+
+
+def run_v040_compat_upgrade(data_dir: Path) -> dict:
+    """v7 non-destructive in-place compatibility upgrade from format_version=6 to v0.4.0.
+
+    - Fills explicit default execution fields (``eventMode='bars'``, ``intrabar='ohlc'``,
+      ``positionMode='net'``, ``latencyMs=0``) on existing strategy ``qobject`` records when absent.
+    - HARD RED LINE: NEVER opens or writes ``data-freeze/freeze.sqlite3``, any frozen ``info.json``,
+      or any completed run report/snapshot, keeping v1/v2 freeze hashes and historical runs intact.
+    """
+    data = Path(data_dir).resolve()
+    updated_objects = 0
+    records_path = data / "work-records.sqlite3"
+    if records_path.is_file():
+        with contextlib.closing(sqlite3.connect(records_path)) as db, db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "records" in tables:
+                updates: list[tuple[str, str]] = []
+                for rec_id, raw in db.execute(
+                    "SELECT id, content FROM records WHERE kind = 'qobject'"
+                ).fetchall():
+                    try:
+                        record = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or record.get("kind") != "strategy":
+                        continue
+                    settings = record.get("settings")
+                    if not isinstance(settings, dict):
+                        continue
+                    run_cfg = settings.get("run")
+                    if not isinstance(run_cfg, dict):
+                        run_cfg = {}
+                        settings["run"] = run_cfg
+                    dirty = False
+                    for key, default_val in _V040_STRATEGY_RUN_DEFAULTS.items():
+                        if key not in run_cfg:
+                            run_cfg[key] = default_val
+                            dirty = True
+                    if dirty:
+                        updates.append((json.dumps(record, sort_keys=True, ensure_ascii=False), rec_id))
+                        updated_objects += 1
+                if updates:
+                    db.executemany("UPDATE records SET content=? WHERE kind='qobject' AND id=?", updates)
+    return {
+        "formatVersion": 7,
+        "updatedStrategyObjects": updated_objects,
+    }
+
+
+async def upgrade_v040_compat(ctx) -> dict:
+    """v7 non-destructive upgrade hook registered on ``Module.data_format(7)``."""
+    dirs = await ctx.platform.storage()
+    return run_v040_compat_upgrade(Path(dirs["dataDir"]))

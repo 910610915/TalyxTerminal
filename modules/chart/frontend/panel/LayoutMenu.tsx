@@ -42,16 +42,19 @@ export async function arrange(ctx: ModuleContext, panelId: string, next: Arrange
     const charts = [...kept, ...added];
     const removedSet = new Set(removed);
     setLayout(panelId, current => {
-      const { lockedCharts: previousLocked, ...rest } = current;
+      const { lockedCharts: previousLocked, colWeights: previousCols, rowWeights: previousRows, ...rest } = current;
       const lockedCharts = previousLocked
         ? Object.fromEntries(Object.entries(previousLocked).filter(([id, locked]) => locked && !removedSet.has(id)))
         : null;
+      const keepWeights = current.arrangement === next.id;
       return {
         ...rest,
         arrangement: next.id,
         charts,
         active: charts.includes(current.active) ? current.active : charts[0],
         ...(lockedCharts && Object.keys(lockedCharts).length ? { lockedCharts } : {}),
+        ...(keepWeights && previousCols ? { colWeights: previousCols } : {}),
+        ...(keepWeights && previousRows ? { rowWeights: previousRows } : {}),
       };
     });
     const ui = store.getState().ui[panelId];

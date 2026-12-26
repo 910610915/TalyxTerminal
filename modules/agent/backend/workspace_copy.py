@@ -30,7 +30,7 @@ TABLES = [
     ("knowledge_folders", "workspace", "", ""),
     *[(table, "conversation", "conversations", "id") for table in (
         "turns", "cards", "events", "approvals", "calls", "send_requests", "attachments",
-        "references_data", "conversation_runtime", "context_trim_boundaries", "child_runs",
+        "references_data", "context_trim_boundaries", "child_runs",
         "completion_inbox", "conversation_allowances", "agent_memory_changes")],
     ("child_details", "child", "child_runs", "id"),
     ("compaction_requests", "turn_id", "turns", "id"),

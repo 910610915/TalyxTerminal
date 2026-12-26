@@ -4,9 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { surfacePolarity, TxButton, TxIcon, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import type { EventBadgeHit } from "../engine/eventMarksPrimitive";
-import { openOverlay, retryChart, shownZone, useStore } from "../store";
+import { executeChartRemedy, openOverlay, retryChart, shownZone, useStore } from "../store";
 import { PRICE_PANE } from "../wire";
 import { ChartBinding, type BindingEvents, type PaneLabelHoverHit } from "./binding";
+import { isSubMinuteTimeframe } from "./timeframes";
 import { Legend } from "./Legend";
 import { DrawingBar } from "./DrawingBar";
 import { ReplayBar, ReplayPicker } from "./Replay";
@@ -144,7 +145,9 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const [loaded, setLoaded] = useState(() => entry?.feed.loaded ?? false);
   const [barCount, setBarCount] = useState(() => entry?.feed.bars.time.length ?? 0);
   const [partial, setPartial] = useState(() => entry?.feed.partial ?? false);
+  const [liveOnly, setLiveOnly] = useState(() => entry?.feed.liveOnly ?? false);
   const [stalled, setStalled] = useState(false);
+  const [remedyBusy, setRemedyBusy] = useState(false);
   const [hoveredEvent, setHoveredEvent] = useState<EventBadgeHit | null>(null);
   const [pinnedEvent, setPinnedEvent] = useState<EventBadgeHit | null>(null);
   const [hoveredLabel, setHoveredLabel] = useState<PaneLabelHoverHit | null>(null);
@@ -178,11 +181,13 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     setLoaded(feed.loaded);
     setBarCount(feed.bars.time.length);
     setPartial(feed.partial);
+    setLiveOnly(feed.liveOnly);
     return feed.listen(event => {
       if (event.kind === "bars") {
         setLoaded(feed.loaded);
         setBarCount(feed.bars.time.length);
         setPartial(feed.partial);
+        setLiveOnly(feed.liveOnly);
       }
     });
   }, [feed]);
@@ -223,12 +228,16 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   useEffect(() => { binding.current?.setSelectedEventKey(shownEvent?.key ?? null); }, [shownEvent?.key]);
   const hasStreamProblem = Boolean(entry?.status?.problem) && (statusState === "failed" || statusState === "recovering" || statusState === "connecting");
   const failed = Boolean(entry?.error) || statusState === "failed" || hasStreamProblem || (stalled && barCount === 0);
-  const emptyLoaded = loaded && barCount === 0 && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
+  const waitingLiveSubMinute = loaded && barCount === 0 && !failed
+    && (statusState === "live" || statusState === "delayed")
+    && (liveOnly || Boolean(timeframe && isSubMinuteTimeframe(timeframe)));
+  const emptyLoaded = loaded && barCount === 0 && !waitingLiveSubMinute && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
   const showRecovery = (failed && barCount === 0) || emptyLoaded;
-  const loading = !showRecovery && (!loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering")));
+  const loading = !showRecovery && (!loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering" || waitingLiveSubMinute)));
   // Background backfill, partial window fill, or series-switch load shows a quiet, click-through pill while keeping the chart usable.
   const dataLoadingHint = (dataLoading !== null || partial) && !loading && !showRecovery;
   const sourceLabel = entry?.chart?.document.instrument.venueName ?? entry?.chart?.document.instrument.venueId ?? "";
+  const recoveryRemedy = entry?.status?.problem?.remedy ?? entry?.errorRemedy ?? null;
   const recoveryMessage = entry?.error
     ?? entry?.status?.problem?.message
     ?? (stalled && sourceLabel
@@ -238,6 +247,13 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   const surface = customBg ? surfacePolarity(customBg) : undefined;
   const mainRect = paneRects.get(PRICE_PANE);
   const visualActive = showActiveBorder ?? (active && multiPane);
+  const runRecoveryRemedy = () => {
+    if (!recoveryRemedy) return;
+    void executeChartRemedy(ctx, panelId, chartId, recoveryRemedy, {
+      fromStreamProblem: Boolean(entry?.status?.problem?.remedy),
+      onBusyChange: setRemedyBusy,
+    });
+  };
   return <div className="chart-cell" data-active={visualActive} data-locked={locked || undefined} data-tx-surface={surface} onMouseDownCapture={onActivate}>
     <div ref={canvas} className="chart-canvas" />
     {loading && <div className="chart-loading" role="status" aria-live="polite">{t("Loading chart…")}</div>}
@@ -248,7 +264,12 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
         <p className="chart-start-title">{t("Unable to load chart data")}</p>
         <p className="chart-start-problem">{recoveryMessage}</p>
         <div className="chart-start-actions">
-          <TxButton variant="primary" size="sm" onClick={() => {
+          {recoveryRemedy && (
+            <TxButton variant="primary" size="sm" loading={remedyBusy} onClick={runRecoveryRemedy}>
+              {recoveryRemedy.label}
+            </TxButton>
+          )}
+          <TxButton variant={recoveryRemedy ? "default" : "primary"} size="sm" onClick={() => {
             if (entry?.retryOperation) entry.retryOperation();
             else retryChart(ctx, chartId);
           }}>

@@ -20,7 +20,7 @@ from modules.market.backend.board_services.common import (
     market_code_for_venue,
 )
 from modules.market.backend.common import NS
-from modules.market.backend.routing import BILLING
+from modules.market.backend.routing import FREE_BILLING, BillingPolicy
 from modules.market.backend.sources.base import History
 from modules.market.backend.sources.precious import (
     FX_LISTINGS,
@@ -335,11 +335,13 @@ def test_tencent_minute_purity_singleflight_and_detail_priority(tmp_path):
 
 
 def test_detail_tier2_uses_free_billing_and_skips_paid_sources(tmp_path):
-    """Tier 2 calls market.data with BILLING='free', skipping paid sources like Databento."""
+    """Tier 2 passes explicit BillingPolicy('free') to market.data, skipping paid sources like Databento."""
     observed_billing: list[str] = []
 
-    async def free_minute_stub(source_id, target, kind, timeframe, price_basis, start, end, archive=None) -> History:
-        observed_billing.append(BILLING.get())
+    async def free_minute_stub(
+        source_id, target, kind, timeframe, price_basis, start, end, archive=None, *, billing: BillingPolicy = FREE_BILLING
+    ) -> History:
+        observed_billing.append(billing.mode)
         t0 = (start // (60 * NS)) * (60 * NS)
         cols = _make_bars_cols([
             (t0, t0 + 60 * NS, 150.0, 151.0, 149.5, 150.5, 100.0, 15050.0),
@@ -355,7 +357,9 @@ def test_detail_tier2_uses_free_billing_and_skips_paid_sources(tmp_path):
                 if sid not in ("yfinance", "databento"):
                     market.registry.set_enabled(sid, False)
             await market.admin.configure("databento", {"apiKey": "paid-key", "dataset": "XNAS.ITCH"}, allow_secrets=True)
-            market.registry.entries["yfinance"].source.history = free_minute_stub
+            yf_source = market.registry.entries["yfinance"].source
+            yf_source.accepts_billing_policy = True
+            yf_source.history = free_minute_stub
 
             async def fail_if_paid(*_args, **_kwargs):
                 raise AssertionError("Paid Databento source MUST be skipped when billing='free'")

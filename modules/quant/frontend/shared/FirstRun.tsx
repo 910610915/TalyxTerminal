@@ -9,7 +9,7 @@ export function FirstRun({lines, children, title}: {lines: FirstLine[]; children
   return <div className="qx-first">
     <h3>{title}</h3>
     <dl className="qx-first-lines" aria-label={t("The first run")}>
-      {lines.map(line => <div key={line.label} className="qx-first-line" data-missing={line.missing ? "" : undefined}>
+      {lines.map((line, idx) => <div key={`${line.label}-${idx}`} className="qx-first-line" data-missing={line.missing ? "" : undefined}>
         <dt>{line.label}</dt>
         <dd>{line.onClick ? <TxButton variant="row" size="sm" onClick={line.onClick}><span>{line.value}</span><TxIcon name="chevron-down" /></TxButton> : <span>{line.value}</span>}</dd>
       </div>)}

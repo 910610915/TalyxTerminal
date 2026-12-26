@@ -4,19 +4,20 @@ import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
-import { post } from "../api";
-import { commit, openOverlay, replaySyncPeersOf, setUi, toggleChartLock, undo, useStore, chartAction } from "../store";
+import { commit, openOverlay, toggleChartLock, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
 import { ChartGlyph } from "../chart/icons";
 import type { ChartBinding } from "../chart/binding";
-import { Timeframes } from "./TimeframeMenu";
+import { stopChartReplay, toggleReplayPick } from "../chart/Replay";
+import { Timeframes, isSubMinuteTimeframe } from "./TimeframeMenu";
 import { ChartTypes } from "./ChartTypeMenu";
 import { LayoutMenu } from "./LayoutMenu";
 import { SnapshotMenu } from "./SnapshotMenu";
 
 /** A bar that does not fit scrolls sideways: the wheel turns it (a touchpad's sideways swipe scrolls it natively). */
 export function wheelSideways(event: WheelEvent<HTMLElement>): void {
+  if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
   if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY;
 }
 
@@ -79,7 +80,7 @@ export function supportsPriceBasis(instrument: { marketType?: string | null }): 
 
 export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext; panelId: string; chartId: string; binding: () => ChartBinding | undefined }) {
   const chart = useStore(state => state.charts[chartId]?.chart);
-  const replaying = useStore(state => Boolean(state.charts[chartId]?.replay));
+  const replaying = useStore(state => Boolean(state.charts[chartId]?.replay?.active));
   const picking = useStore(state => state.ui[panelId]?.replayPick === chartId);
   const locked = useStore(state => Boolean(state.layouts[panelId]?.lockedCharts?.[chartId]));
   if (!chart) return <div className="chart-bar-wrap chart-topbar-wrap"><div className="chart-topbar" /></div>;
@@ -91,13 +92,16 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
     </TxButton>
     <TxIconButton variant="tool" size="sm" icon="plus" label={t("Compare or add symbol")} onClick={() => openOverlay(panelId, { kind: "symbol", mode: "compare", query: "" })} />
     <span className="chart-tb-divider" />
-    <Timeframes ctx={ctx} panelId={panelId} current={document.series.timeframe!} />
+    <Timeframes ctx={ctx} panelId={panelId} chartId={chartId} current={document.series.timeframe!} />
     {supportsPriceBasis(document.instrument) && <>
       <span className="chart-tb-divider" />
       <div className="chart-basis-group" role="group" aria-label={t("Price basis")}>
         {(["last", "mark", "index"] as const).map(basis => (
           <TxButton key={basis} variant="tool" size="sm" aria-pressed={(document.series.priceBasis ?? "last") === basis}
-            onClick={() => void commit(ctx, chartId, [{ type: "selection.set", priceBasis: basis }])}>
+            onClick={() => {
+              const fallbackMinute = basis !== "last" && isSubMinuteTimeframe(document.series.timeframe ?? "");
+              void commit(ctx, chartId, [{ type: "selection.set", priceBasis: basis, ...(fallbackMinute ? { timeframe: "1m" } : {}) }]);
+            }}>
             {basis === "last" ? t("Last") : basis === "mark" ? t("Mark") : t("Index")}
           </TxButton>
         ))}
@@ -117,10 +121,9 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
     <TxButton variant="tool" size="sm" aria-pressed={replaying || picking}
       onClick={() => {
         if (replaying) {
-          const syncChartIds = replaySyncPeersOf(chartId);
-          void chartAction(chartId, () => post(ctx, "/replay/stop", syncChartIds.length ? { chartId, syncChartIds } : { chartId }));
+          void stopChartReplay(ctx, chartId);
         } else {
-          setUi(panelId, { replayPick: picking ? null : chartId });
+          toggleReplayPick(panelId, chartId);
         }
       }}><ChartGlyph name="replay" />{t("Replay")}</TxButton>
     <span className="chart-tb-divider" />

@@ -14,6 +14,7 @@
   height: auto;
   min-height: 42px;
   padding-block: var(--tx-space-1);
+  row-gap: var(--tx-space-1);
 }
 
 .qv-objects-body {
@@ -227,6 +228,7 @@
   }
   .qv-objects-folders {
     flex: 0 0 auto;
+    min-width: 0;
     max-height: 180px;
     border-right: 0;
     border-bottom: var(--tx-hairline) solid var(--tx-line);

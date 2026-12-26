@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { TxButton, TxDialog, TxEmpty, TxIconButton, TxSearch, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient, type DerivedCatalogItem } from "../../../market/public/ts/types";
-import { commit, message, openOverlay, openSource, refreshCatalog, store, toggleFavorite, useStore } from "../store";
+import { commit, openOverlay, openSource, refreshCatalog, store, toggleFavorite, useStore } from "../store";
 import { PRICE_PANE, type CatalogEntry, type IndicatorInput, type Scalar } from "../wire";
 import { useInstrumentCapabilities } from "../chart/capabilities";
 
@@ -100,6 +100,8 @@ export function resolveIndicatorSection(section: string, derivedItems: readonly 
 
 export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const entries = useStore(state => state.catalog);
+  const catalogStatus = useStore(state => state.catalogStatus);
+  const catalogError = useStore(state => state.catalogError);
   const activeChartId = useStore(state => state.layouts[panelId]?.active);
   const instrumentId = useStore(state => activeChartId ? state.charts[activeChartId]?.chart?.document.instrument.instrumentId : undefined);
   const caps = useInstrumentCapabilities(ctx, instrumentId);
@@ -115,7 +117,7 @@ export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId
   const [derivedItems, setDerivedItems] = useState<DerivedCatalogItem[] | null>(null);
   const favorites = useStore(state => state.layouts[panelId].favorites.indicators);
   // The folder is read again on opening: an indicator put there by hand (or changed outside TALYX) shows without a reload.
-  useEffect(() => { refreshCatalog(ctx).catch(error => store.setState({ workspaceError: message(error) })); }, [ctx]);
+  useEffect(() => { void refreshCatalog(ctx).catch(() => undefined); }, [ctx]);
   useEffect(() => {
     let cancelled = false;
     setDerivedItems(null);
@@ -151,10 +153,11 @@ export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId
     return false;
   }).sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
   const sections = visibleIndicatorSections(categories, derivedItems, activeSection);
+  const catalogFailed = !isExternalSection && catalog === null && catalogStatus === "error";
   const loading = isExternalSection
     ? derivedItems === null
-    : catalog === null || (words.length > 0 && rows.length === 0 && derivedItems === null);
-  const empty = !loading && rows.length === 0 && derivedRows.length === 0;
+    : !catalogFailed && (catalog === null || (words.length > 0 && rows.length === 0 && derivedItems === null));
+  const empty = !loading && !catalogFailed && rows.length === 0 && derivedRows.length === 0;
   return <TxDialog open onOpenChange={open => { if (!open) openOverlay(panelId, null); }} title={t("Indicators")} size="wide" footer={false}>
     <div className="chart-library">
       <TxSearch value={query} onValueChange={setQuery} placeholder={t("Search")} autoFocus />
@@ -166,6 +169,8 @@ export function IndicatorsDialog({ ctx, panelId }: { ctx: ModuleContext; panelId
           </TxButton>)}
         </nav>
         <div className="chart-library-list" role="list">
+          {catalogFailed && <TxEmpty title={t("Indicator catalog is unavailable")} text={catalogError ?? undefined}
+            action={<TxButton size="sm" onClick={() => void refreshCatalog(ctx, { force: true }).catch(() => undefined)}>{t("Retry")}</TxButton>} />}
           {loading && <TxEmpty title={t("Loading indicators")} />}
           {empty && <TxEmpty title={words.length ? t("Nothing matches") : activeSection === "Favorites" ? t("No favorites yet") : activeSection === "My indicators" ? t("No indicators of your own yet") : t("Nothing here")} />}
           {rows.map(entry => <div key={key(entry)} className="chart-library-row" role="listitem">

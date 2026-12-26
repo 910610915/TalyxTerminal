@@ -31,6 +31,7 @@ import {
   buildChartOptions,
   buildRestyleOptions,
   computeFutureWhitespaceTimes,
+  computeLeftEdgeRevealFrom,
   footprintInitialSpacing,
   measureTimeLabelHalfWidth,
   type ChartViewOptions,
@@ -65,6 +66,80 @@ export {
 export type { AlertLook } from "./chartViewOverlays";
 export { centeredRange, type CrosshairAt, type CrosshairShowOptions } from "./chartViewNavigation";
 
+/** Above this many newly appended bars in one frame, rewrite main series data once (`setData`) instead of calling
+    `main.update()` in a loop (which walks the series on every call in LWC 5.3) while still preserving the viewport. */
+export const BULK_BAR_FLUSH_THRESHOLD = 32;
+
+/** Whether `ChartView.flushBars` should reset the full window (initial 0 -> 1+ arrival or truncation)
+    so initial anchoring runs instead of incremental `main.update()`. Multi-bar appends stay incremental. */
+export function shouldResetWindowOnFlush(applied: number, count: number): boolean {
+  return count > 0 && (applied === 0 || count < applied);
+}
+
+/** Whether a saved non-following viewport window (`mappedFrom`, `width`) overlaps the new bar window `[0, barCount - 1]`.
+    Drops stale/extrapolated windows across multi-year jumps on both continuous 24/7 and trading-calendar markets. */
+export function isKeptWindowInRange(mappedFrom: number | null, width: number, barCount: number): boolean {
+  if (mappedFrom === null || !Number.isFinite(mappedFrom) || barCount <= 0) return false;
+  const span = Math.max(0, Number.isFinite(width) ? width : 0);
+  return mappedFrom + span >= 0 && mappedFrom <= barCount - 1;
+}
+
+/** Whether `ChartView.followWindow` should keep the current render window, defer a shift to rAF, or shift immediately. */
+export function chartWindowMoveAction(
+  range: { from: number; to: number } | null,
+  firstRow: number,
+  applied: number,
+  movingWindow = false,
+): "none" | "defer" | "immediate" {
+  if (!range || applied === 0 || movingWindow) return "none";
+  const margin = Math.max(WINDOW_MARGIN, range.to - range.from);
+  const ahead = range.from - firstRow;
+  if ((ahead >= margin || firstRow === 0) && ahead <= 4 * margin) return "none";
+  return ahead < 0 && firstRow > 0 ? "immediate" : "defer";
+}
+
+/** Shared bar-flush transition used by `ChartView.flushBars`: resets window on 0 -> 1+ or truncation,
+    otherwise applies incremental tail updates (or a single viewport-preserving `replaceSeriesData` on large bursts)
+    and shifts if following latest. */
+export function flushChartBarsWindow(host: {
+  bars: Bars;
+  applied: number;
+  firstRow: number;
+  box: number | null;
+  windowListeners: Iterable<() => void>;
+  setBars(bars: Bars, box: number | null): void;
+  updateBar(index: number): void;
+  replaceSeriesData?(): void;
+  setApplied(count: number): void;
+  syncMainPriceLineColor(): void;
+  isFollowing(): boolean;
+  extendFuture(): void;
+  shift(delta: number): void;
+}): void {
+  const { bars } = host;
+  const count = bars.time.length;
+  if (count === 0) return;
+  if (shouldResetWindowOnFlush(host.applied, count)) {
+    host.setBars(bars, host.box);
+    for (const listener of host.windowListeners) listener();
+    return;
+  }
+  const following = host.isFollowing();
+  const before = host.applied;
+  if (count - before > BULK_BAR_FLUSH_THRESHOLD && host.replaceSeriesData) {
+    host.setApplied(count);
+    host.replaceSeriesData();
+  } else {
+    for (let index = Math.max(host.firstRow, host.applied - 1); index < count; index++) host.updateBar(index);
+    host.setApplied(count);
+  }
+  host.syncMainPriceLineColor();
+  if (count > before) {
+    host.extendFuture();
+    if (following) host.shift(count - before);
+  }
+}
+
 export class ChartView implements DrawingSurface {
   readonly chart: IChartApiBase<number>;
   readonly scale: ZonedTimeScale;
@@ -78,7 +153,9 @@ export class ChartView implements DrawingSurface {
   private applied = 0;
   /** First bar index the visible series hold; earlier bars are whitespace on the time scale. */
   firstRow = 0;
+  private movingWindow = false;
   private readonly windowListeners = new Set<() => void>();
+  private readonly autoScaleListeners = new Set<(auto: boolean) => void>();
   private frame = 0;
   private futureFrom = Number.NaN;
   private readonly frameTasks = new Set<() => void>();
@@ -115,7 +192,7 @@ export class ChartView implements DrawingSurface {
       this.scale,
       buildChartOptions(element, options, initialMargins),
     );
-    const half = measureTimeLabelHalfWidth(colors);
+    const half = measureTimeLabelHalfWidth(colors, Boolean(options.zone.showSeconds));
     this.scale.fits = time => {
       const x = this.chart.timeScale().timeToCoordinate(time);
       return x === null || (x - half >= 0 && x + half <= this.chart.timeScale().width());
@@ -191,6 +268,13 @@ export class ChartView implements DrawingSurface {
       getTimeMap: () => this.timeMap, getType: () => this.type, getBox: () => this.options.box,
       getApplied: () => this.applied, getPricePaneHeight: () => this.chart.panes()[this.pricePane]?.getHeight() ?? 0,
       setAutoScale: () => this.setScale({ auto: true }),
+      onPriceScaleWheel: (paneIndex: number, side: ScaleSide) => {
+        this.overlays.notifyPaint();
+        if (paneIndex === this.pricePane && side === this.side) {
+          const auto = this.autoScale();
+          for (const listener of this.autoScaleListeners) listener(auto);
+        }
+      },
     };
   }
 
@@ -207,18 +291,46 @@ export class ChartView implements DrawingSurface {
 
   // ── data ──────────────────────────────────────────────────────────────
 
-  /** A whole new window of bars (open, replace, scrolled back) and their box. The view keeps its place in time. */
-  setBars(bars: Bars, box: number | null): void {
+  /** A whole new window of bars (open, replace, scrolled back) and their box. The view keeps its place in time
+      unless `anchorLatest` is set (e.g. entering historical replay) or the saved window cannot map onto the new bars. */
+  setBars(bars: Bars, box: number | null, options?: { anchorLatest?: boolean }): void {
     this.nav.resetPendingWheel();
-    const keep = this.nav.keptWindow();
-    // An empty window (another series loading) has no place of its own: the next one opens at the newest bar.
-    const placing = this.nav.beginPlacing(bars.time.length ? keep : null);
+    this.nav.resetPriceWheelCache();
+    const prevFirst = this.bars.time[0];
+    const revealLeft = this.nav.consumeLeftEdgeReveal();
+    const rawKeep = options?.anchorLatest ? null : this.nav.keptWindow();
     this.bars = bars;
     this.overlays.invalidateGeometry();
     this.options = { ...this.options, box };
     this.timeMap = new TimeMap(bars, this.future);
     const last = bars.time.length - 1;
-    const from = !keep ? last - 200 : keep.following || keep.from === null ? last - keep.right - keep.width : this.timeMap.toLogical(keep.from) ?? 0;
+    let revealedFrom: number | null = null;
+    if (revealLeft && rawKeep && prevFirst !== undefined && bars.time.length > 0 && bars.time[0] < prevFirst) {
+      const oldStartLogical = this.timeMap.toLogical(prevFirst);
+      if (oldStartLogical !== null && oldStartLogical > 0) {
+        const anchorLogical = rawKeep.from !== null
+          ? (this.timeMap.toLogical(rawKeep.from) ?? oldStartLogical)
+          : oldStartLogical;
+        revealedFrom = computeLeftEdgeRevealFrom(oldStartLogical, anchorLogical, rawKeep.width);
+      }
+    }
+    const mappedKeepFrom = rawKeep && !rawKeep.following && rawKeep.from !== null
+      ? this.timeMap.toLogical(rawKeep.from)
+      : null;
+    // Drop a stale/future/past keptWindow when its saved range has zero overlap with the new bars (e.g. multi-year jump).
+    const keep = rawKeep && revealedFrom === null && !rawKeep.following && rawKeep.from !== null
+      && !isKeptWindowInRange(mappedKeepFrom, rawKeep.width, bars.time.length)
+      ? null
+      : rawKeep;
+    // An empty window (another series loading) has no place of its own: the next one opens at the newest bar.
+    const placing = this.nav.beginPlacing(bars.time.length ? keep : null);
+    const from = revealedFrom !== null
+      ? revealedFrom
+      : !keep
+        ? last - 200
+        : keep.following || keep.from === null
+          ? last - keep.right - keep.width
+          : mappedKeepFrom ?? 0;
     this.firstRow = Math.max(0, Math.floor(from - Math.max(WINDOW_MARGIN, keep?.width ?? 0) * 2));
     this.applied = bars.time.length;
     this.main.setData(this.allPoints());
@@ -228,7 +340,7 @@ export class ChartView implements DrawingSurface {
     this.extendFuture();
     // The first bars of a window open at the newest bar; later windows keep the user's place in time. Not animated: a
     // window that comes during the animation would take its passing place for the user's.
-    if (keep) this.nav.restoreWindow(keep);
+    if (keep) this.nav.restoreWindow(keep, revealedFrom);
     else if (bars.time.length) this.anchorToLatest(this.type === "footprint" ? footprintInitialSpacing(this.viewportWidth()) : undefined);
     this.nav.finishPlacing(placing);
   }
@@ -282,26 +394,35 @@ export class ChartView implements DrawingSurface {
 
   /** The series window follows the view (see the header): set again from a new first row, the indicators with it. */
   private readonly followWindow = (range: LogicalRange | null) => {
-    if (!range || this.applied === 0) return;
-    const margin = Math.max(WINDOW_MARGIN, range.to - range.from), ahead = range.from - this.firstRow;
-    if ((ahead >= margin || this.firstRow === 0) && ahead <= 4 * margin) return;
+    const action = chartWindowMoveAction(range, this.firstRow, this.applied, this.movingWindow);
+    if (action === "none") return;
+    if (action === "immediate") {
+      this.moveWindow();
+      return;
+    }
     this.schedule(this.moveWindow);
   };
 
   private readonly moveWindow = () => {
+    if (this.movingWindow) return;
     const range = this.chart.timeScale().getVisibleLogicalRange();
     if (!range) return;
     const first = Math.max(0, Math.floor(range.from - 2 * Math.max(WINDOW_MARGIN, range.to - range.from)));
     if (first === this.firstRow) return;
     // Every time stays on the scale throughout (else the view would slide): the whitespace grows before the series give
     // up their first rows, and shrinks after they took them.
-    const grow = first > this.firstRow;
-    this.firstRow = first;
-    const whitespace = () => { this.futureFrom = Number.NaN; this.extendFuture(); };
-    if (grow) whitespace();
-    this.main.setData(this.allPoints());
-    for (const listener of this.windowListeners) listener();
-    if (!grow) whitespace();
+    this.movingWindow = true;
+    try {
+      const grow = first > this.firstRow;
+      this.firstRow = first;
+      const whitespace = () => { this.futureFrom = Number.NaN; this.extendFuture(); };
+      if (grow) whitespace();
+      this.main.setData(this.allPoints());
+      for (const listener of this.windowListeners) listener();
+      if (!grow) whitespace();
+    } finally {
+      this.movingWindow = false;
+    }
   };
 
   /** The series window moved: series that follow the bars set their data again from `firstRow`. */
@@ -311,24 +432,21 @@ export class ChartView implements DrawingSurface {
   }
 
   private readonly flushBars = () => {
-    const bars = this.bars, count = bars.time.length;
-    if (count === 0) return;
-    // More than the forming bar and the next: the rest of a window sent in pieces (a replace of its first rows, then
-    // appends), or bars missed while the source was away. Set as one window, which keeps the place the replace asked for.
-    if (count - this.applied > 1) {
-      this.setBars(bars, this.options.box);
-      for (const listener of this.windowListeners) listener();
-      return;
-    }
-    const following = this.nav.isFollowing();
-    const before = this.applied;
-    for (let index = Math.max(this.firstRow, this.applied - 1); index < count; index++) this.main.update(this.point(index));
-    this.applied = count;
-    this.syncMainPriceLineColor();
-    if (count > before) {
-      this.extendFuture();
-      if (following) this.nav.shift(count - before);
-    }
+    flushChartBarsWindow({
+      bars: this.bars,
+      applied: this.applied,
+      firstRow: this.firstRow,
+      box: this.options.box,
+      windowListeners: this.windowListeners,
+      setBars: (bars, box) => this.setBars(bars, box),
+      updateBar: index => this.main.update(this.point(index)),
+      replaceSeriesData: () => this.main.setData(this.allPoints()),
+      setApplied: count => { this.applied = count; },
+      syncMainPriceLineColor: () => this.syncMainPriceLineColor(),
+      isFollowing: () => this.nav.isFollowing(),
+      extendFuture: () => this.extendFuture(),
+      shift: delta => this.nav.shift(delta),
+    });
   };
 
   /** Whitespace over the bars before the window and the next future bar times; rebuilt from the newest bar so stale
@@ -473,6 +591,7 @@ export class ChartView implements DrawingSurface {
 
   /** The document's panes, the price pane first: kept even while empty so indexes stay put; a collapsed pane keeps a sliver. */
   layoutPanes(panes: readonly { id: string; height: number; collapsed: boolean }[]): void {
+    this.nav.resetPriceWheelCache();
     this.paneIds = panes.map(pane => pane.id);
     while (this.chart.panes().length < panes.length) {
       // A new pane's scales start from the chart's options, where the main scale's mode, inversion and fit also went:
@@ -597,6 +716,7 @@ export class ChartView implements DrawingSurface {
   }
   setNonNegativePrice(flag: boolean): void { this.priceScale.setNonNegativePrice(flag); }
   setScale(change: { mode?: ScaleMode; auto?: boolean; invert?: boolean; side?: ScaleSide }): void {
+    this.nav.resetPriceWheelCache();
     this.priceScale.setScale(change);
     this.overlays.notifyPaint();
   }
@@ -611,10 +731,17 @@ export class ChartView implements DrawingSurface {
   }
 
   autoScale(): boolean { return this.priceScale.autoScale(); }
-  resetView(interactive?: boolean): void { this.nav.resetView(interactive); }
+  onAutoScaleChange(listener: (auto: boolean) => void): () => void {
+    this.autoScaleListeners.add(listener);
+    return () => this.autoScaleListeners.delete(listener);
+  }
+  resetView(interactive?: boolean): void { this.nav.resetPriceWheelCache(); this.nav.resetView(interactive); }
   onCrosshair(listener: (at: CrosshairAt | null) => void): () => void { return this.nav.onCrosshair(listener); }
   onReadout(listener: (index: number | null) => void): () => void { return this.nav.onReadout(listener); }
   onVisibleRange(listener: (range: LogicalRange | null, interactive: boolean) => void): () => void { return this.nav.onVisibleRange(listener); }
+  onLeftEdgeDemand(listener: (range: LogicalRange) => void): () => void { return this.nav.onLeftEdgeDemand(listener); }
+  markLeftEdgeBackfill(): void { this.nav.markLeftEdgeBackfill(); }
+  clearLeftEdgeReveal(): void { this.nav.clearLeftEdgeReveal(); }
   showCrosshairAt(time: number | null, options?: CrosshairShowOptions): void { this.nav.showCrosshairAt(time, options); }
   visibleRange(): LogicalRange | null { return this.nav.visibleRange(); }
   visibleBars(): { from: number; to: number; following: boolean; rightMargin: number } | null { return this.nav.visibleBars(); }
@@ -637,7 +764,7 @@ export class ChartView implements DrawingSurface {
   setAlertLook(look: AlertLook): void { this.overlays.setAlertLook(look); }
   setLastPrice(label: boolean, line: boolean): void { this.overlays.setLastPrice(label, line); }
   setWatermark(text: string | null): void { this.overlays.setWatermark(text); }
-  setCountdown(closeTime: number | null): void { this.overlays.setCountdown(closeTime); }
+  setCountdown(closeTime: number | null, subMinute = false): void { this.overlays.setCountdown(closeTime, subMinute); }
   screenshot(): HTMLCanvasElement { return this.chart.takeScreenshot(true); }
 
   /** Run a task on the next frame, once however often it is asked for. */

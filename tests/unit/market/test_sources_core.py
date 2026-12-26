@@ -11,6 +11,7 @@ import lzma
 import struct
 import threading
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -29,6 +30,7 @@ from modules.market.backend import bars, calendars
 from modules.market.backend.app import Market
 from modules.market.backend.board_global import _daily_date_text
 from modules.market.backend.common import DAY_NS, NS, MarketError, now_ns
+from modules.market.backend.entry import purge_legacy_yfinance_precious_series
 from modules.market.backend.microstructure import (
     bin_order_book,
     build_footprint_bars,
@@ -42,7 +44,7 @@ from modules.market.backend.models import (
     Remedy,
 )
 from modules.market.backend.panel import _dedup_display_coverage, dataset_of
-from modules.market.backend.routing import BILLING
+from modules.market.backend.routing import FREE_BILLING
 from modules.market.backend.sources.base import History, Source, Target, coverage, row
 from modules.market.backend.sources.crypto import (
     FUNDING_VENUES,
@@ -263,7 +265,11 @@ def test_legacy_xauusd_migration_offline_read_and_auto_clear_before_dukascopy(tm
         offline = market.store.read(key, None, None)
         assert len(offline["time"]) == 1 and offline["close"][0] == pytest.approx(2605.0)
 
-        # First dukascopy write auto-clears legacy yfinance chunks right before writing without single-source lock error
+        # v8 migration idempotently purges legacy yfinance precious-metal caches so Dukascopy serves cleanly without runtime hooks
+        removed = purge_legacy_yfinance_precious_series(market.root, market.store)
+        assert removed == 1
+        assert purge_legacy_yfinance_precious_series(market.root, market.store) == 0
+
         t1 = int(datetime(2026, 1, 6, 0, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
         new_cols = {
             "time": np.asarray([t1], dtype=np.int64),
@@ -387,8 +393,10 @@ def test_price_basis_premium_and_coverage_dimension(tmp_path):
         assert [r["priceBases"] for r in deduped] == [["last"], ["last", "mark", "index"]]
 
         validated = DataCoverageOutput.model_validate(await market.data.coverage({"instrument": rec}))
-        ohlcv_items = [it for it in validated.items if it.capability == "ohlcv"]
-        assert ohlcv_items and ohlcv_items[0].priceBasis == "last" and "mark" in (ohlcv_items[0].available.priceBases or [])
+        ohlcv_1d = [it for it in validated.items if it.capability == "ohlcv" and it.timeframe == "1d"]
+        assert ohlcv_1d and ohlcv_1d[0].priceBasis == "last" and "mark" in (ohlcv_1d[0].available.priceBases or [])
+        ohlcv_1s = [it for it in validated.items if it.capability == "ohlcv" and it.timeframe == "1s"]
+        assert ohlcv_1s and ohlcv_1s[0].available.priceBases == ["last"]
         await market.close()
     asyncio.run(run())
 
@@ -431,15 +439,11 @@ def test_databento_free_guard_and_free_probe_and_estimate(tmp_path):
         assert cost == pytest.approx(0.42)
         assert any("metadata.get_cost" in u for u in calls)
 
-        # 3. history() under default billing="free" raises payment_required BEFORE hitting timeseries.get_range
-        token = BILLING.set("free")
-        try:
-            with pytest.raises(MarketError) as exc:
-                await db_src.history("databento", Target(inst, "AAPL"), "ohlcv", "1d", "last", t_start, t_end)
-            assert exc.value.code == "payment_required"
-            assert exc.value.remedy is not None and exc.value.remedy["action"] == "market.estimate_fetch"
-        finally:
-            BILLING.reset(token)
+        # 3. history() under default BillingPolicy('free') raises payment_required BEFORE hitting timeseries.get_range
+        with pytest.raises(MarketError) as exc:
+            await db_src.history("databento", Target(inst, "AAPL"), "bars", "1d", "last", t_start, t_end, billing=FREE_BILLING)
+        assert exc.value.code == "payment_required"
+        assert exc.value.remedy is not None and exc.value.remedy["action"] == "market.fetch"
         assert not any("timeseries.get_range" in u for u in calls)
     asyncio.run(run())
 
@@ -1012,40 +1016,58 @@ def test_tardis_get_only_gate_ob_funding_trade_sides_and_cn_ob_refusal(tmp_path)
 
     async def run():
         market = Market(None, tmp_path / "m")
-        tardis: TardisSource = market.registry.entry("tardis").source
-        methods: list[str] = []
+        try:
+            tardis: TardisSource = market.registry.entry("tardis").source
+            methods: list[str] = []
+            payload = gzip.compress(
+                b"exchange,symbol,timestamp,local_timestamp,id,side,price,amount\n"
+                b"binance,BTCUSDT,1793491200000000,1793491200000000,1,buy,70000.0,2.5\n"
+            )
 
-        async def fake_request(source_id, url, **kwargs):
-            method = kwargs.get("method", "GET")
-            methods.append(method)
-            assert method != "HEAD", "Tardis returns 404 on HEAD; must use GET!"
-            return 200, gzip.compress(b"exchange,symbol,timestamp,local_timestamp,id,side,price,amount\nbinance,BTCUSDT,1793491200000000,1793491200000000,1,buy,70000.0,2.5\n"), {}
+            @asynccontextmanager
+            async def fake_stream(source_id, url, **kwargs):
+                method = kwargs.get("method", "GET")
+                methods.append(method)
+                assert method != "HEAD", "Tardis returns 404 on HEAD; must use GET!"
 
-        market.egress.request = fake_request
-        from vocabulary.instruments import MarketInstrument
-        rec = MarketInstrument(identityVersion=1, venueId="binance", symbol="BTC/USDT", displaySymbol="BTC/USDT", assetClass="crypto", marketType="spot", calendarId="24_7", base="BTC", quote="USDT", contractOrientation="none").to_dict()
-        market.identity.upsert_contracts("binance", [rec])
-        t0 = int(datetime(2026, 11, 1, 0, 0, tzinfo=UTC).timestamp() * NS)
-        hist = await tardis.history("tardis", Target(rec, "BTCUSDT"), "trades", None, "last", t0, t0 + 3600 * NS)
-        assert methods == ["GET"] and len(hist.columns["time"]) == 1
+                async def _chunks():
+                    yield payload
 
-        ob_payload = "\n".join([json.dumps({"t": 1793491200000, "bids": [["70000", "2.0"], ["69995", "3.0"]], "asks": [["70005", "1.5"]]}),
-                                json.dumps({"t": 1793491260000, "bids": [["70010", "4.0"]], "asks": [["70020", "2.0"]]})])
-        assert len(parse_gate_orderbook_gz(gzip.compress(ob_payload.encode("utf-8")), price_step=10.0)["time"]) == 2
-        binned = bin_order_book([["70001", "1.0"], ["70004", "2.0"]], [["70011", "3.0"]], price_step=10.0)
-        assert binned["bids"][0] == pytest.approx([70000.0, 3.0])
+                yield 200, {}, _chunks()
 
-        assert len(FUNDING_VENUES) >= 9 and "kraken" in FUNDING_VENUES
-        assert normalize_funding_8h(0.0001, 1.0) == pytest.approx(0.0008) and normalize_funding_8h(0.0004, 4.0) == pytest.approx(0.0008)
-        assert extract_funding_rate("kraken", {"relativeFundingRate": 0.00025}) == pytest.approx(0.00025)
-        assert extract_funding_interval_hours("hyperliquid", {}) == 1.0 and extract_funding_interval_hours("binance", {"fundingIntervalHours": 4}) == 4.0
+            async def fake_request(source_id, url, **kwargs):
+                method = kwargs.get("method", "GET")
+                methods.append(method)
+                assert method != "HEAD", "Tardis returns 404 on HEAD; must use GET!"
+                return 200, payload, {}
 
-        # CN A-share recording refuses order_book
-        cn_id = market.identity.upsert_listings("CN", [{"code": "000001.SZ", "name": "Ping An", "assetClass": "equity", "sourceKey": "000001.SZ"}], source="sina")[0]
-        with pytest.raises(MarketError) as exc:
-            await market.microstructure.start_recording(market.identity.record(cn_id), "order_book")
-        assert exc.value.code == "unsupported"
-        await market.close()
+            market.egress.stream = fake_stream
+            market.egress.request = fake_request
+            from vocabulary.instruments import MarketInstrument
+            rec = MarketInstrument(identityVersion=1, venueId="binance", symbol="BTC/USDT", displaySymbol="BTC/USDT", assetClass="crypto", marketType="spot", calendarId="24_7", base="BTC", quote="USDT", contractOrientation="none").to_dict()
+            market.identity.upsert_contracts("binance", [rec])
+            t0 = int(datetime(2026, 11, 1, 0, 0, tzinfo=UTC).timestamp() * NS)
+            hist = await tardis.history("tardis", Target(rec, "BTCUSDT"), "trades", None, "last", t0, t0 + 3600 * NS)
+            assert methods == ["GET"] and len(hist.columns["time"]) == 1
+
+            ob_payload = "\n".join([json.dumps({"t": 1793491200000, "bids": [["70000", "2.0"], ["69995", "3.0"]], "asks": [["70005", "1.5"]]}),
+                                    json.dumps({"t": 1793491260000, "bids": [["70010", "4.0"]], "asks": [["70020", "2.0"]]})])
+            assert len(parse_gate_orderbook_gz(gzip.compress(ob_payload.encode("utf-8")), price_step=10.0)["time"]) == 2
+            binned = bin_order_book([["70001", "1.0"], ["70004", "2.0"]], [["70011", "3.0"]], price_step=10.0)
+            assert binned["bids"][0] == pytest.approx([70000.0, 3.0])
+
+            assert len(FUNDING_VENUES) >= 9 and "kraken" in FUNDING_VENUES
+            assert normalize_funding_8h(0.0001, 1.0) == pytest.approx(0.0008) and normalize_funding_8h(0.0004, 4.0) == pytest.approx(0.0008)
+            assert extract_funding_rate("kraken", {"relativeFundingRate": 0.00025}) == pytest.approx(0.00025)
+            assert extract_funding_interval_hours("hyperliquid", {}) == 1.0 and extract_funding_interval_hours("binance", {"fundingIntervalHours": 4}) == 4.0
+
+            # CN A-share recording refuses order_book
+            cn_id = market.identity.upsert_listings("CN", [{"code": "000001.SZ", "name": "Ping An", "assetClass": "equity", "sourceKey": "000001.SZ"}], source="sina")[0]
+            with pytest.raises(MarketError) as exc:
+                await market.microstructure.start_recording(market.identity.record(cn_id), "order_book")
+            assert exc.value.code == "unsupported"
+        finally:
+            await market.close()
 
     asyncio.run(run())
 

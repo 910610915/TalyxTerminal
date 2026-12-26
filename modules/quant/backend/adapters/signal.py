@@ -18,12 +18,17 @@ from talyx_sdk.i18n import mark, t
 
 from ...native import capabilities as CAP
 from ...native import formula as F
+from ...native.fundamentals import (
+    RAW_FIN_FIELD_PREFIX,
+    STANDARD_FINANCIAL_METRICS,
+    raw_financial_aliases,
+)
 from ...native.signal_engine import (
     ALPHA158_NAMES,
     MIN_NAMES,
     factor_correlation_matrix,
 )
-from .. import public_pages
+from .. import public_pages, strategy_capabilities
 from ..chart_layers import build_chart_layer
 from ..data_freeze import normalize_symbol_list
 from ..domain_registry import DomainAdapter
@@ -41,11 +46,16 @@ from ..signal_runs import (
     publish_signal_run,
 )
 from ..signal_settings import ALGORITHMS, memory_bytes, resolve
+from .signal_fields import signal_field_specs
 
 SIGNAL_MODES: tuple[str, ...] = ("formula", "multi_factor", "tabular_ml", "code")
 SIGNAL_OPERATORS_47: tuple[str, ...] = F.OPERATOR_NAMES
 SIGNAL_FIELDS: tuple[str, ...] = (
     "$open", "$high", "$low", "$close", "$volume", "$turnover", "$vwap", "$amount", "$industry", "$size", "$shares",
+    "$buy_volume", "$sell_volume", "$delta", "$spread",
+    "$open_interest", "$long_short_account_ratio", "$top_trader_account_ratio",
+    "$top_trader_position_ratio", "$taker_volume",
+    *(f"${m}" for m in STANDARD_FINANCIAL_METRICS),
 )
 
 DEFAULT_SIGNAL_CODE = '''"""TALYX Quant custom signal template."""
@@ -85,7 +95,7 @@ PRESETS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _check_formula_syntax(formula: str) -> dict[str, Any]:
+def _check_formula_syntax(formula: str, *, raw_aliases: set[str] | None = None) -> dict[str, Any]:
     """Validate a signal formula against the canonical 47-operator parser (`native/formula.py`)."""
     text = (formula or "").strip()
     if not text:
@@ -96,7 +106,11 @@ def _check_formula_syntax(formula: str) -> dict[str, Any]:
             "fields": [],
         }
     known_fields = {fld: {} for fld in SIGNAL_FIELDS}
+    for alias in raw_aliases or ():
+        known_fields[f"{RAW_FIN_FIELD_PREFIX}{alias}"] = {}
     for match in re.finditer(r"\$lib\.[A-Za-z0-9_]+", text):
+        known_fields[match.group(0)] = {}
+    for match in re.finditer(r"\$derived\.[A-Za-z0-9_.-]+", text):
         known_fields[match.group(0)] = {}
     try:
         tree = F.parse(text, fields=known_fields)
@@ -224,6 +238,8 @@ class SignalAdapter(DomainAdapter):
         params, errors = [], []
         if mode == "code" and obj.get("directory"):
             params, errors = project_parameters(obj["directory"], obj["entry"])
+        timeframes = await strategy_capabilities.signal_timeframe_capabilities(obj, services)
+        raw_specs = ((obj.get("settings") or {}).get("data") or {}).get("rawFinancials") or []
         return {
             "kind": self.kind,
             "mode": mode,
@@ -231,11 +247,13 @@ class SignalAdapter(DomainAdapter):
             "operators": list(SIGNAL_OPERATORS_47),
             "operatorSpecs": F.declared_operators(),
             "fields": list(SIGNAL_FIELDS),
+            "fieldSpecs": signal_field_specs(raw_specs),
             "alpha158Count": len(ALPHA158_NAMES),
             "returnClocks": ["close_to_close", "next_open_to_next_open"],
             "algorithms": list(ALGORITHMS),
             "effective": {"params": effective["params"], "run": effective["run"]},
             "minNames": MIN_NAMES,
+            "timeframes": timeframes,
             "parameters": params,
             "codeErrors": errors,
         }
@@ -247,9 +265,10 @@ class SignalAdapter(DomainAdapter):
                 formula = (obj.get("settings") or {}).get("formula")
             if formula is None:
                 raise ContractError("invalid_input", t("Provide formula or objectId to validate a signal formula."))
-            res = {"mode": "formula", **_check_formula_syntax(formula)}
-            # Capability pre-check against universe instruments if available
             data_cfg = (obj.get("settings") or {}).get("data") if obj else {}
+            raw_specs = args.get("rawFinancials") if args.get("rawFinancials") is not None else (data_cfg or {}).get("rawFinancials")
+            res = {"mode": "formula", **_check_formula_syntax(formula, raw_aliases=raw_financial_aliases(raw_specs))}
+            # Capability pre-check against universe instruments if available
             syms = (data_cfg or {}).get("symbols") or []
             caps = [
                 CAP.classify_instrument(item["instrument"])
@@ -301,8 +320,8 @@ class SignalAdapter(DomainAdapter):
             if sym_list:
                 cov_rows = []
                 try:
-                    for first in range(0, len(sym_list), 500):
-                        cov_req = {"symbols": sym_list[first:first + 500], "data": "bars",
+                    for first in range(0, len(sym_list), 25):
+                        cov_req = {"symbols": sym_list[first:first + 25], "data": "bars",
                                    "limit": 500, "timeframe": data_cfg["timeframe"]}
                         while True:
                             page = await services.ctx.call("market.read_coverage", cov_req)

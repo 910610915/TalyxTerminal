@@ -12,6 +12,7 @@ from talyx_sdk.i18n import t
 
 from .. import bars, calendars
 from ..common import NS, now_ns
+from ..sources.tw_industries import is_tw_warrant
 from .constants import _MARKET_CALENDAR, _NON_THEME_PATTERNS, _SHANGHAI, NON_THEME_CONCEPTS
 
 _US_WARRANT_NAME_RE = re.compile(r"\b(?:warrants?|rights?|units?)\b", re.IGNORECASE)
@@ -267,8 +268,15 @@ def _to_yahoo_symbol(symbol: str, market: str | None = None) -> str | None:
     s = symbol.strip()
     if not s or ":" in s:
         return None
-    if s.upper() == "DX-Y.NYB":
+    upper = s.upper()
+    if upper == "DX-Y.NYB":
         return "DX-Y.NYB"
+    if upper == "^TPEX":
+        return None  # Yahoo does not carry Taiwan TPEx index
+    if upper == "^TWII":
+        return "^TWII"
+    if upper.endswith((".TW", ".TWO")):
+        return upper
     if s.endswith(".SH"):
         return f"{s[:-3]}.SS"
     if s.endswith(".SZ"):
@@ -307,12 +315,15 @@ def overlay_tencent_with_spark_guard(entry: dict[str, Any], tc: dict[str, Any]) 
                 entry[skey] = []
 
 
-def compute_breadth_buckets(pcts: list[float], *, cn_limits: bool = False) -> dict[str, Any]:
+def compute_breadth_buckets(
+    pcts: list[float], *, ten_pct_limits: bool = False, cn_limits: bool | None = None
+) -> dict[str, Any]:
     """Build market breadth stats & histogram buckets from a list of daily percentage changes."""
+    use_ten_pct = ten_pct_limits if cn_limits is None else bool(cn_limits)
     up = sum(1 for p in pcts if p > 0.005)
     down = sum(1 for p in pcts if p < -0.005)
     flat = len(pcts) - up - down
-    if cn_limits:
+    if use_ten_pct:
         edges_v = [-9.5, -7.0, -5.0, -3.0, -1.0, -0.005, 0.005, 1.0, 3.0, 5.0, 7.0, 9.5]
         edges = ["", "−7", "−5", "−3", "−1", "", "", "+1", "+3", "+5", "+7", ""]
         flat_idx = 6
@@ -376,6 +387,25 @@ def filter_liquid_hk_movers(
     return out
 
 
+def filter_liquid_tw_movers(
+    items: list[dict[str, Any]], *, min_price: float = 5.0, min_turnover: float = 5_000_000.0
+) -> list[dict[str, Any]]:
+    """Filter out Taiwan warrants/CBBCs, indices, and illiquid micro-turnover names from TW movers."""
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if it.get("assetClass") == "index":
+            continue
+        last = it.get("last")
+        to = it.get("turnover") or 0.0
+        if last is None or last < min_price or to < min_turnover:
+            continue
+        code = str(it.get("code") or it.get("symbol") or "").strip()
+        if not code or is_tw_warrant(code):
+            continue
+        out.append(it)
+    return out
+
+
 def _build_map_groups(
     items: list[dict[str, Any]],
     *,
@@ -383,10 +413,11 @@ def _build_map_groups(
     market: str,
     is_crypto: bool,
     area_power: float = 1.0,
+    localize_default: bool = True,
 ) -> list[dict[str, Any]]:
     """Group items into treemap sectors with optional nonlinear area compression (e.g. ``area_power=0.65``)."""
     by_grp: dict[str, list[dict[str, Any]]] = {}
-    default_grp = t("Equities") if not is_crypto else t("Other")
+    default_grp = (t("Equities") if not is_crypto else t("Other")) if localize_default else ("Equities" if not is_crypto else "Other")
     for it in items:
         if it.get("last") is None:
             continue
@@ -415,7 +446,7 @@ def _build_map_groups(
             area_w = (m["_raw_w"] ** area_power) if area_power != 1.0 else m["_raw_w"]
             tot_area += area_w
             stocks.append({
-                "name": m["name"] if market == "a-shares" else (m.get("base") or m["symbol"]),
+                "name": m["name"] if market in ("a-shares", "tw") else (m.get("base") or m["symbol"]),
                 "code": m["symbol"],
                 "instrumentId": m.get("instrumentId"),
                 "cap": area_w,

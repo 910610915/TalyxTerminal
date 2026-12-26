@@ -27,9 +27,8 @@ from . import codes as codes_module
 from .common import DAY_NS, MarketError, now_ns
 from .display import presented, typed_codes
 
-# Yahoo covers US, HK and CN, Baostock and Tushare CN. Fugle serves Taiwan's bars and quotes without corporate
-# actions yet, so Taiwan series stay raw and adjustment requests are refused rather than returning raw prices.
-ADJUSTMENT_MARKETS = frozenset({"US", "HK", "CN"})
+# Yahoo covers US, HK, CN and TW, Baostock and Tushare CN.
+ADJUSTMENT_MARKETS = frozenset({"US", "HK", "CN", "TW"})
 FAR = 2**62
 SCHEMA = """
 create table if not exists instruments(
@@ -436,6 +435,12 @@ class IdentityStore:
             active, current = True, previous["symbol"]
         else:
             current = row["code"]
+        prev_listed = (previous or {}).get("listedFrom")
+        new_listed = row.get("listedFrom")
+        if prev_listed is not None and new_listed is not None:
+            listed_from = str(min(int(prev_listed), int(new_listed)))
+        else:
+            listed_from = prev_listed if prev_listed is not None else new_listed
         record = {
             "instrumentId": instrument_id, "identityVersion": 2, "venueId": market, "symbol": current,
             "displaySymbol": row.get("displaySymbol") or current,
@@ -447,10 +452,11 @@ class IdentityStore:
             "calendarId": row.get("calendarId") or (previous or {}).get("calendarId") or calendar,
             "adjustmentEligible": asset in ("equity", "fund") and market in ADJUSTMENT_MARKETS,
             "name": row.get("name") or (previous or {}).get("name"),
-            "currency": row.get("currency") or codes_module.MARKET_CURRENCIES.get(market),
-            "securityType": row.get("securityType"), "mic": row.get("mic"),
+            "currency": row.get("currency") or (previous or {}).get("currency") or codes_module.MARKET_CURRENCIES.get(market),
+            "securityType": row.get("securityType") or (previous or {}).get("securityType"),
+            "mic": row.get("mic") or (previous or {}).get("mic"),
             "nativeId": row.get("nativeId") or (previous or {}).get("nativeId"),
-            "listedFrom": (previous or {}).get("listedFrom") or row.get("listedFrom"),
+            "listedFrom": listed_from,
             "delistedAt": None if active else row.get("delistedAt"), "active": active,
         }
         return {key: value for key, value in record.items() if value is not None or key in _REQUIRED_NULLS}
@@ -594,6 +600,171 @@ class IdentityStore:
         self._bump_revision()
         return ids
 
+    def migrate_tw_listings(self, store=None) -> dict[str, int]:
+        """Idempotently migrate v0.3.x Taiwan listings on startup:
+
+        1. Normalize legacy Fugle index codes (``IX0001.TW`` -> ``^TWII``, ``IX0043.TWO`` -> ``^TPEX``)
+           while preserving the legacy ``instrumentId`` in place (keeping legacy codes as aliases).
+           If both legacy and canonical IDs exist separately, merge the canonical ID into the legacy
+           survivor, moving stored series and actions documents without data loss.
+        2. Flip persisted ``adjustmentEligible: False -> True`` for active/inactive TW equity/fund rows.
+        """
+        import dataclasses
+
+        from .store import DocumentStore
+
+        legacy_indices = (
+            ("^TWII", "IX0001.TW", "TAIEX", "XTAI"),
+            ("^TPEX", "IX0043.TWO", "TPEx Index", "ROCO"),
+        )
+        merges: list[tuple[str, str]] = []
+        indices_migrated = 0
+        adj_flipped = 0
+        now = now_ns()
+
+        with self._write:
+            db = self.db()
+            db.execute("begin")
+            try:
+                for canonical_code, legacy_code, default_name, mic in legacy_indices:
+                    legacy_id = self.find_code("TW", legacy_code)
+                    canonical_id = self.find_code("TW", canonical_code)
+                    if legacy_id is None:
+                        continue
+                    survivor_id = legacy_id
+                    prev = self.record(survivor_id)
+                    if prev is None:
+                        continue
+                    other = (
+                        self.record(canonical_id)
+                        if canonical_id is not None and canonical_id != survivor_id
+                        else None
+                    )
+                    listed_candidates = [
+                        int(rec["listedFrom"])
+                        for rec in (prev, other)
+                        if rec is not None and rec.get("listedFrom") is not None
+                    ]
+                    listed_from = str(min(listed_candidates)) if listed_candidates else None
+                    code_rows = db.execute(
+                        "select code from codes where id=? and market='TW'", (survivor_id,)
+                    ).fetchall()
+                    existing_codes = {str(r[0]).upper() for r in code_rows}
+                    needs_update = (
+                        prev.get("symbol") != canonical_code
+                        or prev.get("displaySymbol") != canonical_code
+                        or prev.get("mic") != mic
+                        or prev.get("securityType") != "index"
+                        or prev.get("assetClass") != "index"
+                        or prev.get("calendarId") != "XTAI"
+                        or prev.get("currency") != "TWD"
+                        or prev.get("adjustmentEligible") is not False
+                        or prev.get("listedFrom") != listed_from
+                        or canonical_code.upper() not in existing_codes
+                        or legacy_code.upper() not in existing_codes
+                        or (canonical_id is not None and canonical_id != survivor_id)
+                    )
+                    if needs_update:
+                        record = {
+                            "instrumentId": survivor_id,
+                            "identityVersion": 2,
+                            "venueId": "TW",
+                            "symbol": canonical_code,
+                            "displaySymbol": canonical_code,
+                            "marketType": "spot",
+                            "assetClass": "index",
+                            "base": None,
+                            "quote": None,
+                            "settle": None,
+                            "contractOrientation": "none",
+                            "contractSize": None,
+                            "expiry": None,
+                            "strike": None,
+                            "optionSide": None,
+                            "underlyingSymbol": None,
+                            "retiredAt": None,
+                            "calendarId": "XTAI",
+                            "adjustmentEligible": False,
+                            "name": prev.get("name") or (other or {}).get("name") or default_name,
+                            "currency": "TWD",
+                            "securityType": "index",
+                            "mic": mic,
+                            "listedFrom": listed_from,
+                            "active": True,
+                        }
+                        record = {k: v for k, v in record.items() if v is not None or k in _REQUIRED_NULLS}
+                        self._put(db, record, kind="listing", market="TW", code=canonical_code)
+                        self._add_code(db, survivor_id, "TW", canonical_code, -FAR, None, record.get("name"), now)
+                        self._add_code(db, survivor_id, "TW", legacy_code, -FAR, None, record.get("name"), now)
+                        if canonical_id is not None and canonical_id != survivor_id:
+                            extra_codes = db.execute(
+                                "select market, code, start, end, name from codes where id=?", (canonical_id,)
+                            ).fetchall()
+                            for c_mkt, c_code, c_start, c_end, c_name in extra_codes:
+                                self._add_code(db, survivor_id, c_mkt, c_code, c_start, c_end, c_name, now)
+                            db.execute("delete from codes where id=?", (canonical_id,))
+                            db.execute("update source_keys set id=? where id=?", (survivor_id, canonical_id))
+                            db.execute("update instruments set merged_into=? where id=?", (survivor_id, canonical_id))
+                            db.execute(
+                                "update instruments set merged_into=? where merged_into=?", (survivor_id, canonical_id)
+                            )
+                            db.execute("delete from names_prefix where id=?", (canonical_id,))
+                            db.execute("delete from names_tri where id=?", (canonical_id,))
+                            db.execute("delete from instrument_meta where id=?", (canonical_id,))
+                            merges.append((canonical_id, survivor_id))
+                        indices_migrated += 1
+
+                rows = db.execute(
+                    "select id, record from instruments where market='TW' and asset_class in ('equity','fund') "
+                    "and merged_into is null"
+                ).fetchall()
+                adj_updates: list[tuple[str, str]] = []
+                for iid, raw in rows:
+                    rec = json.loads(raw)
+                    if rec.get("adjustmentEligible") is not True:
+                        rec["adjustmentEligible"] = True
+                        adj_updates.append((json.dumps(rec), iid))
+                if adj_updates:
+                    db.executemany("update instruments set record=? where id=?", adj_updates)
+                    adj_flipped = len(adj_updates)
+
+                if indices_migrated or merges:
+                    self._bump_identity_revision(db, "TW")
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+
+        if store is not None and merges:
+            actions_docs = DocumentStore(store.root.parent, "actions")
+            for old_id, survivor_id in merges:
+                for key in list(store.keys(old_id, environment=None)):
+                    target = dataclasses.replace(key, instrument_id=survivor_id)
+                    theirs = store.pointer(key)
+                    mine = store.pointer(target)
+                    keep_theirs = (
+                        mine is None
+                        or not mine.get("parts")
+                        or (theirs is not None and (theirs.get("rows") or 0) > (mine.get("rows") or 0))
+                    )
+                    if keep_theirs:
+                        store.move(key, target)
+                    else:
+                        store.delete(key)
+                old_dir = store.root / old_id
+                if old_dir.is_dir() and not any(old_dir.iterdir()):
+                    old_dir.rmdir()
+                theirs_act = actions_docs.read_uncached(old_id)
+                if theirs_act is not None:
+                    mine_act = actions_docs.read_uncached(survivor_id)
+                    if mine_act is None or len(theirs_act.get("rows", [])) > len(mine_act.get("rows", [])):
+                        actions_docs.write(survivor_id, theirs_act)
+                    actions_docs.delete(old_id)
+
+        if indices_migrated or merges or adj_flipped:
+            self._bump_revision()
+        return {"indices": indices_migrated, "merged": len(merges), "adjustmentFlipped": adj_flipped}
+
     def seed_builtin_benchmarks(self) -> list[str]:
         """Idempotently ensure core global/regional benchmark indices, rates, FX and WTI exist out of the box.
 
@@ -638,6 +809,7 @@ class IdentityStore:
                         "name": item["name"],
                         "currency": item["currency"],
                         "securityType": "index" if asset == "index" else None,
+                        "mic": item.get("mic"),
                         "active": True,
                     }
                     record = {k: v for k, v in record.items() if v is not None or k in _REQUIRED_NULLS}
@@ -1202,7 +1374,7 @@ class IdentityStore:
 _PRODUCTS = {"spot": 0, "swap": 1, "future": 2, "option": 3}
 _QUOTES = {"USDT": 0, "USD": 1, "USDC": 2}
 _PRIMARY_MARKETS = {"US": 0, "HK": 1, "CN": 2, "TW": 3, "FX": 4, "COIN": 5}
-_SECONDARY_SEC_TYPES = frozenset({"preferred", "warrant", "right", "unit"})
+_SECONDARY_SEC_TYPES = frozenset({"preferred", "preferred_stock", "warrant", "right", "unit"})
 
 
 def _is_preferred_or_derivative(record: dict) -> int:
@@ -1257,6 +1429,9 @@ BUILTIN_BENCHMARKS: tuple[dict[str, str], ...] = (
     {"market": "CN", "code": "000016.SH", "name": "SSE 50", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
     {"market": "CN", "code": "000852.SH", "name": "CSI 1000", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
     {"market": "CN", "code": "899050.BJ", "name": "BSE 50", "assetClass": "index", "calendarId": "XSHG", "currency": "CNY"},
+    # Taiwan benchmarks
+    {"market": "TW", "code": "^TWII", "name": "TAIEX", "assetClass": "index", "calendarId": "XTAI", "currency": "TWD", "mic": "XTAI"},
+    {"market": "TW", "code": "^TPEX", "name": "TPEx Index", "assetClass": "index", "calendarId": "XTAI", "currency": "TWD", "mic": "ROCO"},
 )
 
 

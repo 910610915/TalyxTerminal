@@ -3,9 +3,9 @@ import { t } from "../i18n";
    chart, an alert at the price under the pointer, reset view, the object tree, remove objects and settings; on the price
    scale, Auto, invert, the scale mode, which side it is on, its labels and lines. */
 import { useRef } from "react";
-import { TxContextMenu, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
-import { post } from "../api";
-import { chartAction, chartEntry, commit, openOverlay, removeObjects, replaySyncPeersOf, setAutoScale, setUi, useStore } from "../store";
+import { TxContextMenu, useTxToast, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { startChartReplay, stopChartReplay } from "../chart/Replay";
+import { chartEntry, commit, openOverlay, removeObjects, setAutoScale, setUi, useStore } from "../store";
 import type { ChartView, ScaleMode } from "../engine/ChartView";
 import { overlayTool } from "../drawings/registry";
 import { formatPrice, shownFormat } from "../engine/precision";
@@ -19,7 +19,59 @@ const MODES: { id: ScaleMode; label: string }[] = [{ id: "regular", label: t("Re
 /** Auto on or off: the view fits the price scale, the store shows it. */
 export function setAuto(view: ChartView, chartId: string, auto: boolean): void { view.setScale({ auto }); setAutoScale(chartId, auto); }
 
+/** Build the chart context menu's replay actions without exiting active replay when re-picking a bar. */
+export function buildReplayMenuItems({
+  ctx,
+  panelId,
+  chartId,
+  replaying,
+  clickTime,
+  onWarning,
+}: {
+  ctx: ModuleContext;
+  panelId: string;
+  chartId: string;
+  replaying: boolean;
+  clickTime: number | null;
+  onWarning: (warning: string) => void;
+}): TxMenuItem[] {
+  if (replaying) {
+    return [
+      {
+        id: "replay-pick",
+        label: t("Select replay bar"),
+        onSelect: () => { setUi(panelId, { replayPick: chartId }); },
+      },
+      {
+        id: "replay-date",
+        label: t("Replay from date…"),
+        onSelect: () => { openOverlay(panelId, { kind: "replayDate", chartId }); },
+      },
+      {
+        id: "replay-stop",
+        label: t("Exit replay"),
+        onSelect: () => { void stopChartReplay(ctx, chartId); },
+      },
+    ];
+  }
+  const items: TxMenuItem[] = [];
+  if (clickTime !== null) {
+    items.push({
+      id: "replay-from-here",
+      label: t("Replay from here"),
+      onSelect: () => { void startChartReplay(ctx, chartId, clickTime, onWarning); },
+    });
+  }
+  items.push({
+    id: "replay-date",
+    label: t("Replay from date…"),
+    onSelect: () => { openOverlay(panelId, { kind: "replayDate", chartId }); },
+  });
+  return items;
+}
+
 export function ChartMenu({ open, ctx, panelId, at, onClose, view }: { open: boolean; ctx: ModuleContext; panelId: string; at: ChartMenuAt | null; onClose(): void; view(chartId: string): ChartView | null }) {
+  const toast = useTxToast();
   // Keep the last open anchor mounted while closing so SDK MenuCatcher's click-through shield stays active.
   const lastAt = useRef<ChartMenuAt | null>(at);
   if (at) lastAt.current = at;
@@ -72,33 +124,16 @@ export function ChartMenu({ open, ctx, panelId, at, onClose, view }: { open: boo
     const clickTime = open && chartView && typeof chartView.timeAtClient === "function"
       ? chartView.timeAtClient(activeAt.x, activeAt.y)
       : null;
-    const stopReplay = () => {
-      const syncChartIds = replaySyncPeersOf(chartId);
-      return chartAction(chartId, () => post(ctx, "/replay/stop", syncChartIds.length ? { chartId, syncChartIds } : { chartId }));
-    };
-    const replayItems: TxMenuItem[] = replaying
-      ? [
-          {
-            id: "replay-pick",
-            label: t("Select replay bar"),
-            onSelect: () => { void stopReplay().then(ok => { if (ok) setUi(panelId, { replayPick: chartId }); }); },
-          },
-          {
-            id: "replay-stop",
-            label: t("Stop replay"),
-            onSelect: () => { void stopReplay(); },
-          },
-        ]
-      : clickTime !== null
-        ? [{
-            id: "replay-from-here",
-            label: t("Replay from here"),
-            onSelect: () => {
-              const syncChartIds = replaySyncPeersOf(chartId);
-              void chartAction(chartId, () => post(ctx, "/replay/start", syncChartIds.length ? { chartId, at: clickTime, syncChartIds } : { chartId, at: clickTime }));
-            },
-          }]
-        : [];
+    const replayItems = buildReplayMenuItems({
+      ctx,
+      panelId,
+      chartId,
+      replaying,
+      clickTime,
+      onWarning: detail => {
+        toast({ id: "chart-replay-sync-warning", title: t("Replay"), detail, tone: "info" });
+      },
+    });
     const hasAlertItem = !replaying && activeAt.price !== undefined && activeAt.price !== null;
     items = [
       ...(hasAlertItem ? [{ id: "alert", label: t("Add alert on {displaySymbol} at {formatPrice}", { displaySymbol: document.instrument.displaySymbol, formatPrice: formatPrice(activeAt.price!, precision) }), icon: "bell" as const,

@@ -122,8 +122,15 @@ class Platform:
 
 
 def context(platform):
-    process = SimpleNamespace(send=lambda header, payload: None, codec=lambda _schema: SimpleNamespace(check=lambda value: value),
-                              module=SimpleNamespace(events={"conversation_changed": SimpleNamespace(payload=None)}))
+    from talyx_sdk.process import Codec
+
+    sent = []
+    platform.events = sent
+    process = SimpleNamespace(
+        send=lambda header, payload: sent.append((header, payload)),
+        codec=lambda schema: Codec(schema) if schema is not None else SimpleNamespace(check=lambda value: value),
+        module=SimpleNamespace(events=dict(agent_entry.module.events)),
+    )
     return SimpleNamespace(module_id="agent", call=platform.call, process=process, run_token=platform.run_token,
                            platform=SimpleNamespace(secret=platform.secret, workspace_folder=platform.workspace_folder),
                            activity=lambda workspace, title, origin=None: Activity())

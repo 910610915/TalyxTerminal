@@ -499,6 +499,8 @@ def source_for(market, instrument: dict, capability: str, *, series: MarketSerie
     if instrument["identityVersion"] == 1 and instrument["venueId"] in registry.entries:
         return instrument["venueId"]
     ranked = registry.rank(instrument, "quotes" if capability == "ticker" else KIND[capability], history=False)
+    if capability == "ticker":
+        ranked = [(sid, row) for sid, row in ranked if row.get("live", "none") != "none"]
     if not ranked:
         raise MarketError("unsupported", t("No source streams {capability} for {symbol}", capability=capability, symbol=instrument['symbol']))
     return ranked[0][0]

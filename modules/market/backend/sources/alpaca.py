@@ -36,6 +36,7 @@ DELAY = 15 * 60 * NS
 
 class AlpacaSource(MeteredSource):
     default_rpm = 200
+    estimated_rows_per_sec = 18_000.0
     id = "alpaca"
     descriptor = {"name": "Alpaca", "sourceIds": ["alpaca"], "kinds": ["bars", "code_history"],
                   "assetClasses": ["equity", "fund"], "credentials": "required", "paid": False,

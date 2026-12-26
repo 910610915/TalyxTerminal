@@ -20,9 +20,9 @@ A script that reads the chart's visible range gets its chart's in its params (``
 from __future__ import annotations
 
 import importlib
-import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -34,6 +34,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
+
+import orjson
 
 os.environ["PYNE_SAVE_SCRIPT_TOML"] = "0"
 
@@ -52,12 +54,18 @@ from modules.chart.backend.pine import signals as pine_signals  # noqa: E402
 from modules.chart.backend.pine.feed import (  # noqa: E402
     TalyxFeed,
     TalyxFeedConfig,
+    cleanup_child_crashes,
     feed_file,
     forming_file,
+    install_security_child_hook,
+    read_child_crash,
     row_line,
 )
-from modules.chart.backend.pine.process import extract_log_error_summary  # noqa: E402
-from modules.chart.backend.pine.symbols import color_param  # noqa: E402
+from modules.chart.backend.pine.symbols import (  # noqa: E402
+    color_param,
+    is_transient_io_error,
+    sec_key,
+)
 
 intrabars.quiet_empty_periods()  # at import, not in main(): the security children import this module too
 
@@ -152,6 +160,8 @@ def install_pynecore_fixes() -> None:
 
         tracked_wait_with_liveness._talyx_wrapped = True
         pyne_security._wait_with_liveness = tracked_wait_with_liveness
+    # 5. Record per-child tracebacks in isolated crash files so errors never scrape shared stderr logs.
+    install_security_child_hook()
 
 
 install_inputs()  # at import too: the security children run the script's inputs as well
@@ -162,6 +172,8 @@ _out = threading.Lock()
 _imports = threading.Lock()
 _owner_lock = threading.Lock()
 _active_owner: tuple[str, int, int] | None = None
+_describe_wait_lock = threading.Lock()
+_describe_waiting = 0
 _forming_lock = threading.Lock()
 _forming_io_locks: dict[str, threading.Lock] = {}
 # key -> (path, row_or_none, dirty, monotonic_version)
@@ -169,15 +181,15 @@ _forming_feeds: dict[str, tuple[Path, list | None, bool, int]] = {}
 _STOP = object()
 _DRAWING_MODULES = (lib.line, lib.label, lib.box, lib.table, lib.polyline, lib.linefill)
 MAX_BARS = 50_000
+RETIRE_DELAY_SECONDS = 60.0
+_SEC_CRASH_RE = re.compile(r"Security process for '([^']+)' died unexpectedly")
 
-
-def _sec_key(scope: str, symbol: str, timeframe: str) -> str:
-    return f"{scope}\x1e{symbol}@{timeframe}" if scope else f"{symbol}@{timeframe}"
-
-
+_sec_key = sec_key
 _protocol = sys.stdout
 FEEDS: Path = Path()
 READY: set[str] = set()  # feeds whose history is written
+FEED_GEN: dict[str, int] = {}  # key -> active immutable generation written on disk
+RETIRED_FILES: deque[tuple[float, str, int, Path]] = deque()
 FAILED: dict[str, str] = {}  # feeds Chart could not supply, and why
 _feeds = threading.Condition()  # READY and FAILED change under it
 MAX_CONTEXTS = 40  # (symbol, timeframe) pairs one script may request: TradingView's limit
@@ -210,18 +222,33 @@ def unlocked():
             runner_context.acquire(context)
 
 
+def _dumps_bytes(value) -> bytes:
+    return orjson.dumps(value, option=orjson.OPT_NON_STR_KEYS)
+
+
+def _dumps_text(value) -> str:
+    return orjson.dumps(value, option=orjson.OPT_NON_STR_KEYS).decode("utf-8")
+
+
 def emit(message: dict, instance: Instance | None = None) -> None:
     """An instance that was stopped says nothing more: a restarted instance keeps its id, and
     its earlier run must not land after the new run's replace (the Host also drops what an earlier
     run of the id wrote before it stopped, by ``run``)."""
     if instance is not None:
         message = {**message, "run": instance.generation}
-    line = json.dumps(message, separators=(",", ":"), allow_nan=False)
+    payload = _dumps_bytes(message) + b"\n"
     with _out:
         if instance is not None and instance.stopped:
             return
-        _protocol.write(line + "\n")
-        _protocol.flush()
+        if hasattr(_protocol, "buffer"):
+            _protocol.buffer.write(payload)
+            _protocol.buffer.flush()
+        elif "b" in getattr(_protocol, "mode", ""):
+            _protocol.write(payload)
+            _protocol.flush()
+        else:
+            _protocol.write(payload.decode("utf-8"))
+            _protocol.flush()
 
 
 def _clear_active_owner(instance: Instance) -> None:
@@ -251,6 +278,14 @@ def _install_running_tracker() -> None:
                         changed = True
                 if changed:
                     emit({"id": thread.instance_id, "op": "running"}, thread)
+            else:
+                cleared = False
+                with _owner_lock:
+                    if _active_owner is not None:
+                        _active_owner = None
+                        cleared = True
+                if cleared:
+                    emit({"op": "idle"})
 
     runner_context.acquire = tracked_acquire
 
@@ -262,20 +297,13 @@ def _unlink_quiet(path: Path) -> None:
         pass
 
 
-_WRITE_RETRY_WINERRORS = frozenset({5, 32, 33})
-
-
-def _is_retryable_io_error(error: OSError) -> bool:
-    return isinstance(error, PermissionError) or getattr(error, "winerror", None) in _WRITE_RETRY_WINERRORS
-
-
 def _write_text_retry(path: Path, text: str, *, attempts: int = 6, base_delay: float = 0.01) -> None:
     for attempt in range(attempts):
         try:
             write_text_atomic(path, text, encoding="utf-8")
             return
         except OSError as error:
-            if not _is_retryable_io_error(error) or attempt + 1 >= attempts:
+            if not is_transient_io_error(error) or attempt + 1 >= attempts:
                 raise
             time.sleep(base_delay * (attempt + 1))
 
@@ -287,20 +315,65 @@ def _append_line_retry(path: Path, line: str, *, attempts: int = 6, base_delay: 
                 stream.write(line)
             return
         except OSError as error:
-            if not _is_retryable_io_error(error) or attempt + 1 >= attempts:
+            if not is_transient_io_error(error) or attempt + 1 >= attempts:
                 raise
             time.sleep(base_delay * (attempt + 1))
 
 
-def _child_crash_summary(limit: int = 2400) -> str:
-    log_path = os.environ.get("TALYX_PINE_LOG")
-    if not log_path:
-        return ""
-    try:
-        data = Path(log_path).read_bytes()
-    except OSError:
-        return ""
-    return extract_log_error_summary(data[-limit:].decode("utf-8", errors="replace").strip())
+def _retire_feed_files(now: float, key: str, gen: int, scope: str, symbol: str, timeframe: str) -> None:
+    if gen <= 0:
+        return
+    retire_at = now + RETIRE_DELAY_SECONDS
+    RETIRED_FILES.append((retire_at, key, gen, feed_file(FEEDS, symbol, timeframe, scope, gen=gen)))
+    RETIRED_FILES.append((retire_at, key, gen, forming_file(FEEDS, symbol, timeframe, scope, gen=gen)))
+
+
+def _reap_retired_files(now: float, instances: dict[str, Instance] | None = None) -> None:
+    if not RETIRED_FILES:
+        return
+    active_pins: set[tuple[str, int]] = set()
+    if instances:
+        for inst in instances.values():
+            for key, gen in inst.need_gens.items():
+                active_pins.add((key, gen))
+    remaining: deque[tuple[float, str, int, Path]] = deque()
+    while RETIRED_FILES:
+        retire_at, key, gen, old_path = RETIRED_FILES.popleft()
+        if retire_at > now:
+            remaining.append((retire_at, key, gen, old_path))
+            continue
+        if (key, gen) in active_pins or (key in READY and FEED_GEN.get(key) == gen):
+            remaining.append((now + 5.0, key, gen, old_path))
+            continue
+        _unlink_quiet(old_path)
+    RETIRED_FILES.extend(remaining)
+
+
+def _enrich_security_crash(msg: str, line_no: int | None, crash_dir: Path, crash_token: str) -> tuple[str, int | None, dict]:
+    """Attach isolated per-child crash details and retry classification when a security child dies."""
+    crash_match = _SEC_CRASH_RE.search(msg)
+    if crash_match is None and not ("Security process" in msg and "died unexpectedly" in msg):
+        return msg, line_no, {}
+    sec_id = crash_match.group(1) if crash_match is not None else None
+    crash = read_child_crash(crash_dir, crash_token, sec_id)
+    deterministic = bool(crash and crash.get("deterministic"))
+    summary = str(crash["summary"]).strip() if crash and crash.get("summary") else ""
+    extra: dict[str, object] = {
+        "securityChildCrash": True,
+        "deterministicScriptError": deterministic,
+    }
+    if summary:
+        extra["securityChildDetail"] = msg
+        msg = summary[:2000]
+        if line_no is None and isinstance(crash, dict) and isinstance(crash.get("line"), int):
+            line_no = crash["line"]
+    return msg, line_no, extra
+
+
+class _SmokeSecurityError(RuntimeError):
+    def __init__(self, message: str, line_no: int | None):
+        super().__init__(message)
+        self.line_no = line_no
 
 
 def _forming_io_lock(key: str) -> threading.Lock:
@@ -329,7 +402,7 @@ def _flush_forming(keys: set[str]) -> None:
                 if row is None:
                     path.unlink(missing_ok=True)
                 else:
-                    write_text_atomic(path, json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+                    write_text_atomic(path, _dumps_text(row) + "\n", encoding="utf-8")
             except OSError:
                 with _forming_lock:
                     cur = _forming_feeds.get(key)
@@ -604,11 +677,47 @@ class Series:
         self.syminfo = syminfo
         self.replay = replay
         self.scope = scope
-        keys = ("time", "closeTime", "open", "high", "low", "close", "volume")
-        self.bars = [dict(zip(keys, values)) for values in zip(*(bars[key] for key in keys))]
+        self.time: list[int] = list(bars["time"])
+        self.close_time: list[int] = list(bars["closeTime"])
+        self.open: list[float] = list(bars["open"])
+        self.high: list[float] = list(bars["high"])
+        self.low: list[float] = list(bars["low"])
+        self.close: list[float] = list(bars["close"])
+        self.volume: list[float | None] = list(bars["volume"])
         self.forming: dict | None = None
         self.forming_seq: int | None = None
         self.instances: dict[str, Instance] = {}
+
+    def _trim(self) -> None:
+        drop = len(self.time) - MAX_BARS
+        if drop > 0:
+            del self.time[:drop]
+            del self.close_time[:drop]
+            del self.open[:drop]
+            del self.high[:drop]
+            del self.low[:drop]
+            del self.close[:drop]
+            del self.volume[:drop]
+
+    def append_bar(self, bar: dict) -> None:
+        self.time.append(bar["time"])
+        self.close_time.append(bar["closeTime"])
+        self.open.append(bar["open"])
+        self.high.append(bar["high"])
+        self.low.append(bar["low"])
+        self.close.append(bar["close"])
+        self.volume.append(bar["volume"])
+        self._trim()
+
+    def append_bars(self, rows: list[dict]) -> None:
+        self.time.extend(row["time"] for row in rows)
+        self.close_time.extend(row["closeTime"] for row in rows)
+        self.open.extend(row["open"] for row in rows)
+        self.high.extend(row["high"] for row in rows)
+        self.low.extend(row["low"] for row in rows)
+        self.close.extend(row["close"] for row in rows)
+        self.volume.extend(row["volume"] for row in rows)
+        self._trim()
 
 
 class Instance(threading.Thread):
@@ -622,15 +731,22 @@ class Instance(threading.Thread):
             instance_id, generation, series, path, root, params  # generation: the Host's run of the id
         self._q_cond = threading.Condition()
         self._q: deque = deque()
-        self.history = list(series.bars)
+        self.hist_time: list[int] = list(series.time)
+        self.hist_close_time: list[int] = list(series.close_time)
+        self.hist_open: list[float] = list(series.open)
+        self.hist_high: list[float] = list(series.high)
+        self.hist_low: list[float] = list(series.low)
+        self.hist_close: list[float] = list(series.close)
+        self.hist_volume: list[float | None] = list(series.volume)
         self.forming = series.forming  # the real-time bar the run starts with, if the market is open
         self.forming_seq = series.forming_seq
-        bar_opens = [bar["time"] for bar in [*self.history, *([self.forming] if self.forming else [])]]
+        bar_opens = [*self.hist_time, *([self.forming["time"]] if self.forming else [])]
         self.range = None if view is None else visible.Range(view, bar_opens)
         self.signals_data = signals_data
         self.signal_ctx = pine_signals.SignalContext(signals_data, bar_opens)
-        self.rows: list[dict] = []
-        self.colors: list[dict] = []
+        self.value_cols: dict[str, list] = {}
+        self.color_cols: dict[str, list] = {}
+        self.row_count: int = 0
         self.times: list[int] = []
         self.drawings = None
         self.overlay = False
@@ -641,6 +757,7 @@ class Instance(threading.Thread):
         self.calc_bars_count: int | None = None
         self.context = None
         self.needs: set[str] = set()  # other (symbol, timeframe) feeds, "SYMBOL@TF"
+        self.need_gens: dict[str, int] = {}  # key -> immutable generation observed on READY
         self.stopped = False
         self._sec_lock = threading.Lock()
         self._sec_states: list[dict] = []
@@ -666,11 +783,36 @@ class Instance(threading.Thread):
                         except (OSError, ValueError, BrokenPipeError):
                             pass
 
-    # Rows and colors are read in this runner's run state, after the runner yielded or before
-    # the feed hands it the next item.
+    # Rows and colors are accumulated directly into columnar lists inside this runner's run state,
+    # eliminating per-bar dict allocation and O(N*K) transposition in ``columns()``.
     def read_row(self, values: dict):
-        self.rows.append({key: number(value) for key, value in values.items()})
-        self.colors.append({key: color_channel(value, lib._plot_meta[key].kind) for key, value in lib._viz_dyn.items()})
+        idx = self.row_count
+        v_cols = self.value_cols
+        for key, value in values.items():
+            col = v_cols.get(key)
+            if col is None:
+                col = [None] * idx
+                v_cols[key] = col
+            col.append(number(value))
+        if len(v_cols) > len(values):
+            for col in v_cols.values():
+                if len(col) == idx:
+                    col.append(None)
+        dyn = lib._viz_dyn
+        c_cols = self.color_cols
+        if dyn or c_cols:
+            plot_meta = lib._plot_meta
+            for key, value in dyn.items():
+                col = c_cols.get(key)
+                if col is None:
+                    col = [None] * idx
+                    c_cols[key] = col
+                col.append(color_channel(value, plot_meta[key].kind))
+            if len(c_cols) > len(dyn):
+                for col in c_cols.values():
+                    if len(col) == idx:
+                        col.append(None)
+        self.row_count = idx + 1
 
     def meta_record(self, meta) -> dict:
         """A meta record as sent: PyneCore's, with the script's na colours as ``NA_COLOR`` (PyneCore drops them like
@@ -687,11 +829,13 @@ class Instance(threading.Thread):
         return record
 
     def columns(self, op: str) -> dict:
-        keys = list(dict.fromkeys(key for row in self.rows for key in row))
-        channels = list(dict.fromkeys(key for row in self.colors for key in row))
-        message = {"id": self.instance_id, "op": op, "time": self.times,
-                   "values": {key: [row.get(key) for row in self.rows] for key in keys},
-                   "colors": {key: [row.get(key) for row in self.colors] for key in channels}}
+        message = {
+            "id": self.instance_id,
+            "op": op,
+            "time": self.times,
+            "values": self.value_cols,
+            "colors": self.color_cols,
+        }
         if op == "replace":
             message["overlay"] = self.overlay
             message["behindChart"] = self.behind_chart
@@ -708,7 +852,7 @@ class Instance(threading.Thread):
             elif drawings != self.drawings:
                 message["drawingChanges"] = drawing_changes(self.drawings, drawings)
             self.drawings = drawings
-        self.rows, self.colors, self.times = [], [], []
+        self.value_cols, self.color_cols, self.times, self.row_count = {}, {}, [], 0
         return message
 
     def feed(self):
@@ -716,9 +860,17 @@ class Instance(threading.Thread):
         (no run-state swap per bar), then lets the other instances take a turn, so a new window
         delays live rows elsewhere by one slice at most. Live bars release it after each bar."""
         held, until = False, 0.0
-        last_history_time = self.history[-1]["time"] if self.history else None
+        h_time = self.hist_time or ()
+        h_close_time = self.hist_close_time or ()
+        h_open = self.hist_open or ()
+        h_high = self.hist_high or ()
+        h_low = self.hist_low or ()
+        h_close = self.hist_close or ()
+        h_volume = self.hist_volume or ()
+        last_history_time = h_time[-1] if h_time else None
+        nan = float("nan")
         try:
-            for bar in self.history:
+            for ts, close_ts, o, h, lo, c, v in zip(h_time, h_close_time, h_open, h_high, h_low, h_close, h_volume):
                 if self.stopped:
                     return
                 if held and time.monotonic() > until:
@@ -728,14 +880,21 @@ class Instance(threading.Thread):
                 elif not held:
                     runner_context.acquire(self.context)
                     held, until = True, time.monotonic() + SLICE_SECONDS
-                intrabars.closing(bar["time"], bar["closeTime"])
-                yield candle(bar, True)
+                intrabars.closing(ts, close_ts)
+                yield OHLCV(timestamp=ts, open=o, high=h, low=lo, close=c,
+                            volume=nan if v is None else v, is_closed=True)
         finally:
             if held:
                 runner_context.release()
         if last_history_time is not None:
             self.signal_ctx.mark_closed(last_history_time)
-        self.history = None
+        self.hist_time = []
+        self.hist_close_time = []
+        self.hist_open = []
+        self.hist_high = []
+        self.hist_low = []
+        self.hist_close = []
+        self.hist_volume = []
         LIVE.add(self)
         yield LIVE_TRANSITION
         if self.forming is not None:
@@ -923,14 +1082,21 @@ class Instance(threading.Thread):
             return self._q.popleft()
 
     def give_way(self) -> None:
-        """Between history slices: real-time bars waiting elsewhere are handled first (the lock
-        is not fair, so this thread would otherwise take it straight back), for one slice at most."""
+        """Between history slices: real-time bars and pending catalog describes are handled first
+        (the lock is not fair, so this thread would otherwise take it straight back), for one slice at most."""
         until = time.monotonic() + SLICE_SECONDS
-        while time.monotonic() < until and any(other.queued != other.done for other in list(LIVE)):
+        while time.monotonic() < until and (
+            _describe_waiting > 0 or any(other.queued != other.done for other in list(LIVE))
+        ):
             time.sleep(0.001)
+
+    @property
+    def crash_token(self) -> str:
+        return f"{self.instance_id}-{self.generation}"
 
     def run(self):
         bars = self.feed()
+        crash_dir = FEEDS / "_crashes"
         try:
             info = self.series.syminfo
             syminfo = SymInfo(prefix=info["prefix"], description=info["description"], ticker=info["ticker"],
@@ -938,25 +1104,27 @@ class Instance(threading.Thread):
                               type=info["type"], mintick=info["mintick"], pricescale=info["pricescale"],
                               pointvalue=1, mincontract=1, opening_hours=[], session_starts=[], session_ends=[],
                               timezone=info["timezone"])
-            history_through = self.history[-1]["closeTime"] if self.history else 0
+            history_through = self.hist_close_time[-1] if self.hist_close_time else 0
             provider = TalyxFeed(config=TalyxFeedConfig(
                 directory=str(FEEDS), history_through=history_through,
-                replay=self.series.replay, scope=self.series.scope))
+                replay=self.series.replay, scope=self.series.scope,
+                crash_dir=str(crash_dir), crash_token=self.crash_token))
             provider.history_ends_dataset = self.forming is None  # a closed market: its last bar is islast
             # Pine's last_bar_index and last_bar_time on historical bars: the dataset's last bar (the real-time
             # one when the market is open); PyneCore's live run would report each bar as its own last.
             last = {}
-            if self.history:
-                final = self.forming or self.history[-1]
-                last = {"last_bar_time": final["time"],
-                        "last_bar_index": len(self.history) - (0 if self.forming else 1)}
+            if self.hist_time:
+                final_time = self.forming["time"] if self.forming is not None else self.hist_time[-1]
+                last = {"last_bar_time": final_time,
+                        "last_bar_index": len(self.hist_time) - (0 if self.forming else 1)}
             intrabars.serve(provider)
             visible.use(self.range)
             pine_signals.use(self.signal_ctx)
             with isolated(self.root):
-                # Children warm up over the chart's whole window, not PyneCore's default 500 bars.
-                start = datetime.fromtimestamp(self.history[0]["time"] / 1000, UTC).replace(tzinfo=None) \
-                    if self.history else None
+                # Children warm up over the chart's whole window (or the script's calc_bars_count tail below),
+                # not PyneCore's default 500 bars.
+                start = datetime.fromtimestamp(self.hist_time[0] / 1000, UTC).replace(tzinfo=None) \
+                    if self.hist_time else None
                 runner = ScriptRunner(self.path, bars, syminfo, inputs=self.params, live=True,
                                       lossless_prices=True, lossless_volume=True, chart_provider_name="talyx",
                                       chart_provider_instance=provider, time_from=start, **last)
@@ -967,6 +1135,33 @@ class Instance(threading.Thread):
                 self.precision = runner.script.precision
                 raw_calc_bars = getattr(runner.script, "calc_bars_count", None)
                 self.calc_bars_count = int(raw_calc_bars) if isinstance(raw_calc_bars, int) and raw_calc_bars > 0 else None
+                if (
+                    self.calc_bars_count is not None
+                    and self.hist_time
+                    and getattr(runner, "_script_timeframe", None) is None
+                ):
+                    hist_len = len(self.hist_time)
+                    total_bars = hist_len + (1 if self.forming is not None else 0)
+                    if total_bars > self.calc_bars_count:
+                        skip = min(hist_len, total_bars - self.calc_bars_count)
+                        if skip > 0:
+                            self.hist_time = self.hist_time[skip:]
+                            self.hist_close_time = self.hist_close_time[skip:]
+                            self.hist_open = self.hist_open[skip:]
+                            self.hist_high = self.hist_high[skip:]
+                            self.hist_low = self.hist_low[skip:]
+                            self.hist_close = self.hist_close[skip:]
+                            self.hist_volume = self.hist_volume[skip:]
+                            first_ms = (
+                                self.hist_time[0]
+                                if self.hist_time
+                                else (self.forming["time"] if self.forming is not None else 0)
+                            )
+                            runner._time_from = datetime.fromtimestamp(first_ms / 1000, UTC).replace(tzinfo=None)
+                            runner.last_bar_index = total_bars - skip - 1
+                            sliced_opens = [*self.hist_time, *([self.forming["time"]] if self.forming is not None else [])]
+                            self.signal_ctx = pine_signals.SignalContext(self.signals_data, sliced_opens)
+                            pine_signals.use(self.signal_ctx)
                 # Every context's child follows the chart's observations (TALYX's patch).
                 modules = [runner.script_module, *(sys.modules[main.__module__] for _title, main
                                                   in script._registered_libraries if main.__module__ in sys.modules)]
@@ -980,29 +1175,25 @@ class Instance(threading.Thread):
                     self.times.append(result[0].timestamp)
                     self.read_row(result[1])
         except BaseException as error:  # a script's error ends this instance only
+            extra: dict = {}
             if isinstance(error, MissingData):
                 msg = str(error)[:2000]
                 line_no, rel_file = None, None
             else:
                 msg, line_no, rel_file = _format_script_error(error, self.path, self.root)
-                if "died unexpectedly" in msg or "exit code" in msg:
-                    try:
-                        sys.stderr.flush()
-                    except OSError:
-                        pass
-                    summary = _child_crash_summary()
-                    if summary and summary not in msg:
-                        msg = f"{msg} — {summary}"[:2000]
+                msg, line_no, extra = _enrich_security_crash(msg, line_no, crash_dir, self.crash_token)
             emit({"id": self.instance_id, "op": "error",
                   "code": "missing_data" if isinstance(error, MissingData) else "script_error",
                   "message": msg,
                   "line": line_no,
+                  **extra,
                   **({"errorFile": rel_file} if rel_file else {}),
                   **({"series": error.series} if isinstance(error, MissingData) and error.series else {})}, self)
         finally:
             bars.close()  # here, not when the collector gets to it in another thread: a run that stopped holds no lock
             pine_signals.use(None)
             _clear_active_owner(self)
+            cleanup_child_crashes(crash_dir, self.crash_token)
             with self._sec_lock:
                 self._sec_states.clear()
             LIVE.discard(self)
@@ -1027,10 +1218,10 @@ class Instance(threading.Thread):
         if emitted:
             _clear_active_owner(self)
 
-    def need(self, symbol: str, timeframe: str) -> None:
+    def need(self, symbol: str, timeframe: str) -> int:
         """Another symbol's or timeframe's bars, when PyneCore resolves a context: Chart is asked
         and this instance's thread waits until they are written, Chart says why it cannot
-        supply them, or the time runs out."""
+        supply them, or the time runs out. Returns the active immutable generation."""
         scope = self.series.scope
         key = _sec_key(scope, symbol, timeframe)
         if key not in self.needs and len(self.needs) >= MAX_CONTEXTS:
@@ -1053,6 +1244,9 @@ class Instance(threading.Thread):
                     raise MissingData(f"request.security({symbol!r}, {timeframe!r}): Market sent no bars within "
                                       f"{NEED_SECONDS:.0f} seconds", [symbol, timeframe, "no_bars", round(NEED_SECONDS)])
                 _feeds.wait(deadline - time.monotonic())
+            gen = FEED_GEN.get(key, 0)
+            self.need_gens[key] = gen
+            return gen
 
     def stop(self):
         with _out:
@@ -1097,15 +1291,22 @@ def input_value(value):
 
 
 def describe(path: Path, root: Path | None) -> dict:
-    with isolated(root):
-        # PyneCore collects inputs in one module dict and clears it in the indicator decorator; a script whose
-        # request.security reads history (``close[1]``) leaves its inputs there after that, and the next script described
-        # in this process listed them as its own.
-        script.inputs.clear()
-        try:
-            declaration = import_script(path).main.script
-        finally:
+    global _describe_waiting
+    with _describe_wait_lock:
+        _describe_waiting += 1
+    try:
+        with isolated(root):
+            # PyneCore collects inputs in one module dict and clears it in the indicator decorator; a script whose
+            # request.security reads history (``close[1]``) leaves its inputs there after that, and the next script described
+            # in this process listed them as its own.
             script.inputs.clear()
+            try:
+                declaration = import_script(path).main.script
+            finally:
+                script.inputs.clear()
+    finally:
+        with _describe_wait_lock:
+            _describe_waiting = max(0, _describe_waiting - 1)
 
     def options(value):
         # An enum input without options offers every member (Pine's input.enum)
@@ -1132,9 +1333,10 @@ def _smoke_tf_ms(tf: str) -> int:
     text = str(tf or "").strip()
     if text.isdigit():
         return max(60_000, int(text) * 60_000)
-    if len(text) >= 2 and text[:-1].isdigit():
-        n = max(1, int(text[:-1]))
-        unit = text[-1]
+    match = re.fullmatch(r"(\d+)(mo|[smhdwySMHDWY])", text)
+    if match:
+        n = max(1, int(match.group(1)))
+        unit = match.group(2)
         if unit in {"s", "S"}:
             return n * 1_000
         if unit == "m":
@@ -1145,15 +1347,19 @@ def _smoke_tf_ms(tf: str) -> int:
             return n * 86_400_000
         if unit in {"w", "W"}:
             return n * 7 * 86_400_000
-        if unit == "M":
+        if unit in {"mo", "M"}:
             return n * 30 * 86_400_000
+        if unit in {"y", "Y"}:
+            return n * 365 * 86_400_000
     upper = text.upper()
     if upper == "D":
         return 86_400_000
     if upper == "W":
         return 7 * 86_400_000
-    if text == "M":
+    if text in {"M", "mo"}:
         return 30 * 86_400_000
+    if upper == "Y":
+        return 365 * 86_400_000
     return SMOKE_STEP_MS
 
 
@@ -1264,11 +1470,13 @@ def smoke(path: Path, root: Path | None) -> dict:
                     row_line("c", {"time": ts, "closeTime": close_ts, "open": o, "high": h, "low": lo, "close": c, "volume": v})
                     for ts, close_ts, o, h, lo, c, v in rows
                 ]
-                write_text_atomic(target, "".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+                write_text_atomic(target, "".join(_dumps_text(line) + "\n" for line in lines), encoding="utf-8")
 
+            smoke_crash_dir = smoke_path / "_crashes"
             thread.need = smoke_need
             provider = TalyxFeed(config=TalyxFeedConfig(
                 directory=str(smoke_path), history_through=times[-1] + SMOKE_STEP_MS, replay=False,
+                crash_dir=str(smoke_crash_dir), crash_token="smoke",
             ))
             provider.history_ends_dataset = False
             intrabars.serve(provider)
@@ -1305,16 +1513,27 @@ def smoke(path: Path, root: Path | None) -> dict:
                             color_channel(raw_col, lib._plot_meta[key].kind)
                         if lib._plot_meta_new:
                             meta_records = [_scrub_json(viz.serialize_meta(meta)) for meta in lib._plot_meta.values()]
-                            json.dumps(meta_records, separators=(",", ":"), allow_nan=False)
+                            _dumps_bytes(meta_records)
                             lib._plot_meta_new.clear()
                 with runner_context.inside(runner._talyx_context):
                     meta_records = [_scrub_json(viz.serialize_meta(meta)) for meta in lib._plot_meta.values()]
-                    json.dumps(meta_records, separators=(",", ":"), allow_nan=False)
+                    _dumps_bytes(meta_records)
                     if any(module._registry for module in _DRAWING_MODULES):
                         snapshot = _scrub_json(viz.drawings_snapshot())
-                        snapshot.pop("t", None)
-                        json.dumps(snapshot, separators=(",", ":"), allow_nan=False)
-                        drawings_summary = {family: len(items) for family, items in snapshot.items() if items}
+                        if isinstance(snapshot, dict):
+                            snapshot.pop("t", None)
+                            _dumps_bytes(snapshot)
+                            drawings_summary = {
+                                str(family): len(items)
+                                for family, items in snapshot.items()
+                                if isinstance(items, list) and items
+                            }
+            except BaseException as error:
+                msg, line_no, _rel = _format_script_error(error, path, root)
+                enriched_msg, enriched_line, extra = _enrich_security_crash(msg, line_no, smoke_crash_dir, "smoke")
+                if extra:
+                    raise _SmokeSecurityError(enriched_msg, enriched_line) from error
+                raise
             finally:
                 run_it.close()
                 bars_gen.close()
@@ -1333,6 +1552,68 @@ def smoke(path: Path, root: Path | None) -> dict:
         pine_signals.use(None)
 
 
+def _replace_secondary_feed(
+    message: dict,
+    instances: dict[str, Instance],
+) -> None:
+    """Publish a secondary feed replacement into a brand-new immutable generation file and restart stale readers."""
+    _reap_retired_files(time.monotonic(), instances)
+    scope = str(message.get("scope") or "")
+    symbol, timeframe = message["symbol"], message["timeframe"]
+    key = _sec_key(scope, symbol, timeframe)
+    prev_gen = FEED_GEN.get(key, 0)
+    new_gen = prev_gen + 1
+    path = feed_file(FEEDS, symbol, timeframe, scope, gen=new_gen)
+    fpath = forming_file(FEEDS, symbol, timeframe, scope, gen=new_gen)
+    lines = [["h", message["file"], message["count"]], *(row_line("c", bar) for bar in message["tail"])]
+    try:
+        _write_text_retry(path, "".join(_dumps_text(line) + "\n" for line in lines))
+    except OSError as exc:
+        sys.stderr.write(f"Pine worker failed to write secondary feed {path.name}: {exc}\n")
+        sys.stderr.flush()
+        with _feeds:
+            READY.discard(key)
+            FAILED[key] = f"Failed to write secondary feed cache ({exc})"
+            _feeds.notify_all()
+        return
+    with _forming_io_lock(key):
+        if message["forming"] is not None:
+            frow = row_line("f", message["forming"])
+            with _forming_lock:
+                prev = _forming_feeds.get(key)
+                ver = (prev[3] + 1) if prev is not None else 1
+                _forming_feeds[key] = (fpath, frow, False, ver)
+            try:
+                _write_text_retry(fpath, _dumps_text(frow) + "\n")
+            except OSError:
+                with _forming_lock:
+                    cur = _forming_feeds.get(key)
+                    if cur is not None and cur[3] == ver:
+                        _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
+        else:
+            with _forming_lock:
+                _forming_feeds.pop(key, None)
+            _unlink_quiet(fpath)
+    with _feeds:
+        FEED_GEN[key] = new_gen
+        FAILED.pop(key, None)
+        READY.add(key)
+        stale = [
+            inst
+            for inst in instances.values()
+            if inst.need_gens.get(key) is not None
+            and inst.need_gens[key] < new_gen
+            and (scope != "" or not inst.series.replay)
+        ]
+        _feeds.notify_all()
+    _retire_feed_files(time.monotonic(), key, prev_gen, scope, symbol, timeframe)
+    for inst in stale:
+        emit({"id": inst.instance_id, "op": "needs_restart", "reason": "secondary_replaced"}, inst)
+        inst.stop()
+        instances.pop(inst.instance_id, None)
+        inst.series.instances.pop(inst.instance_id, None)
+
+
 def main() -> None:
     global FEEDS
     sys.setswitchinterval(0.0005)
@@ -1349,24 +1630,26 @@ def main() -> None:
     FEEDS = Path(sys.argv[1])
     shutil.rmtree(FEEDS, ignore_errors=True)  # an earlier process's feeds: this one is handed each again
     FEEDS.mkdir(parents=True, exist_ok=True)
+    os.environ["TALYX_PINE_CRASH_DIR"] = str(FEEDS / "_crashes")
     for site in reversed(sys.argv[2:]):
         sys.path.insert(0, site)
     ready = READY
     series: dict[str, Series] = {}
     instances: dict[str, Instance] = {}
-    stopping_by_need: dict[str, list[Instance]] = {}
     # The protocol moves off the standard handles: on Windows a pending read on the stdin pipe
     # blocks every child process creation (request.security children would hang), and scripts'
     # prints never reach the protocol.
     global _protocol
-    commands = os.fdopen(os.dup(0), "r", encoding="utf-8")
-    _protocol = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    commands = os.fdopen(os.dup(0), "rb")
+    _protocol = os.fdopen(os.dup(1), "wb")
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     emit({"op": "ready"})
     for line in commands:
-        message = json.loads(line)
+        if RETIRED_FILES:
+            _reap_retired_files(time.monotonic(), instances)
+        message = orjson.loads(line)
         op = message["op"]
         if op == "series":
             old = series.pop(message["series"], None)
@@ -1401,14 +1684,14 @@ def main() -> None:
                 else:
                     event_time = message.get("eventTime")
                     target = instance.series
-                    can_forming = (
-                        target.forming is not None
+                    forming = target.forming
+                    if (
+                        forming is not None
                         and event_time is not None
-                        and event_time >= target.forming["time"]
-                    )
-                    if can_forming:
+                        and event_time >= forming["time"]
+                    ):
                         instance.push_signal_forming(
-                            target.forming,
+                            forming,
                             target.forming_seq,
                             updated_signals,
                             delta=bool(message.get("delta")),
@@ -1420,9 +1703,7 @@ def main() -> None:
             target = series[message["series"]]
             bar, closed, seq = message["bar"], message["closed"], message.get("seq")
             if closed:
-                target.bars.append(bar)
-                if len(target.bars) > MAX_BARS:
-                    del target.bars[:-MAX_BARS]
+                target.append_bar(bar)
                 target.forming = None
                 target.forming_seq = None
             else:
@@ -1434,9 +1715,7 @@ def main() -> None:
             target = series[message["series"]]
             rows = message["bars"]
             if rows:
-                target.bars.extend(rows)
-                if len(target.bars) > MAX_BARS:
-                    del target.bars[:-MAX_BARS]
+                target.append_bars(rows)
                 target.forming = None
                 target.forming_seq = None
                 for instance in target.instances.values():
@@ -1446,103 +1725,68 @@ def main() -> None:
             if instance is not None:
                 instance.series.instances.pop(instance.instance_id, None)
                 instance.stop()
-                for need_key in list(instance.needs):
-                    stopping_by_need.setdefault(need_key, []).append(instance)
         elif op == "drop":
             dropped = series.pop(message["series"], None)
             for instance in dropped.instances.values() if dropped else ():
                 instances.pop(instance.instance_id, None)
                 instance.stop()
-                for need_key in list(instance.needs):
-                    stopping_by_need.setdefault(need_key, []).append(instance)
         elif op == "feed":
-            # Another symbol's or timeframe's bars: the whole history ("replace": the Host's history
-            # file, then the bars after it) or one bar. Forming ticks stay in memory and flush lazily
-            # to a single companion file before an instance observes them, avoiding command-thread I/O.
-            scope = str(message.get("scope") or "")
-            symbol, timeframe = message["symbol"], message["timeframe"]
-            path = feed_file(FEEDS, symbol, timeframe, scope)
-            fpath = forming_file(FEEDS, symbol, timeframe, scope)
-            key = _sec_key(scope, symbol, timeframe)
+            # Another symbol's or timeframe's bars: each replace writes a new immutable generation file
+            # so active children never race an in-place overwrite. Forming ticks flush lazily per generation.
             if message["kind"] == "replace":
-                # Give any stopped instances referencing this secondary feed a brief grace period to close child readers before replacing the file.
-                draining = stopping_by_need.pop(key, ())
-                for old_inst in draining:
-                    if old_inst.is_alive():
-                        old_inst.join(timeout=0.5)
-                lines = [["h", message["file"], message["count"]], *(row_line("c", bar) for bar in message["tail"])]
-                try:
-                    _write_text_retry(path, "".join(json.dumps(line) + "\n" for line in lines))
-                except OSError as exc:
-                    sys.stderr.write(f"Pine worker failed to write secondary feed {path.name}: {exc}\n")
-                    sys.stderr.flush()
-                    with _feeds:
-                        ready.discard(key)
-                        FAILED[key] = f"Failed to write secondary feed cache ({exc})"
-                        _feeds.notify_all()
-                    continue
-                with _forming_io_lock(key):
-                    if message["forming"] is not None:
-                        frow = row_line("f", message["forming"])
-                        with _forming_lock:
-                            prev = _forming_feeds.get(key)
-                            ver = (prev[3] + 1) if prev is not None else 1
-                            _forming_feeds[key] = (fpath, frow, False, ver)
-                        try:
-                            _write_text_retry(fpath, json.dumps(frow, separators=(",", ":"), allow_nan=False) + "\n")
-                        except OSError:
-                            with _forming_lock:
-                                cur = _forming_feeds.get(key)
-                                if cur is not None and cur[3] == ver:
-                                    _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
-                    else:
-                        with _forming_lock:
-                            _forming_feeds.pop(key, None)
-                        _unlink_quiet(fpath)
-                with _feeds:
-                    FAILED.pop(key, None)
-                    ready.add(key)
-                    _feeds.notify_all()
-            elif message["closed"]:
-                bar = message["bar"]
-                try:
-                    _append_line_retry(path, json.dumps(row_line("c", bar)) + "\n")
-                except OSError as exc:
-                    sys.stderr.write(f"Pine worker failed to append secondary bar to {path.name}: {exc}\n")
-                    sys.stderr.flush()
-                    continue
-                with _forming_io_lock(key):
-                    clear_file = False
-                    ver = 0
-                    with _forming_lock:
-                        cur = _forming_feeds.get(key)
-                        if cur is not None and cur[1] is not None and cur[1][1] <= bar["time"]:
-                            ver = cur[3] + 1
-                            _forming_feeds[key] = (fpath, None, False, ver)
-                            clear_file = True
-                    if clear_file:
-                        try:
-                            fpath.unlink(missing_ok=True)
-                        except OSError:
-                            with _forming_lock:
-                                cur = _forming_feeds.get(key)
-                                if cur is not None and cur[3] == ver:
-                                    _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
+                _replace_secondary_feed(message, instances)
             else:
-                frow = row_line("f", message["bar"])
-                with _forming_lock:
-                    prev = _forming_feeds.get(key)
-                    ver = (prev[3] + 1) if prev is not None else 1
-                    _forming_feeds[key] = (fpath, frow, True, ver)
+                scope = str(message.get("scope") or "")
+                symbol, timeframe = message["symbol"], message["timeframe"]
+                key = _sec_key(scope, symbol, timeframe)
+                gen = FEED_GEN.get(key, 0)
+                if gen <= 0:
+                    continue
+                path = feed_file(FEEDS, symbol, timeframe, scope, gen=gen)
+                fpath = forming_file(FEEDS, symbol, timeframe, scope, gen=gen)
+                if message["closed"]:
+                    bar = message["bar"]
+                    try:
+                        _append_line_retry(path, _dumps_text(row_line("c", bar)) + "\n")
+                    except OSError as exc:
+                        sys.stderr.write(f"Pine worker failed to append secondary bar to {path.name}: {exc}\n")
+                        sys.stderr.flush()
+                        continue
+                    with _forming_io_lock(key):
+                        clear_file = False
+                        ver = 0
+                        with _forming_lock:
+                            cur = _forming_feeds.get(key)
+                            if cur is not None and cur[1] is not None and cur[1][1] <= bar["time"]:
+                                ver = cur[3] + 1
+                                _forming_feeds[key] = (fpath, None, False, ver)
+                                clear_file = True
+                        if clear_file:
+                            try:
+                                fpath.unlink(missing_ok=True)
+                            except OSError:
+                                with _forming_lock:
+                                    cur = _forming_feeds.get(key)
+                                    if cur is not None and cur[3] == ver:
+                                        _forming_feeds[key] = (cur[0], cur[1], True, cur[3])
+                else:
+                    frow = row_line("f", message["bar"])
+                    with _forming_lock:
+                        prev = _forming_feeds.get(key)
+                        ver = (prev[3] + 1) if prev is not None else 1
+                        _forming_feeds[key] = (fpath, frow, True, ver)
         elif op == "feed_drop":
-            # The Host let the feed go (its file stays until a new history replaces it): a run that asks
+            # The Host let the feed go (its file stays until retired after grace or replaced): a run that asks
             # for it again waits for that history.
             scope = str(message.get("scope") or "")
-            key = _sec_key(scope, message["symbol"], message["timeframe"])
+            symbol, timeframe = message["symbol"], message["timeframe"]
+            key = _sec_key(scope, symbol, timeframe)
             with _feeds:
                 ready.discard(key)
+                prev_gen = FEED_GEN.get(key, 0)
             with _forming_lock:
                 _forming_feeds.pop(key, None)
+            _retire_feed_files(time.monotonic(), key, prev_gen, scope, symbol, timeframe)
         elif op == "feed_failed":
             # Chart cannot supply a feed: instances waiting for it fail with why, running ones too.
             scope = str(message.get("scope") or "")
@@ -1579,6 +1823,8 @@ def main() -> None:
             def _run_smoke(req=request_id, path=script_path, project_root=root):
                 try:
                     emit({"reply": req, "ok": smoke(path, project_root)})
+                except _SmokeSecurityError as error:
+                    emit({"reply": req, "error": str(error), "line": error.line_no})
                 except BaseException as error:  # runtime failure during synthetic smoke run
                     msg, line_no, rel_file = _format_script_error(error, path, project_root)
                     emit({"reply": req, "error": msg, "line": line_no,

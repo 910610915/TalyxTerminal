@@ -8,7 +8,7 @@ from functools import lru_cache
 import orjson
 from talyx_sdk.i18n import t
 
-from . import calendars, derived, library
+from . import calendars, capabilities, derived, library
 from .common import MarketError
 from .public_data import PublicData, columns, iso, local_day, make_series
 from .public_identity import fits, instant, offset
@@ -53,7 +53,63 @@ def clocks(value, fields):
     return value
 
 
-def table_page(entries, request):
+def _coverage_page(entries, request, caps_map: dict[str, dict]):
+    """Build a coverage first page attaching full ``capabilities`` when it fits 18 KB, or per-page capabilities."""
+    names = list(dict.fromkeys(key for row in entries for key in row if not key.startswith("_")))
+    base_shell = {
+        "columns": columns(names),
+        "meta": [],
+        "total": len(entries),
+        "rows": [],
+        "nextCursor": None,
+    }
+    if not entries:
+        if fits({**base_shell, "capabilities": caps_map}):
+            return {**base_shell, "capabilities": caps_map}
+        bounded: dict[str, dict] = {}
+        for iid, cap in caps_map.items():
+            bounded[iid] = cap
+            if not fits({**base_shell, "capabilities": bounded}):
+                bounded.pop(iid, None)
+                break
+        return {**base_shell, "capabilities": bounded}
+
+    first_row = [entries[0].get(name) for name in names]
+    first_cursor = str(1) if len(entries) > 1 else None
+    if fits({**base_shell, "rows": [first_row], "nextCursor": first_cursor, "capabilities": caps_map}):
+        return table_page(entries, request, extra={"capabilities": caps_map})
+
+    page_caps: dict[str, dict] = {}
+    result = {**base_shell, "rows": [], "capabilities": page_caps}
+    limit = request.get("limit", len(entries))
+    for entry in entries[:limit]:
+        row = [entry.get(name) for name in names]
+        iid = entry.get("instrumentId")
+        added_cap = False
+        if iid and iid in caps_map and iid not in page_caps:
+            page_caps[iid] = caps_map[iid]
+            added_cap = True
+        result["rows"].append(row)
+        if not fits({**result, "nextCursor": str(len(result["rows"]))}):
+            result["rows"].pop()
+            if added_cap:
+                page_caps.pop(iid, None)
+            if not result["rows"]:
+                if page_caps:
+                    page_caps.clear()
+                    result["rows"].append(row)
+                    if not fits({**result, "nextCursor": str(len(result["rows"]))}):
+                        result["rows"].pop()
+                        raise MarketError("too_large", t("The first row does not fit a page"))
+                else:
+                    raise MarketError("too_large", t("The first row does not fit a page"))
+            break
+    end = len(result["rows"])
+    result["nextCursor"] = str(end) if end < len(entries) else None
+    return result
+
+
+def table_page(entries, request, *, extra: dict | None = None):
     start = offset(request)
     names = list(dict.fromkeys(key for row in entries for key in row if not key.startswith("_")))
     result = {
@@ -62,6 +118,7 @@ def table_page(entries, request):
         "total": len(entries),
         "rows": [],
         "nextCursor": None,
+        **(extra or {}),
     }
     for entry in entries[start : start + request.get("limit", len(entries))]:
         result["rows"].append([entry.get(name) for name in names])
@@ -214,12 +271,16 @@ class PublicActions(PublicData):
     async def coverage(self, request):
         entries = []
         data = request.get("data")
+        extra: dict | None = None
         if request.get("symbols"):
+            env = request.get("environment", "production")
+            resolved_records: dict[str, dict] = {}
             for symbol in request["symbols"]:
-                record = await self.record(symbol, environment=request.get("environment", "production"))
+                record = await self.record(symbol, environment=env)
+                resolved_records.setdefault(record["instrumentId"], record)
                 label = await in_worker(self.spelling, record)
                 if data is None or data not in KINDS:
-                    params = {"instrument": record, "environment": request.get("environment", "production")}
+                    params = {"instrument": record, "environment": env}
                     if data:
                         params["capabilities"] = ["ohlcv" if data == "bars" else data]
                     response = await self.market.data.coverage(params)
@@ -251,6 +312,14 @@ class PublicActions(PublicData):
                                 **clocks(row, {"start", "end"}),
                             }
                         )
+            if offset(request) == 0:
+                caps_map = await in_worker(
+                    lambda: {
+                        iid: capabilities.instrument_coverage_summary(self.market, rec, environment=env)
+                        for iid, rec in resolved_records.items()
+                    }
+                )
+                return _coverage_page(entries, request, caps_map)
         elif data == "members":
             info = await self.market.research.describe({"kinds": ["members"]})
             for index in info["indices"]:
@@ -274,22 +343,41 @@ class PublicActions(PublicData):
                 self.market,
                 {**request, "kind": "ohlcv" if data == "bars" else data},
             )
-        return table_page(entries, request)
+        return table_page(entries, request, extra=extra)
 
     async def research(self, request):
         data_kind = request["data"]
         if data_kind in ("sectors", "breadth", "crypto_categories", "crypto_global"):
             return await self._board_research(request)
+        fmt = request.get("format", "rows")
+        if fmt == "file" and "cursor" in request:
+            raise MarketError("invalid_input", t("A file contains the full selection; omit cursor"))
+        fin_only = {"metrics", "periodKinds", "scope", "includeRevisions"}
+        if fin_only.intersection(request) and data_kind != "financials":
+            raise MarketError(
+                "invalid_input",
+                t("metrics, periodKinds, scope, and includeRevisions apply only to financials"),
+            )
         params = {
-            k: request[k] for k in ("market", "metrics", "periodKinds", "fill") if k in request
+            k: request[k]
+            for k in (
+                "market",
+                "metrics",
+                "periodKinds",
+                "scope",
+                "includeRevisions",
+                "includePrior",
+                "pitMode",
+                "source",
+                "fill",
+            )
+            if k in request
         }
-        params["kind"] = request["data"]
-        if ("metrics" in request or "periodKinds" in request) and request["data"] != "financials":
-            raise MarketError("invalid_input", t("metrics and periodKinds apply only to financials"))
+        params["kind"] = data_kind
         records = [await self.record(s) for s in request.get("symbols", [])]
         if request.get("index"):
             index = await self.record(request["index"]["symbol"])
-            if request["data"] == "members":
+            if data_kind == "members":
                 params["index"] = index
             else:
                 records = [record for record, _, _ in await self.selections(request)]
@@ -314,6 +402,8 @@ class PublicActions(PublicData):
                 }
                 for record in records
             }
+        if fmt == "file":
+            return await self._research_file(data_kind, request, params)
         params.update(limit=request.get("limit", 1000), cursor=request.get("cursor"))
         page = await self.market.research.read(params)
         lookup = {r["instrumentId"]: r for r in records}
@@ -326,15 +416,15 @@ class PublicActions(PublicData):
                 lookup[identity] = self.identity.record(identity)
             record = lookup.get(identity)
             # A member no instrument maps to is named by the code it was listed under.
-            row["symbol"] = self.spelling(record) if record else row["code"] if request["data"] == "members" else None
-            if request["data"] == "members":
+            row["symbol"] = self.spelling(record) if record else row["code"] if data_kind == "members" else None
+            if data_kind == "members":
                 row["name"] = record.get("name") if record else None
             zone = record["calendarId"] if record else calendar
             for key in ("exDate", "recordDate", "payDate", "periodEnd", "date", "from", "until"):
                 if row.get(key) and str(row[key]).isdigit():
-                    if request["data"] == "members":
+                    if data_kind == "members":
                         row[key] = local_day(int(row[key]) - int(key == "until"), calendar)
-                    elif request["data"] == "classification":
+                    elif data_kind == "classification":
                         row[key] = local_day(int(row[key]) - int(key == "until"), zone)
                     else:
                         row[key] = local_day(row[key], zone)
@@ -349,7 +439,7 @@ class PublicActions(PublicData):
             + ["symbol"]
         )
         result = {
-            "data": request["data"],
+            "data": data_kind,
             "columns": columns(fields, {"weight": "percent"}),
             "rows": [],
             "nextCursor": page["nextCursor"],
@@ -371,6 +461,123 @@ class PublicActions(PublicData):
                 "too_large", t("Research metadata is too large for a page; narrow the selection")
             )
         return result
+
+    async def _research_file(self, data_kind: str, request: dict, params: dict) -> dict:
+        """Materialize full research query as one deterministic Parquet file with ``talyx.research.meta``."""
+        import pyarrow as pa
+
+        from .research import COLUMNS
+
+        page = await self.market.research.read({**params, "_allRows": True})
+        raw_rows = page["rows"]
+
+        def _build_table() -> pa.Table:
+            if data_kind == "financials":
+                schema = pa.schema([
+                    ("instrumentId", pa.string()),
+                    ("sourceId", pa.string()),
+                    ("metric", pa.string()),
+                    ("periodEnd", pa.int64()),
+                    ("periodKind", pa.string()),
+                    ("value", pa.float64()),
+                    ("unit", pa.string()),
+                    ("currency", pa.string()),
+                    ("knownAt", pa.int64()),
+                    ("revision", pa.int64()),
+                    ("scope", pa.string()),
+                ])
+                ordered = sorted(
+                    raw_rows,
+                    key=lambda r: (
+                        str(r.get("instrumentId") or ""),
+                        str(r.get("metric") or ""),
+                        int(r["periodEnd"]),
+                        str(r.get("periodKind") or ""),
+                        int(r["knownAt"]),
+                        int(r.get("revision") or 0),
+                        str(r.get("_sourceId") or r.get("sourceId") or ""),
+                    ),
+                )
+                if ordered:
+                    tbl = pa.table({
+                        "instrumentId": pa.array([str(r.get("instrumentId") or "") for r in ordered], type=pa.string()),
+                        "sourceId": pa.array([str(r.get("_sourceId") or r.get("sourceId") or "") for r in ordered], type=pa.string()),
+                        "metric": pa.array([str(r["metric"]) for r in ordered], type=pa.string()),
+                        "periodEnd": pa.array([int(r["periodEnd"]) for r in ordered], type=pa.int64()),
+                        "periodKind": pa.array([str(r["periodKind"]) for r in ordered], type=pa.string()),
+                        "value": pa.array([float(r["value"]) for r in ordered], type=pa.float64()),
+                        "unit": pa.array([None if r.get("unit") is None else str(r["unit"]) for r in ordered], type=pa.string()),
+                        "currency": pa.array([None if r.get("currency") is None else str(r["currency"]) for r in ordered], type=pa.string()),
+                        "knownAt": pa.array([int(r["knownAt"]) for r in ordered], type=pa.int64()),
+                        "revision": pa.array([int(r.get("revision") or 0) for r in ordered], type=pa.int64()),
+                        "scope": pa.array([str(r.get("scope") or "standard") for r in ordered], type=pa.string()),
+                    }, schema=schema)
+                else:
+                    tbl = schema.empty_table()
+            elif data_kind == "shares":
+                schema = pa.schema([
+                    ("instrumentId", pa.string()),
+                    ("sourceId", pa.string()),
+                    ("date", pa.int64()),
+                    ("shares", pa.float64()),
+                    ("kind", pa.string()),
+                    ("knownAt", pa.int64()),
+                ])
+                ordered = sorted(
+                    raw_rows,
+                    key=lambda r: (
+                        str(r.get("instrumentId") or ""),
+                        int(r["date"]),
+                        str(r.get("kind") or ""),
+                        int(r["knownAt"]),
+                        str(r.get("_sourceId") or r.get("sourceId") or ""),
+                    ),
+                )
+                if ordered:
+                    tbl = pa.table({
+                        "instrumentId": pa.array([str(r.get("instrumentId") or "") for r in ordered], type=pa.string()),
+                        "sourceId": pa.array([str(r.get("_sourceId") or r.get("sourceId") or "") for r in ordered], type=pa.string()),
+                        "date": pa.array([int(r["date"]) for r in ordered], type=pa.int64()),
+                        "shares": pa.array([float(r["shares"]) for r in ordered], type=pa.float64()),
+                        "kind": pa.array([str(r.get("kind") or "total") for r in ordered], type=pa.string()),
+                        "knownAt": pa.array([int(r["knownAt"]) for r in ordered], type=pa.int64()),
+                    }, schema=schema)
+                else:
+                    tbl = schema.empty_table()
+            else:
+                col_names = list(COLUMNS[data_kind])
+                if raw_rows:
+                    tbl = pa.table({
+                        col: pa.array([None if r.get(col) is None else str(r.get(col)) for r in raw_rows], type=pa.string())
+                        for col in col_names
+                    })
+                else:
+                    tbl = pa.schema([(col, pa.string()) for col in col_names]).empty_table()
+
+            meta_payload = {
+                "data": data_kind,
+                "pitMode": request.get("pitMode") if data_kind == "shares" else (request.get("pitMode") or "strict"),
+                "scope": request.get("scope")
+                or ("all" if any(str(m).startswith("raw:") for m in (request.get("metrics") or ())) else "standard"),
+                "includeRevisions": bool(request.get("includeRevisions", False)),
+                "includePrior": bool(request.get("includePrior", False)),
+                "unmapped": page["unmapped"],
+                "note": page["note"],
+                "coverage": page["coverage"],
+            }
+            kv = {**(tbl.schema.metadata or {}), b"talyx.research.meta": orjson.dumps(meta_payload)}
+            return tbl.replace_schema_metadata(kv)
+
+        tbl = await in_worker(_build_table)
+        ref = await self.market.handoff.table(tbl, f"research-{data_kind}")
+        return {
+            "file": {"path": ref["path"], "sha256": ref["sha256"], "bytes": ref["bytes"]},
+            "columns": columns(tbl.column_names),
+            "total": tbl.num_rows,
+            "data": data_kind,
+            "unmapped": page["unmapped"],
+            "note": page["note"],
+        }
 
     async def _board_research(self, request):
         """Public AI parity read for board sectors (+ constituents), market breadth, crypto categories & global."""
@@ -525,6 +732,14 @@ class PublicActions(PublicData):
                     if len(text) == 10
                     else str(instant(text, "24_7", inclusive_end=k == "end"))
                 )
+        for k in ("maxCostUsd", "source", "pitMode", "replaceSource"):
+            if request.get(k) is not None:
+                params[k] = request[k]
+        public_fields = (
+            "symbols", "index", "series", "market", "includeInactive", "data",
+            "start", "end", "billing", "maxCostUsd", "source", "pitMode", "replaceSource", "environment",
+        )
+        params["_publicRequest"] = {k: request[k] for k in public_fields if k in request and request[k] is not None}
         return params
 
     async def fetch(self, request, call):
@@ -534,9 +749,11 @@ class PublicActions(PublicData):
     async def estimate_fetch(self, request, call):
         params = await self.fetch_request(request)
         jobs = self.market.jobs
-        job = await jobs.prepare(params, jobs.key(params), workspace_id=call.workspace_id)
-        est = await jobs.estimate(job)
-        return {**est, "folder": str(self.market.root), "items": len(job.record["items"]),
+        job = await jobs.prepare(params, jobs.key(params), workspace_id=call.workspace_id, allow_fetch=False)
+        est = await jobs.estimate(job, include_cost=bool(request.get("includeCost", True)))
+        est_items = job._estimated_items
+        items_count = est_items if est_items is not None else len(job.record["items"])
+        return {**est, "folder": str(self.market.root), "items": items_count,
                 "unmappedMembers": job.record["unmappedMembers"], "failures": job.record["expansionFailures"][:20]}
 
     async def downloads(self, request, workspace_id):
@@ -555,7 +772,12 @@ class PublicActions(PublicData):
                 raise MarketError("too_large", t("Download summary exceeds the page size"))
             end = start + len(summaries)
             return {"jobs": summaries, "nextCursor": str(end) if end < len(records) else None}
-        return await jobs.control(op["op"], op["jobId"], workspace_id)
+        return await jobs.control(
+            op["op"],
+            op["jobId"],
+            workspace_id,
+            max_cost_usd=op.get("maxCostUsd"),
+        )
 
     async def export(self, request, call):
         selections = []

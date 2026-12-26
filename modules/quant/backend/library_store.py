@@ -36,13 +36,20 @@ def _parse_utc_instant(value: str) -> pd.Timestamp:
         ts = pd.Timestamp(value)
     except (ValueError, TypeError) as error:
         raise ContractError("invalid_input", t("Unparseable timestamp: {value}", value=str(value))) from error
-    if pd.isna(ts):
+    if not isinstance(ts, pd.Timestamp) or pd.isna(ts):
         raise ContractError("invalid_input", t("Unparseable timestamp: {value}", value=str(value)))
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
     else:
         ts = ts.tz_convert("UTC")
     return ts
+
+
+def _col_series(frame: pd.DataFrame, column: str) -> pd.Series:
+    series = frame[column]
+    if not isinstance(series, pd.Series):
+        raise ContractError("invalid_input", t("Duplicate column in snapshot values: {column}", column=column))
+    return series
 
 
 def _parse_utc_series(series: pd.Series) -> pd.Series:
@@ -85,19 +92,19 @@ def filter_snapshot_values(
     if "availableAt" not in out.columns:
         raise ContractError("invalid_input", t("Snapshot values are missing required availableAt timestamps."))
 
-    avail = _parse_utc_series(out["availableAt"])
+    avail = _parse_utc_series(_col_series(out, "availableAt"))
     out["availableAt"] = avail
 
     # A1 / C1: single anti-lookahead boundary shared by history and cross-section queries.
     if as_of is not None:
         cutoff = _parse_utc_instant(as_of)
-        out = out[out["availableAt"] <= cutoff]
+        out = out.loc[out["availableAt"] <= cutoff]
 
     if out.empty:
         return out
 
     date_col = "date" if "date" in out.columns else "datetime"
-    date_keys = _to_date_str(out[date_col])
+    date_keys = _to_date_str(_col_series(out, date_col))
 
     keep = pd.Series(True, index=out.index)
     for point, compare in ((date, "eq"), (start, "ge"), (end, "le")):
@@ -107,25 +114,25 @@ def filter_snapshot_values(
         if len(str(point)) <= 10:
             observed, bound = date_keys, parsed.date().isoformat()
         else:
-            observed = _parse_utc_series(out["eventAt"] if "eventAt" in out else out[date_col])
+            observed = _parse_utc_series(_col_series(out, "eventAt" if "eventAt" in out else date_col))
             bound = parsed
         keep &= {"eq": observed.eq, "ge": observed.ge, "le": observed.le}[compare](bound)
-    out = out[keep]
+    out = out.loc[keep]
 
     if out.empty:
         return out
 
     if field is not None:
-        out = out[out["field"] == field] if "field" in out else out.iloc[:0]
+        out = out.loc[out["field"] == field] if "field" in out else out.iloc[:0]
 
     if symbols is not None:
         allowed = set(symbols)
         if "instrument" in out.columns and "symbol" in out.columns:
-            out = out[out["instrument"].isin(allowed) | out["symbol"].isin(allowed)]
+            out = out.loc[out["instrument"].isin(allowed) | out["symbol"].isin(allowed)]
         elif "instrument" in out.columns:
-            out = out[out["instrument"].isin(allowed)]
+            out = out.loc[out["instrument"].isin(allowed)]
         elif "symbol" in out.columns:
-            out = out[out["symbol"].isin(allowed)]
+            out = out.loc[out["symbol"].isin(allowed)]
         else:
             out = out.iloc[:0]
 
@@ -134,7 +141,7 @@ def filter_snapshot_values(
     elif order == "bottom" and "value" in out.columns:
         out = out.sort_values("value", ascending=True, na_position="last")
     elif order == "missing" and "value" in out.columns:
-        out = out[out["value"].isna()]
+        out = out.loc[out["value"].isna()]
 
     return out.reset_index(drop=True)
 
@@ -374,10 +381,11 @@ class LibraryStore:
             raise ContractError("invalid_input", t("Strategy returns require currency, calendar and cost information."))
         if values.empty or "value" not in values or not ({"date", "datetime"} & set(values)):
             raise ContractError("invalid_input", t("Cannot publish an empty or incomplete snapshot."))
-        dates = _to_date_str(values["date" if "date" in values else "datetime"])
+        dates = _to_date_str(_col_series(values, "date" if "date" in values else "datetime"))
         normalized = values.copy()
-        normalized["availableAt"] = _parse_utc_series(normalized["availableAt"])
-        if normalized["availableAt"].isna().any() or dates.isna().any():
+        avail_col = _parse_utc_series(_col_series(normalized, "availableAt"))
+        normalized["availableAt"] = avail_col
+        if bool(avail_col.isna().any()) or bool(dates.isna().any()):
             raise ContractError("invalid_input", t("Snapshot values require an availableAt column."))
         now = int(time.time() * 1000)
         request = PUBLICATION.get()
@@ -396,6 +404,8 @@ class LibraryStore:
                     "unit": {"signal": "score", "strategy_returns": "return", "allocation": "weight"}[kind]}
             execution = meta.get("execution")
             if execution:
+                if source_dir is None:
+                    raise ContractError("invalid_input", t("The project files for this run are no longer available."))
                 from .project_snapshots import capture, common_identity
 
                 capture(source_dir, version_dir / "source", execution["sourceIdentity"])
@@ -478,6 +488,8 @@ class LibraryStore:
         if not version:
             raise ContractError("not_found", t("Snapshot version {version_id} does not exist.", version_id=version_id))
         item = self.get_item(item_id=version["itemId"])
+        if item is None:
+            raise ContractError("not_found", t("Snapshot item does not exist."))
         if item["kind"] not in expected:
             raise ContractError("invalid_input", t("Snapshot {name} is incompatible with this input.", name=item["name"]))
         if item["kind"] == "strategy_returns" and not (
@@ -502,10 +514,24 @@ class LibraryStore:
         with self._write():
             self._conn.execute("DELETE FROM refs WHERE version_id=? AND owner_kind='run'", (version_id,))
 
+    def cleanup_orphaned_values(self) -> list[str]:
+        """Remove unrecorded ``values/sv_*`` directories left behind by interrupted or cancelled publishes."""
+        removed: list[str] = []
+        with self._lock:
+            live_ids = {row["id"] for row in self._conn.execute("SELECT id FROM versions").fetchall()}
+            if not self.values_root.is_dir():
+                return removed
+            for child in list(self.values_root.iterdir()):
+                if child.is_dir() and child.name.startswith("sv_") and child.name not in live_ids:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(child.name)
+        return removed
+
     def release_interrupted_tasks(self):
         """No worker from the previous Host can still own a transient library reference."""
         with self._write():
             self._conn.execute("DELETE FROM refs WHERE owner_kind='run_pending'")
+        self.cleanup_orphaned_values()
 
     def delete_version(self, version_id: str, *, remove_files: bool = True) -> dict:
         """Physically delete a version only when ZERO refs exist across ALL workspaces."""

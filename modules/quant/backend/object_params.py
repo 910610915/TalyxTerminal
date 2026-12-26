@@ -13,7 +13,7 @@ NAMES = {"param", "library_param", "choice", "pick", "table"}
 COMMON = {"label", "help", "group", "show_if"}
 KEYWORDS = {"param": {"min", "max", "step", "unit", *COMMON}, "library_param": {"label"}, "choice": COMMON, "pick": {"kinds", "multiple", "pinned", "default", *COMMON},
             "table": {"columns", *COMMON}}
-PICK_KINDS = {"signal", "strategy_returns", "factor", "model", "allocation", "strategy", "data", "prediction"}
+PICK_KINDS = {"signal", "strategy_returns", "allocation", "strategy", "data"}
 
 
 def _imports(tree):

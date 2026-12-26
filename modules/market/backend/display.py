@@ -51,6 +51,7 @@ SOURCE_NAMES = {
     "baostock": "Baostock",
     "tushare": "Tushare Pro",
     "fugle": "Fugle",
+    "twse": "TWSE / TPEx",
     "alpaca": "Alpaca",
     "databento": "Databento",
     "sharadar": "Sharadar",

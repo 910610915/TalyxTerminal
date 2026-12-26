@@ -25,6 +25,7 @@ from . import (
     research,
 )
 from . import models as m
+from . import store as chart_store
 from . import wire as w
 from .app import ChartApp
 
@@ -42,7 +43,16 @@ async def _upgrade_v2_research_layers(ctx: Context) -> None:
     await asyncio.to_thread(research.migrate_v1_to_v2, Path(directories["dataDir"]))
 
 
-module.data_format(2, {2: _upgrade_v2_research_layers})
+async def _upgrade_v3_alert_fired_condition(ctx: Context) -> None:
+    """Backfill legacy NULL AlertFired.condition rows in chart.db to ''."""
+    directories = await ctx.platform.storage()
+    await asyncio.to_thread(chart_store.migrate_v2_to_v3, Path(directories["dataDir"]))
+
+
+module.data_format(3, {
+    2: _upgrade_v2_research_layers,
+    3: _upgrade_v3_alert_fired_condition,
+})
 
 module.on_migration(
     inspect_export=profile_migration.inspect_export,

@@ -477,6 +477,9 @@ class TencentSource(Source):
     poll_seconds = 3.0
     max_tick_pages = 250
 
+    def supports_historical_download(self, source_id: str, instrument: dict[str, Any], kind: str) -> bool:
+        return kind != "trades"
+
     async def describe(self, source_id: str) -> dict:
         return coverage([
             row({"markets": ["CN"], "assetClasses": ["equity", "fund", "index"]}, "quotes", live="realtime"),

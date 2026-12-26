@@ -742,16 +742,20 @@ def test_routing_iron_laws_databento_fallback_ib_futu_and_gate_until(tmp_path: P
             us_1d = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1d", history=True)]
             assert us_1d[0] == "sharadar"
 
-            # 4. Databento (usage_billed=True) with BILLING='free' ranks AFTER Yahoo -> no 402 on normal viewing!
+            # 4. Databento (usage_billed=True) defaults to role='supplement' so Yahoo ('preferred') stays #1;
+            #    Databento ranks #1 once promoted to role='preferred' (and steps in on 1s/trades).
             us_1m_free = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1m", history=True)]
             assert us_1m_free[0] == "yfinance"
-            # With BILLING='paid', Databento ranks #1!
-            tok = routing.BILLING.set("paid")
             try:
-                us_1m_paid = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1m", history=True)]
-                assert us_1m_paid[0] == "databento"
+                us_1m_supp = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1m", history=True)]
+                assert us_1m_supp[0] == "yfinance"
+                us_1s_supp = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1s", history=True)]
+                assert us_1s_supp[0] == "databento"
+                market.registry.set_role("databento", "preferred")
+                us_1m_pref = [sid for sid, _ in market.registry.rank(us_stock, "bars", "1m", history=True)]
+                assert us_1m_pref[0] == "databento"
             finally:
-                routing.BILLING.reset(tok)
+                market.registry.set_role("databento", "supplement")
 
             # 5. Even if a source raises 402 during Data.page (free billing), fallback to Yahoo succeeds!
             aapl_id = market.identity.upsert_listings("US", [{"code": "AAPL", "name": "Apple", "assetClass": "equity", "calendarId": "XNYS"}], source="test")[0]
@@ -769,15 +773,19 @@ def test_routing_iron_laws_databento_fallback_ib_futu_and_gate_until(tmp_path: P
             market.registry.entry("yfinance").source.history = fake_yahoo_hist
             market.registry.set_enabled("sharadar", False)
             # Force plan to start at databento to exercise the 402 -> Yahoo fallback in Data.page
-            orig_plan = market.data.plan
+            from dataclasses import replace as dc_replace
+
+            orig_plan = market.data.planner.plan
 
             def _force_db_plan(inst, series, start, **kw):
                 p = orig_plan(inst, series, start, **kw)
-                p.source_id = "databento"
-                p.period = market.registry.periods("databento", inst, "bars")[0]
-                return p
+                return dc_replace(
+                    p,
+                    source_id="databento",
+                    period=market.registry.periods("databento", inst, "bars")[0],
+                )
 
-            market.data.plan = _force_db_plan
+            market.data.planner.plan = _force_db_plan
             try:
                 page = await market.data.page(
                     aapl_rec, ohlcv_series(MarketInstrument.from_wire(aapl_rec), "1d"),
@@ -786,7 +794,7 @@ def test_routing_iron_laws_databento_fallback_ib_futu_and_gate_until(tmp_path: P
                 assert page["source"]["sourceId"] == "yfinance"
                 assert len(page["columns"]["close"]) == 1
             finally:
-                market.data.plan = orig_plan
+                market.data.planner.plan = orig_plan
 
             # 6. IB & Futu: unconfigured (no port) stays out of routing; once port is configured, unblocked!
             market.registry.set_enabled("yfinance", False)

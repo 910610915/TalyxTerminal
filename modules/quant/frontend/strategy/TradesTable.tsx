@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxIcon, TxSegmented, TxSelect } from "@talyx/sdk";
 import { mdy, nf, pc, toneClass } from "../shared/format";
 import type { ReportProjection, StrategyApi, Trade } from "./api";
+import type { PositionMode } from "./capabilities";
 import { useVirtual } from "./useVirtual";
 
 export const TRADE_ROW = 26;
@@ -26,11 +27,13 @@ export const exitLabel = (value: string) => {
   return cleaned ? cleaned[0].toUpperCase() + cleaned.slice(1) : "";
 };
 
-export const utcStamp = (ms: number | null) => {
+export const utcStamp = (ms: number | null, showSeconds = false) => {
   if (ms === null || !Number.isFinite(ms)) return "—";
   const at = new Date(ms);
   const two = (value: number) => String(value).padStart(2, "0");
-  return `${two(at.getUTCMonth() + 1)}-${two(at.getUTCDate())} ${two(at.getUTCHours())}:${two(at.getUTCMinutes())}`;
+  const sec = at.getUTCSeconds();
+  const base = `${two(at.getUTCMonth() + 1)}-${two(at.getUTCDate())} ${two(at.getUTCHours())}:${two(at.getUTCMinutes())}`;
+  return showSeconds || sec !== 0 ? `${base}:${two(sec)}` : base;
 };
 const signed = (value: number | null, digits = 2) =>
   value === null ? "—" : (value > 0 ? "+" : value < 0 ? "−" : "") + nf(Math.abs(value), digits);
@@ -40,6 +43,7 @@ export function TradesTable({
   runId,
   multi,
   cell,
+  positionMode,
   projection,
   picked,
   onPick,
@@ -52,6 +56,7 @@ export function TradesTable({
   currency: string;
   multi?: boolean;
   cell?: number | null;
+  positionMode?: PositionMode | null;
   projection?: ReportProjection | null;
   picked: number | null;
   onPick(trade: Trade): void;
@@ -104,6 +109,8 @@ export function TradesTable({
 
   const at = picked === null ? -1 : rows.findIndex(row => row.id === picked);
   useEffect(() => {if (at >= 0) view.scrollTo(at);}, [picked, at >= 0]);
+  const showPositionId = positionMode === "ticket";
+  const showEntryTag = rows.some(row => Boolean(row.entryTag));
   const showFunding = projection ? Boolean(projection.hasFunding) : rows.some(row => row.funding != null && row.funding !== 0);
   const showSwap = projection ? Boolean(projection.hasSwap) : rows.some(row => row.swap != null && row.swap !== 0);
 
@@ -149,8 +156,10 @@ export function TradesTable({
         <thead>
           <tr>
             <th className="l">#</th>
+            {showPositionId && <th className="l">{t("Position ID")}</th>}
             {multi && <th className="l">{t("Symbol")}</th>}
             <th className="l">{t("Side")}</th>
+            {showEntryTag && <th className="l">{t("Entry tag")}</th>}
             <th className="l">{t("Entry, UTC")}</th>
             <th className="l">{t("Exit, UTC")}</th>
             <th className="l">{t("Exit by")}</th>
@@ -169,8 +178,10 @@ export function TradesTable({
           {rows.slice(view.start, view.end).map(row => (
             <tr key={row.id} style={{height: TRADE_ROW}} data-selected={picked === row.id ? "" : undefined} onClick={() => onPick(row)}>
               <td className="l fx-t2">{row.id}</td>
+              {showPositionId && <td className="l fx-t2 tx-num">{row.positionId ?? "—"}</td>}
               {multi && <td className="l">{row.instrument}</td>}
               <td className="l fx-t2">{row.side === "Long" ? t.c("position side", "Long") : t.c("position side", "Short")}</td>
+              {showEntryTag && <td className="l fx-t2">{row.entryTag ?? "—"}</td>}
               <td className="l" title={mdy(row.entry)}>{utcStamp(row.entry)}</td>
               <td className="l">{row.exit === null || row.exitBy === "open at the end" ? "—" : utcStamp(row.exit)}</td>
               <td className="l fx-t2">{exitLabel(row.exitBy)}</td>

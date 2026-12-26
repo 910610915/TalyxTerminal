@@ -60,6 +60,8 @@ QUANT_PRESERVE_PATHS: tuple[str, ...] = (
 )
 _QUANT_SKIP_DIRS = SKIP_DIR_NAMES | {".locks"}
 _FREEZE_SKIP_DIRS = _QUANT_SKIP_DIRS | {"blocks"}
+HF_FREEZE_SKIP_BYTES = 50 * 1024 * 1024
+HF_FREEZE_KINDS = frozenset({"quotes", "trades", "1s"})
 _EXPORT_CLEAR_TABLES = (
     "edit_journal",
     "quant_changes",
@@ -77,8 +79,52 @@ def _current_format_version() -> int:
     return int(entry.module.format_version)
 
 
+def _is_large_hf_freeze_file(freeze_folder: Path, file_path: Path, info: dict[str, Any] | None) -> bool:
+    """Skip single high-frequency (quotes/trades/1s) frozen blocks larger than 50 MiB during migration export."""
+    if file_path.name == "info.json":
+        return False
+    try:
+        size = file_path.stat().st_size
+    except OSError:
+        return False
+    if size <= HF_FREEZE_SKIP_BYTES:
+        return False
+    if not isinstance(info, dict):
+        return False
+    tf = str(info.get("timeframe") or "")
+    if tf in HF_FREEZE_KINDS:
+        return True
+    streams = info.get("streams") or {}
+    if isinstance(streams, dict):
+        rel_name = file_path.name
+        for stream_kind, parts in streams.items():
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("file") == rel_name and (
+                    stream_kind in HF_FREEZE_KINDS
+                    or part.get("kind") in HF_FREEZE_KINDS
+                    or part.get("timeframe") in HF_FREEZE_KINDS
+                ):
+                    return True
+    return False
+
+
+def _read_freeze_info(freeze_folder: Path) -> dict[str, Any] | None:
+    info_path = freeze_folder / "info.json"
+    if not info_path.is_file() or is_symlink_or_junction(info_path):
+        return None
+    try:
+        parsed = json.loads(info_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def _freeze_payload_bytes(freeze_dir: Path) -> int:
-    """Regular-file bytes in ``data-freeze/`` excluding ``freeze.sqlite3*``, ``.locks/``, and redundant ``blocks/``."""
+    """Regular-file bytes in ``data-freeze/`` excluding ``freeze.sqlite3*``, ``.locks/``, ``blocks/``, and >50 MiB HF blocks."""
     if not freeze_dir.is_dir() or is_symlink_or_junction(freeze_dir):
         return 0
     total = 0
@@ -88,7 +134,14 @@ def _freeze_payload_bytes(freeze_dir: Path) -> int:
         if child.is_dir():
             if child.name in _FREEZE_SKIP_DIRS:
                 continue
-            total += safe_tree_size(child, skip_dirs=_FREEZE_SKIP_DIRS)
+            info = _read_freeze_info(child) if child.name.startswith("frz_") else None
+            for sub in child.rglob("*"):
+                if is_symlink_or_junction(sub) or not sub.is_file():
+                    continue
+                if info is not None and _is_large_hf_freeze_file(child, sub, info):
+                    continue
+                with contextlib.suppress(OSError):
+                    total += sub.stat().st_size
         elif child.is_file():
             if child.name == "freeze.sqlite3" or is_sqlite_sidecar(child.name):
                 continue
@@ -186,19 +239,75 @@ def _sanitize_exported_freeze(dst_db: Path) -> None:
     sanitize_exported_sqlite(dst_db, _clean)
 
 
-def _export_quant_files(data_dir: Path, user_dir: Path, dest_dir: Path, include_library: bool) -> None:
+def _copy_freeze_dir_skipping_large_hf(src_root: Path, dst_root: Path) -> list[dict[str, Any]]:
+    """Copy ``data-freeze/`` preserving SQLite backup, metadata, and small bar freezes while skipping >50 MiB HF blocks."""
+    import shutil
+
+    skipped: list[dict[str, Any]] = []
+    if not src_root.is_dir() or is_symlink_or_junction(src_root):
+        return skipped
+    dst_root.mkdir(parents=True, exist_ok=True)
+    backup_sqlite(src_root / "freeze.sqlite3", dst_root / "freeze.sqlite3")
+    for child in sorted(src_root.iterdir()):
+        if is_symlink_or_junction(child):
+            continue
+        if child.is_file():
+            if child.name == "freeze.sqlite3" or is_sqlite_sidecar(child.name):
+                continue
+            shutil.copy2(child, dst_root / child.name)
+        elif child.is_dir():
+            if child.name in _FREEZE_SKIP_DIRS:
+                continue
+            info = _read_freeze_info(child) if child.name.startswith("frz_") else None
+            dst_child = dst_root / child.name
+            dst_child.mkdir(parents=True, exist_ok=True)
+            omitted_files: list[str] = []
+            omitted_bytes = 0
+            for item in sorted(child.rglob("*")):
+                if is_symlink_or_junction(item):
+                    continue
+                rel = item.relative_to(child)
+                target = dst_child / rel
+                if item.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if info is not None and _is_large_hf_freeze_file(child, item, info):
+                    omitted_files.append(rel.as_posix())
+                    with contextlib.suppress(OSError):
+                        omitted_bytes += item.stat().st_size
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+            if omitted_files:
+                skipped.append({
+                    "freezeId": child.name,
+                    "timeframe": info.get("timeframe") if info else None,
+                    "start": info.get("start") if info else None,
+                    "end": info.get("end") if info else None,
+                    "omittedFiles": len(omitted_files),
+                    "omittedBytes": omitted_bytes,
+                })
+    return skipped
+
+
+def _export_quant_files(
+    data_dir: Path,
+    user_dir: Path,
+    dest_dir: Path,
+    include_library: bool,
+) -> list[dict[str, Any]]:
     dst_db = dest_dir / "data" / "work-records.sqlite3"
     if backup_sqlite(data_dir / "work-records.sqlite3", dst_db):
         _sanitize_exported_work_records(dst_db, dest_dir / "data" / "runs")
     copy_safe_tree(data_dir / "objects", dest_dir / "data" / "objects")
     copy_safe_tree(user_dir / "common", dest_dir / "user" / "common")
+    skipped_hf: list[dict[str, Any]] = []
     if include_library:
         copy_tree_with_sqlite_backup(data_dir / "library", dest_dir / "data" / "library", skip_dirs=_QUANT_SKIP_DIRS)
         _sanitize_exported_library(dest_dir / "data" / "library" / "library.sqlite3")
-        copy_tree_with_sqlite_backup(
-            data_dir / "data-freeze", dest_dir / "data" / "data-freeze", skip_dirs=_FREEZE_SKIP_DIRS
-        )
+        skipped_hf = _copy_freeze_dir_skipping_large_hf(data_dir / "data-freeze", dest_dir / "data" / "data-freeze")
         _sanitize_exported_freeze(dest_dir / "data" / "data-freeze" / "freeze.sqlite3")
+    return skipped_hf
 
 
 async def inspect_export(ctx) -> ExportInspect:
@@ -230,14 +339,17 @@ async def inspect_export(ctx) -> ExportInspect:
 async def export_bundle(ctx, dest_dir: Path, selected_extras: list[str]) -> ExportBundleMeta:
     dirs = await ctx.platform.storage()
     include_library = "library_snapshots" in selected_extras
-    await asyncio.to_thread(
+    skipped_hf = await asyncio.to_thread(
         _export_quant_files, Path(dirs["dataDir"]), Path(dirs["userDir"]), dest_dir, include_library
     )
+    meta: dict[str, Any] = {}
+    if skipped_hf:
+        meta["skippedHighFreqFreezes"] = skipped_hf
     return ExportBundleMeta(
         formatVersion=_current_format_version(),
         summary=t("Research objects, scripts, notebooks, research lists, and common code"),
         includedExtras=["library_snapshots"] if include_library else [],
-        metadata={},
+        metadata=meta,
     )
 
 
@@ -546,36 +658,47 @@ def _missing_extra_packages(data_dir: Path, user_dir: Path) -> list[str]:
     return [spec for spec in requested if requirement_key(spec) not in installed]
 
 
-async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
-    dirs = await ctx.platform.storage()
-    data_dir, user_dir = Path(dirs["dataDir"]), Path(dirs["userDir"])
-    replacements = _build_path_replacements(context, data_dir, user_dir)
-    warnings: list[str] = []
-
-    # 0. Remind the user if common/requirements.txt declares extra Python packages not installed on this computer
-    missing_packages = await asyncio.to_thread(_missing_extra_packages, data_dir, user_dir)
-    if missing_packages:
-        preview = ", ".join(missing_packages[:8])
-        if len(missing_packages) > 8:
-            preview = f"{preview} (+{len(missing_packages) - 8})"
-        warnings.append(
-            t(
-                "Extra Python packages in requirements.txt are not installed on this computer ({packages}). "
-                "Reinstall them in Quant › Extra packages before running code that depends on them.",
-                packages=preview,
-            )
+def _detect_skipped_hf_freezes(data_dir: Path, context: PostImportContext) -> list[dict[str, Any]]:
+    mod_meta = getattr(context, "moduleMetadata", None) or {}
+    skipped_hf = list(mod_meta.get("skippedHighFreqFreezes") or [])
+    if skipped_hf:
+        return skipped_hf
+    freeze_root = data_dir / "data-freeze"
+    if not freeze_root.is_dir():
+        return []
+    for child in sorted(freeze_root.iterdir()):
+        if not child.is_dir() or not child.name.startswith("frz_"):
+            continue
+        info = _read_freeze_info(child)
+        if not info or info.get("schemaVersion") != 3:
+            continue
+        missing_hf = sum(
+            1
+            for stream_kind, parts in (info.get("streams") or {}).items()
+            if isinstance(parts, list)
+            for part in parts
+            if isinstance(part, dict)
+            and (stream_kind in HF_FREEZE_KINDS or part.get("timeframe") in HF_FREEZE_KINDS)
+            and part.get("file")
+            and not (child / part["file"]).is_file()
         )
+        if missing_hf:
+            skipped_hf.append({"freezeId": child.name, "omittedFiles": missing_hf})
+    return skipped_hf
 
-    # 1. Rewrite paths (and dead interpreters) in common and object .vscode/settings.json
-    vscode_targets = [user_dir / "common" / ".vscode" / "settings.json"]
+
+async def _rewrite_all_vscode_settings(
+    data_dir: Path, user_dir: Path, replacements: list[tuple[str, str]], warnings: list[str]
+) -> None:
+    targets = [user_dir / "common" / ".vscode" / "settings.json"]
     objects_dir = data_dir / "objects"
     if objects_dir.is_dir():
         for child in sorted(objects_dir.iterdir()):
             if child.is_dir() and not is_symlink_or_junction(child):
                 candidate = child / ".vscode" / "settings.json"
                 if candidate.is_file():
-                    vscode_targets.append(candidate)
-    for settings_path in vscode_targets:
+                    targets.append(candidate)
+    for settings_path in targets:
         try:
             await asyncio.to_thread(_rewrite_vscode_settings, settings_path, replacements)
         except (OSError, ValueError) as exc:
@@ -584,26 +707,21 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
                 t("Could not update path references in {path}: {reason}", path=str(settings_path), reason=str(exc))
             )
 
-    # 2. Rewrite library.sqlite3 values_path if library snapshots are present
-    lib_db = data_dir / "library" / "library.sqlite3"
-    if lib_db.is_file():
-        await asyncio.to_thread(_rewrite_library_paths, lib_db, data_dir, replacements)
 
-    # 3. Rewrite paths in work-records.sqlite3 and collect referenced vi2_* instrument IDs
+async def _rewrite_work_records_on_import(
+    ctx, data_dir: Path, replacements: list[tuple[str, str]], warnings: list[str]
+) -> None:
     records_db = data_dir / "work-records.sqlite3"
     if not records_db.is_file():
-        return PostImportReportPart(warnings=warnings)
-
+        return
     live_records = None
     with contextlib.suppress(ImportError):
         from . import entry
 
-        candidate_records = entry.state.get("records")
-        if candidate_records is not None and (candidate_records.root / "work-records.sqlite3").resolve() == records_db.resolve():
-            live_records = candidate_records
-
+        candidate = entry.state.get("records")
+        if candidate is not None and (candidate.root / "work-records.sqlite3").resolve() == records_db.resolve():
+            live_records = candidate
     conn = live_records.db if live_records is not None else sqlite3.connect(str(records_db), timeout=30.0)
-    owns_conn = live_records is None
     try:
         instrument_ids = _rewrite_work_records_paths(conn, data_dir, replacements)
         if instrument_ids:
@@ -618,7 +736,42 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
                 if moved:
                     _apply_work_records_redirects(conn, moved, records_map)
     finally:
-        if owns_conn:
+        if live_records is None:
             conn.close()
 
+
+async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
+    dirs = await ctx.platform.storage()
+    data_dir, user_dir = Path(dirs["dataDir"]), Path(dirs["userDir"])
+    replacements = _build_path_replacements(context, data_dir, user_dir)
+    warnings: list[str] = []
+
+    missing_packages = await asyncio.to_thread(_missing_extra_packages, data_dir, user_dir)
+    if missing_packages:
+        preview = ", ".join(missing_packages[:8])
+        if len(missing_packages) > 8:
+            preview = f"{preview} (+{len(missing_packages) - 8})"
+        warnings.append(
+            t(
+                "Extra Python packages in requirements.txt are not installed on this computer ({packages}). "
+                "Reinstall them in Quant › Extra packages before running code that depends on them.",
+                packages=preview,
+            )
+        )
+
+    skipped_hf = _detect_skipped_hf_freezes(data_dir, context)
+    if skipped_hf:
+        warnings.append(
+            t(
+                "{count} high-frequency frozen dataset(s) (quotes/trades/1s over 50 MiB) were skipped during migration export. "
+                "Strategy settings and metadata were preserved; re-fetch market data with one click before re-running.",
+                count=len(skipped_hf),
+            )
+        )
+
+    await _rewrite_all_vscode_settings(data_dir, user_dir, replacements, warnings)
+    lib_db = data_dir / "library" / "library.sqlite3"
+    if lib_db.is_file():
+        await asyncio.to_thread(_rewrite_library_paths, lib_db, data_dir, replacements)
+    await _rewrite_work_records_on_import(ctx, data_dir, replacements, warnings)
     return PostImportReportPart(warnings=warnings)

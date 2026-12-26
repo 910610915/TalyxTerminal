@@ -27,6 +27,248 @@ class PositionSide:
     LONG: int = 1
     SHORT: int = -1
 
+    @staticmethod
+    def parse(value: str | int | None) -> int:
+        if value is None:
+            return PositionSide.NET
+        if isinstance(value, bool):
+            raise ValueError(f"Invalid position_side: {value!r}")
+        if isinstance(value, int):
+            if value in (0, 1, -1):
+                return value
+            raise ValueError(f"Invalid position_side: {value!r}; expected 'net', 'long', 'short', or PositionSide.")
+        s = str(value).strip().upper()
+        if s in ("NET", "BOTH", "0", ""):
+            return PositionSide.NET
+        if s in ("LONG", "BUY", "1", "+1"):
+            return PositionSide.LONG
+        if s in ("SHORT", "SELL", "-1"):
+            return PositionSide.SHORT
+        raise ValueError(f"Invalid position_side: {value!r}; expected 'net', 'long', 'short', or PositionSide.")
+
+
+class PositionMode:
+    NET: str = "net"
+    DUAL_SIDE: str = "dual_side"
+    TICKET: str = "ticket"
+
+
+class EventMode:
+    BARS: str = "bars"
+    QUOTES: str = "quotes"
+    TRADES: str = "trades"
+
+
+class IntrabarMode:
+    OHLC: str = "ohlc"
+    MAGNIFIER: str = "magnifier"
+    TICK: str = "tick"
+
+
+_VALID_EVENT_MODES = frozenset((EventMode.BARS, EventMode.QUOTES, EventMode.TRADES))
+_VALID_INTRABAR_MODES = frozenset((IntrabarMode.OHLC, IntrabarMode.MAGNIFIER, IntrabarMode.TICK))
+_VALID_POSITION_MODES = frozenset((PositionMode.NET, PositionMode.DUAL_SIDE, PositionMode.TICKET))
+_VALID_TICK_KINDS = frozenset((EventMode.QUOTES, EventMode.TRADES))
+_HEDGED_MARGIN_ALIASES: dict[str, str] = {
+    "default": "default",
+    "larger_leg": "default",
+    "gross": "gross",
+    "both_legs": "gross",
+}
+
+
+def _normalize_optional_timeframe(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    from vocabulary.identity import normalize_timeframe
+
+    return normalize_timeframe(text)
+
+
+def _parse_choice(raw: str | None, default: str, valid: frozenset[str], field: str) -> str:
+    val = str(raw or default).strip().lower()
+    if val not in valid:
+        raise ValueError(f"Invalid {field} {raw!r}; expected one of {sorted(valid)}.")
+    return val
+
+
+def _parse_optional_choice(raw: str | None, valid: frozenset[str], field: str) -> str | None:
+    if raw is None or not str(raw).strip():
+        return None
+    val = str(raw).strip().lower()
+    if val not in valid:
+        raise ValueError(f"Invalid {field} {raw!r}; expected one of {sorted(valid)}.")
+    return val
+
+
+def _resolve_bar_execution_fields(
+    eff_ib: str,
+    mag_tf: str | None,
+    tk_raw: str | None,
+) -> tuple[str, str | None, str | None]:
+    if eff_ib == IntrabarMode.OHLC:
+        if mag_tf is not None:
+            raise ValueError("magnifier_timeframe requires intrabar='magnifier'.")
+        if tk_raw is not None:
+            raise ValueError("tick_kind is incompatible with intrabar='ohlc'.")
+        return eff_ib, None, None
+    if eff_ib == IntrabarMode.MAGNIFIER:
+        if tk_raw is not None:
+            raise ValueError("tick_kind is incompatible with intrabar='magnifier'.")
+        return eff_ib, mag_tf, None
+    if mag_tf is not None:
+        raise ValueError("magnifier_timeframe is incompatible with intrabar='tick'.")
+    return eff_ib, None, tk_raw or EventMode.QUOTES
+
+
+def _resolve_tick_execution_fields(
+    em: str,
+    ib_raw: str | None,
+    mag_tf: str | None,
+    tk_raw: str | None,
+) -> tuple[str, str | None, str]:
+    if ib_raw == IntrabarMode.MAGNIFIER:
+        raise ValueError(f"intrabar='magnifier' is incompatible with event_mode={em!r}.")
+    if mag_tf is not None:
+        raise ValueError(f"magnifier_timeframe={mag_tf!r} is incompatible with event_mode={em!r}.")
+    if tk_raw is not None and tk_raw != em:
+        raise ValueError(f"tick_kind={tk_raw!r} conflicts with event_mode={em!r}.")
+    return IntrabarMode.TICK, None, em
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionMode:
+    """Canonical immutable execution-mode specification validated once at entry.
+
+    Consumed uniformly by ``EngineConfig``, ``runtime.py``, ``sweep.py``, and
+    backend orchestration (``strategy_specs`` / ``strategy_compute`` / ``market_precheck``).
+    """
+
+    event_mode: str = EventMode.BARS
+    intrabar: str = IntrabarMode.OHLC
+    magnifier_timeframe: str | None = None
+    tick_kind: str | None = None
+    position_mode: str = PositionMode.NET
+    hedged_margin_mode: str = "default"
+
+    def __post_init__(self) -> None:
+        if self.event_mode not in _VALID_EVENT_MODES:
+            raise ValueError(f"Invalid event_mode {self.event_mode!r}; expected one of {sorted(_VALID_EVENT_MODES)}.")
+        if self.intrabar not in _VALID_INTRABAR_MODES:
+            raise ValueError(f"Invalid intrabar {self.intrabar!r}; expected one of {sorted(_VALID_INTRABAR_MODES)}.")
+        if self.position_mode not in _VALID_POSITION_MODES:
+            raise ValueError(
+                f"Invalid position_mode {self.position_mode!r}; expected one of {sorted(_VALID_POSITION_MODES)}."
+            )
+        if self.hedged_margin_mode not in ("default", "gross"):
+            raise ValueError(
+                f"Invalid hedged_margin_mode {self.hedged_margin_mode!r}; expected 'default' or 'gross'."
+            )
+        if self.event_mode in _VALID_TICK_KINDS:
+            if self.intrabar != IntrabarMode.TICK or self.magnifier_timeframe is not None or self.tick_kind != self.event_mode:
+                raise ValueError(
+                    f"Canonical tick ExecutionMode requires intrabar='tick', magnifier_timeframe=None, "
+                    f"and tick_kind={self.event_mode!r}."
+                )
+            return
+        if self.intrabar == IntrabarMode.OHLC and (self.magnifier_timeframe is not None or self.tick_kind is not None):
+            raise ValueError("intrabar='ohlc' requires magnifier_timeframe=None and tick_kind=None.")
+        if self.intrabar == IntrabarMode.MAGNIFIER:
+            if self.tick_kind is not None:
+                raise ValueError("tick_kind is incompatible with intrabar='magnifier'.")
+            if self.magnifier_timeframe is not None:
+                _normalize_optional_timeframe(self.magnifier_timeframe)
+        elif self.intrabar == IntrabarMode.TICK:
+            if self.magnifier_timeframe is not None or self.tick_kind not in _VALID_TICK_KINDS:
+                raise ValueError("intrabar='tick' requires magnifier_timeframe=None and tick_kind in ('quotes', 'trades').")
+
+    @classmethod
+    def resolve(
+        cls,
+        *,
+        event_mode: str | None = EventMode.BARS,
+        intrabar: str | None = IntrabarMode.OHLC,
+        magnifier_timeframe: str | None = None,
+        tick_kind: str | None = None,
+        position_mode: str | None = PositionMode.NET,
+        hedged_margin_mode: str | None = "default",
+    ) -> ExecutionMode:
+        """Parse, normalize, and validate a full execution-mode combination in one place."""
+        em = _parse_choice(event_mode, EventMode.BARS, _VALID_EVENT_MODES, "event_mode")
+        pm = _parse_choice(position_mode, PositionMode.NET, _VALID_POSITION_MODES, "position_mode")
+        hm_raw = str(hedged_margin_mode or "default").strip().lower()
+        hm = _HEDGED_MARGIN_ALIASES.get(hm_raw)
+        if hm is None:
+            raise ValueError(
+                f"Invalid hedged_margin_mode {hedged_margin_mode!r}; "
+                "expected 'default'/'larger_leg' or 'gross'/'both_legs'."
+            )
+        mag_tf = _normalize_optional_timeframe(magnifier_timeframe)
+        tk_raw = _parse_optional_choice(tick_kind, _VALID_TICK_KINDS, "tick_kind")
+        ib_raw = _parse_optional_choice(intrabar, _VALID_INTRABAR_MODES, "intrabar")
+
+        if em in _VALID_TICK_KINDS:
+            eff_ib, eff_mag, eff_tk = _resolve_tick_execution_fields(em, ib_raw, mag_tf, tk_raw)
+        else:
+            eff_ib, eff_mag, eff_tk = _resolve_bar_execution_fields(ib_raw or IntrabarMode.OHLC, mag_tf, tk_raw)
+        return cls(
+            event_mode=em,
+            intrabar=eff_ib,
+            magnifier_timeframe=eff_mag,
+            tick_kind=eff_tk,
+            position_mode=pm,
+            hedged_margin_mode=hm,
+        )
+
+    @classmethod
+    def from_run_settings(
+        cls,
+        run_cfg: dict[str, Any] | None,
+        data_cfg: dict[str, Any] | None = None,
+    ) -> ExecutionMode:
+        """Build a canonical ``ExecutionMode`` from camelCase strategy ``run`` / ``data`` settings dicts."""
+        run = run_cfg or {}
+        data = data_cfg or {}
+        return cls.resolve(
+            event_mode=run.get("eventMode") or data.get("eventMode") or EventMode.BARS,
+            intrabar=run.get("intrabar"),
+            magnifier_timeframe=run.get("magnifierTimeframe") or run.get("magnifier_timeframe"),
+            tick_kind=run.get("tickKind") or run.get("tick_kind"),
+            position_mode=run.get("positionMode") or PositionMode.NET,
+            hedged_margin_mode=run.get("hedgedMarginMode") or run.get("hedged_margin_mode") or "default",
+        )
+
+    @property
+    def is_bar_driven(self) -> bool:
+        return self.event_mode == EventMode.BARS
+
+    @property
+    def is_tick_driven(self) -> bool:
+        return self.event_mode in _VALID_TICK_KINDS
+
+    @property
+    def is_trade_ticks(self) -> bool:
+        return self.tick_kind == EventMode.TRADES
+
+    @property
+    def uses_intrabar_tick(self) -> bool:
+        return self.event_mode == EventMode.BARS and self.intrabar == IntrabarMode.TICK
+
+    @property
+    def uses_magnifier(self) -> bool:
+        return self.event_mode == EventMode.BARS and self.intrabar == IntrabarMode.MAGNIFIER
+
+    @property
+    def uses_ticks(self) -> bool:
+        return self.is_tick_driven or self.uses_intrabar_tick
+
+    @property
+    def is_hedged(self) -> bool:
+        return self.position_mode in (PositionMode.DUAL_SIDE, PositionMode.TICKET)
+
 
 class OrderType:
     MARKET: int = 1
@@ -34,6 +276,7 @@ class OrderType:
     STOP_MARKET: int = 3
     TAKE_PROFIT: int = 4
     STOP_LIMIT: int = 5
+    TRAILING_STOP: int = 6
 
     _LABELS = {
         1: "Market",
@@ -41,6 +284,7 @@ class OrderType:
         3: "Stop market",
         4: "Take profit",
         5: "Stop limit",
+        6: "Trailing stop",
     }
 
     @classmethod
@@ -139,6 +383,12 @@ class InstrumentSpec:
     # Market-specific metadata (from Market terms)
     board: str = "main"  # CN: main | star | bse | chinext | fund
     spread_table: str = "01"  # HK: 01 (Part A), 03 (Part B), 05 (Part D)
+    sell_after_trading_days: int = 0  # Market settlement.sellAfterTradingDays (1 for T+1, 0 for T+0)
+    # Dated tick schedule phases: (effective_from | None, effective_until | None, inclusive_upper, ((up_to | None, increment), ...))
+    tick_schedule: tuple[
+        tuple[str | None, str | None, bool, tuple[tuple[float | None, float], ...]],
+        ...,
+    ] = ()
     stamp_duty_enabled: bool = True
     tax_rounding: float | None = None
     sector: str = "Unknown"
@@ -158,7 +408,7 @@ class InstrumentSpec:
     commission_min: float = 0.0
     commission_max_rate: float | None = None
     half_spread_bps: float = 0.0
-    half_spread_abs: float = 0.0
+    half_spread_abs: float | None = None
     slippage_bps: float = 0.0
     impact_coeff: float = 0.0
     volume_cap_pct: float | None = None
@@ -166,8 +416,8 @@ class InstrumentSpec:
     borrow_rate_annual: float = 0.003  # 0.3% default short stock borrow
     margin_interest_rate_annual: float = 0.06  # 6% default margin loan interest
 
-    # Tax schedule rows: list of (effective_from_iso, effective_until_iso | None, buy_rate, sell_rate)
-    tax_schedule: tuple[tuple[str, str | None, float, float], ...] = ()
+    # Tax schedule rows: (effective_from_iso, effective_until_iso | None, buy_rate, sell_rate, round_up_to | None)
+    tax_schedule: tuple[tuple[str, str | None, float, float, float | None], ...] = ()
     tax_currency: str = ""
     # MT5 CFD contract & overnight swap fields (populated from Market terms.cfd)
     commission_per_lot: float = 0.0
@@ -178,6 +428,7 @@ class InstrumentSpec:
     cfd_margin_rate: float = 0.0
     cfd_margin_initial: float = 0.0
     cfd_margin_maintenance: float = 0.0
+    cfd_margin_hedged: float = 0.0
     cfd_spread_points: float = 0.0
     cfd_swap_mode: int = 0
     cfd_swap_long: float = 0.0
@@ -193,6 +444,8 @@ class InstrumentSpec:
     def __post_init__(self) -> None:
         if not self.instrument_id:
             self.instrument_id = self.symbol
+        if self.half_spread_abs is None and self.market != "MT5_CFD":
+            self.half_spread_abs = 0.0
 
 
 # ── Reusable per-bar views (zero allocation in core loop) ─────────────────────
@@ -218,6 +471,11 @@ class BarView:
         "close",
         "volume",
         "turnover",
+        "buy_volume",
+        "sell_volume",
+        "delta",
+        "spread",
+        "tick_count",
         "mp",
         "mv",
         "mark_open",
@@ -245,6 +503,11 @@ class BarView:
         self.close = 0.0
         self.volume = 0.0
         self.turnover = 0.0
+        self.buy_volume = float("nan")
+        self.sell_volume = float("nan")
+        self.delta = float("nan")
+        self.spread = float("nan")
+        self.tick_count = 0
         self.mp = 1.0
         self.mv = 1.0
         self.mark_open = float("nan")
@@ -292,8 +555,8 @@ class BarsSlice:
         "_valid_symbols",
         "_populated_bar",
         "bar_idx",
-        "open_time_ns",
-        "close_time_ns",
+        "_open_time_ns",
+        "_close_time_ns",
     )
 
     def __init__(self, views: list[BarView], data: Any = None) -> None:
@@ -303,8 +566,28 @@ class BarsSlice:
         self._valid_symbols: list[str] = []
         self._populated_bar = -1
         self.bar_idx = -1
-        self.open_time_ns = 0
-        self.close_time_ns = 0
+        self._open_time_ns = 0
+        self._close_time_ns = 0
+
+    @property
+    def open_time_ns(self) -> int:
+        if self._data is not None and self.bar_idx >= 0:
+            return int(self._data.open_times_ns.item(self.bar_idx))
+        return self._open_time_ns
+
+    @open_time_ns.setter
+    def open_time_ns(self, value: int) -> None:
+        self._open_time_ns = int(value)
+
+    @property
+    def close_time_ns(self) -> int:
+        if self._data is not None and self.bar_idx >= 0:
+            return int(self._data.close_times_ns.item(self.bar_idx))
+        return self._close_time_ns
+
+    @close_time_ns.setter
+    def close_time_ns(self, value: int) -> None:
+        self._close_time_ns = int(value)
 
     def _ensure_populated(self) -> None:
         t = self.bar_idx
@@ -320,6 +603,10 @@ class BarsSlice:
         sess_r = data.session_ids[t]
         has_mark = data.mark_close is not None
         has_index = data.index_close is not None
+        has_buy_vol = data.buy_volume is not None
+        has_sell_vol = data.sell_volume is not None
+        has_delta = data.delta is not None
+        has_spread = data.spread is not None
         bar_open_2d = data.bar_open_times_ns
         bar_close_2d = data.bar_close_times_ns
         valid_syms = self._valid_symbols
@@ -339,6 +626,14 @@ class BarsSlice:
                 bv.close = float(rc[s])
                 bv.volume = float(rv[s])
                 bv.turnover = float(rt[s])
+                if has_buy_vol:
+                    bv.buy_volume = float(data.buy_volume[t, s])
+                if has_sell_vol:
+                    bv.sell_volume = float(data.sell_volume[t, s])
+                if has_delta:
+                    bv.delta = float(data.delta[t, s])
+                if has_spread:
+                    bv.spread = float(data.spread[t, s])
                 # A current bar is already in its own price and quantity units.
                 bv.mp = bv.mv = 1.0
                 if has_mark:
@@ -400,6 +695,68 @@ class BarsSlice:
 
 # ── Orders, Fills, Positions, Trades, Events ──────────────────────────────────
 
+class TickView:
+    """Single top-of-book Bid/Ask quote view (``on_tick(ctx, tick)``)."""
+
+    __slots__ = ("ts_ns", "symbol_idx", "symbol", "bid", "ask", "bid_size", "ask_size")
+
+    def __init__(
+        self,
+        ts_ns: int = 0,
+        symbol_idx: int = 0,
+        symbol: str = "",
+        bid: float = 0.0,
+        ask: float = 0.0,
+        bid_size: float = 0.0,
+        ask_size: float = 0.0,
+    ) -> None:
+        self.ts_ns = ts_ns
+        self.symbol_idx = symbol_idx
+        self.symbol = symbol
+        self.bid = bid
+        self.ask = ask
+        self.bid_size = bid_size
+        self.ask_size = ask_size
+
+    @property
+    def mid(self) -> float:
+        return 0.5 * (self.bid + self.ask)
+
+    @property
+    def spread(self) -> float:
+        return self.ask - self.bid
+
+    @property
+    def time_ms(self) -> int:
+        return self.ts_ns // 1_000_000
+
+
+class TradeTickView:
+    """Single executed trade tick view (``on_trade(ctx, trade)``)."""
+
+    __slots__ = ("ts_ns", "symbol_idx", "symbol", "price", "size", "side")
+
+    def __init__(
+        self,
+        ts_ns: int = 0,
+        symbol_idx: int = 0,
+        symbol: str = "",
+        price: float = 0.0,
+        size: float = 0.0,
+        side: int = 0,
+    ) -> None:
+        self.ts_ns = ts_ns
+        self.symbol_idx = symbol_idx
+        self.symbol = symbol
+        self.price = price
+        self.size = size
+        self.side = side
+
+    @property
+    def time_ms(self) -> int:
+        return self.ts_ns // 1_000_000
+
+
 class Order:
     """Active or historical order inside ClockEngine."""
 
@@ -409,11 +766,15 @@ class Order:
         "symbol",
         "side",
         "position_side",
+        "position_id",
         "order_type",
         "qty",
         "filled_qty",
         "limit_price",
         "trigger_price",
+        "trail_offset",
+        "trail_pct",
+        "post_only",
         "tif",
         "reduce_only",
         "trigger_basis",
@@ -421,6 +782,7 @@ class Order:
         "created_bar",
         "active_bar",
         "created_time_ns",
+        "activate_time_ns",
         "filled_bar",
         "filled_time_ns",
         "avg_fill_price",
@@ -440,6 +802,7 @@ class Order:
         "is_delisting_exit",
         "is_liquidation",
         "converted_from_stop_limit",
+        "__weakref__",
     )
 
     def __init__(
@@ -453,12 +816,17 @@ class Order:
         qty: float,
         limit_price: float = 0.0,
         trigger_price: float = 0.0,
+        trail_offset: float = 0.0,
+        trail_pct: float = 0.0,
+        post_only: bool = False,
         tif: int = TimeInForce.GTC,
         reduce_only: bool = False,
         trigger_basis: int = TriggerBasis.LAST,
         position_side: int = PositionSide.NET,
+        position_id: int = 0,
         created_bar: int = -1,
         created_time_ns: int = 0,
+        activate_time_ns: int = 0,
         tag: str = "",
         oco_group: int = 0,
         parent_id: int = 0,
@@ -479,11 +847,15 @@ class Order:
         self.symbol = symbol
         self.side = side
         self.position_side = position_side
+        self.position_id = position_id
         self.order_type = order_type
         self.qty = qty
         self.filled_qty = 0.0
         self.limit_price = limit_price
         self.trigger_price = trigger_price
+        self.trail_offset = trail_offset
+        self.trail_pct = trail_pct
+        self.post_only = post_only
         self.tif = tif
         self.reduce_only = reduce_only
         self.trigger_basis = trigger_basis
@@ -491,6 +863,7 @@ class Order:
         self.created_bar = created_bar
         self.active_bar = created_bar + 1
         self.created_time_ns = created_time_ns
+        self.activate_time_ns = activate_time_ns
         self.filled_bar = -1
         self.filled_time_ns = 0
         self.avg_fill_price = 0.0
@@ -515,6 +888,14 @@ class Order:
     def remaining_qty(self) -> float:
         return max(0.0, self.qty - self.filled_qty)
 
+    @property
+    def reject_reason(self) -> str:
+        """Terminal rejection/cancellation reason alias matching ``OrderView`` contract."""
+        return self.reason
+
+
+OrderView = Order
+
 
 class Fill:
     """Executed fill record (stores exact ``bar_open_time_ns`` for Chart alignment)."""
@@ -522,6 +903,7 @@ class Fill:
     __slots__ = (
         "fill_id",
         "order_id",
+        "position_id",
         "symbol_idx",
         "symbol",
         "side",
@@ -538,6 +920,7 @@ class Fill:
         "impact_cost",
         "tag",
         "is_liquidation",
+        "fx_rate",
     )
 
     def __init__(
@@ -561,9 +944,12 @@ class Fill:
         impact_cost: float,
         tag: str,
         is_liquidation: bool,
+        position_id: int = 0,
+        fx_rate: float = 1.0,
     ) -> None:
         self.fill_id = fill_id
         self.order_id = order_id
+        self.position_id = position_id
         self.symbol_idx = symbol_idx
         self.symbol = symbol
         self.side = side
@@ -580,12 +966,14 @@ class Fill:
         self.impact_cost = impact_cost
         self.tag = tag
         self.is_liquidation = is_liquidation
+        self.fx_rate = fx_rate
 
 
 class Position:
-    """Mutable live position state keyed by ``(symbol_idx, position_side)``."""
+    """Mutable live position state unified on ``position_id`` (NET / DUAL_SIDE / TICKET)."""
 
     __slots__ = (
+        "position_id",
         "symbol_idx",
         "symbol",
         "position_side",
@@ -619,9 +1007,18 @@ class Position:
         "interest_halted",
         "interest_halted_warned",
         "entry_tag",
+        "sl_order_id",
+        "tp_order_id",
     )
 
-    def __init__(self, symbol_idx: int, symbol: str, position_side: int = PositionSide.NET) -> None:
+    def __init__(
+        self,
+        symbol_idx: int,
+        symbol: str,
+        position_side: int = PositionSide.NET,
+        position_id: int = 0,
+    ) -> None:
+        self.position_id = position_id
         self.symbol_idx = symbol_idx
         self.symbol = symbol
         self.position_side = position_side
@@ -655,6 +1052,8 @@ class Position:
         self.interest_halted = False
         self.interest_halted_warned = False
         self.entry_tag = ""
+        self.sl_order_id = 0
+        self.tp_order_id = 0
 
     def reset_trade_state(self) -> None:
         self.qty = 0.0
@@ -716,6 +1115,9 @@ class TradeRecord:
     exit_by: str
     swap: float = 0.0
     tax: float = 0.0
+    position_id: int = 0
+    entry_bar_open_ns: int = 0
+    exit_bar_open_ns: int | None = None
 
 
 @dataclass(slots=True)
@@ -779,6 +1181,62 @@ class EngineConfig:
     default_trigger_basis: int = TriggerBasis.LAST
     risk_free_per_day: Any = 0.0
     params: dict[str, Any] = field(default_factory=dict)
+    # v0.4.0 Rust Strategy Engine fields (all backwards-compatible defaults)
+    event_mode: str = "bars"  # bars | quotes | trades
+    intrabar: str = "ohlc"  # ohlc | magnifier | tick
+    magnifier_timeframe: str | None = None
+    tick_kind: str | None = None  # quotes | trades | None
+    position_mode: str = "net"  # net | dual_side | ticket
+    latency_ms: float = 0.0
+    throttle_ms: float = 0.0
+    min_price_delta: float = 0.0
+    min_trade_size: float = 0.0
+    hedged_margin_mode: str = "default"  # default | gross (accepts larger_leg | both_legs)
+    max_reentry_depth: int = 32
+    cancel_token: Any = None
+    output_tables_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        self.default_trigger_basis = TriggerBasis.parse(self.default_trigger_basis)
+        mode = ExecutionMode.resolve(
+            event_mode=self.event_mode,
+            intrabar=self.intrabar,
+            magnifier_timeframe=self.magnifier_timeframe,
+            tick_kind=self.tick_kind,
+            position_mode=self.position_mode,
+            hedged_margin_mode=self.hedged_margin_mode,
+        )
+        self.event_mode = mode.event_mode
+        self.intrabar = mode.intrabar
+        self.magnifier_timeframe = mode.magnifier_timeframe
+        self.tick_kind = mode.tick_kind
+        self.position_mode = mode.position_mode
+        self.hedged_margin_mode = mode.hedged_margin_mode
+
+    @classmethod
+    def with_mode(cls, mode: ExecutionMode, **kwargs: Any) -> EngineConfig:
+        """Construct an ``EngineConfig`` populated from a pre-validated ``ExecutionMode``."""
+        return cls(
+            event_mode=mode.event_mode,
+            intrabar=mode.intrabar,
+            magnifier_timeframe=mode.magnifier_timeframe,
+            tick_kind=mode.tick_kind,
+            position_mode=mode.position_mode,
+            hedged_margin_mode=mode.hedged_margin_mode,
+            **kwargs,
+        )
+
+    @property
+    def execution_mode(self) -> ExecutionMode:
+        """Canonical validated ``ExecutionMode`` view of this engine configuration."""
+        return ExecutionMode.resolve(
+            event_mode=self.event_mode,
+            intrabar=self.intrabar,
+            magnifier_timeframe=self.magnifier_timeframe,
+            tick_kind=self.tick_kind,
+            position_mode=self.position_mode,
+            hedged_margin_mode=self.hedged_margin_mode,
+        )
 
 
 @dataclass(slots=True)
@@ -825,3 +1283,19 @@ class RunResult:
     traded_notional: float = 0.0
     closed_pnls: list[float] = field(default_factory=list)
     intraday_metrics: dict[str, Any] = field(default_factory=dict)
+    # v0.4.0 Tick / Sub-daily / Streaming Parquet metadata
+    subdaily_times_ns: Any = None
+    subdaily_equity: Any = None
+    subdaily_returns: Any = None
+    subdaily_bucket_ns: int = 0
+    streamed_tables_dir: str | None = None
+    fills_total: int = 0
+    orders_total: int = 0
+    trades_total: int = 0
+    ledger_total: int = 0
+    ticks_processed: int = 0
+    callbacks_dispatched: int = 0
+    cancelled: bool = False
+    assumptions: dict[str, int] = field(default_factory=dict)
+    engine_build_id: str = ""
+    fundamentals_stale_decayed_count: int = 0

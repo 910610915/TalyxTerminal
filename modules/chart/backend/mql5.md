@@ -2,6 +2,8 @@
 
 Read `platform.ai.guide {module:"chart", topic:"indicators"}` first for Chart's indicator header, `input.*`, `plot`, and `write_indicator` workflow.
 
+> **Expert Advisors (`OnTick` / `CTrade` / `OrderSend`)**: Chart runs indicators only. When the user brings an MQL5 Expert Advisor or trading strategy to backtest or migrate, read `platform.ai.guide {module:"quant", topic:"migration"}` and build it as a Quant Strategy instead. Only use this guide when porting indicator buffers/plots to Chart.
+
 ## Source & `#include` Requirements
 - Only `.mq5` source files can be converted. Compiled `.ex5` binaries are not supported — ask the user for the `.mq5` source code.
 - **`#include <...>` / `#include "..."` dependencies**: If you have web search / internet access, proactively search for the public or open-source include library's source or official documentation (such as standard MQL5 `<MovingAverages.mqh>` or published GitHub/MQL5 CodeBase libraries) and port the needed functions alongside the indicator (inline or as a helper module in the same multi-file folder). Only when an included file is closed-source, private, or genuinely cannot be found online should you tell the user which include is missing and ask them to provide it — never fabricate or guess its logic.

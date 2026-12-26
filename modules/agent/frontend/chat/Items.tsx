@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { TxAlert, TxButton, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxTag, TxTextarea } from "@talyx/sdk";
 import { Markdown } from "../cards/markdown";
 import { WakeIcon, wakeText } from "../bot/wake";
+import { changeKindLabel } from "./live";
 import type { Change, Item, ObjectRef, Step, StepIcon, SubAgent, TodoItem } from "./model";
 
 /** A step's icon says what kind of thing it did, never which module it touched. */
@@ -244,8 +245,8 @@ function Changes({ id, changes, undone, actions }: { id: string; changes: Change
 }
 
 export function ChangeRow({ change, actions }: { change: Change; actions: ItemActions }) {
-  return <a className="chat-change" href="#" onClick={event => { event.preventDefault(); actions.open(change); }}>
-    <span className="chat-change-label">{change.label}</span><span className="chat-change-what">{change.what}</span>
+  return <a className="chat-change" href="#" title={change.reversible === false ? t("Not undoable") : undefined} onClick={event => { event.preventDefault(); actions.open(change); }}>
+    <span className="chat-change-label">{change.label}</span><span className="chat-change-what">{changeKindLabel(change.what)}</span>
   </a>;
 }
 

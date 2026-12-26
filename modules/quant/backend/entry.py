@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -26,13 +27,14 @@ from .runtime import CALL, WORKSPACE, Quant
 
 module = Module("quant")
 module.data_format(
-    6,
+    7,
     {
         2: data_formats.benchmarks_chosen,
         3: data_formats.archive_v03_and_reset,
         4: data_formats.upgrade_research_records,
         5: data_formats.snapshot_sequences,
         6: data_formats.upgrade_v039_compat,
+        7: data_formats.upgrade_v040_compat,
     },
 )
 module.on_migration(
@@ -83,11 +85,46 @@ class QuantChanges:
         await changes.revert(state["shell"], call_id, direction)
 
 
-# ── Developer source_language extension ───────────────────────────────────────
+# ── Developer source_language & read-only reference docs extensions ───────────
+_DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+_QUANT_DOC_FILES: dict[str, str] = {
+    "strategy": "strategy.md",
+    "market-rules": "market_rules.md",
+    "research": "research.md",
+    "migration": "migration_pine_mql5.md",
+}
+
+
 async def _language(request, call):
     return await state["language"].invoke(request, call)
 
 
+async def _read_quant_doc(request: dict[str, Any], call=None) -> dict[str, Any]:
+    key = str(request.get("sourceKey") or "")
+    rel = _QUANT_DOC_FILES.get(key)
+    if not rel:
+        raise ContractError("not_found", t("No Quant document {key}.", key=key))
+    path = _DOCS_DIR / rel
+    if not path.is_file():
+        raise ContractError("not_found", t("No Quant document {key}.", key=key))
+    content = path.read_text(encoding="utf-8")
+    return {
+        "sourceKey": key,
+        "name": path.name,
+        "canonicalUri": None,
+        "content": content,
+        "version": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "language": "markdown",
+        "readOnly": True,
+        "context": {"contextId": "quant-docs", "projectId": None, "rootUri": None, "languageMaterials": []},
+    }
+
+
+async def _write_quant_doc(request: dict[str, Any], call=None) -> dict[str, Any]:
+    raise ContractError("permission_denied", t("Quant reference documents are read-only."))
+
+
+module.implement("developer.document_source", "quant-docs", actions={"read": _read_quant_doc, "write": _write_quant_doc})
 module.implement("developer.development_support", "source_language", actions={"invoke": _language})
 
 
@@ -270,6 +307,7 @@ def routes(ctx: Context):
         "not_found": 404,
         "conflict": 409,
         "busy": 409,
+        "payment_required": 402,
         "permission_denied": 403,
         "rate_limited": 429,
         "unavailable": 503,
@@ -395,7 +433,7 @@ async def validate_object(input: i.ValidateObject, call: Call) -> r.ValidationRe
 @module.action(
     effects=["code", "write"],
     task=True,
-    errors=["not_found", "invalid_input", "permission_denied", "value_outside_declared", "too_few_windows", "no_data", "unavailable", "conflict", "busy", "execution_failed"],
+    errors=["not_found", "invalid_input", "payment_required", "permission_denied", "value_outside_declared", "too_few_windows", "no_data", "unavailable", "conflict", "busy", "execution_failed"],
     examples=[
         {"mode": "single", "objectId": "str_1234567890abcd"},
         {"mode": "sweep", "objectId": "str_1234567890abcd", "axes": [{"name": "fast", "values": [5, 10]}]},
@@ -412,14 +450,15 @@ async def start_run(input: i.StartRun, call: Call) -> r.RunSummary:
     effects=["code", "write"],
     target="runId",
     task=True,
-    errors=["not_found", "invalid_input", "conflict", "execution_failed", "unavailable"],
+    errors=["not_found", "invalid_input", "payment_required", "no_data", "conflict", "execution_failed", "unavailable"],
     examples=[
         {"runId": "run-1234567890abcdef", "kind": "lookahead"},
         {"runId": "run-1234567890abcdef", "kind": "expand_cell", "cell": 0},
+        {"runId": "run-1234567890abcdef", "kind": "verify_on_ticks", "tickKind": "quotes"},
     ],
 )
 async def analyze_run(input: i.AnalyzeRun, call: Call) -> r.AnalyzeRunResult:
-    """Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, or sweep expand_cell) with neutral reporting."""
+    """Run on-demand code-executing follow-up analysis (lookahead check, by_year, strategy_cost_sensitivity, sweep expand_cell, or verify_on_ticks) with neutral reporting."""
     return await serve("analyze_run", input, call)
 
 
@@ -458,7 +497,7 @@ async def read_run(input: i.ReadRun, call: Call) -> r.ReadRunResult:
     ],
 )
 async def read_run_table(input: i.ReadRunTable, call: Call) -> r.RunTableResult:
-    """Read a paginated or Parquet-exported table of a run (trades, orders, rebalances, daily, log, crossSection, values, windows, periods, cells)."""
+    """Read a paginated or Parquet-exported table of a run (trades, orders, fills, ledger, rebalances, daily, log, crossSection, values, windows, periods, cells)."""
     return await serve("read_run_table", input, call)
 
 
@@ -637,7 +676,7 @@ async def control_notebook_kernel(input: i.ControlNotebookKernel, call: Call) ->
     return await serve("control_notebook_kernel", input, call)
 
 
-# ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages (Actions 21-25)
+# ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages (Actions 21-26)
 
 @module.action(
     effects=["read"],
@@ -721,3 +760,25 @@ async def read_resources(input: i.ReadResources, call: Call) -> r.ResourcesResul
 async def install_packages(input: i.InstallPackages, call: Call) -> r.PackagesStatusResult:
     """Install extra Python 3.13 packages into an isolated ctx.environments overlay without modifying the host .venv."""
     return await serve("install_packages", input, call)
+
+
+@module.action(
+    effects=["read"],
+    task=True,
+    errors=["invalid_input", "not_found", "no_data", "unavailable", "conflict"],
+    examples=[
+        {
+            "freezeId": "frz_1234567890abcdef",
+            "formulas": ["CSRank($close / Ref($close, 20) - 1)", "-CSRank($close / Ref($close, 5) - 1)"],
+            "compareAllLibrarySignals": True,
+        },
+        {
+            "data": {"symbols": ["US:AAPL", "US:MSFT", "US:NVDA", "US:GOOGL"], "timeframe": "1d", "start": "2024-01-01"},
+            "formulas": ["CSRank($close / Ref($close, 10) - 1)"],
+            "cacheOnly": True,
+        },
+    ],
+)
+async def evaluate_formulas(input: i.EvaluateFormulas, call: Call) -> r.EvaluateFormulasResult:
+    """Read-only batch formula screener and library correlation check (creates no objects, runs, or persisted reports)."""
+    return await serve("evaluate_formulas", input, call)

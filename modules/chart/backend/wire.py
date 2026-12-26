@@ -66,6 +66,22 @@ class LayerHistory(Model):
     window: ResearchWindow
 
 
+class LayerMarkersRequest(Model):
+    """Viewport marker slicing for either a persisted chart layer (chartId + digest) or an embedded FileRef."""
+    chartId: Id | None = None
+    digest: str | None = None
+    markerFile: FileRef | None = None
+    start: Ms | None = None
+    end: Ms | None = None
+    limit: Annotated[int, Field(ge=1, le=20_000)] = 2000
+
+
+class LayerMarkersResult(Model):
+    markers: list[dict]
+    total: int
+    sampled: bool
+
+
 class ChartAdopt(Model):
     """The charts a panel names (a copied workspace's panels name the original's charts)."""
     chartIds: list[Id]
@@ -152,6 +168,7 @@ class BackfillResult(Model):
     limitReached: bool = False
     hasMoreAfter: bool = False
     reattached: bool = False
+    historyNotice: str | None = None
 
 
 class JumpLatestResult(Model):
@@ -181,6 +198,11 @@ class ReplayStart(Model):
     chartId: Id
     at: Ms
     syncChartIds: Annotated[list[Id], Field(max_length=8)] = []
+
+
+class ReplayStartResult(Model):
+    """Startup result for bar replay; ``warnings`` lists any synced peer charts that could not enter replay."""
+    warnings: list[str] = []
 
 
 class ReplayStep(Model):
@@ -521,6 +543,10 @@ class Empty(Model):
     pass
 
 
+class ChartRefresh(ChartTarget):
+    force: bool = False
+
+
 class PanelCommandAck(Model):
     requestId: Id
     ok: bool
@@ -536,6 +562,7 @@ ROUTES = {
     "/layers/stored": (LayerRead, dict),
     "/layers/file": (FileRef, dict),
     "/layers/history": (LayerHistory, dict),
+    "/layers/markers": (LayerMarkersRequest, LayerMarkersResult),
     "/charts/adopt": (ChartAdopt, ChartAdoption),
     "/charts/create": (ChartCreate, ChartState),
     "/charts/commit": (ChartCommit, ChartMutationState),
@@ -546,11 +573,11 @@ ROUTES = {
     "/charts/jump-latest": (ChartTarget, JumpLatestResult),
     "/charts/avwap-prefix": (AvwapPrefixRequest, AvwapPrefixResult),
     "/charts/view": (VisibleRange, Empty),
-    "/charts/refresh": (ChartTarget, Empty),
+    "/charts/refresh": (ChartRefresh, Empty),
     "/charts/retry-indicator": (ChartIndicatorRetry, Empty),
     "/charts/export": (ExportChart, ExportResult),
     "/panel/ack": (PanelCommandAck, Empty),
-    "/replay/start": (ReplayStart, Empty),
+    "/replay/start": (ReplayStart, ReplayStartResult),
     "/replay/step": (ReplayStep, Empty),
     "/replay/stop": (ReplayStop, Empty),
     "/indicators/catalog": (Empty, Catalog),
@@ -621,6 +648,7 @@ class BarsItem(TypedDict):
     windowRows: NotRequired[int]            # first frame of a window delivered in several pieces
     limitReached: NotRequired[bool]         # replace: kept for wire compatibility (False on sliding window)
     partial: NotRequired[bool]              # replace: Market is still filling the initial window
+    liveOnly: NotRequired[bool]             # replace: sub-minute live stream without full historical archive
     boxSize: NotRequired[float | None]      # replace on projected types: their box, if they have one
 
 

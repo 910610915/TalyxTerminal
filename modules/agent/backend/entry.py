@@ -22,6 +22,7 @@ from .migration import (
     REPLACE_PATHS,
     WORKSPACE_LIGHT_PATHS,
     make_migration_handlers,
+    migrate_v1_to_v2,
 )
 from .quant_reviews import PROMPT, STOCK_RESEARCH_GUIDE
 
@@ -79,8 +80,14 @@ class ConversationChanged(Model):
     seq: Annotated[int, Field(ge=1)]
 
 
+class BotsChanged(Model):
+    workspaceId: Annotated[str, Field(min_length=1)]
+
+
 module.event("conversation_changed", ConversationChanged,
              "A conversation got new events; read them from the conversation's event cursor.")
+module.event("bots_changed", BotsChanged,
+             "A workspace's bots, groups, routines or runs changed; read them again.")
 module.event("settings_changed", Empty, "Agent's connections, models, credentials or defaults changed; read the settings again.")
 
 # The settings operations that change what a chat can choose (its models and their defaults).
@@ -111,6 +118,14 @@ async def copy_workspace(source: str, copy: str) -> None:
 async def delete_workspace(workspace_id: str, *, preview: bool) -> list[str]:
     return await service.delete_workspace(workspace_id, preview=preview)
 
+
+async def _upgrade_v2_storage(ctx: Context) -> None:
+    """Merge conversation_runtime into conversations.value and drop unused usage.sqlite member_id column."""
+    directories = await ctx.platform.storage()
+    await asyncio.to_thread(migrate_v1_to_v2, Path(directories["dataDir"]))
+
+
+module.data_format(2, {2: _upgrade_v2_storage})
 
 module.on_migration(
     **make_migration_handlers(format_version=module.format_version, get_service=lambda: service),
@@ -376,10 +391,7 @@ async def settings(operation: str, args: dict, workspace: str | None):
 
 async def bots(operation, args, workspace):
     from .bots.api import dispatch as bot_request
-    value = await bot_request(service.bots, workspace, operation, args)
-    if operation not in {"list", "read", "library", "schedules", "presence", "experience_read", "experience_open_folder"}:
-        service.bots.changed(workspace)
-    return value
+    return await bot_request(service.bots, workspace, operation, args)
 
 
 async def change_settings(operation, args, workspace):
@@ -509,35 +521,12 @@ async def configure(input: SettingsInput, call: Call) -> OperationResult | Resul
 def routes(ctx: Context):
     """POST /conversation and /settings with {operation, value}: the chat panel's and the settings pages' requests,
     for the workspace the Host names (the user's, in a window)."""
-    from fastapi import FastAPI, Request, WebSocket
+    from fastapi import FastAPI, Request
     from fastapi.responses import Response
 
     from .store import encode
 
     app = FastAPI()
-
-    @app.websocket("/bot-events")
-    async def bot_events(socket: WebSocket):
-        from starlette.websockets import WebSocketDisconnect
-        workspace=socket.headers.get("x-talyx-workspace")
-        await socket.accept()
-        changes=service.bots.changes(workspace)
-        gone=asyncio.create_task(socket.receive())
-        try:
-            while True:
-                update=asyncio.create_task(anext(changes))
-                done,_=await asyncio.wait((gone,update),return_when=asyncio.FIRST_COMPLETED)
-                if gone in done:
-                    update.cancel()
-                    await asyncio.gather(update,return_exceptions=True)
-                    break
-                await socket.send_json(update.result())
-        except WebSocketDisconnect:
-            return
-        finally:
-            gone.cancel()
-            await asyncio.gather(gone,return_exceptions=True)
-            await changes.aclose()
 
     handlers = {"conversation": conversation, "settings": settings, "bots": bots}
     statuses = {"invalid_input": 400, "permission_denied": 403, "target_gone": 404, "not_found": 404, "conflict": 409}

@@ -26,15 +26,31 @@ export async function waitQuantTask<T>(
 ): Promise<T> {
   const platform = Platform.createClient(ctx);
   const pollMs = options?.pollMs ?? 300;
+  let cancelSent = false;
+  const requestCancel = () => {
+    if (cancelSent) return;
+    cancelSent = true;
+    void cancelQuantTask(ctx, ref.taskId).catch(() => {});
+  };
   for (;;) {
-    if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (options?.signal?.aborted) {
+      requestCancel();
+      throw new DOMException("Aborted", "AbortError");
+    }
     const task = await platform["tasks.get"]({ taskId: ref.taskId });
+    if (options?.signal?.aborted) {
+      requestCancel();
+      throw new DOMException("Aborted", "AbortError");
+    }
     if (task.progress && typeof task.progress === "object" && !Array.isArray(task.progress)) {
       const raw = task.progress as Record<string, unknown>;
       const pct = typeof raw.progress === "number" ? raw.progress : typeof raw.pct === "number" ? raw.pct : null;
       options?.onProgress?.({...(raw as TaskProgress), taskId: ref.taskId, pct});
     }
     if (task.state === "completed") return task.result as T;
+    if (task.state === "cancelled" && cancelSent) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     if (task.state !== "running") {
       if (task.error && typeof task.error === "object") {
         const err = task.error as Record<string, unknown>;
@@ -52,8 +68,16 @@ export async function waitQuantTask<T>(
       throw new Error(t("Task ended with state {state}", { state: task.state }));
     }
     await new Promise<void>((resolve, reject) => {
-      if (options?.signal?.aborted) { reject(new DOMException("Aborted", "AbortError")); return; }
-      const onAbort = () => { clearTimeout(timer); reject(new DOMException("Aborted", "AbortError")); };
+      if (options?.signal?.aborted) {
+        requestCancel();
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        requestCancel();
+        reject(new DOMException("Aborted", "AbortError"));
+      };
       const timer = setTimeout(() => { options?.signal?.removeEventListener("abort", onAbort); resolve(); }, pollMs);
       options?.signal?.addEventListener("abort", onAbort, { once: true });
     });

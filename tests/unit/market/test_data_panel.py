@@ -138,15 +138,27 @@ def test_estimate_never_silently_skips_unsupported_kinds_and_501_not_rate_limite
             assert failed_kinds.get("bars:1m") == "unsupported"
             assert failed_kinds.get("funding_rate") == "unsupported"
 
-            # Research kind without configured source (CN financials has no enabled source) -> explicit failure.
+            # Research kind without configured source (CN earnings_dates has no enabled source) -> explicit failure.
             est_res_missing = await market.public.estimate_fetch({
+                "symbols": ids[:2],
+                "data": [{"kind": "earnings_dates"}],
+                "start": "2024-01-01",
+                "end": "2025-01-01",
+            }, call)
+            validated_missing = FetchEstimate.model_validate(est_res_missing)
+            assert any(f.kind == "earnings_dates" and f.problem.code == "unsupported" for f in validated_missing.failures)
+
+            # CN financials now has enabled strict PIT source (Baostock) -> contributes realistic estimate, 0 failures.
+            est_fin_cn = await market.public.estimate_fetch({
                 "symbols": ids[:2],
                 "data": [{"kind": "financials"}],
                 "start": "2024-01-01",
                 "end": "2025-01-01",
             }, call)
-            validated_missing = FetchEstimate.model_validate(est_res_missing)
-            assert any(f.kind == "financials" and f.problem.code == "unsupported" for f in validated_missing.failures)
+            validated_fin_cn = FetchEstimate.model_validate(est_fin_cn)
+            assert validated_fin_cn.estimatedBytes > 0
+            assert (validated_fin_cn.estimatedSeconds or 0) > 0
+            assert validated_fin_cn.failures == []
 
             # Research kind WITH enabled source (CN dragon_tiger via Eastmoney) -> contributes bytes & time, 0 failures.
             est_lhb = await market.public.estimate_fetch({

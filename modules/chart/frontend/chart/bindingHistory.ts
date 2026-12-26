@@ -6,7 +6,7 @@ import type { ChartView } from "../engine/ChartView";
 import type { FutureBars } from "../engine/timeMap";
 import { upperBound } from "../engine/timeMap";
 import { post } from "../api";
-import { chartAction, chartEntry, clearDataLoading, focusChart, message, reportChartError, setDataLoading, type Focus } from "../store";
+import { chartAction, chartEntry, clearChartError, clearDataLoading, errorCodeOf, extractRemedyFromError, focusChart, message, reportChartError, setDataLoading, type Focus } from "../store";
 import type { ChartDocument } from "../wire";
 import { timeframeMs } from "./timeframes";
 
@@ -44,18 +44,38 @@ export function focusMatchesChart(
 
 export type BackfillRequest = { to: number } | { bars: number; direction?: "backward" | "forward" };
 
+const historyNotices = new Map<string, string>();
+const historyNoticeListeners = new Set<() => void>();
+
+export function getHistoryNotice(chartId: string): string | null {
+  return historyNotices.get(chartId) ?? null;
+}
+
+export function setHistoryNotice(chartId: string, notice: string | null): void {
+  const prev = historyNotices.get(chartId) ?? null;
+  if (prev === notice) return;
+  if (notice) historyNotices.set(chartId, notice);
+  else historyNotices.delete(chartId);
+  for (const listener of historyNoticeListeners) listener();
+}
+
+export function subscribeHistoryNotice(listener: () => void): () => void {
+  historyNoticeListeners.add(listener);
+  return () => historyNoticeListeners.delete(listener);
+}
+
 export interface HistoryHost {
   readonly ctx: ModuleContext;
   readonly chartId: string;
   readonly document: ChartDocument | null;
   readonly barsSeries: string;
-  readonly view: Pick<ChartView, "centerOn" | "showTimes"> | null;
+  readonly view: (Pick<ChartView, "centerOn" | "showTimes"> & { clearLeftEdgeReveal?(): void }) | null;
   readonly disposed: boolean;
   backfilling: boolean;
   backfillToken?: number;
   showFocus(): void;
   settleKeepCenter?(completedRange?: BackfillRequest, failed?: boolean): void;
-  fetchOlder(range: BackfillRequest): void;
+  fetchOlder(range: BackfillRequest): boolean | void;
   updateAwayFromLatest?(): void;
   onNotice?(title: string, detail: string): void;
 }
@@ -89,29 +109,37 @@ export function showChartFocus(host: HistoryHost): void {
 }
 
 /** Scrolled near the oldest bar: Market's older bars come back as a replace of a sliding window. */
-export function backfillChartHistory(host: HistoryHost): void {
-  if (host.disposed) return;
+export function backfillChartHistory(host: HistoryHost, interactive = true): boolean {
+  if (host.disposed) return false;
   const entry = chartEntry(host.chartId);
-  if (!entry?.chart) return;
+  if (!entry?.chart || (entry.errorRemedy && entry.errorRemedyDirection !== "forward")) return false;
   const feed = entry.feed;
-  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore) return;
-  host.fetchOlder({ bars: BACKFILL_BARS, direction: "backward" });
+  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore) return false;
+  if (!interactive) {
+    if (entry.error || feed.liveOnly) return false;
+    const tf = entry.chart.document.series.timeframe;
+    if (tf && timeframeMs(tf) < 60_000) return false;
+  }
+  return host.fetchOlder({ bars: BACKFILL_BARS, direction: "backward" }) !== false;
 }
 
-/** Scrolled near the right edge of a historical sliding window: newer bars come back and smoothly re-attach at live. */
+/** Scrolled near the right edge of a historical sliding window: newer bars come back and smoothly re-attach at live.
+    Blocked during active bar replay so replay never pulls unrevealed future bars or re-attaches live. */
 export function backfillChartForward(host: HistoryHost): void {
   if (host.disposed) return;
   const entry = chartEntry(host.chartId);
-  if (!entry?.chart) return;
+  if (!entry?.chart || entry.replay?.active || (entry.errorRemedy && entry.errorRemedyDirection !== "backward")) return;
   const feed = entry.feed;
   if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreAfter) return;
   host.fetchOlder({ bars: BACKFILL_BARS, direction: "forward" });
 }
 
-export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): void {
-  if (host.backfilling) return;
-  const feed = chartEntry(host.chartId).feed;
-  if (!feed.loaded || !feed.current || feed.partial) return;
+export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): boolean {
+  if (host.backfilling) return false;
+  const entry = chartEntry(host.chartId);
+  if (entry?.replay?.active && "direction" in range && range.direction === "forward") return false;
+  const feed = entry.feed;
+  if (!feed.loaded || !feed.current || feed.partial) return false;
   const token = (host.backfillToken ?? 0) + 1;
   host.backfillToken = token;
   host.backfilling = true;
@@ -121,14 +149,32 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): vo
   const body = "to" in range
     ? { to: Math.round(range.to) }
     : { bars: Math.round(range.bars), ...(range.direction ? { direction: range.direction } : {}) };
-  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }, { timeoutMs: 60_000 }).then(result => {
+  post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }, { timeoutMs: 60_000 }).then((result: {
+    loaded: number;
+    reachedStart: boolean;
+    limitReached: boolean;
+    hasMoreAfter?: boolean;
+    reattached?: boolean;
+    historyNotice?: string | null;
+  }) => {
     if (host.disposed || !isCurrent() || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
-    if (!result.loaded) {
+    clearChartError(host.chartId);
+    if (result.loaded) {
+      setHistoryNotice(host.chartId, null);
+    } else {
+      host.view?.clearLeftEdgeReveal?.();
       feed.hasMoreBefore = !result.reachedStart;
       feed.limitReached = result.limitReached;
       if (result.hasMoreAfter !== undefined) {
         feed.hasMoreAfter = result.hasMoreAfter;
         host.updateAwayFromLatest?.();
+      }
+      if (result.historyNotice) {
+        const prevNotice = getHistoryNotice(host.chartId);
+        setHistoryNotice(host.chartId, result.historyNotice);
+        if (prevNotice !== result.historyNotice) {
+          host.onNotice?.(t("Go to date"), result.historyNotice);
+        }
       }
       host.backfilling = false;
       if ("to" in range) {
@@ -143,8 +189,17 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): vo
   }).catch(error => {
     const current = chartEntry(host.chartId)?.feed;
     if (!host.disposed && isCurrent() && current === feed && current.loaded && seriesId === host.document?.series.seriesId) {
+      host.view?.clearLeftEdgeReveal?.();
       host.backfilling = false;
-      reportChartError(host.chartId, message(error), () => host.fetchOlder(range));
+      const direction = "direction" in range ? (range.direction ?? "backward") : "backward";
+      reportChartError(
+        host.chartId,
+        message(error),
+        () => host.fetchOlder(range),
+        extractRemedyFromError(error),
+        errorCodeOf(error),
+        direction,
+      );
       host.settleKeepCenter?.(range, true);
     }
   }).finally(() => {
@@ -157,6 +212,7 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): vo
       clearDataLoading(host.chartId, "history");
     }
   });
+  return true;
 }
 
 export interface CalendarLoadResult {
@@ -250,11 +306,15 @@ export async function loadCalendarFuture(
   const drawingMax = options.minUntilMs !== undefined
     ? options.minUntilMs
     : maxDrawingFutureTime(document, options.drawingGroup ?? entry?.chart?.drawingGroup);
-  const baseHorizon = last + Math.max(step * FUTURE_BARS * 3, MIN_FUTURE_SPAN_MS);
+  // Narrow sub-minute calendar lookahead so each bar_times query stays well below Market's 100k-row cap.
+  const isSubMinute = step < 60_000;
+  const maxSingleSpan = isSubMinute ? Math.min(MAX_FUTURE_SPAN_MS, step * 86_400) : MAX_FUTURE_SPAN_MS;
+  const minFutureSpan = isSubMinute ? Math.min(maxSingleSpan, Math.max(DAY_MS, step * FUTURE_BARS * 3)) : MIN_FUTURE_SPAN_MS;
+  const baseHorizon = last + Math.min(maxSingleSpan, Math.max(step * FUTURE_BARS * 3, minFutureSpan));
   const drawingHorizon = drawingMax !== null && drawingMax > last
-    ? drawingMax + Math.max(step * 60, 2 * DAY_MS)
+    ? drawingMax + Math.max(step * 60, isSubMinute ? step * 600 : 2 * DAY_MS)
     : last;
-  const maxEnd = last + MAX_FUTURE_SPAN_MS;
+  const maxEnd = last + (isSubMinute ? Math.min(MAX_FUTURE_SPAN_MS, maxSingleSpan * 7) : MAX_FUTURE_SPAN_MS);
   let targetEnd = Math.min(maxEnd, Math.max(baseHorizon, drawingHorizon));
 
   const keptOpen: number[] = [];
@@ -294,7 +354,7 @@ export async function loadCalendarFuture(
 
   while (queryStart < maxEnd && totalCount() < MAX_FUTURE_BARS) {
     let after: string | undefined;
-    let windowEnd = Math.min(maxEnd, Math.max(targetEnd, queryStart + MIN_FUTURE_SPAN_MS));
+    let windowEnd = Math.min(maxEnd, queryStart + maxSingleSpan, Math.max(targetEnd, queryStart + minFutureSpan));
     let hitCalendarCeiling = false;
     while (true) {
       const remainingBudget = Math.max(1, MAX_FUTURE_BARS - totalCount());

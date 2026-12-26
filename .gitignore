@@ -46,4 +46,8 @@ modules/quant/runtime/wheels/riskfolio_lib-7.4.0+talyx.1-cp312-cp312-win_amd64.w
 # Native wheels and source archives are build artifacts, never tracked.
 modules/quant/runtime/wheels/nautilus_trader-*.whl
 modules/quant/runtime/upstream/nautilus-trader-*.tar.gz
+modules/quant/native/strategy_engine/_talyx_quant_engine*.pyd
+modules/quant/native/strategy_engine/_talyx_quant_engine*.so
+modules/quant/native/strategy_engine/_talyx_quant_engine*.pdb
+crates/**/target/
 web/vite.config.ts.timestamp-*

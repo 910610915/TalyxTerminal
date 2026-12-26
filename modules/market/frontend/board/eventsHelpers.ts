@@ -171,6 +171,7 @@ const REGION_NORMALIZE: Record<string, string> = {
   CNY: "CN",
   CNH: "CN",
   HKD: "HK",
+  TWD: "TW",
 };
 
 const COUNTRY_NAME_TO_REGION: Record<string, string> = {
@@ -186,6 +187,9 @@ const COUNTRY_NAME_TO_REGION: Record<string, string> = {
   "美国": "US",
   "switzerland": "CH",
   "瑞士": "CH",
+  "taiwan": "TW",
+  "台湾": "TW",
+  "中国台湾": "TW",
 };
 
 /** Normalize event region code cleanly. Note: CH is Switzerland and is never remapped to CN. */
@@ -251,7 +255,16 @@ export function matchesStreamMarket(ev: BoardEventRow, filter: EventsMarketFilte
     if (prov === "sec_edgar" || prov === "cnbc" || prov === "fed" || prov === "yahoo_news" || country === "US") {
       return true;
     }
-    if (sym && !isCrypto && !sym.endsWith(".SH") && !sym.endsWith(".SZ") && !sym.endsWith(".BJ") && !sym.endsWith(".HK")) {
+    if (
+      sym
+      && !isCrypto
+      && !sym.endsWith(".SH")
+      && !sym.endsWith(".SZ")
+      && !sym.endsWith(".BJ")
+      && !sym.endsWith(".HK")
+      && !sym.endsWith(".TW")
+      && !sym.endsWith(".TWO")
+    ) {
       return true;
     }
     if (GENERAL_FLASH_PROVIDERS.has(prov)) return US_FLASH_RE.test(text);

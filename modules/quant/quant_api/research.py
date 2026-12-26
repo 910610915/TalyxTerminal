@@ -148,7 +148,7 @@ class ResearchData:
         pivoted.columns.name = "asset"
         if self.readable:
             instruments = {item["column"]: item for item in self.info.get("instruments", [])}
-            names = [instruments[col]["displaySymbol"] if col in instruments else col for col in pivoted.columns]
+            names = [instruments[col].get("displaySymbol") or col if col in instruments else col for col in pivoted.columns]
             counts = Counter(names)
             shown = [name if counts[name] == 1 else col for name, col in zip(names, pivoted.columns, strict=True)]
             pivoted.attrs["instruments"] = {
@@ -156,8 +156,34 @@ class ResearchData:
                 for name, col in zip(shown, pivoted.columns, strict=True)
                 if col in instruments
             }
+            pivoted.attrs["column_map"] = {
+                name: col
+                for name, col in zip(shown, pivoted.columns, strict=True)
+            }
             pivoted.columns = pd.Index(shown, name="asset")
         return pivoted
+
+    def _instruments_by_column(self, frame) -> dict[str, dict]:
+        """Resolve each rendered column name (including readable collision fallbacks) to its instrument metadata."""
+        instruments = [item for item in self.info.get("instruments", []) if isinstance(item, dict)]
+        by_raw_col = {item["column"]: item for item in instruments if item.get("column")}
+        by_iid = {item["instrumentId"]: item for item in instruments if item.get("instrumentId")}
+        attrs = getattr(frame, "attrs", None)
+        col_map = attrs.get("column_map") if isinstance(attrs, dict) else None
+        iid_map = attrs.get("instruments") if isinstance(attrs, dict) else None
+        resolved: dict[str, dict] = {}
+        for col in frame.columns:
+            raw_col = col_map.get(col) if isinstance(col_map, dict) else None
+            if raw_col is not None and raw_col in by_raw_col:
+                resolved[col] = by_raw_col[raw_col]
+                continue
+            iid = iid_map.get(col) if isinstance(iid_map, dict) else None
+            if iid is not None and iid in by_iid:
+                resolved[col] = by_iid[iid]
+                continue
+            if col in by_raw_col:
+                resolved[col] = by_raw_col[col]
+        return resolved
 
     def _multiplier_price(self):
         if "mp" in self._wide:
@@ -240,6 +266,48 @@ class ResearchData:
         return self._wide["turnover"]
 
     @property
+    def buy_volume(self):
+        if "buy_volume" not in self._wide:
+            if self.bars is not None and "buyVolume" in self.bars.columns:
+                self._wide["buy_volume"] = self._pivot_raw("buyVolume")
+            else:
+                self._wide["buy_volume"] = self.raw_close * np.nan
+        return self._wide["buy_volume"]
+
+    @property
+    def sell_volume(self):
+        if "sell_volume" not in self._wide:
+            if self.bars is not None and "sellVolume" in self.bars.columns:
+                self._wide["sell_volume"] = self._pivot_raw("sellVolume")
+            else:
+                self._wide["sell_volume"] = self.raw_close * np.nan
+        return self._wide["sell_volume"]
+
+    @property
+    def delta(self):
+        if "delta" not in self._wide:
+            if self.bars is not None and "delta" in self.bars.columns:
+                self._wide["delta"] = self._pivot_raw("delta")
+            elif self.bars is not None and "buyVolume" in self.bars.columns and "sellVolume" in self.bars.columns:
+                self._wide["delta"] = self.buy_volume - self.sell_volume
+            else:
+                self._wide["delta"] = self.raw_close * np.nan
+        return self._wide["delta"]
+
+    @property
+    def spread(self):
+        if "spread" not in self._wide:
+            if self.bars is not None and "spread" in self.bars.columns:
+                self._wide["spread"] = self._pivot_raw("spread")
+            else:
+                self._wide["spread"] = self.raw_close * np.nan
+        return self._wide["spread"]
+
+    def extra(self, name: str):
+        """Return a frozen auxiliary payload (e.g. open_interest, long_short_account_ratio, derived_value)."""
+        return self._extras.get(name)
+
+    @property
     def amount(self):
         if "amount" not in self._wide:
             t_val = self.turnover
@@ -255,10 +323,7 @@ class ResearchData:
 
             raw_t = self.turnover
             cols = list(raw_t.columns)
-            inst_by_col = {
-                (item.get("displaySymbol") if self.readable else item.get("column")) or item.get("column"): item
-                for item in self.info.get("instruments", [])
-            }
+            inst_by_col = self._instruments_by_column(raw_t)
             sources = [str((inst_by_col.get(c) or {}).get("source") or "") for c in cols]
             venues = [str((inst_by_col.get(c) or {}).get("venueId") or "") for c in cols]
             aclasses = [str((inst_by_col.get(c) or {}).get("assetClass") or "") for c in cols]
@@ -312,9 +377,15 @@ class ResearchData:
             return self._wide["shares"]
         import pandas as pd
 
-        found = self._extras.get("shares")
+        found = self._extras.get("__table__:shares")
+        if found is None:
+            found = self._extras.get("shares")
         if found is None:
             raise RuntimeError("These data settings have no shares extra loaded.")
+        if isinstance(found, pd.DataFrame) and "instrumentId" in found.columns and "shares" in found.columns:
+            import pyarrow as pa
+
+            found = pa.Table.from_pandas(found, preserve_index=False)
         ref = self.raw_close
         arr = _signal_engine().parse_shares_extra(
             found,
@@ -322,6 +393,7 @@ class ResearchData:
             list(ref.columns),
             self.info,
             close_times=self._close_times_ms(ref.index),
+            ca_extra=self._extras.get("corporate_actions"),
         )
         if arr is None:
             raise RuntimeError("These data settings have no shares extra loaded.")
@@ -329,6 +401,82 @@ class ResearchData:
         df.index.name, df.columns.name = "date", "asset"
         self._wide["shares"] = df
         return df
+
+    @property
+    def fundamentals(self) -> dict:
+        """Aligned PIT wide DataFrames for all 37 canonical metrics (+ declared raw aliases) when ``extras=['financials']``."""
+        if "fundamentals" in self._wide:
+            return self._wide["fundamentals"]
+        import pandas as pd
+
+        fin_tbl = self._extras.get("__table__:financials")
+        if fin_tbl is None:
+            fin_raw = self._extras.get("financials")
+            if fin_raw is None:
+                return {}
+            if hasattr(fin_raw, "column_names") and hasattr(fin_raw, "to_pydict"):
+                fin_tbl = fin_raw
+            elif isinstance(fin_raw, pd.DataFrame):
+                import pyarrow as pa
+
+                fin_tbl = pa.Table.from_pandas(fin_raw, preserve_index=False)
+            else:
+                return {}
+
+        if __package__ and "." in __package__:
+            from ..native.fundamentals import align_fundamentals_panel, build_fundamentals_dataset
+        else:
+            from native.fundamentals import align_fundamentals_panel, build_fundamentals_dataset
+
+        ref = self.raw_close
+        close_ms = self._close_times_ms(ref.index)
+        if close_ms is None:
+            close_ms = ref.index.as_unit("ns").asi8 // 1_000_000
+        if self.bars is not None and "closeAt" in self.bars.columns:
+            bar_closes_df = self._pivot_raw("closeAt").reindex_like(ref)
+            bar_closes_ms = np.where(
+                bar_closes_df.notna().to_numpy(),
+                np.nan_to_num(bar_closes_df.to_numpy(dtype=np.float64), nan=0.0).astype(np.int64),
+                close_ms[:, None],
+            )
+        else:
+            bar_closes_ms = np.broadcast_to(close_ms[:, None], ref.shape)
+
+        shares_extra = self._extras.get("__table__:shares")
+        if shares_extra is None:
+            sh_raw = self._extras.get("shares")
+            if isinstance(sh_raw, pd.DataFrame) and "instrumentId" in sh_raw.columns and "shares" in sh_raw.columns:
+                import pyarrow as pa
+
+                shares_extra = pa.Table.from_pandas(sh_raw, preserve_index=False)
+            else:
+                shares_extra = sh_raw
+
+        ca_extra = self._extras.get("corporate_actions")
+        fx_extra = self._extras.get("fx")
+        ds = build_fundamentals_dataset(
+            financials_table=fin_tbl,
+            info=self.info,
+            shares_extra=shares_extra,
+            ca_extra=ca_extra if isinstance(ca_extra, dict) else None,
+            fx_extra=fx_extra if isinstance(fx_extra, dict) else None,
+        )
+        col_map = ref.attrs.get("column_map") if isinstance(getattr(ref, "attrs", None), dict) else None
+        raw_cols = [col_map.get(c, c) if isinstance(col_map, dict) else c for c in ref.columns]
+        grids, _meta = align_fundamentals_panel(
+            ds,
+            columns=raw_cols,
+            bar_closes_ms=bar_closes_ms,
+            close_times_ms=close_ms,
+            raw_close=ref.to_numpy(dtype=np.float64),
+        )
+        out: dict[str, pd.DataFrame] = {}
+        for name, arr in grids.items():
+            frame = pd.DataFrame(arr, index=ref.index, columns=ref.columns)
+            frame.index.name, frame.columns.name = "date", "asset"
+            out[name] = frame
+        self._wide["fundamentals"] = out
+        return out
 
     def _fx_frame(self):
         """Causal per-column FX multiplier converting instrument currency -> USD when fx extra is present."""
@@ -338,16 +486,15 @@ class ResearchData:
 
         ref = self.raw_close
         fx_df = pd.DataFrame(1.0, index=ref.index, columns=ref.columns, dtype=float)
+        if isinstance(getattr(ref, "attrs", None), dict) and "column_map" in ref.attrs:
+            fx_df.attrs["column_map"] = dict(ref.attrs["column_map"])
         fx_extra = self._extras.get("fx")
         if fx_extra and isinstance(fx_extra, dict):
             by_inst = fx_extra.get("byInstrument") or fx_extra
             close_ms = self._close_times_ms(ref.index)
             if close_ms is None:
                 close_ms = ref.index.as_unit("ns").asi8 // 1_000_000
-            inst_by_col = {
-                (item.get("displaySymbol") if self.readable else item.get("column")) or item.get("column"): item
-                for item in self.info.get("instruments", [])
-            }
+            inst_by_col = self._instruments_by_column(ref)
             if __package__ and "." in __package__:
                 from ..native.market_facts import released_indices
             else:
@@ -358,6 +505,8 @@ class ResearchData:
                 if code in ("", "USD", "USDT", "USDC", "BUSD"):
                     continue
                 leg = by_inst.get(f"FX:{code}_USD")
+                if leg is None and code in ("CNH", "CNY"):
+                    leg = by_inst.get("FX:CNY_USD" if code == "CNH" else "FX:CNH_USD")
                 if not leg or not leg.get("rows"):
                     continue
                 rows = leg["rows"]

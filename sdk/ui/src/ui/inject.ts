@@ -94,6 +94,9 @@ export interface ScrollClipStyle {
   backdropFilter?: string;
   contain?: string;
   willChange?: string;
+  borderTopRightRadius?: string;
+  borderBottomRightRadius?: string;
+  borderBottomLeftRadius?: string;
 }
 
 /** CSS root zoom scale in plain-browser dev preview (1 in native WebView2 where ZoomFactor scales the viewport). */
@@ -218,6 +221,93 @@ export function computeScrollClipRect(
   return clip;
 }
 
+function parseCornerRadius(raw: string | undefined, axis: "x" | "y"): number {
+  if (!raw) return 0;
+  const parts = raw.trim().split(/\s+/);
+  const token = axis === "y" ? (parts[1] ?? parts[0]) : parts[0];
+  const value = Number.parseFloat(token ?? "");
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function cornerInsetForBox(
+  box: ScrollRect,
+  containerRect: ScrollRect,
+  style: ScrollClipStyle,
+  axis: "vertical" | "horizontal",
+  perpInset: number,
+): { start: number; end: number } {
+  if (axis === "vertical") {
+    const dx = Math.max(0, containerRect.right - box.right) + perpInset;
+    const rxTop = parseCornerRadius(style.borderTopRightRadius, "x");
+    const ryTop = parseCornerRadius(style.borderTopRightRadius, "y");
+    const start = rxTop > dx && ryTop > 0 ? Math.max(0, ryTop - Math.max(0, box.top - containerRect.top)) : 0;
+    const rxBottom = parseCornerRadius(style.borderBottomRightRadius, "x");
+    const ryBottom = parseCornerRadius(style.borderBottomRightRadius, "y");
+    const end = rxBottom > dx && ryBottom > 0 ? Math.max(0, ryBottom - Math.max(0, containerRect.bottom - box.bottom)) : 0;
+    return { start, end };
+  }
+  const dy = Math.max(0, containerRect.bottom - box.bottom) + perpInset;
+  const rxLeft = parseCornerRadius(style.borderBottomLeftRadius, "x");
+  const ryLeft = parseCornerRadius(style.borderBottomLeftRadius, "y");
+  const start = ryLeft > dy && rxLeft > 0 ? Math.max(0, rxLeft - Math.max(0, box.left - containerRect.left)) : 0;
+  const rxRight = parseCornerRadius(style.borderBottomRightRadius, "x");
+  const ryRight = parseCornerRadius(style.borderBottomRightRadius, "y");
+  const end = ryRight > dy && rxRight > 0 ? Math.max(0, rxRight - Math.max(0, containerRect.right - box.right)) : 0;
+  return { start, end };
+}
+
+/**
+ * Computes safe along-axis track insets so a scroll-hint thumb never pokes past the rounded corners
+ * of the scrolling box itself or any clipping rounded ancestor (e.g. `.tx-popover`, `.tx-menu`,
+ * `.tx-sheet`, `.tx-dialog`, `.bot-pick-drop`).
+ */
+export function computeScrollTrackInsets(
+  element: ScrollClipElement,
+  box: ScrollRect,
+  axis: "vertical" | "horizontal",
+  zoom: number,
+  getStyle: (el: ScrollClipElement) => ScrollClipStyle,
+  rootElements?: ReadonlySet<ScrollClipElement | null | undefined>,
+  baseInset = 2,
+): { start: number; end: number } {
+  const floor = Math.max(0, baseInset);
+  const ownStyle = getStyle(element);
+  const own = cornerInsetForBox(box, box, ownStyle, axis, floor);
+  let start = Math.max(floor, own.start);
+  let end = Math.max(floor, own.end);
+  let skipUntil = containmentMode(ownStyle.position);
+  let ancestor = parentAcrossShadow(element);
+  while (ancestor) {
+    if (rootElements?.has(ancestor)) {
+      ancestor = parentAcrossShadow(ancestor);
+      continue;
+    }
+    const style = getStyle(ancestor);
+    if (skipUntil === "fixed") {
+      if (createsFixedContainingBlock(style)) skipUntil = "none";
+      else {
+        ancestor = parentAcrossShadow(ancestor);
+        continue;
+      }
+    } else if (skipUntil === "absolute") {
+      if (createsAbsoluteContainingBlock(style)) skipUntil = "none";
+      else {
+        ancestor = parentAcrossShadow(ancestor);
+        continue;
+      }
+    }
+    if (clipsAxis(style.overflowX || style.overflow) || clipsAxis(style.overflowY || style.overflow)) {
+      const rect = scaleRect(ancestor.getBoundingClientRect(), zoom);
+      const inherited = cornerInsetForBox(box, rect, style, axis, floor);
+      start = Math.max(start, inherited.start);
+      end = Math.max(end, inherited.end);
+    }
+    skipUntil = containmentMode(style.position);
+    ancestor = parentAcrossShadow(ancestor);
+  }
+  return { start, end };
+}
+
 /**
  * Computes the scroll-hint thumb rectangle in root-local CSS pixels, clipped against `clip`.
  * Returns `null` when the scrollable element or its thumb is clipped completely out of view.
@@ -227,7 +317,7 @@ export function computeScrollHintGeometry(
   clip: ScrollRect | null,
   metrics: ScrollMetrics,
   axis: "vertical" | "horizontal",
-  options: { thickness: number; minLength: number; inset?: number },
+  options: { thickness: number; minLength: number; inset?: number; trackStartInset?: number; trackEndInset?: number },
 ): ScrollHintGeometry | null {
   if (!clip) return null;
   const boxWidth = box.right - box.left;
@@ -235,21 +325,35 @@ export function computeScrollHintGeometry(
   if (boxWidth <= 0 || boxHeight <= 0) return null;
   const inset = options.inset ?? 2;
   const { thickness, minLength } = options;
+  const rawStart = Math.max(0, options.trackStartInset ?? 0);
+  const rawEnd = Math.max(0, options.trackEndInset ?? 0);
   let thumbRect: ScrollRect;
   if (axis === "vertical") {
     const maxScroll = metrics.scrollHeight - metrics.clientHeight;
     if (maxScroll <= 1 || metrics.scrollHeight <= 0) return null;
-    const h = Math.min(boxHeight, Math.max(minLength, boxHeight * metrics.clientHeight / metrics.scrollHeight));
+    const maxTotalInset = Math.max(0, boxHeight - Math.min(minLength, boxHeight));
+    const sum = rawStart + rawEnd;
+    const scale = sum > maxTotalInset && sum > 0 ? maxTotalInset / sum : 1;
+    const startInset = rawStart * scale;
+    const endInset = rawEnd * scale;
+    const trackHeight = Math.max(0, boxHeight - startInset - endInset);
+    const h = Math.min(trackHeight, Math.max(minLength, trackHeight * metrics.clientHeight / metrics.scrollHeight));
     const ratio = Math.min(1, Math.max(0, metrics.scrollTop / maxScroll));
     const left = Math.max(box.left, box.right - thickness - inset);
-    const top = box.top + (boxHeight - h) * ratio;
+    const top = box.top + startInset + (trackHeight - h) * ratio;
     thumbRect = { left, top, right: Math.min(box.right, left + thickness), bottom: top + h };
   } else {
     const maxScroll = metrics.scrollWidth - metrics.clientWidth;
     if (maxScroll <= 1 || metrics.scrollWidth <= 0) return null;
-    const w = Math.min(boxWidth, Math.max(minLength, boxWidth * metrics.clientWidth / metrics.scrollWidth));
+    const maxTotalInset = Math.max(0, boxWidth - Math.min(minLength, boxWidth));
+    const sum = rawStart + rawEnd;
+    const scale = sum > maxTotalInset && sum > 0 ? maxTotalInset / sum : 1;
+    const startInset = rawStart * scale;
+    const endInset = rawEnd * scale;
+    const trackWidth = Math.max(0, boxWidth - startInset - endInset);
+    const w = Math.min(trackWidth, Math.max(minLength, trackWidth * metrics.clientWidth / metrics.scrollWidth));
     const ratio = Math.min(1, Math.max(0, metrics.scrollLeft / maxScroll));
-    const left = box.left + (boxWidth - w) * ratio;
+    const left = box.left + startInset + (trackWidth - w) * ratio;
     const top = Math.max(box.top, box.bottom - thickness - inset);
     thumbRect = { left, top, right: left + w, bottom: Math.min(box.bottom, top + thickness) };
   }
@@ -310,15 +414,15 @@ function installScrollHint(root: Document | ShadowRoot): void {
     const viewport: ScrollRect = { left: 0, top: 0, right: view.innerWidth / zoom, bottom: view.innerHeight / zoom };
     const page = element === doc.scrollingElement;
     const box = page ? viewport : scaleRect(element.getBoundingClientRect(), zoom);
+    const rootEls = new Set<ScrollClipElement | null | undefined>([doc.documentElement, doc.body]);
+    const readStyle = (el: ScrollClipElement) => view.getComputedStyle(el as Element);
+    const axis = vertical ? "vertical" : "horizontal";
     const clip = page
       ? viewport
-      : computeScrollClipRect(
-        element,
-        viewport,
-        zoom,
-        el => view.getComputedStyle(el as Element),
-        new Set<ScrollClipElement | null | undefined>([doc.documentElement, doc.body]),
-      );
+      : computeScrollClipRect(element, viewport, zoom, readStyle, rootEls);
+    const trackInsets = page
+      ? { start: 0, end: 0 }
+      : computeScrollTrackInsets(element, box, axis, zoom, readStyle, rootEls);
     const styles = view.getComputedStyle(thumb);
     const width = parseFloat(styles.getPropertyValue("--tx-scroll-hint-width")) || 3;
     const shortest = parseFloat(styles.getPropertyValue("--tx-scroll-hint-min")) || 24;
@@ -327,8 +431,8 @@ function installScrollHint(root: Document | ShadowRoot): void {
       box,
       clip,
       { scrollTop, scrollLeft, scrollHeight, scrollWidth, clientHeight, clientWidth },
-      vertical ? "vertical" : "horizontal",
-      { thickness: width, minLength: shortest },
+      axis,
+      { thickness: width, minLength: shortest, trackStartInset: trackInsets.start, trackEndInset: trackInsets.end },
     );
     if (!geometry) {
       hideThumb();

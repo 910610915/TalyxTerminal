@@ -23,7 +23,7 @@ class MarketClient:
         return await self.ctx.call("market.calendar.sessions", input, workspace=workspace)
 
     async def downloads(self, input: dict, *, workspace: str | None = None) -> Any:
-        """List downloads in this workspace, newest first, or cancel a download or resume an interrupted one by jobId. Returns the result."""
+        """List downloads in this workspace, newest first, inspect remaining work/cost for an interrupted job Returns the result."""
         return await self.ctx.call("market.downloads", input, workspace=workspace)
 
     async def estimate_fetch(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -111,7 +111,7 @@ class MarketClient:
         return await self.ctx.call("market.read_quotes", input, workspace=workspace)
 
     async def read_research(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Reference data as one table: actions (splits with ratio, cash dividends with amount; exDate, recordDate and Returns the result."""
+        """Reference data as one table (format='rows') or Parquet handoff (format='file'): actions (splits with ratio, Returns the result."""
         return await self.ctx.call("market.read_research", input, workspace=workspace)
 
     async def read_screen(self, input: dict, *, workspace: str | None = None) -> Any:

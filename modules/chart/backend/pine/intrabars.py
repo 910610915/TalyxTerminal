@@ -117,20 +117,49 @@ class Intrabars:
         if self.feeds.get(sid) is None:
             return self.wait_fn(sid, _scope_id=_scope_id)
 
-    def open(self, sid, symbol, timeframe) -> Feed | None:
-        """A feed of its own for a lower timeframe of a symbol the TALYX feed supplies; anything
-        else (a chart-type symbol, the chart's own timeframe) stays with PyneCore."""
+    def open(self, sid, symbol, timeframe) -> Feed | SameBarFeed | None:
+        """A feed of its own for a lower timeframe of a symbol the TALYX feed supplies; when the requested
+        timeframe equals the chart's own on the same symbol (e.g. 1S volume profile on a 1S chart), serve
+        the current bar in-process without spawning a child subprocess."""
         symbol, timeframe = str(symbol or ""), str(timeframe or "")
         _base, chart_type = _split_chart_type(symbol)
         if chart_type is not None or not symbol or not timeframe:
             return None
-        if not 0 < _in_seconds(timeframe) < _in_seconds(str(lib.syminfo.period)):
+        req_secs = _in_seconds(timeframe)
+        chart_secs = _in_seconds(str(lib.syminfo.period))
+        if req_secs <= 0 or chart_secs <= 0 or req_secs > chart_secs:
             return None
         context = self.contexts[sid]
+        if req_secs == chart_secs:
+            if symbol != str(lib.syminfo.tickerid):
+                return None
+            return SameBarFeed(context["ohlcv_fields"], bool(context.get("ohlcv_tuple")))
         feed = TalyxFeed(symbol=symbol, timeframe=timeframe, config=self.chart.config)
         feed.update_symbol_info()  # in the worker: Chart is asked for the bars, and this waits for them
         feed.read()
         return Feed(feed, context["ohlcv_fields"], bool(context.get("ohlcv_tuple")))
+
+
+def _safe_float(value) -> float:
+    if value is None:
+        return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+class SameBarFeed:
+    """In-process single-bar intrabar source when requested lower timeframe equals the chart's own."""
+
+    def __init__(self, fields: list[str], is_tuple: bool):
+        self.fields, self.is_tuple = tuple(fields), is_tuple
+
+    def window(self) -> list:
+        o, h, low, c = _safe_float(lib.open), _safe_float(lib.high), _safe_float(lib.low), _safe_float(lib.close)
+        vol = _safe_float(lib.volume)
+        values = tuple(vol if name == "volume" else _FIELDS[name](o, h, low, c) for name in self.fields)
+        return [values if self.is_tuple else values[0]]
 
 
 class Feed:

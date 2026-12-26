@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import time
@@ -26,7 +25,6 @@ class Bots:
         self.sources = {}
         self.signal_channels = {}
         self.signal_channels_loaded = False
-        self.listeners = {}
 
         self.experience = BotExperience(self)
         self.worker = BotWorker(self)
@@ -54,20 +52,14 @@ class Bots:
         await self.worker.start()
 
     def changed(self, ws):
-        for signal in self.listeners.get(ws, ()):
-            signal.set()
-
-    async def changes(self, ws):
-        signal = asyncio.Event()
-        listeners = self.listeners.setdefault(ws, set())
-        listeners.add(signal)
-        try:
-            while True:
-                yield {}
-                await signal.wait()
-                signal.clear()
-        finally:
-            listeners.discard(signal)
+        if not ws:
+            return
+        process = self.agent.ctx.process
+        payload = {"workspaceId": ws}
+        process.send(
+            {"t": "event", "cap": "agent.bots_changed"},
+            process.codec(process.module.events["bots_changed"].payload).check(payload),
+        )
 
     def entries(self, ws):
         return decode_rows(
@@ -125,8 +117,8 @@ class Bots:
             {
                 "modelId": bot["model"],
                 "permission": bot["permission"],
-                "thinking": {"effort": bot["thinking"]} if bot["thinking"] else None,
-                "childrenEnabled": bot["subagents"],
+                "thinking": {"effort": bot["thinking"]} if bot.get("thinking") else None,
+                "childrenEnabled": False,
                 "memoryEnabled": bot["memoryOn"],
             },
         )

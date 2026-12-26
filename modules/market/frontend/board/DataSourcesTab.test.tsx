@@ -1,16 +1,33 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import { createServer, type ViteDevServer } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { SettingSpec } from "../panel/data";
 import type { LiveSourceRow } from "./dataPanelShared";
 import {
   buildSourceConfigurePayload,
   buildSourceGivesRows,
   canApplyMt5Timezone,
+  DEFAULT_COLLAPSED_CATEGORIES,
+  formatSourceGivesSummary,
+  groupSourcesByCategory,
   isSecretFieldConfigured,
   mt5TerminalOptionLabel,
   parseMt5TimezoneRule,
+  shouldShowUsagePriority,
+  SOURCE_CATEGORY_ORDER,
+  sourceCategoryLabel,
+  sourceCategoryOf,
   sourceSettingsResetKey,
   visibleSourceSettings,
 } from "./DataSourcesTab";
+
+const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+const webRoot = join(repoRoot, "web");
+const boardFs = `/@fs/${repoRoot.replace(/\\/g, "/")}modules/market/frontend/board`;
 
 function makeLiveSourceRow(overrides: {
   sourceId: string;
@@ -44,31 +61,35 @@ function makeLiveSourceRow(overrides: {
       keyConfigured: overrides.keyConfigured ?? null,
       configuredSecrets: overrides.configuredSecrets ?? [],
     },
-    network: { mode: "system", hasProxy: false },
+    network: { mode: "global", protocol: "http", host: "127.0.0.1", port: 7890, username: "", passwordConfigured: false },
     data: { hasData: false, files: 0, bytes: 0, rows: 0, instruments: 0 },
     usage: [],
   };
 }
 
 describe("DataSourcesTab A3 configuration form contract", () => {
-  it("exposes non-secret settings even when credentials is none (SEC, IB, Futu OpenD) and hides MT5 specialized fields", () => {
+  it("exposes non-secret settings even when credentials is none (SEC, IB, Futu OpenD) and hides fields controlled by a terminal status detail panel", () => {
     const secSchema: SettingSpec[] = [
       { name: "contactEmail", label: "Contact e-mail", type: "string", secret: false, required: true },
     ];
-    expect(visibleSourceSettings("sec", secSchema).map(s => s.name)).toEqual(["contactEmail"]);
+    expect(visibleSourceSettings(secSchema, false).map(s => s.name)).toEqual(["contactEmail"]);
 
     const ibSchema: SettingSpec[] = [
       { name: "port", label: "Gateway or TWS port", type: "integer", secret: false, required: true, default: 4001 },
       { name: "clientId", label: "Client id", type: "integer", secret: false, required: false, default: 17 },
     ];
-    expect(visibleSourceSettings("ib", ibSchema).map(s => s.name)).toEqual(["port", "clientId"]);
+    expect(visibleSourceSettings(ibSchema, false).map(s => s.name)).toEqual(["port", "clientId"]);
 
-    const mt5Schema: SettingSpec[] = [
+    const terminalSchema: SettingSpec[] = [
       { name: "terminalPath", label: "Terminal path", type: "string", secret: false, required: false },
       { name: "timezoneRule", label: "Timezone rule", type: "string", secret: false, required: false, default: "auto" },
+      { name: "autoLaunchOnStartup", label: "Launch MetaTrader 5 when TALYX starts", type: "boolean", secret: false, required: false, default: false },
       { name: "requestsPerMinute", label: "Requests per minute", type: "integer", secret: false, required: false, default: 60 },
     ];
-    expect(visibleSourceSettings("mt5", mt5Schema).map(s => s.name)).toEqual(["requestsPerMinute"]);
+    expect(visibleSourceSettings(terminalSchema, true).map(s => s.name)).toEqual(["requestsPerMinute"]);
+    expect(visibleSourceSettings(terminalSchema, false).map(s => s.name)).toEqual([
+      "terminalPath", "timezoneRule", "autoLaunchOnStartup", "requestsPerMinute",
+    ]);
   });
 
   it("tracks per-field configuredSecrets accurately for multi-secret sources (Futu OpenAPI / Alpaca)", () => {
@@ -240,6 +261,11 @@ describe("DataSourcesTab MT5 right pane & Gives formatting", () => {
     expect(allMarketRows).toEqual([
       { left: "All markets · Bars · 1d", right: "Historical only" },
     ]);
+
+    expect(formatSourceGivesSummary({ coverage: [] })).toBe("—");
+    expect(formatSourceGivesSummary({
+      coverage: [{ scope: { markets: ["US", "HK", "CN", "TW", "FX"] }, kind: "bars", live: "none" }],
+    })).toBe("US, HK, A-shares +2");
   });
 
   it("parses MT5 timezone rules and disables Apply when clock is unchanged unless selection is required", () => {
@@ -279,4 +305,316 @@ describe("DataSourcesTab MT5 right pane & Gives formatting", () => {
     expect(mt5TerminalOptionLabel(duplicates[0]!, duplicates)).toBe("MetaTrader 5 — C:\\MT5\\A\\terminal64.exe");
     expect(mt5TerminalOptionLabel(duplicates[1]!, duplicates)).toBe("MetaTrader 5 — D:\\MT5\\B\\terminal64.exe");
   });
+
+  it("groups sources into 5 collapsible categories and only exposes Usage priority when overlapping or usage-billed (Q3 / M-07)", () => {
+    expect(SOURCE_CATEGORY_ORDER).toEqual(["equities", "fx_local", "paid", "crypto", "reference"]);
+    expect(DEFAULT_COLLAPSED_CATEGORIES.has("crypto")).toBe(true);
+    expect(DEFAULT_COLLAPSED_CATEGORIES.has("reference")).toBe(true);
+    expect(DEFAULT_COLLAPSED_CATEGORIES.has("equities")).toBe(false);
+    expect(sourceCategoryLabel("reference")).toBe("Directories & Fundamentals");
+
+    // Category fallback inference when explicit `category` is absent
+    expect(sourceCategoryOf({ category: null, paid: false, usageBilled: false, localGateway: false, coverage: [{ scope: { venues: ["binance"] }, kind: "bars", live: "realtime" }] })).toBe("crypto");
+    expect(sourceCategoryOf({ category: null, paid: false, usageBilled: false, localGateway: false, coverage: [{ scope: { markets: ["US"] }, kind: "financials", live: "none" }] })).toBe("reference");
+
+    const rows: LiveSourceRow[] = [
+      { ...makeLiveSourceRow({ sourceId: "yfinance", name: "Yahoo Finance" }), category: "equities", hasCompetingOverlap: true, enabled: true },
+      { ...makeLiveSourceRow({ sourceId: "mt5", name: "MetaTrader 5", localGateway: true }), category: "fx_local", hasCompetingOverlap: false, enabled: true },
+      { ...makeLiveSourceRow({ sourceId: "databento", name: "Databento", paid: true }), category: "paid", hasCompetingOverlap: true, usageBilled: true, enabled: true },
+      { ...makeLiveSourceRow({ sourceId: "binance", name: "Binance" }), category: "crypto", hasCompetingOverlap: false, enabled: true },
+      { ...makeLiveSourceRow({ sourceId: "okx", name: "OKX" }), category: "crypto", hasCompetingOverlap: false, enabled: false },
+      { ...makeLiveSourceRow({ sourceId: "sec", name: "SEC EDGAR" }), category: "reference", hasCompetingOverlap: false, enabled: true },
+    ];
+
+    const groups = groupSourcesByCategory(rows);
+    expect(groups.map(g => [g.id, g.rows.length, g.note])).toEqual([
+      ["equities", 1, "1 / 1"],
+      ["fx_local", 1, "1 / 1"],
+      ["paid", 1, "1 / 1"],
+      ["crypto", 2, "1 / 2"],
+      ["reference", 1, "1 / 1"],
+    ]);
+
+    // Standalone free sources (MT5, Binance, SEC) must NOT show the Usage priority selector
+    expect(shouldShowUsagePriority({ enabled: true, hasCompetingOverlap: false, usageBilled: false })).toBe(false);
+    // Disabled sources must NOT show it even if overlapping
+    expect(shouldShowUsagePriority({ enabled: false, hasCompetingOverlap: true, usageBilled: true })).toBe(false);
+    // Overlapping or usage-billed enabled sources MUST show it
+    expect(shouldShowUsagePriority({ enabled: true, hasCompetingOverlap: true, usageBilled: false })).toBe(true);
+    expect(shouldShowUsagePriority({ enabled: true, hasCompetingOverlap: false, usageBilled: true })).toBe(true);
+  });
+});
+
+describe("DataSourcesTab real Chromium DOM rendering, category collapse, and actions", () => {
+  let server: ViteDevServer;
+  let browser: Browser;
+  let context: BrowserContext;
+  let origin: string;
+  let cacheDir: string;
+
+  const sourcesFixture = `<div id="root"></div><script type="module">
+    import React, { useRef } from "react";
+    import { createRoot } from "react-dom/client";
+    import { ModuleContextProvider, TxRoot } from "@talyx/sdk";
+    import { DataSourcesTab } from "${boardFs}/DataSourcesTab.tsx";
+
+    window.__calls = [];
+    window.__failNextConfigure = false;
+
+    const ctx = {
+      routes: {
+        async fetch(route, init) {
+          const body = init?.body ? JSON.parse(init.body) : {};
+          window.__calls.push({ route, body });
+          if (body.op === "configure" && window.__failNextConfigure) {
+            window.__failNextConfigure = false;
+            return { ok: false, status: 500, text: async () => JSON.stringify({ code: "handler_error", message: "Backend save failed" }) };
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+        },
+      },
+      actions: {
+        async call(action, input) {
+          window.__calls.push({ action, input });
+          return { ok: true };
+        },
+      },
+    };
+
+    const sources = [
+      {
+        source: { sourceId: "alpaca", name: "Alpaca" },
+        category: "equities",
+        enabled: true,
+        role: "preferred",
+        hasCompetingOverlap: true,
+        usageBilled: false,
+        paid: false,
+        credentials: "required",
+        keyConfigured: true,
+        localGateway: false,
+        held: 42,
+        state: "working",
+        problem: null,
+        lastTest: { tests: [{ unreachable: null, failed: [] }] },
+        coverage: [{ scope: { markets: ["US"] }, kind: "bars", periods: [{ timeframe: "1d" }], live: "realtime" }],
+        settings: {
+          schema: [
+            { name: "apiKey", label: "API Key", type: "string", secret: true, required: true },
+            { name: "requestsPerMinute", label: "Requests per minute", type: "integer", secret: false, required: false, default: 60 },
+          ],
+          values: { requestsPerMinute: 60 },
+          configuredSecrets: ["apiKey"],
+        },
+        network: { mode: "global", protocol: "http", host: "127.0.0.1", port: 7890, username: "", passwordConfigured: false },
+      },
+      {
+        source: { sourceId: "mt5", name: "MetaTrader 5" },
+        category: "fx_local",
+        enabled: true,
+        hasCompetingOverlap: false,
+        usageBilled: false,
+        paid: false,
+        credentials: "none",
+        keyConfigured: false,
+        localGateway: true,
+        held: 0,
+        state: "not_running",
+        problem: null,
+        lastTest: null,
+        coverage: [{ scope: { markets: ["mt5:*"] }, kind: "bars", periods: [{ timeframe: "1m" }], live: "realtime" }],
+        settings: {
+          schema: [
+            { name: "autoLaunchOnStartup", label: "Launch MetaTrader 5 when TALYX starts", type: "boolean", secret: false, required: false, default: false },
+          ],
+          values: { autoLaunchOnStartup: false },
+          configuredSecrets: [],
+        },
+        mt5: {
+          running: false,
+          terminals: [{ path: "C:\\\\MT5\\\\terminal64.exe", server: "BrokerA-Live", account: "1001" }],
+          effectiveTimezoneRule: "ny17",
+          timezoneLabel: "UTC+2/+3 (NY close)",
+        },
+      },
+      {
+        source: { sourceId: "binance", name: "Binance" },
+        category: "crypto",
+        enabled: true,
+        hasCompetingOverlap: false,
+        usageBilled: false,
+        paid: false,
+        credentials: "none",
+        keyConfigured: false,
+        localGateway: false,
+        held: 5,
+        state: "unreachable",
+        problem: { code: "network", message: "Geo blocked" },
+        lastTest: null,
+        coverage: [{ scope: { venues: ["binance"] }, kind: "bars", periods: [{ timeframe: "1h" }], live: "realtime" }],
+        settings: { schema: [], values: {}, configuredSecrets: [] },
+        network: { mode: "global", protocol: "http", host: "127.0.0.1", port: 7890, username: "", passwordConfigured: false },
+      },
+      {
+        source: { sourceId: "sec", name: "SEC EDGAR" },
+        category: "reference",
+        enabled: true,
+        hasCompetingOverlap: false,
+        usageBilled: false,
+        paid: false,
+        credentials: "none",
+        keyConfigured: false,
+        localGateway: false,
+        held: 0,
+        state: "working",
+        problem: null,
+        lastTest: null,
+        coverage: [{ scope: { markets: ["US"] }, kind: "financials", live: "none" }],
+        settings: {
+          schema: [{ name: "contactEmail", label: "Contact e-mail", type: "string", secret: false, required: true }],
+          values: { contactEmail: "me@example.com" },
+          configuredSecrets: [],
+        },
+        network: { mode: "global", protocol: "http", host: "127.0.0.1", port: 7890, username: "", passwordConfigured: false },
+      },
+    ];
+
+    function App() {
+      const escRef = useRef(null);
+      return React.createElement(TxRoot, null,
+        React.createElement(ModuleContextProvider.Provider, { value: ctx },
+          React.createElement(DataSourcesTab, {
+            sources,
+            loaded: true,
+            loadError: null,
+            narrow: false,
+            active: true,
+            onRefresh: () => window.__calls.push({ op: "refresh" }),
+            onEscapeRef: escRef,
+          }),
+        ),
+      );
+    }
+    createRoot(document.getElementById("root")).render(React.createElement(App));
+  </script>`;
+
+  beforeAll(async () => {
+    cacheDir = mkdtempSync(join(tmpdir(), "vite-market-sources-"));
+    server = await createServer({
+      root: webRoot,
+      configFile: join(webRoot, "vite.config.ts"),
+      logLevel: "silent",
+      optimizeDeps: { entries: [] },
+      cacheDir,
+      plugins: [{
+        name: "market-sources-fixtures",
+        configureServer(dev) {
+          dev.middlewares.use("/__mkt_sources__", async (req, res) => {
+            res.setHeader("Content-Type", "text/html");
+            res.end(await dev.transformIndexHtml(req.originalUrl!, sourcesFixture));
+          });
+        },
+      }],
+      server: { host: "127.0.0.1", port: 0, fs: { allow: [repoRoot] } },
+    });
+    await server.listen();
+    const addr = server.httpServer!.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP server address");
+    origin = `http://127.0.0.1:${addr.port}`;
+    browser = await chromium.launch({ headless: true });
+    context = await browser.newContext();
+  }, 60_000);
+
+  afterAll(async () => {
+    await context?.close();
+    await browser?.close();
+    await server?.close();
+    try {
+      rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Windows Vite/esbuild may briefly retain a handle inside the temp cache directory.
+    }
+  }, 60_000);
+
+  it("renders collapsed/auto-expanded categories and wires detail actions (Test, priority, settings iron-rule, network route, MT5 launch, delete)", async () => {
+    const page = await context.newPage();
+    await page.goto(`${origin}/__mkt_sources__`);
+    await page.getByRole("heading", { name: "Alpaca" }).waitFor({ timeout: 15_000 });
+
+    // Broken enabled Binance auto-expands Crypto Exchanges, while healthy reference (SEC EDGAR) starts collapsed
+    expect(await page.locator("td.k", { hasText: "Binance" }).isVisible()).toBe(true);
+    expect(await page.locator("td.k", { hasText: "SEC EDGAR" }).count()).toBe(0);
+
+    // Clicking "Directories & Fundamentals" category header expands SEC EDGAR
+    await page.getByText("Directories & Fundamentals").click();
+    expect(await page.locator("td.k", { hasText: "SEC EDGAR" }).isVisible()).toBe(true);
+
+    // Alpaca (overlapping & enabled) exposes Usage priority; clicking Supplement only calls set_role
+    await page.getByRole("button", { name: "Supplement only" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { action?: string; input?: { operation?: { op?: string; role?: string } } }[] }).__calls
+        .some(c => c.action === "market.write_source" && c.input?.operation?.op === "set_role" && c.input?.operation?.role === "supplement"),
+    );
+
+    // Test button triggers write_source(op="test")
+    await page.getByRole("button", { name: "Test" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { action?: string; input?: { operation?: { op?: string } } }[] }).__calls
+        .some(c => c.action === "market.write_source" && c.input?.operation?.op === "test"),
+    );
+
+    // Invalid RPM (0) shows inline validation message and disables Save
+    await page.getByLabel("Requests per minute").fill("0");
+    expect(await page.getByText("Requests per minute must be a positive integer").isVisible()).toBe(true);
+    expect(await page.getByRole("button", { name: "Save", exact: true }).isDisabled()).toBe(true);
+
+    // Failed configure preserves user's unsaved draft instead of clearing it
+    await page.evaluate(() => {
+      (window as unknown as { __failNextConfigure: boolean }).__failNextConfigure = true;
+    });
+    await page.getByLabel("Requests per minute").fill("75");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Backend save failed").waitFor({ timeout: 5_000 });
+    expect(await page.getByLabel("Requests per minute").inputValue()).toBe("75");
+
+    // Editing RPM and clicking Save calls panel configure WITHOUT empty apiKey secret
+    await page.getByLabel("Requests per minute").fill("90");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { route?: string; body?: { op?: string; settings?: { requestsPerMinute?: number } } }[] }).__calls
+        .some(c => c.route === "panel" && c.body?.op === "configure" && c.body?.settings?.requestsPerMinute === 90),
+    );
+    const cfgCall = await page.evaluate(() =>
+      (window as unknown as { __calls: { route?: string; body?: { op?: string; settings?: { requestsPerMinute?: number } } }[] }).__calls
+        .find(c => c.route === "panel" && c.body?.op === "configure" && c.body?.settings?.requestsPerMinute === 90),
+    );
+    expect(cfgCall?.body?.settings).toEqual({ requestsPerMinute: 90 });
+
+    // Switching Network route to Direct calls panel configure_network
+    await page.getByRole("button", { name: "Direct" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { route?: string; body?: { op?: string; mode?: string } }[] }).__calls
+        .some(c => c.route === "panel" && c.body?.op === "configure_network" && c.body?.mode === "direct"),
+    );
+
+    // Delete local data opens confirmation dialog and submits delete_source_data
+    await page.getByRole("button", { name: "Delete this source's local data" }).click();
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { route?: string; body?: { op?: string; source?: string } }[] }).__calls
+        .some(c => c.route === "panel" && c.body?.op === "delete_source_data" && c.body?.source === "alpaca"),
+    );
+
+    // Selecting MT5 hides Usage priority, shows Start MetaTrader 5, and calls market.launch_source
+    await page.locator("td.k", { hasText: "MetaTrader 5" }).click();
+    await page.getByRole("heading", { name: "MetaTrader 5" }).waitFor({ timeout: 5_000 });
+    expect(await page.getByText("Usage priority").count()).toBe(0);
+    await page.getByRole("button", { name: "Start MetaTrader 5" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { action?: string; input?: { source?: string } }[] }).__calls
+        .some(c => c.action === "market.launch_source" && c.input?.source === "mt5"),
+    );
+
+    await page.close();
+  }, 30_000);
 });

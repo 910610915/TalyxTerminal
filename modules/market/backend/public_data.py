@@ -80,6 +80,17 @@ def make_series(record, request):
     )
 
 
+def _format_row_times(times: pa.Array | pa.ChunkedArray, daily: bool) -> pa.Array | pa.ChunkedArray:
+    """Format timestamps for ``format='rows'``: ISO date for daily, full sub-second ISO when non-zero."""
+    if daily:
+        return times.cast(pa.string())
+    # PyArrow timestamp[ns] strftime('%S') emits 9 fractional digits; trim redundant trailing zeros
+    # so whole-second bars stay compact while sub-second quotes/trades preserve exact precision.
+    text = pc.strftime(times, format="%Y-%m-%dT%H:%M:%SZ")
+    text = pc.replace_substring_regex(text, pattern=r"\.0+Z$", replacement="Z")
+    return pc.replace_substring_regex(text, pattern=r"(\.[0-9]*[1-9])0+Z$", replacement=r"\1Z")
+
+
 class PublicData(PublicIdentity):
     async def selections(self, request, *, missing=None):
         """(record, inclusive start ns, exclusive end ns); repeat a record if it re-entered the index."""
@@ -191,7 +202,13 @@ class PublicData(PublicIdentity):
             lo, hi, latest = data.window(record, series, start, end, None, limit)
             if hi <= lo:
                 raise MarketError("invalid_input", t("end precedes start"))
-            plan = data.plan(record, series, lo, environment=request.get("environment", "production"))
+            plan = data.plan(
+                record,
+                series,
+                lo,
+                environment=request.get("environment", "production"),
+                conflict_policy="prefer_deeper",
+            )
             gaps = data.missing(plan, lo, hi) if plan.source_id else []
             if gaps:
                 layers = data.layers(plan, now_ns())
@@ -325,11 +342,7 @@ class PublicData(PublicIdentity):
             else:
                 first, last = (times[i].as_py().isoformat() for i in (0, -1))
             if not file:
-                text = (
-                    times.cast(pa.string())
-                    if daily
-                    else pc.strftime(times, format="%Y-%m-%dT%H:%M:%SZ")
-                )
+                text = _format_row_times(times, daily)
                 table = table.set_column(table.schema.get_field_index("time"), "time", text)
         if is_derived:
             metric_unit = derived.metric_unit_for(self.market, series.provider, series.key)
@@ -342,7 +355,7 @@ class PublicData(PublicIdentity):
                 "price": record.get("currency") or record.get("quote"),
                 "volume": record.get("base") or "shares",
             }
-        return table, {
+        meta = {
             "symbol": symbol,
             "instrumentId": record["instrumentId"],
             "name": meta_name,
@@ -359,6 +372,9 @@ class PublicData(PublicIdentity):
             "last": last,
             "gaps": gaps,
         }
+        if plan.selection_reason is not None:
+            meta["sourceReason"] = plan.selection_reason
+        return table, meta
 
     def table(self, prepared, request, missing, path=None):
         limit, (start, skip) = request.get("limit"), page_cursor(request)
@@ -420,25 +436,51 @@ class PublicData(PublicIdentity):
                     elif position >= start and page["nextCursor"] is None:
                         rows = page["rows"]
                         first = skip if position == start else 0
-                        new = list(zip(*(c.to_pylist() for c in table.columns), strict=True))[first:] if size else []
-                        room = len(new) if limit is None else min(len(new), limit - len(rows))
-                        # The most of this instrument's rows that fit, measured with the longest cursor the page could carry.
-                        cursor = f"{position}:{first + room}"
-                        def fitting(count):
-                            return fits({**page, "rows": rows + new[:count], "meta": page["meta"] + [meta], "nextCursor": cursor})
+                        remaining = max(0, size - first)
+                        max_room = remaining if limit is None else min(remaining, max(0, limit - len(rows)))
+                        # Slice the Arrow table BEFORE .to_pylist() so large high-frequency tables (1s / quotes)
+                        # never materialize hundreds of thousands of Python objects just to serve one page.
+                        cursor = f"{position}:{first + max_room}"
+                        new: list = []
 
-                        low, high = (0, room) if fitting(0) else (-1, -1)  # -1: not even the instrument's meta fits
-                        while low < high:
-                            middle = (low + high + 1) // 2
-                            low, high = (middle, high) if fitting(middle) else (low, middle - 1)
-                        whole = low == len(new)
+                        def _load_up_to(target: int) -> None:
+                            if table is None or target <= len(new):
+                                return
+                            chunk = table.slice(first + len(new), target - len(new))
+                            new.extend(zip(*(c.to_pylist() for c in chunk.columns), strict=True))
+
+                        def fitting(count: int) -> bool:
+                            _load_up_to(count)
+                            return fits(
+                                {
+                                    **page,
+                                    "rows": rows + new[:count],
+                                    "meta": page["meta"] + [meta],
+                                    "nextCursor": cursor,
+                                }
+                            )
+
+                        if not fitting(0):
+                            low, high = -1, -1  # -1: not even the instrument's meta fits
+                        elif max_room == 0:
+                            low, high = 0, 0
+                        else:
+                            probe = min(max_room, 2048)
+                            while probe < max_room and fitting(probe):
+                                probe = min(max_room, probe * 2)
+                            low, high = 0, probe
+                            while low < high:
+                                middle = (low + high + 1) // 2
+                                low, high = (middle, high) if fitting(middle) else (low, middle - 1)
+                        whole = low == remaining
                         if not whole and (low <= 0 and not page["meta"] or "index" in request):
                             raise MarketError(
                                 "too_large",
                                 t("This selection does not fit a page; request format=file or a shorter window"),
                             )
                         if low > 0 or whole:
-                            rows.extend(new[:low])
+                            _load_up_to(max(low, 0))
+                            rows.extend(new[: max(low, 0)])
                             page["meta"].append(meta)
                         if not whole:
                             # A long history goes on over pages: the cursor names the instrument and its next row.

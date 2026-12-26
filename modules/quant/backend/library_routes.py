@@ -6,6 +6,8 @@ desktop file picker, reusing the exact same ``SnapshotImporter`` engine.
 """
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
 from typing import Any
 
 from fastapi import Request
@@ -92,11 +94,11 @@ def mount_library(router, services: Services) -> None:
             importer._get(pid, workspace, bool(path))
             importer.previews.delete(pid)
         if path and importer.desktop_path(workspace, path):
-            from pathlib import Path
             target = Path(path)
             if target.is_file():
-                target.unlink()
-                target.parent.rmdir()
+                target.unlink(missing_ok=True)
+            if target.parent.is_dir():
+                shutil.rmtree(target.parent, ignore_errors=True)
         return {"discarded": True}
 
     @router.post("/library/import/desktop-preview")

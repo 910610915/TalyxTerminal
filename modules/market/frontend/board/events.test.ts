@@ -4,6 +4,7 @@ import {
   formatEarningsEps,
   formatProviderName,
   formatRegion,
+  matchesStreamMarket,
   patchProviderEnabled,
 } from "./eventsHelpers";
 import { safeExternalUrl, sanitizePlainText } from "./textSanitize";
@@ -67,5 +68,26 @@ describe("Events helpers: region, provider names, figures, HTML sanitization, pr
     expect(safeExternalUrl("file:///C:/Windows/win.ini")).toBeNull();
     expect(safeExternalUrl("not a url")).toBeNull();
     expect(safeExternalUrl(null)).toBeNull();
+  });
+
+  it("normalizes TW / TWD / Taiwan region names and keeps .TW/.TWO out of US stream filter", () => {
+    expect(formatRegion({ country: "TWD", provider: "forexfactory", kind: "macro" })).toBe("TW");
+    expect(formatRegion({ country: "TW", currency: "TWD", provider: "wscn_calendar", kind: "macro" })).toBe("TW");
+    expect(formatRegion({ country: "", provider: "wscn_calendar", kind: "macro", meta: { countryName: "台湾" } })).toBe("TW");
+    expect(formatRegion({ country: "", provider: "wscn_calendar", kind: "macro", meta: { countryName: "中国台湾" } })).toBe("TW");
+    expect(formatRegion({ country: "", provider: "forexfactory", kind: "macro", meta: { countryName: "Taiwan" } })).toBe("TW");
+
+    expect(
+      matchesStreamMarket(
+        { id: "e1", kind: "news", provider: "custom", title: "TSMC", summary: "", symbol: "2330.TW", importance: 2, time: "2026-12-24T01:00:00Z" },
+        "US",
+      ),
+    ).toBe(false);
+    expect(
+      matchesStreamMarket(
+        { id: "e2", kind: "news", provider: "custom", title: "GlobalWafers", summary: "", symbol: "6488.TWO", importance: 2, time: "2026-12-24T01:00:00Z" },
+        "US",
+      ),
+    ).toBe(false);
   });
 });

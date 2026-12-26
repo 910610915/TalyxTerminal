@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
+import { installLanguage } from "@talyx/sdk";
+import zhCN from "../../locales/zh-CN.json";
 import type { AgentCard, Turn } from "../data/types";
-import { chatChoicesUpdate, chatItems, newChatChoices } from "./live";
+import { changeKindLabel, changeLabel, chatChoicesUpdate, chatItems, newChatChoices } from "./live";
 
 it("shows one disclosure per turn and expands all of that turn's work in time order", () => {
   const turn = (id: string, at: number): Turn => ({id, createdAt:at, startedAt:at, finishedAt:at+12,
@@ -121,4 +123,71 @@ it("hides successful experience recording steps and places quiet experience-note
   const items = chatItems({turns:[turn], cards:[proc, noteCard, answerCard]});
   expect(items.map(i => i.kind)).toEqual(["answer", "experience-note"]);
   expect(items[1].kind === "experience-note" && [items[1].botId, items[1].file]).toEqual(["b1", "ledger"]);
+});
+
+it("humanizes non-file changes card labels while preserving file names and translates change.what in zh-CN", () => {
+  installLanguage("en", {});
+  expect(changeKindLabel("created")).toBe("Created");
+  expect(changeKindLabel("updated")).toBe("Updated");
+  expect(changeKindLabel("deleted")).toBe("Deleted");
+
+  expect(changeLabel({ label: "Chart · Add to watchlist", objectId: null, openTarget: null, action: "chart.add_to_watchlist" }))
+    .toBe("Chart · Add to watchlist");
+  expect(changeLabel({ label: "market.write_watchlist", objectId: null, openTarget: null }))
+    .toBe("Market · Write watchlist");
+  expect(changeLabel({ label: "platform.settings.write", objectId: null, openTarget: null }))
+    .toBe("Settings write");
+  // File names and module object labels with objectId/openTarget are never mangled
+  expect(changeLabel({ label: "report.md", objectId: "/workspace/report.md", openTarget: null }))
+    .toBe("report.md");
+  expect(changeLabel({
+    label: "my_ind.py",
+    objectId: "file:///workspace/my_ind.py",
+    openTarget: { module: "developer", panelType: "main", objectId: "file:my_ind.py" },
+  })).toBe("my_ind.py");
+
+  const turn: Turn = {id:"t-chg", createdAt:0, startedAt:0, finishedAt:2, state:"completed", conversationId:"chat",
+    workspaceId:"ws", text:"Edit", error:null, wake:{kind:"user"}, inbox:[]};
+  const changesCard: AgentCard = {
+    id: "changes_t-chg",
+    type: "changes",
+    turnId: "t-chg",
+    undone: false,
+    createdAt: 1,
+    updatedAt: 1,
+    orderKey: "1",
+    items: [
+      { callId: "c1", objectId: null, label: "chart.add_to_watchlist", kind: "updated", reversible: false, openTarget: null },
+      { callId: "c2", objectId: "/workspace/big.bin", label: "big.bin", kind: "created", reversible: false, openTarget: null },
+    ],
+  };
+  const [item] = chatItems({ turns: [turn], cards: [changesCard] });
+  expect(item.kind).toBe("changes");
+  if (item.kind === "changes") {
+    expect(item.changes.map(c => [c.label, c.what, c.reversible])).toEqual([
+      ["Chart · Add to watchlist", "updated", false],
+      ["big.bin", "created", false],
+    ]);
+  }
+
+  try {
+    installLanguage("zh-CN", {
+      agent: zhCN,
+      market: { Market: "行情", Delete: "删除" },
+      chart: { Chart: "图表", Create: "创建" },
+    });
+    expect(changeKindLabel("created")).toBe("已创建");
+    expect(changeKindLabel("updated")).toBe("已更新");
+    expect(changeKindLabel("deleted")).toBe("已删除");
+    // Multi-part actions in zh-CN must NOT drop resource nouns when the verb segment exists in locale
+    expect(changeLabel({ label: "Market · Watchlists delete", objectId: null, openTarget: null, action: "market.watchlists.delete" }))
+      .toBe("行情 · Watchlists delete");
+    expect(changeLabel({ label: "Chart · Alerts create", objectId: null, openTarget: null, action: "chart.alerts.create" }))
+      .toBe("图表 · Alerts create");
+    // Single-part native actions localize dynamically on language change
+    expect(changeLabel({ label: "write_file", objectId: null, openTarget: null, action: "write_file" }))
+      .toBe(zhCN["Write file"]);
+  } finally {
+    installLanguage("en", {});
+  }
 });

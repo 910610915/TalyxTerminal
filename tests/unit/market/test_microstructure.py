@@ -676,7 +676,7 @@ def test_p1_16_databento_trades_and_mbp10_parsing_and_billing_guard(tmp_path: Pa
         from modules.market.backend.sources.base import Target
         tgt = Target({"instrumentId": "vi-us-1", "venueId": "US", "symbol": "AAPL", "calendarId": "XNYS"}, {})
         with pytest.raises(MarketError) as ei:
-            asyncio.run(db.history("databento", tgt, "trades", None, 1_700_000_000 * NS, 1_700_003_600 * NS, "last"))
+            asyncio.run(db.history("databento", tgt, "trades", None, "last", 1_700_000_000 * NS, 1_700_003_600 * NS))
         assert ei.value.code == "payment_required"
     finally:
         asyncio.run(m.close())
@@ -1254,8 +1254,9 @@ def test_trades_session_scope_consistent_for_us_and_mt5(tmp_path: Path):
                 assert vocab_series.sessionScope == "regular" == trade_session_scope(rec) == m.microstructure.trades_key(rec).session_scope
                 bar_key = SeriesKey(iid, "ohlcv", "last", "regular", "1h")
                 m.store.write(bar_key, {"time": np.asarray([b_open], dtype=np.int64), "close_time": np.asarray([b_close], dtype=np.int64), "open": np.asarray([100.0]), "high": np.asarray([102.0]), "low": np.asarray([99.0]), "close": np.asarray([101.0]), "volume": np.asarray([15.0])}, source="test", fetched=[(b_open, b_close)])
-                plan = m.data.plan(rec, vocab_series, b_open)
-                plan.source_id = "test_trades"
+                from dataclasses import replace as dc_replace
+
+                plan = dc_replace(m.data.plan(rec, vocab_series, b_open), source_id="test_trades")
                 await m.data.commit(plan, History({"time": np.asarray([b_open + 60 * NS, b_open + 120 * NS, b_open + 180 * NS], dtype=np.int64), "price": np.asarray([100.5, 101.0, 101.0]), "size": np.asarray([4.0, 6.0, 5.0]), "side": np.asarray([1, 1, -1], dtype=np.int8)}), b_open, b_close)
 
                 stored_bar = m.store.read(bar_key, b_open, b_close)

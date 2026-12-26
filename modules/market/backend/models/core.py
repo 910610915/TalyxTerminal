@@ -237,6 +237,8 @@ class Remedy(Model):
     label: Annotated[str, Field(max_length=120)]
     action: Annotated[str, Field(max_length=120)]
     input: dict[str, Any] = Field(default_factory=dict)
+    view: Annotated[str | None, Field(max_length=120)] = None
+    props: dict[str, Any] | None = None
 
 
 class Problem(Model):
@@ -257,6 +259,7 @@ class Problem(Model):
         "cancelled",
         "local_program_off",
         "payment_required",
+        "cost_exceeded",
     ]
     message: Annotated[str, Field(max_length=300)]
     program: str | None = None

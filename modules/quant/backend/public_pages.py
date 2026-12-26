@@ -177,7 +177,15 @@ def _filter_frame(frame, args):
         if name == "losing" and "pnl" in frame:
             frame = frame[(frame["pnl"] < 0) == value]
         elif name in frame:
-            frame = frame[frame[name].isna() if value is None else frame[name] == value]
+            if isinstance(value, (list, tuple)):
+                non_null = [v for v in value if v is not None]
+                has_null = any(v is None for v in value)
+                mask = frame[name].isin(non_null) if non_null else pd.Series(False, index=frame.index)
+                if has_null:
+                    mask = mask | frame[name].isna()
+                frame = frame[mask]
+            else:
+                frame = frame[frame[name].isna() if value is None else frame[name] == value]
         else:
             raise ContractError("invalid_input", t("Unknown table filter {name}.", name=name))
     for field, compare in (("date", "eq"), ("start", "ge"), ("end", "le")):
@@ -204,6 +212,27 @@ def _filter_frame(frame, args):
     return frame
 
 
+def _parquet_filter_predicate(ds, schema_names, filters: dict):
+    where = ds.scalar(True)
+    for name, value in filters.items():
+        if name not in schema_names:
+            raise ContractError("invalid_input", t("Unknown table filter {name}.", name=name))
+        if isinstance(value, (list, tuple)):
+            non_null = [v for v in value if v is not None]
+            has_null = any(v is None for v in value)
+            if non_null and has_null:
+                where &= ds.field(name).isin(non_null) | ds.field(name).is_null()
+            elif non_null:
+                where &= ds.field(name).isin(non_null)
+            elif has_null:
+                where &= ds.field(name).is_null()
+            else:
+                where &= ds.scalar(False)
+        else:
+            where &= ds.field(name).is_null() if value is None else ds.field(name) == value
+    return where
+
+
 def _parquet_page(path, args):
     """Push exact identifiers and UTC observation bounds down to Parquet.
 
@@ -220,11 +249,7 @@ def _parquet_page(path, args):
     if "barOpenAt" not in data.schema.names or not pa.types.is_timestamp(data.schema.field("barOpenAt").type):
         frame = _filter_frame(pd.read_parquet(path), args)
         return len(frame), frame if whole else frame.iloc[start:start+limit]
-    where = ds.scalar(True)
-    for name, value in (args.get("filter") or {}).items():
-        if name not in data.schema.names:
-            raise ContractError("invalid_input", t("Unknown table filter {name}.", name=name))
-        where &= ds.field(name).is_null() if value is None else ds.field(name) == value
+    where = _parquet_filter_predicate(ds, data.schema.names, args.get("filter") or {})
     for key in ("date", "start", "end"):
         raw = args.get(key)
         if not raw:

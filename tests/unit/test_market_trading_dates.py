@@ -228,7 +228,7 @@ def test_historical_members_are_read_by_id_and_only_while_in_the_index(tmp_path,
 def test_a_batch_missing_one_day_per_symbol_is_rejected_before_fetch(tmp_path, monkeypatch):
     market = Market(None, tmp_path, sources=[])
     records = [listing(market, f"NAME{i}", "US", "XNYS", i + 1) for i in range(500)]
-    monkeypatch.setattr(market.data, "source_for", lambda *args: "daily-source")
+    monkeypatch.setattr(market.data.planner, "source_for", lambda *args: "daily-source")
     with pytest.raises(MarketError, match="market.fetch") as failure:
         asyncio.run(
             market.public.read(
@@ -301,7 +301,7 @@ def test_cash_dividend_requires_the_previous_sessions_raw_close(tmp_path, monkey
         market.store.write(daily.key, {**cols, "time": np.array([day]), "close_time": np.array([minute])},
                            fetched=[(start, end)])
         return Fill("done")
-    monkeypatch.setattr(market.data, "fill", fill)
+    monkeypatch.setattr(market.data.fetcher, "fill", fill)
     asyncio.run(market.data.fill_reference_closes(plan, 50))
     assert fetched == [("1d", day)]
     assert market.data.local_rows(plan, minute, minute + 1)["close"].tolist() == [99]

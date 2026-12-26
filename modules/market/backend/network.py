@@ -51,6 +51,22 @@ BROWSER_HEADERS = {
     "Accept": "*/*",
 }
 DEFAULT_TIMEOUT = 20.0
+TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    aiohttp.ClientError,
+    OSError,
+    TimeoutError,
+    NetworkConfigurationError,
+)
+_TRANSIENT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    aiohttp.ClientConnectorError,
+    aiohttp.ServerDisconnectedError,
+    aiohttp.ClientPayloadError,
+    ConnectionResetError,
+    TimeoutError,
+    ssl.SSLError,
+)
+_RETRYABLE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
+_DEFAULT_RETRY_DELAYS: tuple[float, ...] = (0.35, 0.85)
 
 
 def retry_at_of(headers, default_seconds: float = 60.0) -> int:
@@ -138,6 +154,7 @@ _SOURCE_NAMES: dict[str, str] = {
     "databento": mark("Databento"),
     "tushare": mark("Tushare Pro"),
     "fugle": mark("Fugle"),
+    "twse": mark("TWSE / TPEx"),
     "hkex": mark("HKEX"),
     "hkexnews": mark("HKEX"),
     "sec": "SEC EDGAR",
@@ -345,10 +362,23 @@ class Reachability:
             if self._verdict and time.monotonic() - self._verdict[0] < 5:
                 return self._verdict[1]
             targets = [url for url in self.probes if urlsplit(url).netloc != failed]
-
-            results = await asyncio.gather(*(egress.probe(url) for url in targets))
-            self._verdict = (time.monotonic(), any(results))
-            return self._verdict[1]
+            if not targets:
+                self._verdict = (time.monotonic(), False)
+                return False
+            tasks = [asyncio.create_task(egress.probe(url)) for url in targets]
+            up = False
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    if await fut:
+                        up = True
+                        break
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._verdict = (time.monotonic(), up)
+            return up
 
 
 class Egress:
@@ -358,7 +388,9 @@ class Egress:
         self._source_sessions: dict[str, aiohttp.ClientSession] = {}
         self._public_source_sessions: dict[str, aiohttp.ClientSession] = {}
         self._source_policies: dict[str, ProxyPolicy] = {}
+        self._source_ssl: dict[str, Callable[[], Any]] = {}
         self.reachability = reachability or Reachability()
+        self._retry_delays: tuple[float, ...] = _DEFAULT_RETRY_DELAYS
 
     def set_source_policy(self, source_id: str, policy: ProxyPolicy | None) -> None:
         if policy is None or policy.mode == "global":
@@ -370,6 +402,19 @@ class Egress:
     def source_policy(self, source_id: str) -> ProxyPolicy | None:
         return self._source_policies.get(source_id)
 
+    def set_source_ssl(self, source_id: str, ssl_factory: Callable[[], Any] | None) -> None:
+        if ssl_factory is None:
+            self._source_ssl.pop(source_id, None)
+            return
+        self._source_ssl[source_id] = ssl_factory
+
+    def source_ssl(self, source_id: str) -> Callable[[], Any] | None:
+        return self._source_ssl.get(source_id)
+
+    def _ssl_for(self, source_id: str | None) -> Any:
+        factory = self._source_ssl.get(source_id) if source_id else None
+        return factory() if factory is not None else True
+
     def resolve_route(self, source_id: str | None, url: str) -> ProxyRoute:
         policy = self._source_policies.get(source_id) if source_id else None
         if policy is not None:
@@ -380,11 +425,15 @@ class Egress:
         return lambda url: self.resolve_route(source_id, url)
 
     def session(self, source_id: str | None = None, *, public_only: bool = False) -> aiohttp.ClientSession:
+        needs_source_session = bool(
+            source_id and (source_id in self._source_policies or source_id in self._source_ssl)
+        )
         if public_only:
-            if source_id and source_id in self._source_policies:
+            if needs_source_session and source_id is not None:
                 existing = self._public_source_sessions.get(source_id)
                 if existing is None or existing.closed:
                     existing = system_client_session(
+                        ssl=self._ssl_for(source_id),
                         timeout=aiohttp.ClientTimeout(total=None),
                         public_only=True,
                         route_resolver=self.resolver_for(source_id),
@@ -397,10 +446,11 @@ class Egress:
                     public_only=True,
                 )
             return self._public_session
-        if source_id and source_id in self._source_policies:
+        if needs_source_session and source_id is not None:
             existing = self._source_sessions.get(source_id)
             if existing is None or existing.closed:
                 existing = system_client_session(
+                    ssl=self._ssl_for(source_id),
                     timeout=aiohttp.ClientTimeout(total=None),
                     route_resolver=self.resolver_for(source_id),
                 )
@@ -416,6 +466,11 @@ class Egress:
             setattr(self, attr, None)
             if existing is not None and not existing.closed:
                 await existing.close()
+        for mapping in (self._source_sessions, self._public_source_sessions):
+            for sid in [k for k in list(mapping) if k not in self._source_policies]:
+                existing = mapping.pop(sid, None)
+                if existing is not None and not existing.closed:
+                    await existing.close()
 
     async def reset_source(self, source_id: str) -> None:
         for mapping in (self._source_sessions, self._public_source_sessions):
@@ -493,44 +548,58 @@ class Egress:
                     source_id=source_id,
                     details={"reason": "non_public_target"},
                 )
-        try:
-            async with self.session(source_id, public_only=public_only).request(
-                method, url, params=params, headers={**BROWSER_HEADERS, **(headers or {})}, data=data,
-                json=json_body, cookies=cookies, timeout=aiohttp.ClientTimeout(total=timeout),
-                allow_redirects=allow_redirects,
-            ) as response:
-                if max_bytes is None:
-                    body = await response.read()
-                else:
-                    buf = bytearray()
-                    async for chunk in response.content.iter_chunked(64 * 1024):
-                        if not chunk:
-                            continue
-                        rem = max_bytes - len(buf)
-                        if rem <= 0:
-                            break
-                        if len(chunk) >= rem:
-                            buf.extend(chunk[:rem])
-                            break
-                        buf.extend(chunk)
-                    body = bytes(buf)
-                status, response_headers = response.status, response.headers
-        except PublicTargetError as exc:
-            raise MarketError(
-                "invalid_input",
-                t("Refused non-public article URL"),
-                source_id=source_id,
-                details={"reason": "non_public_target"},
-            ) from exc
-        except NetworkConfigurationError as exc:
-            raise MarketError(
-                "source_unavailable",
-                t("Invalid proxy configuration for {Source}. Check Settings → Network.", Source=source_name(source_id)),
-                source_id=source_id,
-                details={"reason": str(exc)[:280], "kind": "config_error"},
-            ) from exc
-        except (aiohttp.ClientError, OSError, TimeoutError, ssl.SSLError) as exc:
-            raise await self.transport_failure(source_id, url, exc) from exc
+        can_retry = method.upper() in _RETRYABLE_HTTP_METHODS
+        retry_delays = self._retry_delays if can_retry else ()
+        attempt = 0
+        while True:
+            try:
+                async with self.session(source_id, public_only=public_only).request(
+                    method, url, params=params, headers={**BROWSER_HEADERS, **(headers or {})}, data=data,
+                    json=json_body, cookies=cookies, timeout=aiohttp.ClientTimeout(total=timeout),
+                    allow_redirects=allow_redirects,
+                ) as response:
+                    if max_bytes is None:
+                        body = await response.read()
+                    else:
+                        buf = bytearray()
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            if not chunk:
+                                continue
+                            rem = max_bytes - len(buf)
+                            if rem <= 0:
+                                break
+                            if len(chunk) >= rem:
+                                buf.extend(chunk[:rem])
+                                break
+                            buf.extend(chunk)
+                        body = bytes(buf)
+                    status, response_headers = response.status, response.headers
+                break
+            except PublicTargetError as exc:
+                raise MarketError(
+                    "invalid_input",
+                    t("Refused non-public article URL"),
+                    source_id=source_id,
+                    details={"reason": "non_public_target"},
+                ) from exc
+            except NetworkConfigurationError as exc:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Invalid proxy configuration for {Source}. Check Settings → Network.", Source=source_name(source_id)),
+                    source_id=source_id,
+                    details={"reason": str(exc)[:280], "kind": "config_error"},
+                ) from exc
+            except (aiohttp.ClientError, OSError, TimeoutError, ssl.SSLError) as exc:
+                if (
+                    attempt < len(retry_delays)
+                    and isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS)
+                    and not isinstance(exc, ssl.SSLCertVerificationError)
+                    and classify_proxy_error(exc) is None
+                ):
+                    await asyncio.sleep(retry_delays[attempt])
+                    attempt += 1
+                    continue
+                raise await self.transport_failure(source_id, url, exc) from exc
         self.reachability.succeeded(url)
         if status >= 400 and status not in set(accept_status):
             raise status_error(source_id, status, body.decode("utf-8", "replace"), response_headers, url)

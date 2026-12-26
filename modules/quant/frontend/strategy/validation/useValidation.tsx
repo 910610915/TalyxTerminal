@@ -17,6 +17,7 @@ export const WALK_DEFAULT = {
   pickOn: 12,
   trade: 3,
   warmupBars: null as number | null,
+  warmupDuration: "" as string,
   pickBy: "sharpe" as "sharpe" | "cagr" | "calmar",
 };
 export type WalkSettings = typeof WALK_DEFAULT;
@@ -32,6 +33,30 @@ export interface ValidationTask {
   stage: string;
   pct: number | null;
   startedAt: number;
+}
+
+export interface LaunchProceedOptions {
+  omitOfRunId?: boolean;
+  autoFillTicks?: boolean;
+  autoFillFinancials?: boolean;
+  source?: string;
+  depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source";
+}
+
+export function buildSweepRequestBody(
+  axes: SweepRequest["axes"],
+  ofRunId: string | undefined,
+  opts?: LaunchProceedOptions,
+): SweepRequest {
+  const useOf = !opts?.omitOfRunId && ofRunId ? ofRunId : undefined;
+  return {
+    axes,
+    ...(useOf ? { of: useOf } : {}),
+    ...(opts?.autoFillTicks ? { autoFillTicks: true } : {}),
+    ...(opts?.autoFillFinancials ? { autoFillFinancials: true } : {}),
+    ...(opts?.source ? { source: opts.source } : {}),
+    ...(opts?.depthConflictResolution ? { depthConflictResolution: opts.depthConflictResolution } : {}),
+  };
 }
 
 export function useValidation({
@@ -55,6 +80,8 @@ export function useValidation({
   startSingle,
   revealParameters,
   flush,
+  beforeLaunch,
+  onErrorIntercept,
 }: {
   ctx: ModuleContext;
   objectId: string;
@@ -76,6 +103,8 @@ export function useValidation({
   onDone?: (runId: string, number?: number, launchedFromRunId?: string) => void;
   startSingle(): void;
   revealParameters(): void;
+  beforeLaunch?(kind: "sweep" | "walk", plan: RangePlan, proceed: (opts?: LaunchProceedOptions) => void): boolean;
+  onErrorIntercept?(reason: unknown, retry: (opts?: LaunchProceedOptions) => void): boolean;
 }): {
   plan: RangePlan;
   label: string;
@@ -100,11 +129,25 @@ export function useValidation({
 
   const pending = useRef(false);
   const launch = async (
-    task: (activePlan: RangePlan, accepted: (info: {taskId: string}) => void, onProgress: (progress: TaskProgress) => void) => Promise<unknown>,
+    task: (
+      activePlan: RangePlan,
+      accepted: (info: {taskId: string}) => void,
+      onProgress: (progress: TaskProgress) => void,
+      opts?: LaunchProceedOptions,
+    ) => Promise<unknown>,
     label: string,
     activePlan: RangePlan,
+    kind: "sweep" | "walk",
+    skipConfirm = false,
+    opts?: LaunchProceedOptions,
   ) => {
     if (pending.current || busy) return;
+    if (!skipConfirm && beforeLaunch && activePlan.total >= 2 && !Object.keys(activePlan.errors).length) {
+      const intercepted = beforeLaunch(kind, activePlan, proceedOpts => {
+        void launch(task, label, activePlan, kind, true, proceedOpts);
+      });
+      if (intercepted) return;
+    }
     pending.current = true;
     onClearError?.();
     const launchedFromId = selected?.id;
@@ -131,10 +174,14 @@ export function useValidation({
             : runStageText(p.stage);
           onTask?.({taskId: p.taskId ?? currentTaskId, stage, pct: p.pct ?? null, startedAt});
         },
+        opts,
       );
       await reload();
       opened(result, launchedFromId);
     } catch (reason) {
+      if (onErrorIntercept?.(reason, retryOpts => void launch(task, label, activePlan, kind, true, retryOpts ?? opts))) {
+        return;
+      }
       fail(reason);
       await reload();
     } finally {
@@ -143,12 +190,22 @@ export function useValidation({
     }
   };
 
-  const startSweep = (activePlan: RangePlan, accepted: (info: {taskId: string}) => void, onProgress: (progress: TaskProgress) => void) => {
-    const body: SweepRequest = {axes: activePlan.axes, ...(of ? {of} : {})};
+  const startSweep = (
+    activePlan: RangePlan,
+    accepted: (info: {taskId: string}) => void,
+    onProgress: (progress: TaskProgress) => void,
+    opts?: LaunchProceedOptions,
+  ) => {
+    const body: SweepRequest = buildSweepRequestBody(activePlan.axes, of, opts);
     return api.startSweep(objectId, body, accepted, onProgress);
   };
 
-  const startWalk = (activePlan: RangePlan, accepted: (info: {taskId: string}) => void, onProgress: (progress: TaskProgress) => void) => {
+  const startWalk = (
+    activePlan: RangePlan,
+    accepted: (info: {taskId: string}) => void,
+    onProgress: (progress: TaskProgress) => void,
+    opts?: LaunchProceedOptions,
+  ) => {
     const cfg = walkSettings ?? WALK_DEFAULT;
     const body: WalkRequest = {
       axes: activePlan.axes,
@@ -157,7 +214,12 @@ export function useValidation({
       pickOn: cfg.pickOn,
       trade: cfg.trade,
       warmupBars: cfg.warmupBars,
+      ...(cfg.warmupDuration?.trim() ? {warmupDuration: cfg.warmupDuration.trim()} : {}),
       pickBy: cfg.pickBy,
+      ...(opts?.autoFillTicks ? { autoFillTicks: true } : {}),
+      ...(opts?.autoFillFinancials ? { autoFillFinancials: true } : {}),
+      ...(opts?.source ? { source: opts.source } : {}),
+      ...(opts?.depthConflictResolution ? { depthConflictResolution: opts.depthConflictResolution } : {}),
     };
     return api.startWalk(objectId, body, accepted, onProgress);
   };
@@ -176,14 +238,14 @@ export function useValidation({
     run: single => {
       if (pending.current || busy) return;
       const activePlan = latestPlan();
-      if (activePlan.total > 1 || Object.keys(activePlan.errors).length) void launch(startSweep, runWord(activePlan), activePlan);
+      if (activePlan.total > 1 || Object.keys(activePlan.errors).length) void launch(startSweep, runWord(activePlan), activePlan, "sweep");
       else single();
     },
     onKind: id => {
       if (pending.current || busy) return;
       const activePlan = latestPlan();
-      if (id === "walk") void launch(startWalk, t("Walk-forward"), activePlan);
-      else if (id === "sweep") void launch(startSweep, runWord(activePlan), activePlan);
+      if (id === "walk") void launch(startWalk, t("Walk-forward"), activePlan, "walk");
+      else if (id === "sweep") void launch(startSweep, runWord(activePlan), activePlan, "sweep");
       else if (id === "run" && !activePlan.total) startSingle();
     },
   };

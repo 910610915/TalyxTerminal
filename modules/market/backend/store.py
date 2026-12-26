@@ -13,16 +13,21 @@ are no receipts or per-read checksums (Parquet pages carry their own).
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import shutil
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import orjson
@@ -32,6 +37,33 @@ from talyx_sdk.atomic import read_bytes_shared, read_text_shared, write_json_ato
 from talyx_sdk.i18n import t
 
 _ORIG_OS_REPLACE = os.replace
+_PART_SEQ_LOCK = threading.Lock()
+_PART_SEQ = 0
+_HARDLINK_FALLBACK_ERRNOS = frozenset(
+    code
+    for name in ("EXDEV", "EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS", "EINVAL")
+    if (code := getattr(errno, name, None)) is not None
+)
+_HARDLINK_FALLBACK_WINERRORS = frozenset({1, 17, 50})
+
+
+def _next_part_seq() -> int:
+    global _PART_SEQ
+    with _PART_SEQ_LOCK:
+        _PART_SEQ += 1
+        return _PART_SEQ
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy ``src`` to a fresh unique temporary file and atomically replace ``dst`` without touching existing inodes."""
+    tmp = dst.parent / f".{dst.name}.{uuid4().hex[:12]}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        _patiently(lambda: os.replace(tmp, dst))
+    finally:
+        with suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _write_json_safe(path: Path, value: dict) -> None:
@@ -48,7 +80,7 @@ def _write_json_safe(path: Path, value: dict) -> None:
         tmp.unlink(missing_ok=True)
         raise
 
-from vocabulary.identity import timeframe_nanoseconds
+from vocabulary.identity import is_sub_minute_timeframe, timeframe_nanoseconds
 
 from . import bars
 from .common import DAY_NS, NS, MarketError
@@ -133,8 +165,25 @@ def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
 ROW_BYTES = {"1m": 25, "1d": 40}
 
 
-# Decoded parts kept in memory (about 60 MB of one-minute bars).
+# Decoded parts kept in memory (about 60 MB of one-minute bars); large/tick/sub-minute parts are never cached.
 TABLE_CACHE_ROWS = 1_000_000
+TABLE_CACHE_MAX_PART_ROWS = 200_000
+_UNCACHED_CAPABILITIES = frozenset({"trades", "quotes", "order_book"})
+
+
+def _should_cache_series(capability: str, timeframe: str | None) -> bool:
+    """Exclude tick series and sub-minute (< 1m) bars from the hot-table LRU cache."""
+    if capability in _UNCACHED_CAPABILITIES:
+        return False
+    return not (timeframe is not None and is_sub_minute_timeframe(timeframe))
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _between(table: pa.Table, start: int | None, end: int | None) -> pa.Table:
@@ -197,13 +246,13 @@ class SeriesKey:
 
 
 def partition_unit(timeframe: str | None, capability: str | None = None) -> str:
-    if capability in ("trades", "order_book"):
+    if capability in ("trades", "quotes", "order_book"):
         return "day"
-    if capability == "quotes":
-        return "month"
     step = None if timeframe is None else timeframe_nanoseconds(timeframe)
     if step is None or step >= DAY_NS:
         return "all"
+    if step < 60 * NS:
+        return "day"
     return "month" if step <= 60 * NS else "year"
 
 
@@ -397,6 +446,178 @@ class Spans:
         return gaps
 
 
+class ReplaceTransaction:
+    """Streaming, disk-staged series replacement transaction.
+
+    Chunks are written directly to immutable Parquet parts on disk as they arrive (never buffering the whole
+    series in RAM), then atomically installed via ``pointer.json`` on ``commit()`` or deleted on ``abort()``.
+    """
+
+    def __init__(self, store: SeriesStore, key: SeriesKey, source: str):
+        self.store = store
+        self.key = key
+        self.source = source
+        self.directory = store.directory(key)
+        self._tx_id = uuid4().hex[:12]
+        self._seq = 0
+        self._unit = partition_unit(key.timeframe, key.capability)
+        self._is_tick = key.capability in _TICK_CAPABILITIES
+        self._parts: dict[str, str] = {}
+        self._part_hashes: dict[str, str] = {}
+        self._spans: list[list] = []
+        self._repaired: dict[int, dict] = {}
+        self._staged_days: set[int] = set()
+        self._created_paths: set[Path] = set()
+        self._closed = False
+
+    def __enter__(self) -> ReplaceTransaction:
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if not self._closed:
+            self.abort()
+
+    def _next_part_name(self, label: str) -> str:
+        self._seq += 1
+        stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+        return f"{label}.{stamp}.tx{self._tx_id}_{self._seq}.parquet"
+
+    def _register_staged(self, path: Path) -> None:
+        self._created_paths.add(path)
+        with self.store._pins:
+            self.store._staged.add(path)
+
+    def _drop_staged(self, path: Path) -> None:
+        self._created_paths.discard(path)
+        with self.store._pins:
+            self.store._staged.discard(path)
+        _patiently(lambda p=path: p.unlink(missing_ok=True))
+
+    def write_staged(
+        self,
+        columns: bars.Columns | None = None,
+        *,
+        fetched: list[tuple[int, int]] = (),
+        none: list[tuple[int, int]] = (),
+        repaired: list[dict] = (),
+    ) -> None:
+        if self._closed:
+            raise RuntimeError("ReplaceTransaction is already closed")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        compression_level = 3 if self._unit == "day" else 6
+        if columns and bars.length(columns):
+            columns = _canonical_columns(self.key, columns)
+            times = np.asarray(columns["time"], dtype=np.int64)
+            self._staged_days.update(int(day) for day in np.unique(times // DAY_NS).tolist())
+            labels = partition_of(self._unit, times)
+            for value in np.unique(labels):
+                label = partition_label(self._unit, int(value))
+                part = bars.take(columns, labels == value)
+                prev_name = self._parts.get(label)
+                if prev_name is not None:
+                    previous = _canonical_columns(self.key, self.store._read_part(self.directory / prev_name))
+                    part = (
+                        _merge_ticks(previous, part, self.key.capability)
+                        if self._is_tick
+                        else bars.merge(previous, part)
+                    )
+                else:
+                    part = _dedupe_ticks(part, self.key.capability) if self._is_tick else bars.sort_unique(part)
+                name = self._next_part_name(label)
+                target_path = self.directory / name
+                self._register_staged(target_path)
+                self._part_hashes[name] = self.store._write_part(
+                    target_path, part, compression_level=compression_level
+                )
+                self._parts[label] = name
+                if prev_name is not None:
+                    self._part_hashes.pop(prev_name, None)
+                    self._drop_staged(self.directory / prev_name)
+        for item in repaired:
+            self._repaired[int(item["time"])] = item
+        for start, end in fetched:
+            self._spans = Spans.add(self._spans, start, end, "have")
+        for start, end in none:
+            self._spans = Spans.add(self._spans, start, end, "none")
+
+    def staged_times(self) -> np.ndarray:
+        """Read all ``time`` values currently staged on disk (used lazily on out-of-order bar imports)."""
+        if not self._parts:
+            return np.empty(0, dtype=np.int64)
+        chunks: list[np.ndarray] = []
+        for name in self._parts.values():
+            table = pq.read_table(self.directory / name, columns=["time"])
+            if table.num_rows:
+                chunks.append(table.column("time").to_numpy(zero_copy_only=False).astype(np.int64, copy=False))
+        if not chunks:
+            return np.empty(0, dtype=np.int64)
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+    def _existing_held_days(self, pointer: dict | None) -> set[int]:
+        if pointer is None or not pointer.get("parts"):
+            return set()
+        held_days: set[int] = set()
+        for name in pointer["parts"].values():
+            table = pq.read_table(self.directory / name, columns=["time"])
+            if table.num_rows:
+                times = table.column("time").to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+                held_days.update(int(day) for day in np.unique(times // DAY_NS).tolist())
+        return held_days
+
+    def commit(self, *, min_overlap: float | None = None, spans: list[list] | None = None) -> dict | None:
+        if self._closed:
+            raise RuntimeError("ReplaceTransaction is already closed")
+        with self.store.lock(self.key):
+            old = self.store.pointer(self.key)
+            if min_overlap is not None:
+                held_days = self._existing_held_days(old)
+                if held_days:
+                    if not self._staged_days or (len(held_days & self._staged_days) / len(held_days)) < min_overlap:
+                        self.abort()
+                        return None
+            self.directory.mkdir(parents=True, exist_ok=True)
+            old_meta = old or {"revision": 0, "parts": {}}
+            final_spans = list(spans) if spans is not None else list(self._spans)
+            pointer: dict = {
+                "revision": old_meta["revision"] + 1,
+                "source": self.source,
+                "spans": final_spans,
+                "parts": dict(self._parts),
+            }
+            active_names = set(self._parts.values())
+            hashes = {k: v for k, v in self._part_hashes.items() if k in active_names}
+            if hashes:
+                pointer["partHashes"] = hashes
+            if self._repaired:
+                pointer["repaired"] = sorted(self._repaired.values(), key=lambda item: int(item["time"]))
+            self.store._summarize(self.directory, pointer)
+            self.store._commit(self.key, self.directory, pointer, list(old_meta["parts"].values()))
+            with self.store._pins:
+                self.store._staged.difference_update(self._created_paths)
+            self._created_paths.clear()
+            self._closed = True
+            if self.store.on_delete and old_meta.get("first") is not None and old_meta.get("last") is not None:
+                self.store.on_delete(self.key, old_meta)
+            if self.store.on_commit:
+                self.store.on_commit(self.key, pointer)
+            return pointer
+
+    def abort(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        paths = list(self._created_paths)
+        self._created_paths.clear()
+        with self.store._pins:
+            self.store._staged.difference_update(paths)
+        for path in paths:
+            _patiently(lambda p=path: p.unlink(missing_ok=True))
+        if self.directory.is_dir() and not (self.directory / "pointer.json").exists():
+            with suppress(OSError):
+                if not any(self.directory.iterdir()):
+                    self.directory.rmdir()
+
+
 class SeriesStore:
     def __init__(self, root: Path):
         self.root = root / "series"
@@ -416,6 +637,12 @@ class SeriesStore:
         self._pins = threading.Lock()
         self._reading: dict[Path, int] = {}
         self._doomed: set[Path] = set()
+        self._staged: set[Path] = set()
+
+    @staticmethod
+    def _new_part_name(label: str) -> str:
+        stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+        return f"{label}.{stamp}.{_next_part_seq()}.parquet"
 
     def directory(self, key: SeriesKey) -> Path:
         return self.root / key.instrument_id / key.name
@@ -423,6 +650,31 @@ class SeriesStore:
     def lock(self, key: SeriesKey) -> threading.RLock:
         with self._guard:
             return self._locks.setdefault(key, threading.RLock())
+
+    @contextmanager
+    def lock_many(self, *keys: SeriesKey):
+        """Acquire locks for all ``keys`` in canonical order to prevent AB-BA deadlocks."""
+        ordered = sorted(
+            set(keys),
+            key=lambda k: (str(self.directory(k)), k.instrument_id, k.name),
+        )
+        with ExitStack() as stack:
+            for key in ordered:
+                stack.enter_context(self.lock(key))
+            yield
+
+    @contextmanager
+    def pin(self, key: SeriesKey):
+        """Pin ``key``'s current pointer and part files for safe concurrent reading/linking."""
+        pointer, paths = self._pinned(key)
+        try:
+            yield pointer, paths
+        finally:
+            self._unpin(paths)
+
+    def begin_replace(self, key: SeriesKey, source: str) -> ReplaceTransaction:
+        """Start a streaming, disk-staged replacement transaction for ``key``."""
+        return ReplaceTransaction(self, key, source)
 
     def pointer(self, key: SeriesKey) -> dict | None:
         cached = self._pointers.get(key)
@@ -489,6 +741,116 @@ class SeriesStore:
                         done.append(path)
         for path in done:
             _patiently(lambda path=path: path.unlink(missing_ok=True))
+            parent = path.parent
+            if parent.is_dir() and not (parent / "pointer.json").exists():
+                with suppress(OSError):
+                    if not any(parent.iterdir()):
+                        parent.rmdir()
+
+    def _invalidate_tables(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        with self._tables_lock:
+            for path in paths:
+                old = self._tables.pop(path, None)
+                if old is not None:
+                    self._table_rows -= old.num_rows
+
+    def _invalidate_tables_in(self, directory: Path) -> None:
+        with self._tables_lock:
+            stale = [p for p in self._tables if p.parent == directory]
+            for path in stale:
+                old = self._tables.pop(path, None)
+                if old is not None:
+                    self._table_rows -= old.num_rows
+
+    def _cleanup_series_dir(self, s_dir: Path) -> int:
+        removed = 0
+        ptr_path = s_dir / "pointer.json"
+        if not ptr_path.is_file():
+            for child in list(s_dir.iterdir()):
+                if not child.is_file():
+                    continue
+                with self._pins:
+                    if child in self._reading or child in self._staged:
+                        continue
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+                    removed += 1
+            with suppress(OSError):
+                if not any(s_dir.iterdir()):
+                    s_dir.rmdir()
+            return removed
+        try:
+            pointer = orjson.loads(read_bytes_shared(ptr_path))
+        except (OSError, ValueError):
+            return 0
+        active = set((pointer.get("parts") or {}).values())
+        for child in list(s_dir.iterdir()):
+            if not child.is_file() or child.name == "pointer.json":
+                continue
+            if child.suffix == ".parquet" and child.name not in active:
+                with self._pins:
+                    if child in self._reading or child in self._staged:
+                        continue
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+                    removed += 1
+            elif child.suffix == ".tmp":
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+                    removed += 1
+        return removed
+
+    def cleanup_orphans(self) -> int:
+        """Remove crash-orphan unreferenced Parquet/tmp files and pointerless empty series directories."""
+        removed = 0
+        if not self.root.is_dir():
+            return 0
+        try:
+            inst_dirs = [entry for entry in os.scandir(self.root) if entry.is_dir()]
+        except FileNotFoundError:
+            return 0
+        for inst_entry in inst_dirs:
+            try:
+                series_dirs = [entry for entry in os.scandir(inst_entry.path) if entry.is_dir()]
+            except FileNotFoundError:
+                continue
+            for s_entry in series_dirs:
+                removed += self._cleanup_series_dir(Path(s_entry.path))
+        return removed
+
+    def part_sha256(self, key: SeriesKey, label: str, path: Path | None = None) -> str:
+        """Return cached SHA-256 of an immutable part; lazily backfill into ``pointer.json`` under ``lock(key)``
+        WITHOUT incrementing ``revision`` (preserving downstream freeze consistency)."""
+        pointer = self.pointer(key)
+        if pointer is None:
+            if path is not None:
+                return _file_sha256(path)
+            raise MarketError("not_found", t("Series pointer not found"))
+        filename = (pointer.get("parts") or {}).get(label)
+        if filename is None:
+            if path is not None:
+                return _file_sha256(path)
+            raise MarketError("not_found", t("Series part {label} not found", label=label))
+        hashes = pointer.get("partHashes")
+        if isinstance(hashes, dict) and isinstance(hashes.get(filename), str) and len(hashes[filename]) == 64:
+            return hashes[filename]
+        target = path if path is not None else (self.directory(key) / filename)
+        sha = _file_sha256(target)
+        with self.lock(key):
+            cur = self.pointer(key)
+            if cur is not None and (cur.get("parts") or {}).get(label) == filename:
+                cur_hashes = dict(cur.get("partHashes") or {})
+                if cur_hashes.get(filename) != sha:
+                    active_names = set((cur.get("parts") or {}).values())
+                    cur_hashes = {k: v for k, v in cur_hashes.items() if k in active_names}
+                    cur_hashes[filename] = sha
+                    updated = {**cur, "partHashes": cur_hashes}
+                    _write_json_safe(self.directory(key) / "pointer.json", updated)
+                    with self._pins:
+                        self._pointers[key] = updated
+        return sha
 
     def keys(self, instrument_id: str | None = None, *, environment: str | None = "production") -> list[SeriesKey]:
         if instrument_id is not None:
@@ -531,8 +893,8 @@ class SeriesStore:
         return out
 
     def read(self, key: SeriesKey, start: int | None = None, end: int | None = None) -> bars.Columns:
-        pointer, pinned = self._pinned(key)
-        try:
+        cacheable = _should_cache_series(key.capability, key.timeframe)
+        with self.pin(key) as (pointer, _pinned):
             if pointer is None or not pointer["parts"]:
                 return {}
             unit = partition_unit(key.timeframe, key.capability)
@@ -542,9 +904,9 @@ class SeriesStore:
                 lo, hi = partition_bounds(unit, label)
                 if (end is not None and lo >= end) or (start is not None and hi <= start):
                     continue
-                tables.append(_between(self._table(directory / pointer["parts"][label]), start, end))
-        finally:
-            self._unpin(pinned)
+                part_path = directory / pointer["parts"][label]
+                part_table = self._table(part_path) if cacheable else pq.read_table(part_path)
+                tables.append(_between(part_table, start, end))
         if not tables:
             return {}
         table = pa.concat_tables(tables, promote_options="default")
@@ -552,8 +914,8 @@ class SeriesStore:
 
     def last_rows(self, key: SeriesKey, before: int | None, limit: int) -> bars.Columns:
         """The newest ``limit`` rows strictly before ``before``, reading parts newest first."""
-        pointer, pinned = self._pinned(key)
-        try:
+        cacheable = _should_cache_series(key.capability, key.timeframe)
+        with self.pin(key) as (pointer, _pinned):
             if pointer is None or not pointer["parts"]:
                 return {}
             unit = partition_unit(key.timeframe, key.capability)
@@ -562,23 +924,24 @@ class SeriesStore:
                 lo, _hi = partition_bounds(unit, label)
                 if before is not None and lo >= before:
                     continue
-                table = _between(self._table(self.directory(key) / pointer["parts"][label]), None, before)
+                part_path = self.directory(key) / pointer["parts"][label]
+                part_table = self._table(part_path) if cacheable else pq.read_table(part_path)
+                table = _between(part_table, None, before)
                 if table.num_rows:
                     collected.append(table)
                     count += table.num_rows
                 if count >= limit:
                     break
-        finally:
-            self._unpin(pinned)
         if not collected:
             return {}
         table = pa.concat_tables(collected[::-1], promote_options="default").sort_by("time")
         table = table.slice(max(table.num_rows - limit, 0))
         return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
-    def write(self, key: SeriesKey, columns: bars.Columns | None, *, fetched: list[tuple[int, int]] = (),
-              none: list[tuple[int, int]] = (), unavailable: list[tuple[int, int, int, dict]] = (),
-              source: str | None = None, revision: int | None = None, repaired: list[dict] = ()) -> dict:
+    def write(self, key: SeriesKey, columns: bars.Columns | None, *, fetched: Sequence[tuple[int, int]] = (),
+              none: Sequence[tuple[int, int]] = (), unavailable: Sequence[tuple[int, int, int, dict]] = (),
+              provisional_spans: Sequence[tuple[int, int]] = (),
+              source: str | None = None, revision: int | None = None, repaired: Sequence[dict] = ()) -> dict:
         """Merge rows and spans into the stored series; returns the new pointer. ``repaired`` holds the source's
         original values of rows written with high and low widened; a row written again replaces its record.
         ``unavailable`` (start, end, retry at, problem) are spans the source could not give; a later answer for any
@@ -597,8 +960,10 @@ class SeriesStore:
             ):
                 raise MarketError("invalid_input", t("A series holds one source's rows; switch sources by replacing it"))
             pointer = json.loads(json.dumps(old))
+            part_hashes: dict[str, str] = dict(pointer.get("partHashes") or {})
             if source is not None and old["source"] != source and not old["parts"]:
                 pointer.update(spans=[], unavailable=[])
+                pointer.pop("provisionalSpans", None)
             changed = False
             stale = []
             written_labels: set[str] = set()
@@ -636,8 +1001,8 @@ class SeriesStore:
                         part = _dedupe_ticks(part, key.capability)
                     else:
                         part = bars.sort_unique(part)
-                    name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
-                    self._write_part(directory / name, part, compression_level=compression_level)
+                    name = self._new_part_name(label)
+                    part_hashes[name] = self._write_part(directory / name, part, compression_level=compression_level)
                     pointer["parts"][label] = name
                 changed = True
                 written = set(columns["time"].tolist())
@@ -657,16 +1022,38 @@ class SeriesStore:
                         continue
                     stale.append(pointer["parts"][label])
                     if bars.length(stripped):
-                        name = f"{label}.{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}.parquet"
-                        self._write_part(directory / name, stripped, compression_level=compression_level)
+                        name = self._new_part_name(label)
+                        part_hashes[name] = self._write_part(directory / name, stripped, compression_level=compression_level)
                         pointer["parts"][label] = name
                     else:
                         del pointer["parts"][label]
                     changed = True
+            active_names = set(pointer["parts"].values())
+            pruned_hashes = {k: v for k, v in part_hashes.items() if k in active_names}
+            if pruned_hashes:
+                pointer["partHashes"] = pruned_hashes
+            else:
+                pointer.pop("partHashes", None)
             for start, end in fetched:
                 pointer["spans"] = Spans.add(pointer["spans"], start, end, "have")
             for start, end in none:
                 pointer["spans"] = Spans.add(pointer["spans"], start, end, "none")
+            prov = list(pointer.get("provisionalSpans") or [])
+            if provisional_spans:
+                for p_start, p_end in provisional_spans:
+                    if p_end > p_start:
+                        prov = Spans.add(prov, p_start, p_end, "have")
+            authoritative = [*fetched, *none]
+            if prov and authoritative:
+                trimmed: list[list] = []
+                for p_start, p_end, p_kind in prov:
+                    for rem_a, rem_b in _outside(p_start, p_end, authoritative):
+                        trimmed = Spans.add(trimmed, rem_a, rem_b, p_kind)
+                prov = trimmed
+            if prov:
+                pointer["provisionalSpans"] = prov
+            else:
+                pointer.pop("provisionalSpans", None)
             answered = [*fetched, *none, *((a, b) for a, b, _retry, _problem in unavailable)]
             if answered:
                 pointer["unavailable"] = sorted(
@@ -700,43 +1087,29 @@ class SeriesStore:
                     cleared += 1
         return cleared
 
-    def switch_source(self, key: SeriesKey, columns: bars.Columns, spans: list[list], source: str) -> bool:
-        """Keep the current series unless every stored timestamp has a replacement."""
-        with self.lock(key):
-            held = self.read(key)["time"]
-            if not np.isin(held, columns["time"], assume_unique=True).all():
-                return False
-            self.replace(key, columns, spans, source)
-            return True
+    def switch_source(
+        self,
+        key: SeriesKey,
+        columns: bars.Columns,
+        spans: list[list],
+        source: str,
+        *,
+        min_overlap: float = 0.98,
+    ) -> bool:
+        """Keep the current series unless at least ``min_overlap`` (default 98%) of stored trading days are covered."""
+        with self.begin_replace(key, source) as tx:
+            if columns and bars.length(columns):
+                tx.write_staged(columns)
+            return tx.commit(min_overlap=min_overlap, spans=spans) is not None
 
     def replace(self, key: SeriesKey, columns: bars.Columns, spans: list[list], source: str) -> dict:
         """Swap the whole series to another source's rows in one pointer replace."""
-        with self.lock(key):
-            directory = self.directory(key)
-            directory.mkdir(parents=True, exist_ok=True)
-            old = self.pointer(key) or {"revision": 0, "parts": {}}
-            unit = partition_unit(key.timeframe, key.capability)
-            is_tick = key.capability in _TICK_CAPABILITIES
-            parts = {}
-            if bars.length(columns):
-                columns = _canonical_columns(key, columns)
-                labels = partition_of(unit, columns["time"])
-                stamp = datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')
-                for value in np.unique(labels):
-                    label = partition_label(unit, int(value))
-                    name = f"{label}.{stamp}.parquet"
-                    part = bars.take(columns, labels == value)
-                    part = _dedupe_ticks(part, key.capability) if is_tick else bars.sort_unique(part)
-                    self._write_part(directory / name, part, compression_level=3 if unit == "day" else 6)
-                    parts[label] = name
-            pointer = {"revision": old["revision"] + 1, "source": source, "spans": spans, "parts": parts}
-            self._summarize(directory, pointer)
-            self._commit(key, directory, pointer, list(old["parts"].values()))
-            if self.on_delete and old.get("first") is not None and old.get("last") is not None:
-                self.on_delete(key, old)
-            if self.on_commit:
-                self.on_commit(key, pointer)
-            return pointer
+        with self.begin_replace(key, source) as tx:
+            if columns and bars.length(columns):
+                tx.write_staged(columns)
+            committed = tx.commit(spans=spans)
+            assert committed is not None
+            return committed
 
     def bump(self, key: SeriesKey, revision: int) -> None:
         """Raise the revision (adjustment factors changed) without touching rows."""
@@ -752,22 +1125,158 @@ class SeriesStore:
     def delete(self, key: SeriesKey) -> None:
         with self.lock(key):
             old = self.pointer(key)
-            self._pointers.pop(key, None)
-            shutil.rmtree(self.directory(key), ignore_errors=True)
+            directory = self.directory(key)
+            stale_paths = [directory / name for name in (old.get("parts") or {}).values()] if old else []
+            self._invalidate_tables_in(directory)
+            unused: list[Path] = []
+            pinned_any = False
             with self._pins:
+                self._pointers.pop(key, None)
                 self.version += 1
+                for path in stale_paths:
+                    if path in self._reading:
+                        self._doomed.add(path)
+                        pinned_any = True
+                    else:
+                        unused.append(path)
+            ptr_path = directory / "pointer.json"
+            if ptr_path.exists():
+                _patiently(lambda: ptr_path.unlink(missing_ok=True))
+            for path in unused:
+                _patiently(lambda path=path: path.unlink(missing_ok=True))
+            if not pinned_any:
+                shutil.rmtree(directory, ignore_errors=True)
             if self.on_delete and old is not None:
                 self.on_delete(key, old)
 
+    def _allocate_unique_part_path(self, destination: Path, original_name: str) -> tuple[str, Path]:
+        stem = Path(original_name).stem
+        while True:
+            candidate_name = f"{stem}.mv{_next_part_seq()}_{uuid4().hex[:8]}.parquet"
+            candidate = destination / candidate_name
+            with self._pins:
+                in_use = candidate in self._reading or candidate in self._staged
+            if not in_use and not candidate.exists():
+                return candidate_name, candidate
+
+    def _link_or_copy_part(self, src_file: Path, destination: Path, preferred_name: str) -> str:
+        """Install ``src_file`` into ``destination`` without ever overwriting an existing or pinned file."""
+        dst_name = preferred_name
+        dst_file = destination / dst_name
+        with self._pins:
+            is_pinned = dst_file in self._reading or dst_file in self._staged
+            if dst_file in self._reading:
+                self._doomed.add(dst_file)
+        if is_pinned or dst_file.exists():
+            if not is_pinned:
+                with suppress(OSError):
+                    _patiently(lambda p=dst_file: p.unlink(missing_ok=True))
+            if is_pinned or dst_file.exists():
+                dst_name, dst_file = self._allocate_unique_part_path(destination, preferred_name)
+        while True:
+            try:
+                os.link(src_file, dst_file)
+                return dst_name
+            except FileExistsError:
+                dst_name, dst_file = self._allocate_unique_part_path(destination, preferred_name)
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if exc.errno not in _HARDLINK_FALLBACK_ERRNOS and winerr not in _HARDLINK_FALLBACK_WINERRORS:
+                    raise
+                if dst_file.exists():
+                    dst_name, dst_file = self._allocate_unique_part_path(destination, preferred_name)
+                _atomic_copy_file(src_file, dst_file)
+                return dst_name
+
+    def _copy_series_files_into(self, src_dir: Path, destination: Path, pointer: dict | None) -> None:
+        """Copy/hardlink active part files and atomically install ``pointer.json`` into ``destination``.
+
+        Never overwrites an existing or pinned destination file: allocates a fresh part filename on
+        collision and updates the target ``pointer.json`` ``parts`` / ``partHashes`` maps accordingly.
+        """
+        destination.mkdir(parents=True, exist_ok=True)
+        src_ptr = src_dir / "pointer.json"
+        ptr_data = orjson.loads(read_bytes_shared(src_ptr)) if src_ptr.is_file() else None
+        effective_ptr = ptr_data if isinstance(ptr_data, dict) else pointer
+        active = set((effective_ptr.get("parts") or {}).values()) if effective_ptr else set()
+        renamed: dict[str, str] = {}
+        for child in src_dir.iterdir():
+            if not child.is_file() or child.name == "pointer.json":
+                continue
+            if child.suffix == ".parquet" and active and child.name not in active:
+                continue
+            if child.suffix == ".parquet":
+                installed_name = self._link_or_copy_part(child, destination, child.name)
+                if installed_name != child.name:
+                    renamed[child.name] = installed_name
+            else:
+                _atomic_copy_file(child, destination / child.name)
+        if isinstance(ptr_data, dict):
+            if renamed:
+                ptr_data = dict(ptr_data)
+                ptr_data["parts"] = {
+                    label: renamed.get(name, name)
+                    for label, name in (ptr_data.get("parts") or {}).items()
+                }
+                if isinstance(ptr_data.get("partHashes"), dict):
+                    ptr_data["partHashes"] = {
+                        renamed.get(name, name): digest
+                        for name, digest in ptr_data["partHashes"].items()
+                    }
+            _write_json_safe(destination / "pointer.json", ptr_data)
+
+    def _retire_moved_source(self, key: SeriesKey, src_dir: Path, stale_paths: list[Path]) -> None:
+        unused: list[Path] = []
+        pinned_any = False
+        with self._pins:
+            self._pointers.pop(key, None)
+            for path in stale_paths:
+                if path in self._reading:
+                    self._doomed.add(path)
+                    pinned_any = True
+                else:
+                    unused.append(path)
+        ptr_path = src_dir / "pointer.json"
+        if ptr_path.exists():
+            _patiently(lambda: ptr_path.unlink(missing_ok=True))
+        for path in unused:
+            _patiently(lambda p=path: p.unlink(missing_ok=True))
+        if not pinned_any and src_dir.is_dir():
+            for child in list(src_dir.iterdir()):
+                if not child.is_file():
+                    continue
+                with self._pins:
+                    if child in self._reading or child in self._staged:
+                        continue
+                with suppress(OSError):
+                    child.unlink(missing_ok=True)
+        if src_dir.is_dir() and not any(src_dir.iterdir()):
+            with suppress(OSError):
+                src_dir.rmdir()
+
     def move(self, key: SeriesKey, target: SeriesKey) -> None:
         """Another instrument's copy of the same series becomes ``target`` (instruments merged)."""
-        self.delete(target)
-        with self.lock(key), self.lock(target):
+        if key == target:
+            return
+        with self.lock_many(key, target):
+            self.delete(target)
             old = self.pointer(key)
-            self._pointers.pop(key, None)
+            src_dir = self.directory(key)
             destination = self.directory(target)
+            stale_paths = [src_dir / name for name in (old.get("parts") or {}).values()] if old else []
+            self._invalidate_tables_in(src_dir)
+            self._invalidate_tables_in(destination)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(self.directory(key), destination)
+            if src_dir.is_dir():
+                # Always hardlink/copy into destination then atomically retire src_dir under _pins so
+                # concurrent readers pinning key never race against a directory rename.
+                self._copy_series_files_into(src_dir, destination, old)
+                self._retire_moved_source(key, src_dir, stale_paths)
+            else:
+                with self._pins:
+                    self._pointers.pop(key, None)
+            with self._pins:
+                self._pointers.pop(target, None)
             moved = self.pointer(target)
             with self._pins:
                 self.version += 1
@@ -777,7 +1286,8 @@ class SeriesStore:
                 self.on_commit(target, moved)
         source_root = self.root / key.instrument_id
         if source_root.is_dir() and not any(source_root.iterdir()):
-            source_root.rmdir()
+            with suppress(OSError):
+                source_root.rmdir()
 
     def _summarize(self, directory: Path, pointer: dict) -> None:
         rows = size = 0
@@ -798,18 +1308,21 @@ class SeriesStore:
     def _commit(self, key: SeriesKey, directory: Path, pointer: dict, stale: list[str]) -> None:
         _write_json_safe(directory / "pointer.json", pointer)
         unused = []
+        stale_paths = [directory / name for name in stale if name not in pointer["parts"].values()]
+        self._invalidate_tables(stale_paths)
         with self._pins:
             self._pointers[key] = pointer
             self.version += 1
-            for name in stale:
-                if name not in pointer["parts"].values():
-                    path = directory / name
-                    # A reader that took the old pointer reads it to the end; the last one deletes it.
-                    (self._doomed.add if path in self._reading else unused.append)(path)
+            for path in stale_paths:
+                # A reader that took the old pointer reads it to the end; the last one deletes it.
+                (self._doomed.add if path in self._reading else unused.append)(path)
         for path in unused:
             _patiently(lambda path=path: path.unlink(missing_ok=True))
 
-    def _table(self, path: Path) -> pa.Table:
+    def _table(self, path: Path, *, cacheable: bool = True) -> pa.Table:
+        if not cacheable:
+            with pq.ParquetFile(path) as part:
+                return part.read(use_threads=False)
         with self._tables_lock:
             table = self._tables.get(path)
             if table is not None:
@@ -817,6 +1330,8 @@ class SeriesStore:
                 return table
         with pq.ParquetFile(path) as part:
             table = part.read(use_threads=False)
+        if table.num_rows > TABLE_CACHE_MAX_PART_ROWS:
+            return table
         with self._tables_lock:
             if path not in self._tables:
                 self._tables[path] = table
@@ -832,7 +1347,7 @@ class SeriesStore:
         return {name: table.column(name).to_numpy(zero_copy_only=False) for name in table.column_names}
 
     @staticmethod
-    def _write_part(path: Path, columns: bars.Columns, *, compression_level: int = 6) -> None:
+    def _write_part(path: Path, columns: bars.Columns, *, compression_level: int = 6) -> str:
         arrays = {}
         for name, values in columns.items():
             arr = np.asarray(values)
@@ -858,19 +1373,26 @@ class SeriesStore:
             ):
                 raise MarketError("disk_full", t("The disk is full; Market stopped writing")) from exc
             raise
+        return _file_sha256(path)
 
 
 class DocumentStore:
-    """Small JSON documents per instrument (corporate actions, factors).
+    """Small JSON documents per instrument (corporate actions, factors, research).
 
-    Market is the only writer, so a document read once is kept: a later read (a live bar's adjustment, on the
-    event loop) touches no file. Callers treat what ``read`` returns as read-only and ``write`` a new value.
+    Market is the only writer. By default (``max_cached=None``) documents read once stay cached in
+    memory so high-frequency readers (e.g. live bar adjustment via ``actions``) touch no file.
+    Callers storing bulk research documents (``financials``, ``shares``, ``financials_raw``) pass a
+    small ``max_cached`` LRU bound (or ``0`` to disable caching) to bound resident memory.
+    Callers treat what ``read`` returns as read-only and ``write`` a new value.
     """
 
-    def __init__(self, root: Path, name: str):
+    def __init__(self, root: Path, name: str, *, max_cached: int | None = None):
+        from collections import OrderedDict
+
         self.root = root / name
         self.root.mkdir(parents=True, exist_ok=True)
-        self._documents: dict[str, dict | None] = {}
+        self.max_cached = max_cached
+        self._documents: dict[str, dict | None] = OrderedDict() if max_cached is not None else {}
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
         self.version: int = 0
@@ -883,32 +1405,77 @@ class DocumentStore:
         with self._guard:
             return self._locks.setdefault(instrument_id, threading.Lock())
 
-    def read(self, instrument_id: str) -> dict | None:
-        if instrument_id in self._documents:
-            return self._documents[instrument_id]
+    def _cache_put_locked(self, instrument_id: str, value: dict | None) -> None:
+        if self.max_cached is None:
+            self._documents[instrument_id] = value
+            return
+        if self.max_cached <= 0:
+            return
+        if value is None:
+            self._documents.pop(instrument_id, None)
+            return
+        docs = self._documents
+        docs[instrument_id] = value
+        docs.move_to_end(instrument_id)  # type: ignore[attr-defined]
+        while len(docs) > self.max_cached:
+            docs.popitem(last=False)  # type: ignore[call-arg]
+
+    def read_uncached(self, instrument_id: str) -> dict | None:
+        """Read directly from disk under the document lock without populating ``_documents``."""
         path = self.root / f"{instrument_id}.json"
         with self._lock(instrument_id):
-            if instrument_id not in self._documents:
-                try:
-                    value = json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
-                except FileNotFoundError:
-                    value = None
-                self._documents[instrument_id] = value
-            return self._documents[instrument_id]
+            try:
+                return json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
+            except FileNotFoundError:
+                return None
+
+    def read(self, instrument_id: str) -> dict | None:
+        if self.max_cached is None:
+            if instrument_id in self._documents:
+                return self._documents[instrument_id]
+        elif self.max_cached > 0:
+            with self._guard:
+                if instrument_id in self._documents:
+                    self._documents.move_to_end(instrument_id)  # type: ignore[attr-defined]
+                    return self._documents[instrument_id]
+        else:
+            return self.read_uncached(instrument_id)
+        path = self.root / f"{instrument_id}.json"
+        with self._lock(instrument_id):
+            with self._guard:
+                if instrument_id in self._documents:
+                    if self.max_cached is not None:
+                        self._documents.move_to_end(instrument_id)  # type: ignore[attr-defined]
+                    return self._documents[instrument_id]
+            try:
+                value = json.loads(_patiently(lambda: read_text_shared(path, encoding="utf-8")))
+            except FileNotFoundError:
+                value = None
+            with self._guard:
+                self._cache_put_locked(instrument_id, value)
+            return value
 
     def write(self, instrument_id: str, value: dict) -> None:
         with self._lock(instrument_id):
             _write_json_safe(self.root / f"{instrument_id}.json", value)
-            self._documents[instrument_id] = value
             with self._guard:
+                self._cache_put_locked(instrument_id, value)
                 self.version += 1
 
     def delete(self, instrument_id: str) -> None:
         with self._lock(instrument_id):
             (self.root / f"{instrument_id}.json").unlink(missing_ok=True)
-            self._documents[instrument_id] = None
             with self._guard:
+                if self.max_cached is None:
+                    self._documents[instrument_id] = None
+                else:
+                    self._documents.pop(instrument_id, None)
                 self.version += 1
+
+    def clear_cache(self) -> None:
+        with self._guard:
+            self._documents.clear()
+            self.version += 1
 
     def ids(self) -> list[str]:
         return [path.stem for path in self.root.glob("*.json")]

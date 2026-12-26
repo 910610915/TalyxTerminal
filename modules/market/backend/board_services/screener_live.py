@@ -80,17 +80,32 @@ class ScreenerLiveService:
 
         res = await b.market.screener.run(req, workspace_id)
         col_names = [c["name"] for c in res.get("columns") or []]
+        tw_ccy_by_sym = {
+            str(row_t.get("symbol") or "").upper(): str(row_t["ccy"])
+            for row_t in (b._tw_eod_snapshot.get("rows") or b._tw_snapshot.get("rows") or ())
+            if row_t.get("ccy")
+        }
         out_rows: list[dict[str, Any]] = []
         for raw in (res.get("rows") or [])[:limit]:
             obj = {c: raw[i] for i, c in enumerate(col_names)}
             v = str(obj.get("venueId") or "")
             mkt = market_code_for_venue(v)
+            iid = obj.get("instrumentId")
+            sym_u = str(obj.get("symbol") or "").upper()
+            resolved_ccy = obj.get("ccy") or obj.get("currency")
+            if not resolved_ccy and iid and not str(iid).startswith("live-"):
+                rec = b.market.identity.record(str(iid))
+                if rec and rec.get("currency"):
+                    resolved_ccy = str(rec["currency"])
+            if not resolved_ccy and mkt == "TW":
+                meta = b._tw_company_meta.get(sym_u) or {}
+                resolved_ccy = tw_ccy_by_sym.get(sym_u) or meta.get("currency")
             out_rows.append({
-                "instrumentId": obj.get("instrumentId"), "symbol": obj.get("symbol"),
-                "code": obj.get("symbol") or obj.get("instrumentId"),
+                "instrumentId": iid, "symbol": obj.get("symbol"),
+                "code": obj.get("symbol") or iid,
                 "name": obj.get("name") or obj.get("symbol"),
                 "venue": v, "market": mkt,
-                "ccy": "CNY" if mkt == "CN" else "HKD" if mkt == "HK" else "USD",
+                "ccy": str(resolved_ccy) if resolved_ccy else ("CNY" if mkt == "CN" else "HKD" if mkt == "HK" else "TWD" if mkt == "TW" else "USD"),
                 "dp": 2, "sym": mkt in ("US", "CR"), "crypto": mkt == "CR",
                 "last": obj.get("last"), "pct": obj.get("pct"),
                 "turnover": obj.get("turnover"), "volume": obj.get("volume"),
@@ -146,6 +161,12 @@ class ScreenerLiveService:
         if mkt == "HK":
             await b.refresh_hk_snapshot_if_stale(wait=(not b._hk_snapshot["rows"] or force), force=force, timeout=10.0)
             return list(b._hk_snapshot.get("rows") or []), "HK", ["hk_snapshot"]
+        if mkt == "TW":
+            # Screener always uses coherent full-market snapshot (live_full or eod_full/eod_partial), NEVER core-120 subset.
+            await b.refresh_tw_screener_snapshot_if_stale(
+                wait=(not b._tw_eod_snapshot.get("rows") or force), force=force, timeout=12.0
+            )
+            return list(b._tw_eod_snapshot.get("rows") or []), "TW", ["tw_screener_snapshot", "tw_snapshot"]
         if mkt == "US":
             await b.refresh_us_top_if_stale(wait=(not b._us_top_snapshot or force), force=force, timeout=8.0)
             return self._overlay_us_spark_rows(list(b._us_all_snapshot or b._us_top_snapshot)), "US", ["us_top"]
@@ -240,6 +261,7 @@ class ScreenerLiveService:
                 "price": r.get("last") if r.get("last") is not None else r.get("price"),
                 "changePct": r.get("pct"), "volume": r.get("volume"), "turnover": r.get("turnover"),
                 "turnPct": r.get("turnPct"), "volRatio": r.get("volRatio"), "pe": r.get("pe"), "pb": r.get("pb"),
+                "dy": r.get("dy"),
                 "marketCap": r.get("marketCap") if r.get("marketCap") is not None else r.get("cap"),
                 "floatCap": r.get("floatCap"), "fdv": r.get("fdv"),
                 "circulatingSupply": r.get("circulatingSupply"), "totalSupply": r.get("totalSupply"),
@@ -248,11 +270,13 @@ class ScreenerLiveService:
             snap_quotes[iid] = q
             snap_quotes[f"{target_venue}:{sym_clean}" if is_crypto else sym_clean] = q
             if not records or (scope.get("kind") == "market" and existing is None):
+                rec_ccy = r.get("ccy") or r.get("currency")
                 snap_records.append({
                     "instrumentId": iid, "symbol": sym_clean, "name": r.get("name") or sym_clean,
                     "venueId": target_venue, "identityVersion": 1 if is_crypto else 2,
-                    "assetClass": "crypto" if is_crypto else "equity",
+                    "assetClass": "crypto" if is_crypto else (r.get("assetClass") or "equity"),
                     "marketType": "swap" if (is_crypto and r.get("kind") == "perp") else "spot" if is_crypto else None,
-                    "base": r.get("base"), "industry": r.get("industry") or "",
+                    "base": r.get("base"), "industry": r.get("rawIndustry") or r.get("industry") or "",
+                    **({"currency": str(rec_ccy)} if rec_ccy else {}),
                 })
         return snap_records, snap_quotes

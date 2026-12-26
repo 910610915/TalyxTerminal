@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import gzip
 import io
+import json
 import zipfile
 import zlib
 from datetime import UTC, datetime, timedelta
@@ -25,9 +26,13 @@ from talyx_sdk.i18n import mark, t
 from ..common import NS, MarketError
 from ..microstructure import bin_order_book, normalize_timestamp_ns, normalize_trade_side
 from ..routing import in_worker
+from . import _archive_io
 from .base import History, Source, Target, coverage, empty_history, row
+from .crypto_live import trade_base_size
 
 BASE_URL = "https://datasets.tardis.dev/v1"
+_CHUNK_BYTES = 256 * 1024
+_BATCH_ROWS = 65_536
 
 # Mapping from Market (venueId, marketType, contractOrientation) to Tardis exchange slug.
 TARDIS_EXCHANGES = {
@@ -70,62 +75,127 @@ def tardis_symbol_of(instrument: dict) -> str:
     return instrument["symbol"].split(":", 1)[0].replace("/", "")
 
 
+class TardisTradesStreamParser:
+    """Streaming chunked gzip/CSV parser for Tardis ``trades`` archives with bounded NumPy batches."""
+
+    def __init__(
+        self,
+        *,
+        instrument: dict | None = None,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
+        self.instrument = instrument
+        self.start = start
+        self.end = end
+        self._streamer = _archive_io.ChunkedGzipLineStreamer(self._consume_line, auto_detect_gzip=True)
+        self._header_parsed = False
+        self._i_ts = 2
+        self._i_side = 5
+        self._i_px = 6
+        self._i_amt = 7
+        self._min_cols = 8
+        self._buf_t: list[int] = []
+        self._buf_p: list[float] = []
+        self._buf_s: list[float] = []
+        self._buf_side: list[int] = []
+        self._parts_t: list[np.ndarray] = []
+        self._parts_p: list[np.ndarray] = []
+        self._parts_s: list[np.ndarray] = []
+        self._parts_side: list[np.ndarray] = []
+
+    def _flush(self) -> None:
+        if not self._buf_t:
+            return
+        self._parts_t.append(np.asarray(self._buf_t, dtype=np.int64))
+        self._parts_p.append(np.asarray(self._buf_p, dtype=np.float64))
+        self._parts_s.append(np.asarray(self._buf_s, dtype=np.float64))
+        self._parts_side.append(np.asarray(self._buf_side, dtype=np.int8))
+        self._buf_t.clear()
+        self._buf_p.clear()
+        self._buf_s.clear()
+        self._buf_side.clear()
+
+    def _consume_line(self, raw_line: bytes) -> None:
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if not raw_line:
+            return
+        fields = raw_line.decode("utf-8", errors="replace").split(",")
+        if not self._header_parsed:
+            self._header_parsed = True
+            cols = {name.strip().lower(): i for i, name in enumerate(fields)}
+            if "timestamp" in cols or "price" in cols:
+                self._i_ts = cols.get("timestamp", 2)
+                self._i_side = cols.get("side", 5)
+                self._i_px = cols.get("price", 6)
+                self._i_amt = cols.get("amount", 7)
+                self._min_cols = max(self._i_ts, self._i_side, self._i_px, self._i_amt) + 1
+                return
+        if len(fields) < self._min_cols:
+            return
+        try:
+            ts_ns = normalize_timestamp_ns(fields[self._i_ts])
+        except (ValueError, TypeError):
+            return
+        if self.start is not None and ts_ns < self.start:
+            return
+        if self.end is not None and ts_ns >= self.end:
+            return
+        try:
+            px = float(fields[self._i_px])
+            raw_sz = float(fields[self._i_amt])
+        except (ValueError, TypeError):
+            return
+        sz = trade_base_size(self.instrument, raw_sz, px) if self.instrument is not None else raw_sz
+        # Tardis already normalizes aggressor side to "buy"/"sell" (even for Coinbase).
+        side_int, _ = normalize_trade_side("tardis", fields[self._i_side])
+        self._buf_t.append(ts_ns)
+        self._buf_p.append(px)
+        self._buf_s.append(sz)
+        self._buf_side.append(side_int)
+        if len(self._buf_t) >= _BATCH_ROWS:
+            self._flush()
+
+    def feed(self, chunk: bytes) -> None:
+        self._streamer.feed(chunk)
+
+    def finish(self) -> dict[str, np.ndarray]:
+        self._streamer.finish()
+        self._flush()
+        if not self._parts_t:
+            return {
+                "time": np.empty(0, np.int64),
+                "price": np.empty(0, np.float64),
+                "size": np.empty(0, np.float64),
+                "side": np.empty(0, np.int8),
+            }
+        t_arr = self._parts_t[0] if len(self._parts_t) == 1 else np.concatenate(self._parts_t)
+        p_arr = self._parts_p[0] if len(self._parts_p) == 1 else np.concatenate(self._parts_p)
+        s_arr = self._parts_s[0] if len(self._parts_s) == 1 else np.concatenate(self._parts_s)
+        side_arr = self._parts_side[0] if len(self._parts_side) == 1 else np.concatenate(self._parts_side)
+        order = np.argsort(t_arr, kind="mergesort")
+        return {
+            "time": t_arr[order],
+            "price": p_arr[order],
+            "size": s_arr[order],
+            "side": side_arr[order],
+        }
+
+
 def parse_tardis_trades_csv(
     body: bytes,
     *,
     venue: str = "tardis",
     instrument: dict | None = None,
+    start: int | None = None,
+    end: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Parse Tardis ``trades`` ``.csv.gz`` (or raw CSV) bytes into ``{time, price, size, side}`` arrays."""
-    from .crypto_live import trade_base_size
-
-    times: list[int] = []
-    prices: list[float] = []
-    sizes: list[float] = []
-    sides: list[int] = []
-
-    def _consume(reader) -> None:
-        header = next(reader, None)
-        if not header:
-            return
-        cols = {name.strip().lower(): i for i, name in enumerate(header)}
-        i_ts = cols.get("timestamp", 2)
-        i_side = cols.get("side", 5)
-        i_px = cols.get("price", 6)
-        i_amt = cols.get("amount", 7)
-        for line in reader:
-            if len(line) <= max(i_ts, i_side, i_px, i_amt):
-                continue
-            try:
-                ts_ns = normalize_timestamp_ns(line[i_ts])
-                px = float(line[i_px])
-                raw_sz = float(line[i_amt])
-            except (ValueError, TypeError):
-                continue
-            sz = trade_base_size(instrument, raw_sz, px) if instrument is not None else raw_sz
-            # Tardis already normalizes aggressor side to "buy"/"sell" (even for Coinbase).
-            side_int, _ = normalize_trade_side("tardis", line[i_side])
-            times.append(ts_ns)
-            prices.append(px)
-            sizes.append(sz)
-            sides.append(side_int)
-
-    if body[:2] == b"\x1f\x8b":
-        with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz_fp:
-            _consume(csv.reader(io.TextIOWrapper(gz_fp, encoding="utf-8", errors="replace", newline="")))
-    else:
-        _consume(csv.reader(io.StringIO(body.decode("utf-8", errors="replace"))))
-    if not times:
-        return {"time": np.empty(0, np.int64), "price": np.empty(0, np.float64),
-                "size": np.empty(0, np.float64), "side": np.empty(0, np.int8)}
-    t_arr = np.asarray(times, dtype=np.int64)
-    order = np.argsort(t_arr, kind="mergesort")
-    return {
-        "time": t_arr[order],
-        "price": np.asarray(prices, dtype=np.float64)[order],
-        "size": np.asarray(sizes, dtype=np.float64)[order],
-        "side": np.asarray(sides, dtype=np.int8)[order],
-    }
+    """Stream-parse Tardis ``trades`` ``.csv.gz`` (or raw CSV) bytes into ``{time, price, size, side}`` arrays."""
+    parser = TardisTradesStreamParser(instrument=instrument, start=start, end=end)
+    for pos in range(0, len(body), _CHUNK_BYTES):
+        parser.feed(body[pos:pos + _CHUNK_BYTES])
+    return parser.finish()
 
 
 def parse_binance_agg_trades_csv(
@@ -226,71 +296,90 @@ def parse_binance_agg_trades_csv(
     }
 
 
-def parse_tardis_incremental_book_l2(body: bytes, *, price_step: float | None = None) -> dict[str, np.ndarray]:
-    """Replay Tardis ``incremental_book_L2`` ``.csv.gz`` into 1-minute price-binned order-book snapshots."""
-    import json
+class TardisBookStreamParser:
+    """Streaming chunked gzip/CSV parser replaying Tardis ``incremental_book_L2`` into 1-minute snapshots."""
 
-    from ..microstructure import _auto_price_step
+    def __init__(self, *, price_step: float | None = None, start: int | None = None, end: int | None = None) -> None:
+        self.start = start
+        self.end = end
+        self._bids: dict[float, float] = {}
+        self._asks: dict[float, float] = {}
+        self._snaps_t: list[int] = []
+        self._snaps_lvl: list[str] = []
+        self._current_minute: int | None = None
+        self._minute_ns = 60 * NS
+        self._resolved_step: float | None = price_step if (price_step is not None and price_step > 0) else None
+        self._prev_is_snap = False
+        self._header_parsed = False
+        self._streamer = _archive_io.ChunkedGzipLineStreamer(self._consume_line, auto_detect_gzip=True)
 
-    bids: dict[float, float] = {}
-    asks: dict[float, float] = {}
-    snaps_t: list[int] = []
-    snaps_lvl: list[str] = []
-    current_minute: int | None = None
-    minute_ns = 60 * NS
-    resolved_step: float | None = price_step if (price_step is not None and price_step > 0) else None
-    prev_is_snap = False
+    def _emit(self, minute_ts: int) -> None:
+        from ..microstructure import _auto_price_step
 
-    def _emit(minute_ts: int) -> None:
-        nonlocal resolved_step
-        if resolved_step is None:
-            sample = list(bids.keys())[:20] + list(asks.keys())[:20]
-            resolved_step = _auto_price_step(np.asarray(sample, dtype=np.float64)) if sample else 0.01
-        binned = bin_order_book(list(bids.items()), list(asks.items()), resolved_step)
-        snaps_t.append(minute_ts)
-        snaps_lvl.append(json.dumps(binned, separators=(",", ":")))
-
-    def _consume(reader) -> None:
-        nonlocal current_minute, prev_is_snap
-        header = next(reader, None)
-        if not header:
+        if self.start is not None and minute_ts < self.start:
             return
-        for line in reader:
-            if len(line) < 8:
-                continue
-            try:
-                ts_ns = normalize_timestamp_ns(line[2])
-                is_snap = line[4].strip().lower() == "true"
-                side = line[5].strip().lower()
-                px = float(line[6])
-                amt = float(line[7])
-            except (ValueError, TypeError):
-                continue
-            bucket = ts_ns - (ts_ns % minute_ns)
-            if current_minute is not None and bucket > current_minute:
-                _emit(current_minute)
-            current_minute = bucket
-            if is_snap and not prev_is_snap:
-                bids.clear()
-                asks.clear()
-            prev_is_snap = is_snap
-            book = bids if side == "bid" else asks
-            if amt <= 0:
-                book.pop(px, None)
-            else:
-                book[px] = amt
+        if self.end is not None and minute_ts >= self.end:
+            return
+        if self._resolved_step is None:
+            sample = list(self._bids.keys())[:20] + list(self._asks.keys())[:20]
+            self._resolved_step = _auto_price_step(np.asarray(sample, dtype=np.float64)) if sample else 0.01
+        binned = bin_order_book(list(self._bids.items()), list(self._asks.items()), self._resolved_step)
+        self._snaps_t.append(minute_ts)
+        self._snaps_lvl.append(json.dumps(binned, separators=(",", ":")))
 
-    if body[:2] == b"\x1f\x8b":
-        with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz_fp:
-            _consume(csv.reader(io.TextIOWrapper(gz_fp, encoding="utf-8", errors="replace", newline="")))
-    else:
-        _consume(csv.reader(io.StringIO(body.decode("utf-8", errors="replace"))))
-    if current_minute is not None:
-        _emit(current_minute)
-    return {
-        "time": np.asarray(snaps_t, dtype=np.int64),
-        "levels": np.asarray(snaps_lvl, dtype=object),
-    }
+    def _consume_line(self, raw_line: bytes) -> None:
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if not raw_line:
+            return
+        line = raw_line.decode("utf-8", errors="replace").split(",")
+        if not self._header_parsed:
+            self._header_parsed = True
+            if line and line[0].strip().lower() == "exchange":
+                return
+        if len(line) < 8:
+            return
+        try:
+            ts_ns = normalize_timestamp_ns(line[2])
+            is_snap = line[4].strip().lower() == "true"
+            side = line[5].strip().lower()
+            px = float(line[6])
+            amt = float(line[7])
+        except (ValueError, TypeError):
+            return
+        bucket = ts_ns - (ts_ns % self._minute_ns)
+        if self._current_minute is not None and bucket > self._current_minute:
+            self._emit(self._current_minute)
+        self._current_minute = bucket
+        if is_snap and not self._prev_is_snap:
+            self._bids.clear()
+            self._asks.clear()
+        self._prev_is_snap = is_snap
+        book = self._bids if side == "bid" else self._asks
+        if amt <= 0:
+            book.pop(px, None)
+        else:
+            book[px] = amt
+
+    def feed(self, chunk: bytes) -> None:
+        self._streamer.feed(chunk)
+
+    def finish(self) -> dict[str, np.ndarray]:
+        self._streamer.finish()
+        if self._current_minute is not None:
+            self._emit(self._current_minute)
+        return {
+            "time": np.asarray(self._snaps_t, dtype=np.int64),
+            "levels": np.asarray(self._snaps_lvl, dtype=object),
+        }
+
+
+def parse_tardis_incremental_book_l2(body: bytes, *, price_step: float | None = None) -> dict[str, np.ndarray]:
+    """Stream-replay Tardis ``incremental_book_L2`` ``.csv.gz`` into 1-minute price-binned order-book snapshots."""
+    parser = TardisBookStreamParser(price_step=price_step)
+    for pos in range(0, len(body), _CHUNK_BYTES):
+        parser.feed(body[pos:pos + _CHUNK_BYTES])
+    return parser.finish()
 
 
 class TardisSource(Source):
@@ -332,19 +421,14 @@ class TardisSource(Source):
             plan="Full" if self.key_configured else "1st of month free (API key required for other dates)",
         )
 
+    def depth_label_override(self, source_id: str, kind: str) -> str | None:
+        if not self.key_configured:
+            return t("1st of month")
+        return None
+
     def note(self, source_id: str, kind: str) -> str | None:
         if not self.key_configured:
             return t("Without an API key, Tardis.dev only serves the 1st day of each month; other dates require a Tardis API key (HTTP 402).")
-        return None
-
-    def estimate_hint(self, start: int, end: int) -> str | None:
-        """Warn callers during estimation when an unkeyed Tardis request spans non-1st-of-month dates."""
-        if self.key_configured or end <= start:
-            return None
-        day = datetime.fromtimestamp(max(start, 0) // NS, UTC).date()
-        end_day = datetime.fromtimestamp(max(end - 1, 0) // NS, UTC).date()
-        if day != end_day or day.day != 1:
-            return self.note(self.id, "trades")
         return None
 
     async def probe(self, source_id: str) -> dict[str, Any]:
@@ -384,17 +468,26 @@ class TardisSource(Source):
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         dtype = "trades" if kind == "trades" else "incremental_book_L2"
         url = f"{self.base_url}/{ex}/{dtype}/{day.year:04d}/{day.month:02d}/{day.day:02d}/{sym}.csv.gz"
-        # Always GET (never HEAD).
-        status, body, _resp = await self.egress.request(
-            self.id, url, method="GET", headers=headers, accept_status=(404,), timeout=120,
+        parser = (
+            TardisTradesStreamParser(instrument=target.instrument, start=start, end=end)
+            if kind == "trades"
+            else TardisBookStreamParser(price_step=None, start=start, end=end)
         )
-        if status == 404 or not body:
-            return History({}, next=nxt_out, empty_reason=None if nxt_out else "source_has_none")
+        # Always stream via GET (never HEAD).
         try:
-            if kind == "trades":
-                cols = await in_worker(parse_tardis_trades_csv, body, instrument=target.instrument)
-            else:
-                cols = await in_worker(parse_tardis_incremental_book_l2, body, price_step=None)
+            found = await _archive_io.stream_url_chunks(
+                self.egress,
+                self.id,
+                url,
+                lambda chunk: in_worker(parser.feed, chunk),
+                headers=headers or None,
+                timeout=180.0,
+                fallback_timeout=120.0,
+                chunk_size=_CHUNK_BYTES,
+            )
+            if not found:
+                return History({}, next=nxt_out, empty_reason=None if nxt_out else "source_has_none")
+            cols = await in_worker(parser.finish)
         except (gzip.BadGzipFile, zlib.error, OSError, EOFError, ValueError) as exc:
             raise MarketError(
                 "source_unavailable",
@@ -403,8 +496,4 @@ class TardisSource(Source):
             ) from exc
         if len(cols["time"]) == 0:
             return History({}, next=nxt_out, empty_reason=None if nxt_out else "source_has_none")
-        mask = (cols["time"] >= start) & (cols["time"] < end)
-        filtered = {k: v[mask] for k, v in cols.items()}
-        if len(filtered["time"]) == 0:
-            return History({}, next=nxt_out, empty_reason=None if nxt_out else "source_has_none")
-        return History(filtered, next=nxt_out)
+        return History(cols, next=nxt_out)

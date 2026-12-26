@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,7 @@ class _WorkerState:
         self._cached_pid: int | None = None
         self._pid_checked_at: float = 0.0
         self._selected_symbols: set[str] = set()
+        self._symbol_points: dict[str, float] = {}
 
     def _import_mt5(self):
         if self.mt5 is None:
@@ -163,11 +165,26 @@ class _WorkerState:
         self._cached_pid = None
         self._pid_checked_at = 0.0
         self._selected_symbols.clear()
+        self._symbol_points.clear()
 
     def _select_symbol(self, mt5, symbol: str) -> None:
         if symbol not in self._selected_symbols:
             mt5.symbol_select(symbol, True)  # add-only, never remove from Market Watch
             self._selected_symbols.add(symbol)
+
+    def _symbol_point(self, mt5, symbol: str) -> float:
+        cached = self._symbol_points.get(symbol)
+        if cached is not None:
+            return cached
+        info = mt5.symbol_info(symbol) if hasattr(mt5, "symbol_info") else None
+        point = float(getattr(info, "point", 0.0) or 0.0) if info is not None else 0.0
+        if point <= 0.0 and info is not None:
+            digits = int(getattr(info, "digits", 0) or 0)
+            if digits > 0:
+                point = 10.0 ** -digits
+        if point > 0.0:
+            self._symbol_points[symbol] = point
+        return point
 
     def ensure_connected(self, path: str) -> dict[str, Any]:
         if not path or not Path(path).is_file():
@@ -195,6 +212,7 @@ class _WorkerState:
                 except (RuntimeError, OSError) as exc:
                     sys.stderr.write(f"mt5.shutdown warning: {exc}\n")
                 self._selected_symbols.clear()
+                self._symbol_points.clear()
             is_portable = is_portable_terminal(path)
             if not mt5.initialize(path=path, portable=is_portable):
                 err = mt5.last_error()
@@ -236,6 +254,7 @@ class _WorkerState:
         out = []
         for s in items:
             raw_r3 = getattr(s, "swap_rollover3days", None)
+            raw_mh = getattr(s, "margin_hedged", None)
             out.append({
                 "name": str(s.name),
                 "path": str(getattr(s, "path", "") or ""),
@@ -258,6 +277,7 @@ class _WorkerState:
                 "swapRollover3Days": 3 if raw_r3 is None else int(raw_r3),
                 "marginInitial": float(getattr(s, "margin_initial", 0.0) or 0.0),
                 "marginMaintenance": float(getattr(s, "margin_maintenance", 0.0) or 0.0),
+                "marginHedged": None if raw_mh is None else float(raw_mh),
                 "spread": int(getattr(s, "spread", 0) or 0),
                 "spreadFloat": bool(getattr(s, "spread_float", True)),
                 "stopsLevel": int(getattr(s, "trade_stops_level", 0) or 0),
@@ -281,11 +301,12 @@ class _WorkerState:
         if tf_code is None:
             raise _WorkerFault("unsupported", f"unsupported_timeframe:{timeframe}")
         self._select_symbol(mt5, symbol)
+        point = self._symbol_point(mt5, symbol)
         dt_from = datetime.fromtimestamp(max(start_sec, 0), tz=UTC)
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         rates = mt5.copy_rates_range(symbol, tf_code, dt_from, dt_to)
         if rates is None or len(rates) == 0:
-            return {"rows": []}
+            return {"rows": [], "point": point}
         names = getattr(rates.dtype, "names", None) or ()
         has_spread = "spread" in names
         rows = [
@@ -294,9 +315,11 @@ class _WorkerState:
              int(r["spread"]) if has_spread else 0]
             for r in rates
         ]
-        return {"rows": rows}
+        return {"rows": rows, "point": point}
 
-    def ticks_range(self, path: str, symbol: str, start_sec: int, end_sec: int) -> dict[str, Any]:
+    def ticks_range(
+        self, path: str, symbol: str, start_sec: int, end_sec: int, *, out_dir: str | None = None
+    ) -> dict[str, Any]:
         self.ensure_connected(path)
         mt5 = self._import_mt5()
         self._select_symbol(mt5, symbol)
@@ -304,7 +327,16 @@ class _WorkerState:
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         ticks = mt5.copy_ticks_range(symbol, dt_from, dt_to, mt5.COPY_TICKS_ALL)
         if ticks is None or len(ticks) == 0:
+            if out_dir:
+                return {"parquetPath": None, "rows": 0}
             return {"time_msc": [], "bid": [], "ask": [], "flags": []}
+        if out_dir:
+            return _write_ticks_parquet(out_dir, "mt5_ticks", {
+                "time_msc": ticks["time_msc"].astype("int64"),
+                "bid": ticks["bid"].astype("float64"),
+                "ask": ticks["ask"].astype("float64"),
+                "flags": ticks["flags"].astype("int32"),
+            })
         return {
             "time_msc": ticks["time_msc"].astype("int64").tolist(),
             "bid": ticks["bid"].astype("float64").tolist(),
@@ -312,7 +344,9 @@ class _WorkerState:
             "flags": ticks["flags"].astype("int32").tolist(),
         }
 
-    def trades_range(self, path: str, symbol: str, start_sec: int, end_sec: int) -> dict[str, Any]:
+    def trades_range(
+        self, path: str, symbol: str, start_sec: int, end_sec: int, *, out_dir: str | None = None
+    ) -> dict[str, Any]:
         """Fetch real exchange trade ticks (``COPY_TICKS_TRADE`` with BUY/SELL flags and real volume)."""
         self.ensure_connected(path)
         mt5 = self._import_mt5()
@@ -321,10 +355,21 @@ class _WorkerState:
         dt_to = datetime.fromtimestamp(max(end_sec, 0), tz=UTC)
         ticks = mt5.copy_ticks_range(symbol, dt_from, dt_to, mt5.COPY_TICKS_TRADE)
         if ticks is None or len(ticks) == 0:
+            if out_dir:
+                return {"parquetPath": None, "rows": 0}
             return {"time_msc": [], "last": [], "volume": [], "flags": []}
         names = getattr(ticks.dtype, "names", None) or ()
         vol_real = ticks["volume_real"].astype("float64") if "volume_real" in names else ticks["volume"].astype("float64")
         vol_int = ticks["volume"].astype("float64") if "volume" in names else vol_real
+        if out_dir:
+            import numpy as np
+            vol_arr = np.where(vol_real > 0, vol_real, vol_int).astype("float64")
+            return _write_ticks_parquet(out_dir, "mt5_trades", {
+                "time_msc": ticks["time_msc"].astype("int64"),
+                "last": ticks["last"].astype("float64"),
+                "volume": vol_arr,
+                "flags": ticks["flags"].astype("int32"),
+            })
         volumes = [float(vr if vr > 0 else vi) for vr, vi in zip(vol_real.tolist(), vol_int.tolist(), strict=True)]
         return {
             "time_msc": ticks["time_msc"].astype("int64").tolist(),
@@ -349,11 +394,12 @@ class _WorkerState:
         if tf_code is None:
             raise _WorkerFault("unsupported", f"unsupported_timeframe:{timeframe}")
         self._select_symbol(mt5, symbol)
+        point = self._symbol_point(mt5, symbol)
         rates = mt5.copy_rates_from_pos(symbol, tf_code, 0, max(1, int(count)))
         if rates is None or len(rates) == 0:
             if rates is None:
                 self._selected_symbols.discard(symbol)
-            return {"rows": [], "connected": connected}
+            return {"rows": [], "connected": connected, "point": point}
         names = getattr(rates.dtype, "names", None) or ()
         has_spread = "spread" in names
         rows = [
@@ -362,7 +408,7 @@ class _WorkerState:
              int(r["spread"]) if has_spread else 0]
             for r in rates
         ]
-        return {"rows": rows, "connected": connected}
+        return {"rows": rows, "connected": connected, "point": point}
 
     def ticks_from(self, path: str, symbol: str, from_msc: int, count: int = 5000) -> dict[str, Any]:
         """Fetch incremental trade ticks starting from ``from_msc`` using ``copy_ticks_from``."""
@@ -415,6 +461,19 @@ class _WorkerState:
         return {"ok": True}
 
 
+def _write_ticks_parquet(out_dir: str, prefix: str, columns: dict[str, Any]) -> dict[str, Any]:
+    """Write bulk tick arrays to a temporary Parquet file so large days never overflow the 64 MiB JSON IPC pipe."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{prefix}_{os.getpid()}_{uuid.uuid4().hex[:12]}.parquet"
+    table = pa.table({name: pa.array(arr) for name, arr in columns.items()})
+    pq.write_table(table, out_path, compression="snappy")
+    return {"parquetPath": str(out_path), "rows": int(table.num_rows)}
+
+
 class _WorkerFault(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -435,9 +494,13 @@ def _handle(state: _WorkerState, req: dict[str, Any]) -> dict[str, Any]:
     if op == "rates_last":
         return state.rates_last(req["path"], req["symbol"], req["timeframe"], int(req.get("count", 2)))
     if op == "ticks_range":
-        return state.ticks_range(req["path"], req["symbol"], int(req["start"]), int(req["end"]))
+        return state.ticks_range(
+            req["path"], req["symbol"], int(req["start"]), int(req["end"]), out_dir=req.get("out_dir")
+        )
     if op == "trades_range":
-        return state.trades_range(req["path"], req["symbol"], int(req["start"]), int(req["end"]))
+        return state.trades_range(
+            req["path"], req["symbol"], int(req["start"]), int(req["end"]), out_dir=req.get("out_dir")
+        )
     if op == "ticks_from":
         return state.ticks_from(req["path"], req["symbol"], int(req["from_msc"]), int(req.get("count", 5000)))
     if op == "ticks_last":

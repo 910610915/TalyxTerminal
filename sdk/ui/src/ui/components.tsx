@@ -22,7 +22,10 @@ import * as ToastPrimitive from "@radix-ui/react-toast";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { TxIcon, type IconName } from "./icons";
 import { documentZoomScale as readDocumentZoomScale, installUiStyles } from "./inject";
-import { findOverlayRoot, TxOverlayProvider, useOverlayContainer, useModalContainer } from "./overlay";
+import {
+  findOverlayRoot, findPanelOverlayRoot, TxOverlayProvider, TxPanelOverlayProvider,
+  useOverlayContainer, usePanelOverlayContainer, useModalContainer,
+} from "./overlay";
 import { useDialogFocus } from "./focus";
 import { tokenValue } from "./theme";
 import { hexOpacity, withHexOpacity } from "./colorValue";
@@ -296,15 +299,17 @@ export interface TxPopoverProps {
   className?: string;
   /** Shared dimensions for floating forms and readouts; menus keep their content width. */
   size?: TxOverlaySize;
+  /** Edge-to-edge flex column for scrollable pickers/lists: removes outer padding and scrolling so a single inner `.tx-popover-scroll` owns scrolling flush to the border. */
+  flush?: boolean;
 }
 /** An interactive picker, including search and per-choice actions. Radix owns dismissal and portal placement. */
-export function TxPopover({ open, onOpenChange, trigger, anchor, children, label, side = "bottom", align = "start", className, size }: TxPopoverProps) {
+export function TxPopover({ open, onOpenChange, trigger, anchor, children, label, side = "bottom", align = "start", className, size, flush = false }: TxPopoverProps) {
   const container = usePortalTarget();
   const focus = useDialogFocus();
   return <PopoverPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {anchor ? <PopoverPrimitive.Anchor virtualRef={{ current: anchor }} /> : <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>}
     <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content {...focus} className={join("tx-root tx-popover tx-glass", className)}
-      aria-label={label} data-size={size} side={side} align={align} sideOffset={4} collisionPadding={8} tabIndex={-1}
+      aria-label={label} data-size={size} data-flush={flush ? "" : undefined} side={side} align={align} sideOffset={4} collisionPadding={8} tabIndex={-1}
       onCloseAutoFocus={event => { if (anchor) { event.preventDefault(); anchor.focus(); } else focus.onCloseAutoFocus?.(event); }}>{children}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
 }
@@ -1059,7 +1064,9 @@ export function TxDialog({ open, onOpenChange, title, tabs, children, footer, la
   </DialogPrimitive.Root>;
 }
 
-export function TxSheet({ open, onOpenChange, title, actions, tabs, footer, children, label = t("Sheet"), preview = false }: {
+export type TxSheetScope = "panel" | "global";
+
+export interface TxSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -1069,23 +1076,56 @@ export function TxSheet({ open, onOpenChange, title, actions, tabs, footer, chil
   footer?: ReactNode;
   children: ReactNode;
   label?: string;
+  /** `"panel"` (default) scopes the drawer inside the owning module panel so sibling panes stay interactive; `"global"` mounts over the window. Falls back to `"global"` when outside any panel. */
+  scope?: TxSheetScope;
+  className?: string;
+  style?: CSSProperties;
   /** In-page specimen, sharing the real surface. Never used by product flows. */
   preview?: boolean;
-}) {
-  const {container, ready} = useModalContainer(open && !preview);
+}
+
+export function TxSheet({ open, onOpenChange, title, actions, tabs, footer, children, label = t("Sheet"), scope = "panel", className, style, preview = false }: TxSheetProps) {
+  const panelContainer = usePanelOverlayContainer();
+  const overlayContainer = useOverlayContainer();
+  const panelScoped = scope === "panel" && !!panelContainer;
+  const { container, ready } = useModalContainer(open && !preview && !panelScoped);
   const focus = useDialogFocus();
   if (preview) return open ? <>
     <div className="tx-sheet-overlay" data-preview="" />
-    <aside className="tx-root tx-sheet tx-glass" data-preview="" aria-label={title}>
+    <aside className={join("tx-root tx-sheet tx-glass", className)} style={style} data-preview="" aria-label={title}>
       <TxSheetSurface title={title} actions={actions} close={<TxIconButton label={t("Close {label}", { label })} icon="close" onClick={() => onOpenChange(false)} />}
         tabs={tabs} footer={footer}>{children}</TxSheetSurface>
     </aside>
   </> : null;
+  if (panelScoped) {
+    return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={false}>
+      <DialogPrimitive.Portal container={panelContainer}>
+        <div className="tx-sheet-overlay" data-scope="panel" aria-hidden="true" onClick={() => onOpenChange(false)} />
+        <DialogPrimitive.Content
+          {...focus}
+          className={join("tx-root tx-sheet tx-glass", className)}
+          style={style}
+          data-scope="panel"
+          aria-label={title || label}
+          aria-describedby={undefined}
+          onPointerDownOutside={event => event.preventDefault()}
+          onInteractOutside={event => event.preventDefault()}
+        >
+          {/* Menus, selects and tooltips opened inside a panel sheet still portal to the unclipped overlay root. */}
+          <TxOverlayProvider container={overlayContainer ?? null}>
+            <TxSheetSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>} actions={actions}
+              close={<DialogPrimitive.Close asChild><TxIconButton label={t("Close {label}", { label })} icon="close" /></DialogPrimitive.Close>}
+              tabs={tabs} footer={footer}>{children}</TxSheetSurface>
+          </TxOverlayProvider>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>;
+  }
   return <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {ready && <DialogPrimitive.Portal container={container}>
       <DialogPrimitive.Overlay className="tx-sheet-overlay" />
       {/* As TxDialog: popups opened in the sheet go into its layer. */}
-      <DialogPrimitive.Content {...focus} className="tx-root tx-sheet tx-glass" aria-label={title || label} aria-describedby={undefined}>
+      <DialogPrimitive.Content {...focus} className={join("tx-root tx-sheet tx-glass", className)} style={style} aria-label={title || label} aria-describedby={undefined}>
         <TxOverlayProvider container={container ?? null}>
           <TxSheetSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>} actions={actions}
             close={<DialogPrimitive.Close asChild><TxIconButton label={t("Close {label}", { label })} icon="close" /></DialogPrimitive.Close>}
@@ -1345,12 +1385,15 @@ export function TxRoot({ children, className, style, overlay, density, ...props 
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const inherited = useOverlayContainer();
+  const inheritedPanel = usePanelOverlayContainer();
   const moduleCtx = useContext(ModuleContextProvider);
   const [found, setFound] = useState<HTMLElement | null>(null);
+  const [foundPanel, setFoundPanel] = useState<HTMLElement | null>(null);
   useEffect(() => {
     if (!ref.current) return;
     installUiStyles(ref.current);
     setFound(findOverlayRoot(ref.current));
+    setFoundPanel(findPanelOverlayRoot(ref.current));
   }, []);
   const resolveFault = (): FaultReporter | null => {
     if (moduleCtx) return message => moduleCtx.reportFault({ phase: "render", message });
@@ -1359,8 +1402,10 @@ export function TxRoot({ children, className, style, overlay, density, ...props 
   // The provider is always rendered so resolving the overlay root does not
   // remount the subtree.
   return <TooltipPrimitive.Provider delayDuration={350}><TxOverlayProvider container={overlay ?? found ?? inherited}>
-    <div {...props} ref={ref} className={join("tx-root", className)} style={style} data-tx-density={density}>
-      <TxRenderBoundary resolveFault={resolveFault}>{children}</TxRenderBoundary>
-    </div>
+    <TxPanelOverlayProvider container={foundPanel ?? inheritedPanel}>
+      <div {...props} ref={ref} className={join("tx-root", className)} style={style} data-tx-density={density}>
+        <TxRenderBoundary resolveFault={resolveFault}>{children}</TxRenderBoundary>
+      </div>
+    </TxPanelOverlayProvider>
   </TxOverlayProvider></TooltipPrimitive.Provider>;
 }

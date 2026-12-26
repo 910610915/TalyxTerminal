@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import shutil
 import threading
 import time
@@ -38,9 +39,14 @@ from vocabulary.instruments import (
 
 from . import derived
 from .common import DAY_NS, MarketError, now_ns, ns_of_date, problem_of
-from .data import SERIES_CAPABILITIES, _default_timeframe
+from .data import (
+    SERIES_CAPABILITIES,
+    _default_timeframe,
+    build_payment_required_remedy,
+    build_resume_paid_remedy,
+)
 from .display import place_name
-from .routing import JOBS, PRIORITY, in_worker
+from .routing import JOBS, PRIORITY, BillingPolicy, in_worker
 
 log = logging.getLogger(__name__)
 
@@ -58,16 +64,7 @@ NETWORK_RETRY_SECONDS = 15.0
 SAVE_SECONDS = 1.0
 LARGE_JOB_SAVE_SECONDS = 5.0
 LARGE_JOB_ITEMS = 200
-DEFAULT_ROWS_PER_SEC: dict[str, float] = {
-    "sina": 4500.0,
-    "baostock": 2200.0,
-    "tushare": 12000.0,
-    "yfinance": 12000.0,
-    "alpaca": 18000.0,
-    "dukascopy": 8000.0,
-    "mt5": 25000.0,
-    "databento": 20000.0,
-}
+DEFAULT_SOURCE_ROWS_PER_SEC = 10_000.0
 
 
 def canonical(value: Any) -> str:
@@ -102,6 +99,9 @@ class Job:
         self.record = record
         self.task: asyncio.Task | None = None
         self.listeners: list = []
+        self._pending_indices: list[dict[str, Any]] = []
+        self._estimated_items: int | None = None
+        self.waiters: int = 0
         self.done = asyncio.Event()
         self.done.set()
         self.saved_at = 0.0
@@ -271,16 +271,22 @@ class Jobs:
         wanted.update(targets=sorted(set(targets)), kinds=sorted(map(canonical, kinds)))
         wanted["environment"] = value.get("environment", "production")
         wanted["billing"] = value.get("billing", "free")
+        if value.get("source"):
+            wanted["source"] = value["source"]
+        if value.get("pitMode"):
+            wanted["pitMode"] = value["pitMode"]
+        if value.get("replaceSource"):
+            wanted["replaceSource"] = True
         return hashlib.sha256(canonical(wanted).encode()).hexdigest()
 
     async def fetch(self, value: dict, *, workspace_id: str | None, progress=None) -> dict:
-        """Start, join or resume the job for this request and wait for it."""
+        """Start a new job or join an already active job for this request and wait for it."""
         key = self.key(value)
         # create() publishes an empty placeholder before it awaits index expansion. Another caller
         # must wait for the real plan instead of starting that placeholder as an empty successful job.
         async with self._planning.setdefault((workspace_id, key), asyncio.Lock()):
             job = next((j for j in self.jobs.values() if j.record["key"] == key and j.record["workspaceId"] == workspace_id
-                        and j.record["state"] not in ("completed", "cancelled", "failed")), None)
+                        and j.record["state"] in ("running", "queued", "waiting")), None)
             if job is None:
                 job = await self.create(value, key, workspace_id=workspace_id)
                 if job.record["state"] == "interrupted":
@@ -291,8 +297,16 @@ class Jobs:
             job.listeners.append(progress)
             if job.task is not None and not job.task.done():
                 self.notify(job)
+        job.waiters += 1
         try:
             await asyncio.shield(job.done.wait())
+        except asyncio.CancelledError:
+            job.waiters = max(0, job.waiters - 1)
+            if job.waiters == 0 and job.record["state"] in ("running", "queued", "waiting"):
+                self._cancel_now(job)
+            raise
+        else:
+            job.waiters = max(0, job.waiters - 1)
         finally:
             if progress is not None and progress in job.listeners:
                 job.listeners.remove(progress)
@@ -370,6 +384,7 @@ class Jobs:
             self.jobs[job.id] = job
             # Planning every item reads its stored pointer: a thousand files, in a worker, not on the event loop.
             await in_worker(self.check_space, job)
+            await self.check_max_cost(job)
         except BaseException:
             self.jobs.pop(job_id, None)
             raise
@@ -378,11 +393,27 @@ class Jobs:
         await self.save_async(job)
         return job
 
-    async def prepare(self, value: dict, key: str, *, workspace_id: str | None, job_id: str | None = None) -> Job:
+    async def prepare(
+        self,
+        value: dict,
+        key: str,
+        *,
+        workspace_id: str | None,
+        job_id: str | None = None,
+        allow_fetch: bool = True,
+    ) -> Job:
         start = instant(value.get("start"))
         end = instant(value.get("end"), end=True)
         environment = value.get("environment", "production")
-        instruments, unmapped, failures = await self.expand(value["targets"], start, end, environment)
+        pending_indices: list[dict[str, Any]] = []
+        instruments, unmapped, failures = await self.expand(
+            value["targets"],
+            start,
+            end,
+            environment,
+            allow_fetch=allow_fetch,
+            pending_indices=pending_indices,
+        )
         items = []
         exact = {}
         for target in value["targets"]:
@@ -391,15 +422,7 @@ class Jobs:
                 kinds.extend(kind for kind in target["kinds"] if kind not in kinds)
         for label, instrument in instruments:
             for kind in exact.get(instrument["instrumentId"], value["kinds"]):
-                basis = kind.get("priceBasis")
-                basis_suffix = f":{basis}" if basis and basis != "last" else ""
-                if kind["kind"] == "derived_value":
-                    provider = kind.get("provider") or ""
-                    mkey = kind.get("key") or ""
-                    tf_part = f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else ""
-                    name = f"derived_value:{provider}:{mkey}{tf_part}"
-                else:
-                    name = kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
+                name = self._kind_item_name(kind)
                 items.append({"id": item_id(instrument["instrumentId"], name), "target": label,
                               "instrument": instrument, "kind": kind, "name": name, "state": "pending",
                               "rows": 0, "bytes": 0, "problem": None})
@@ -408,9 +431,20 @@ class Jobs:
                   "start": start, "end": end, "environment": environment, "items": items,
                   "unmappedMembers": unmapped, "expansionFailures": failures, "waitingFor": None,
                   "waitingUntil": None, "interruption": None}
-        return Job(record)
+        job = Job(record)
+        job._pending_indices = pending_indices
+        return job
 
-    async def expand(self, targets: list[dict], start, end, environment) -> tuple[list, int, list]:
+    async def expand(
+        self,
+        targets: list[dict],
+        start,
+        end,
+        environment,
+        *,
+        allow_fetch: bool = True,
+        pending_indices: list[dict[str, Any]] | None = None,
+    ) -> tuple[list, int, list]:
         """Targets become (label, instrument record) pairs; an index brings its members in the range."""
         found: dict[str, tuple[str, dict]] = {}
         unmapped, failures = 0, []
@@ -471,9 +505,23 @@ class Jobs:
                                 break
                             after = page[-1]["instrumentId"]
                 else:
+                    mem_start = instant(target.get("membersFrom")) or start
+                    mem_end = instant(target.get("membersUntil")) or end
                     members, missing = await self.market.research.members_between(
-                        target["index"], instant(target.get("membersFrom")) or start,
-                        instant(target.get("membersUntil")) or end, candidates=True)
+                        target["index"],
+                        mem_start,
+                        mem_end,
+                        candidates=True,
+                        allow_fetch=allow_fetch,
+                    )
+                    if not allow_fetch and pending_indices is not None:
+                        idx_rec = await self.market.research.index_record(target["index"])
+                        pending_indices.append({
+                            "index": idx_rec,
+                            "start": mem_start,
+                            "end": mem_end,
+                            "localCount": len(members),
+                        })
                     unmapped += missing
                     for record in members:
                         found.setdefault(record["instrumentId"], (record["symbol"], record))
@@ -488,10 +536,16 @@ class Jobs:
     def free_bytes(self) -> int:
         return shutil.disk_usage(self.market.root).free
 
+    def _default_rows_per_sec(self, source_id: str) -> float:
+        entry = self.market.registry.entries.get(source_id)
+        if entry is None:
+            return DEFAULT_SOURCE_ROWS_PER_SEC
+        return float(getattr(entry.source, "estimated_rows_per_sec", DEFAULT_SOURCE_ROWS_PER_SEC))
+
     def _record_rate(self, source_id: str | None, rows: int, elapsed: float) -> None:
         if not source_id or rows < MIN_RATE_SAMPLE_ROWS or elapsed <= 0.001:
             return
-        default = DEFAULT_ROWS_PER_SEC.get(source_id, 10000.0)
+        default = self._default_rows_per_sec(source_id)
         floor = max(100.0, default * MIN_RATE_FLOOR_RATIO)
         sample = max(floor, rows / elapsed)
         doc = self._rates.read(source_id) or {"rowsPerSec": sample, "samples": 0}
@@ -502,7 +556,7 @@ class Jobs:
         self._rates.write(source_id, {"rowsPerSec": round(max(floor, updated), 2), "samples": count + 1})
 
     def _rows_per_sec(self, source_id: str) -> float:
-        default = DEFAULT_ROWS_PER_SEC.get(source_id, 10000.0)
+        default = self._default_rows_per_sec(source_id)
         floor = max(100.0, default * MIN_RATE_FLOOR_RATIO)
         doc = self._rates.read(source_id)
         if doc and doc.get("rowsPerSec"):
@@ -516,127 +570,504 @@ class Jobs:
         hi = min(end, int(delisted) + DAY_NS) if delisted else end
         return lo, hi
 
-    def estimate_details(self, job: Job) -> dict[str, Any]:
-        """Compute calibrated byte size (32 B/row + 2300 B/file), time (rpm/latency/rows),
-        unplanned-kind failures, and paid-source queries."""
+    @staticmethod
+    def _is_paid_job(job: Job) -> bool:
+        req_billing = (job.record.get("request") or {}).get("billing", "free")
+        return req_billing == "paid" or job.record.get("billing") == "paid"
+
+    @classmethod
+    def _billing_policy(cls, job: Job) -> BillingPolicy:
+        req = job.record.get("request") or {}
+        max_cost = req.get("maxCostUsd")
+        return BillingPolicy(
+            "paid" if cls._is_paid_job(job) else "free",
+            max_cost_usd=float(max_cost) if max_cost is not None else None,
+        )
+
+    def estimate_details(self, job: Job, *, remaining_only: bool = False) -> dict[str, Any]:
+        """Compute calibrated disk & download bytes, ETA, conflicts, unplanned-kind failures, and per-gap paid queries."""
         from .store import partition_unit
 
-        total_bytes = 0
-        data = self.market.data
-        now = now_ns()
-        by_source: dict[str, dict[str, Any]] = {}
-        paid_queries: list[tuple[str, str, str, str, int, int]] = []  # (source_id, kind, symbol, tf, start, end)
-        unplanned_by_kind: dict[str, dict[str, Any]] = {}
+        return self._estimate_details_inner(job, partition_unit, remaining_only=remaining_only)
 
-        def record_unplanned(item: dict, exc: MarketError | None = None) -> None:
-            name = item["name"]
-            existing = unplanned_by_kind.get(name)
-            if existing is None:
-                msg = exc.message if exc is not None else t(
-                    "No source gives {name} for {symbol}",
-                    name=name, symbol=item["instrument"]["symbol"],
+    @staticmethod
+    def _record_unplanned(unplanned_by_kind: dict[str, dict[str, Any]], item: dict, exc: MarketError | None = None) -> None:
+        name = item["name"]
+        existing = unplanned_by_kind.get(name)
+        if existing is None:
+            msg = exc.message if exc is not None else t(
+                "No source gives {name} for {symbol}",
+                name=name, symbol=item["instrument"]["symbol"],
+            )
+            prob = exc.problem() if exc is not None else MarketError("unsupported", msg).problem()
+            unplanned_by_kind[name] = {
+                "target": item["target"][:64],
+                "instrumentId": item["instrument"]["instrumentId"],
+                "kind": name,
+                "problem": prob,
+                "count": 1,
+                "specific": exc is not None,
+            }
+        else:
+            existing["count"] += 1
+
+    def _unconfigured_free_setting_error(
+        self,
+        instrument: dict[str, Any],
+        kind_name: str,
+        pit_mode: str | None,
+    ) -> MarketError | None:
+        """Return a specific setting-missing error when a keyless free source (e.g. SEC contactEmail) needs setup."""
+        registry = self.market.registry
+        candidates = registry.rank(
+            instrument,
+            kind_name,
+            None,
+            history=False,
+            include_unusable=True,
+            pit_mode=pit_mode or "strict",
+        )
+        for sid, _cov_row in candidates:
+            entry = registry.entries.get(sid)
+            if (
+                entry is None
+                or not registry.enabled(sid)
+                or entry.rejected is not None
+                or entry.descriptor.get("credentials") != "none"
+                or entry.descriptor.get("paid")
+                or registry.configured(entry)
+            ):
+                continue
+            values = getattr(entry.source, "settings", {}) or {}
+            for spec in entry.descriptor.get("settings") or ():
+                if spec.get("required") and not spec.get("secret"):
+                    val = values.get(spec["name"])
+                    if val is None or (isinstance(val, str) and not val.strip()):
+                        label = str(spec.get("label") or spec["name"])
+                        return MarketError(
+                            "unsupported",
+                            t(
+                                "{Source} needs {setting} in its settings",
+                                Source=t(entry.descriptor["name"]),
+                                setting=t(label),
+                            ),
+                            source_id=sid,
+                        )
+        return None
+
+    @staticmethod
+    def _estimate_gap_requests(layers, period: dict, gaps: list[tuple[int, int]], days_missing: float) -> int:
+        reqs_per_day = period.get("requestsPerDay")
+        if layers is not None:
+            units = layers.units(gaps)
+            if reqs_per_day:
+                rpd = int(reqs_per_day)
+                return sum(
+                    max(1, math.ceil(((u.end - u.start) / DAY_NS) * rpd))
+                    for u in units
+                    if u.retry_at is None and not u.none
                 )
-                prob = exc.problem() if exc is not None else MarketError("unsupported", msg).problem()
-                unplanned_by_kind[name] = {
-                    "target": item["target"][:64],
-                    "instrumentId": item["instrument"]["instrumentId"],
-                    "kind": name,
-                    "problem": prob,
-                    "count": 1,
-                }
-            else:
-                existing["count"] += 1
+            return layers.requests(units)
+        if reqs_per_day:
+            return max(1, math.ceil(days_missing * int(reqs_per_day)))
+        return len(gaps)
 
-        for item in job.record["items"]:
-            kind_name = item["kind"]["kind"]
-            if kind_name == "bars" or kind_name in SERIES_CAPABILITIES:
-                try:
-                    plan = self.plan(job, item)
-                except MarketError as exc:
-                    record_unplanned(item, exc)
-                    continue
-                if plan is None or plan.source_id is None:
-                    record_unplanned(item)
-                    continue
-                start, end = self.window(job, plan)
-                start, end = self._clip_lifecycle(plan.instrument, start, min(end, now))
-                if end <= start:
-                    continue
-                gaps = data.missing(plan, start, end)
-                if not gaps:
-                    continue
-                cap = plan.key.capability
-                if cap in ("trades", "quotes", "order_book"):
-                    rows_missing, est_row_bytes, rate_override = _estimate_microstructure_gap(data, plan, gaps)
-                else:
-                    tf_est = plan.base or _default_timeframe(plan.series)
-                    rows_missing = sum(
-                        data.bars_between(plan.instrument, tf_est, a, b, plan.series.sessionScope)
-                        for a, b in gaps
-                    )
-                    est_row_bytes = rows_missing * ROW_BYTES
-                    rate_override = None
-                if rows_missing <= 0:
-                    continue
-                unit = partition_unit(plan.base, plan.key.capability)
-                if unit == "all":
-                    parts = 1
-                elif unit == "day":
-                    parts = max(1, int(sum(b - a for a, b in gaps) // DAY_NS) + 1)
-                elif unit == "month":
-                    parts = max(1, int(sum(b - a for a, b in gaps) // (30 * DAY_NS)) + 1)
-                else:
-                    parts = max(1, int(sum(b - a for a, b in gaps) // (365 * DAY_NS)) + 1)
-                total_bytes += est_row_bytes + parts * FILE_OVERHEAD_BYTES
-                entry = self.market.registry.entries.get(plan.source_id)
-                layers = data.layers(plan, now)
-                reqs = layers.requests(layers.units(gaps)) if layers is not None else len(gaps)
-                grp = by_source.setdefault(plan.source_id, {"rows": 0, "requests": 0, "tickRows": 0})
-                if rate_override is not None:
-                    grp["tickRows"] += rows_missing
-                else:
-                    grp["rows"] += rows_missing
-                grp["requests"] += max(1, reqs)
-                if entry is not None and getattr(entry.source, "usage_billed", False):
-                    paid_queries.append((plan.source_id, plan.kind, plan.instrument["symbol"], plan.base or "1d",
-                                         gaps[0][0], gaps[-1][1]))
-            else:
-                instrument = item["instrument"]
-                if kind_name in ("actions", "factors") and instrument.get("identityVersion") != 2:
-                    record_unplanned(item)
-                    continue
-                lookup_kind = "actions" if kind_name in ("actions", "factors") else kind_name
-                ranked = self.market.registry.rank(instrument, lookup_kind, None, history=False)
-                if not ranked:
-                    record_unplanned(item)
-                    continue
-                source_id = ranked[0][0]
-                total_bytes += RESEARCH_ITEM_BYTES
-                grp = by_source.setdefault(source_id, {"rows": 0, "requests": 0, "tickRows": 0})
-                grp["rows"] += 20
-                grp["requests"] += 1
+    def _accumulate_series_gaps(
+        self, job: Job, plan, gaps: list[tuple[int, int]], partition_unit, now: int, acc: dict[str, Any]
+    ) -> None:
+        data = self.market.data
+        period = plan.period or {}
+        gap_ns = sum(max(0, b - a) for a, b in gaps)
+        days_missing = gap_ns / DAY_NS
+        if plan.key.capability in ("trades", "quotes", "order_book"):
+            rows_missing, est_row_bytes, rate_override = _estimate_microstructure_gap(data, plan, gaps)
+        else:
+            tf_est = plan.base or _default_timeframe(plan.series)
+            rows_missing = sum(data.bars_between(plan.instrument, tf_est, a, b, plan.series.sessionScope) for a, b in gaps)
+            est_row_bytes, rate_override = rows_missing * ROW_BYTES, None
+        if rows_missing <= 0 and not period.get("diskBytesPerDay") and not period.get("downloadBytesPerDay"):
+            return
+        est_disk = max(1, round(max(days_missing, 1.0 / 24.0) * float(period["diskBytesPerDay"]))) if period.get("diskBytesPerDay") else est_row_bytes
+        est_dl = max(1, round(max(days_missing, 1.0 / 24.0) * float(period["downloadBytesPerDay"]))) if period.get("downloadBytesPerDay") else est_disk
+        unit = partition_unit(plan.base, plan.key.capability)
+        unit_span = DAY_NS if unit == "day" else 30 * DAY_NS if unit == "month" else 365 * DAY_NS
+        parts = 1 if unit == "all" else max(1, int(gap_ns // unit_span) + 1)
+        acc["total_bytes"] += est_disk + parts * FILE_OVERHEAD_BYTES
+        acc["total_dl"] += est_dl
+        reqs = self._estimate_gap_requests(data.layers(plan, now), period, gaps, days_missing)
+        grp = acc["by_source"].setdefault(plan.source_id, {"rows": 0, "requests": 0, "tickRows": 0, "downloadBytes": 0})
+        if period.get("downloadBytesPerDay"):
+            grp["downloadBytes"] += est_dl
+        grp["tickRows" if rate_override is not None else "rows"] += rows_missing
+        grp["requests"] += max(1, reqs)
+        entry = self.market.registry.entries.get(plan.source_id)
+        if entry is not None and self.market.registry.is_usage_billed(entry):
+            if plan.source_id not in acc["paid_sources"]:
+                acc["paid_sources"].append(plan.source_id)
+            target_obj = data.target(plan.instrument, job.record["environment"], plan.source_id)
+            for gap_lo, gap_hi in gaps:
+                if gap_hi > gap_lo:
+                    acc["paid_queries"].append((plan.source_id, plan.kind, target_obj, plan.base or "1d", gap_lo, gap_hi, 1))
 
+    def _estimate_series_item(
+        self, job: Job, item: dict, partition_unit, now: int, acc: dict[str, Any]
+    ) -> None:
+        try:
+            plan = self.plan(job, item, conflict_policy="report")
+        except MarketError as exc:
+            self._record_unplanned(acc["unplanned"], item, exc)
+            return
+        if plan is None or plan.source_id is None:
+            self._record_unplanned(acc["unplanned"], item)
+            return
+        if plan.conflict is not None:
+            ck = (
+                plan.conflict.get("preferredSource", {}).get("sourceId"),
+                plan.conflict.get("deeperSource", {}).get("sourceId"),
+                plan.kind,
+                plan.base,
+            )
+            if ck not in acc["conflict_keys"] and len(acc["conflicts"]) < 20:
+                acc["conflict_keys"].add(ck)
+                acc["conflicts"].append(plan.conflict)
+        start, end = self.window(job, plan)
+        start, end = self._clip_lifecycle(plan.instrument, start, min(end, now))
+        if end <= start:
+            return
+        gaps = self.market.data.missing(plan, start, end)
+        if gaps:
+            self._accumulate_series_gaps(job, plan, gaps, partition_unit, now, acc)
+
+    def _estimate_research_item(self, job: Job, item: dict, acc: dict[str, Any]) -> None:
+        instrument = item["instrument"]
+        kind_name = item["kind"]["kind"]
+        if kind_name in ("actions", "factors"):
+            if instrument.get("identityVersion") != 2:
+                self._record_unplanned(acc["unplanned"], item)
+                return
+            ranked = self.market.registry.rank(instrument, "actions", None, history=False)
+            if not ranked:
+                self._record_unplanned(acc["unplanned"], item)
+                return
+            now = now_ns()
+            lo = job.record["start"] if job.record["start"] is not None else ns_of_date("1970-01-02")
+            hi = min(job.record["end"], now) if job.record["end"] is not None else now
+            lo, hi = self._clip_lifecycle(instrument, lo, hi)
+            if hi <= lo or not self.market.actions.missing(instrument["instrumentId"], lo, hi):
+                return
+            source_id = ranked[0][0]
+            acc["total_bytes"] += RESEARCH_ITEM_BYTES
+            acc["total_dl"] += RESEARCH_ITEM_BYTES
+            grp = acc["by_source"].setdefault(
+                source_id, {"rows": 0, "requests": 0, "tickRows": 0, "downloadBytes": 0, "researchSeconds": 0.0}
+            )
+            grp["rows"] += 20
+            grp["requests"] += 1
+            return
+        req = job.record.get("request") or {}
+        explicit_source = item["kind"].get("source") or req.get("source")
+        pit_mode = item["kind"].get("pitMode") or req.get("pitMode")
+        try:
+            est = self.market.research.estimate_item(
+                instrument,
+                kind_name,
+                job.record["start"],
+                job.record["end"],
+                job.record["environment"],
+                pit_mode=pit_mode,
+                source=explicit_source,
+            )
+        except MarketError as exc:
+            self._record_unplanned(acc["unplanned"], item, exc)
+            return
+        if est is None:
+            hint_exc = (
+                self._unconfigured_free_setting_error(instrument, kind_name, pit_mode)
+                if explicit_source is None
+                else None
+            )
+            self._record_unplanned(acc["unplanned"], item, hint_exc)
+            return
+        if not est["missing"]:
+            return
+        source_id = est["sourceId"]
+        acc["total_bytes"] += int(est["bytes"])
+        acc["total_dl"] += int(est["bytes"])
+        grp = acc["by_source"].setdefault(
+            source_id,
+            {"rows": 0, "requests": 0, "tickRows": 0, "downloadBytes": 0, "researchSeconds": 0.0, "researchRpmUnits": 0},
+        )
+        # Keep research raw seconds AND Gate/Metered rpm units so _estimate_duration_seconds enforces
+        # the real Gate(rpm) / MeteredSource(rpm) throughput floor (e.g. BaoStock rpm=30, Tushare rpm=50).
+        grp["researchSeconds"] = float(grp.get("researchSeconds", 0.0)) + float(
+            est.get("rawSeconds", est["seconds"])
+        )
+        grp["researchRpmUnits"] = int(grp.get("researchRpmUnits", 0)) + int(
+            est.get("rpmUnits", est.get("requests", 1))
+        )
+
+    def _estimate_duration_seconds(self, by_source: dict[str, dict[str, Any]]) -> float:
         est_seconds = 0.0
         for source_id, grp in by_source.items():
             entry = self.market.registry.entries.get(source_id)
             cov = (entry.coverage or {}) if entry else {}
             conc = max(1, int(cov.get("concurrency") or 1))
             rpm = cov.get("requestsPerMinute")
+            if rpm is None and entry is not None and getattr(entry, "gate", None) is not None:
+                rpm = entry.gate.rpm
             rps = self._rows_per_sec(source_id)
             sec_by_rows = (grp["rows"] / rps + grp.get("tickRows", 0) / 200_000.0) / conc
+            sec_by_download = (grp.get("downloadBytes", 0) / (4.0 * 1024 * 1024)) / conc if grp.get("downloadBytes") else 0.0
             sec_by_rpm = (grp["requests"] / (rpm / 60.0)) if rpm else 0.0
             sec_by_latency = (grp["requests"] * BASE_REQUEST_LATENCY_SEC) / conc
-            # Bound by the slowest of row throughput, RPM cap, and base per-request round-trip latency.
-            est_seconds += max(sec_by_rows, sec_by_rpm, sec_by_latency)
+            sec_by_research_raw = float(grp.get("researchSeconds") or 0.0)
+            research_rpm_units = int(grp.get("researchRpmUnits") or 0)
+            sec_by_research_rpm = (research_rpm_units / (rpm / 60.0)) if (rpm and research_rpm_units > 0) else 0.0
+            sec_by_research = max(sec_by_research_raw, sec_by_research_rpm)
+            est_seconds += max(sec_by_rows, sec_by_download, sec_by_rpm, sec_by_latency) + sec_by_research
+        return round(est_seconds, 2)
+
+    @staticmethod
+    def _build_paid_fetch_input(job: Job) -> dict[str, Any]:
+        """Build a public ``market.fetch`` schema-valid input dict with ``billing='paid'``."""
+        req = dict(job.record.get("request") or {})
+        pub = req.get("_publicRequest")
+        if isinstance(pub, dict):
+            return {**pub, "billing": "paid"}
+        out: dict[str, Any] = {"billing": "paid"}
+        targets = req.get("targets") or []
+        if len(targets) == 1 and isinstance(targets[0], dict) and targets[0].get("market"):
+            out["market"] = targets[0]["market"]
+            if targets[0].get("includeInactive"):
+                out["includeInactive"] = True
+        elif len(targets) == 1 and isinstance(targets[0], dict) and targets[0].get("index"):
+            idx = targets[0]["index"]
+            out["index"] = {"symbol": idx["symbol"] if isinstance(idx, dict) else str(idx)}
+        else:
+            syms: list[str] = []
+            for t_obj in targets:
+                if not isinstance(t_obj, dict):
+                    continue
+                if t_obj.get("symbol"):
+                    syms.append(str(t_obj["symbol"]))
+                elif isinstance(t_obj.get("instrument"), dict):
+                    inst = t_obj["instrument"]
+                    syms.append(
+                        f"{inst['venueId']}:{inst['symbol']}"
+                        if inst.get("identityVersion") == 1 and inst.get("venueId")
+                        else inst["symbol"]
+                    )
+            if syms:
+                out["symbols"] = syms
+        if req.get("kinds"):
+            out["data"] = list(req["kinds"])
+        for k in ("start", "end", "maxCostUsd", "source", "pitMode", "replaceSource", "environment"):
+            if req.get(k) is not None:
+                out[k] = req[k]
+        return out
+
+    @staticmethod
+    def _kind_item_name(kind: dict[str, Any]) -> str:
+        if kind["kind"] == "derived_value":
+            provider = kind.get("provider") or ""
+            mkey = kind.get("key") or ""
+            tf_part = f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else ""
+            return f"derived_value:{provider}:{mkey}{tf_part}"
+        basis = kind.get("priceBasis")
+        basis_suffix = f":{basis}" if basis and basis != "last" else ""
+        return kind["kind"] + (f":{normalize_timeframe(kind['timeframe'])}" if kind.get("timeframe") else "") + basis_suffix
+
+    @staticmethod
+    def _approx_index_member_count(index_record: dict, stored_doc: dict | None) -> int:
+        sym = str(index_record.get("symbol") or "").upper()
+        known = {
+            "000300.SH": 300,
+            "000905.SH": 500,
+            "000016.SH": 50,
+            "000852.SH": 1000,
+            "^GSPC": 500,
+            "^NDX": 100,
+            "^DJI": 30,
+            "^HSI": 82,
+        }
+        known_count = known.get(sym)
+        if stored_doc and stored_doc.get("rows"):
+            active_codes = {r.get("code") for r in stored_doc["rows"] if r.get("code") and not r.get("until")}
+            stored_count = len(active_codes)
+            if not stored_count:
+                all_codes = {r.get("code") for r in stored_doc["rows"] if r.get("code")}
+                stored_count = len(all_codes)
+            if stored_count:
+                return max(stored_count, known_count or 0)
+        return known_count if known_count is not None else 100
+
+    def _template_equity_for_index(self, index_record: dict) -> dict[str, Any]:
+        venue = str(index_record.get("venueId") or "US")
+        cal = str(index_record.get("calendarId") or "XNYS")
+        default_ccy = {"CN": "CNY", "US": "USD", "HK": "HKD", "TW": "TWD"}.get(venue, "USD")
+        default_sym = {"CN": "600519.SH", "US": "AAPL", "HK": "00700.HK", "TW": "2330.TW"}.get(venue, "SAMPLE")
+        sample = MarketInstrument(
+            instrumentId="vi2_" + "0" * 32,
+            identityVersion=2,
+            venueId=venue,
+            symbol=default_sym,
+            displaySymbol=default_sym,
+            marketType="spot",
+            assetClass="equity",
+            contractOrientation="none",
+            calendarId=cal,
+            adjustmentEligible=True,
+            currency=default_ccy,
+        ).wire_dict()
+        return sample
+
+    def _estimate_pending_index(
+        self,
+        job: Job,
+        pending: dict[str, Any],
+        partition_unit,
+        now: int,
+        acc: dict[str, Any],
+    ) -> int:
+        idx_rec = pending["index"]
+        mem_start = pending.get("start")
+        mem_end = pending.get("end")
+        local_count = int(pending.get("localCount") or 0)
+        mem_item = {
+            "target": idx_rec["symbol"],
+            "instrument": idx_rec,
+            "name": "members",
+        }
+        stored_doc = self.market.research.stored(idx_rec["instrumentId"], "members")
+        try:
+            mem_est = self.market.research.estimate_item(
+                idx_rec,
+                "members",
+                mem_start,
+                mem_end,
+                job.record["environment"],
+            )
+        except MarketError as exc:
+            self._record_unplanned(acc["unplanned"], mem_item, exc)
+            return 0
+        if mem_est is None:
+            if stored_doc is None:
+                self._record_unplanned(acc["unplanned"], mem_item)
+            return 0
+        if not mem_est["missing"]:
+            return 0
+        acc["total_bytes"] += int(mem_est["bytes"])
+        acc["total_dl"] += int(mem_est["bytes"])
+        grp = acc["by_source"].setdefault(
+            mem_est["sourceId"],
+            {"rows": 0, "requests": 0, "tickRows": 0, "downloadBytes": 0, "researchSeconds": 0.0, "researchRpmUnits": 0},
+        )
+        grp["researchSeconds"] = float(grp.get("researchSeconds", 0.0)) + float(
+            mem_est.get("rawSeconds", mem_est["seconds"])
+        )
+        grp["researchRpmUnits"] = int(grp.get("researchRpmUnits", 0)) + int(
+            mem_est.get("rpmUnits", mem_est.get("requests", 1))
+        )
+
+        approx_total = max(local_count, self._approx_index_member_count(idx_rec, stored_doc))
+        missing_members = max(0, approx_total - local_count)
+        if missing_members <= 0:
+            return 0
+
+        kinds = (job.record.get("request") or {}).get("kinds") or ()
+        if not kinds:
+            return 0
+
+        template = self._template_equity_for_index(idx_rec)
+        sample_acc: dict[str, Any] = {
+            "total_bytes": 0, "total_dl": 0, "by_source": {},
+            "paid_queries": [], "paid_sources": [], "conflicts": [],
+            "conflict_keys": set(acc["conflict_keys"]), "unplanned": {},
+        }
+        for kind in kinds:
+            kind_name = kind["kind"]
+            name = self._kind_item_name(kind)
+            sample_item = {
+                "id": item_id(template["instrumentId"], name),
+                "target": idx_rec["symbol"],
+                "instrument": template,
+                "kind": kind,
+                "name": name,
+                "state": "pending",
+                "rows": 0,
+                "bytes": 0,
+                "problem": None,
+            }
+            if kind_name == "bars" or kind_name in SERIES_CAPABILITIES:
+                self._estimate_series_item(job, sample_item, partition_unit, now, sample_acc)
+            else:
+                self._estimate_research_item(job, sample_item, sample_acc)
+
+        acc["total_bytes"] += int(sample_acc["total_bytes"]) * missing_members
+        acc["total_dl"] += int(sample_acc["total_dl"]) * missing_members
+        for sid, sgrp in sample_acc["by_source"].items():
+            dst = acc["by_source"].setdefault(
+                sid,
+                {"rows": 0, "requests": 0, "tickRows": 0, "downloadBytes": 0, "researchSeconds": 0.0, "researchRpmUnits": 0},
+            )
+            dst["rows"] += int(sgrp.get("rows", 0)) * missing_members
+            dst["requests"] += int(sgrp.get("requests", 0)) * missing_members
+            dst["tickRows"] += int(sgrp.get("tickRows", 0)) * missing_members
+            dst["downloadBytes"] += int(sgrp.get("downloadBytes", 0)) * missing_members
+            dst["researchSeconds"] = float(dst.get("researchSeconds", 0.0)) + float(sgrp.get("researchSeconds", 0.0)) * missing_members
+            dst["researchRpmUnits"] = int(dst.get("researchRpmUnits", 0)) + int(sgrp.get("researchRpmUnits", 0)) * missing_members
+        for sid in sample_acc["paid_sources"]:
+            if sid not in acc["paid_sources"]:
+                acc["paid_sources"].append(sid)
+        for sid, kind, target_obj, tf, lo, hi, scale in sample_acc["paid_queries"]:
+            acc["paid_queries"].append((sid, kind, target_obj, tf, lo, hi, scale * missing_members))
+        for conflict in sample_acc["conflicts"]:
+            if len(acc["conflicts"]) < 20:
+                acc["conflicts"].append(conflict)
+        acc["conflict_keys"].update(sample_acc["conflict_keys"])
+        for k_name, failure in sample_acc["unplanned"].items():
+            scaled = dict(failure)
+            scaled["count"] = int(failure.get("count", 1)) * missing_members
+            existing = acc["unplanned"].get(k_name)
+            if existing is None:
+                acc["unplanned"][k_name] = scaled
+            else:
+                existing["count"] += scaled["count"]
+        return missing_members * len(kinds)
+
+    def _estimate_details_inner(
+        self, job: Job, partition_unit, *, remaining_only: bool = False
+    ) -> dict[str, Any]:
+        now = now_ns()
+        acc: dict[str, Any] = {
+            "total_bytes": 0, "total_dl": 0, "by_source": {},
+            "paid_queries": [], "paid_sources": [], "conflicts": [],
+            "conflict_keys": set(), "unplanned": {},
+        }
+        items = (
+            [item for item in job.record["items"] if item.get("state") != "done"]
+            if remaining_only
+            else job.record["items"]
+        )
+        for item in items:
+            kind_name = item["kind"]["kind"]
+            if kind_name == "bars" or kind_name in SERIES_CAPABILITIES:
+                self._estimate_series_item(job, item, partition_unit, now, acc)
+            else:
+                self._estimate_research_item(job, item, acc)
+
+        extra_items = 0
+        if not remaining_only:
+            for pending in getattr(job, "_pending_indices", ()):
+                extra_items += self._estimate_pending_index(job, pending, partition_unit, now, acc)
 
         plan_failures: list[dict[str, Any]] = []
-        for failure in unplanned_by_kind.values():
-            count = failure["count"]
+        for failure in acc["unplanned"].values():
             prob = dict(failure["problem"])
-            if count > 1:
+            if failure["count"] > 1 and not failure.get("specific"):
                 prob["message"] = t(
                     "No enabled source provides {kind} ({count} instruments skipped)",
-                    kind=failure["kind"], count=count,
+                    kind=failure["kind"], count=failure["count"],
                 )[:300]
             plan_failures.append({
                 "target": failure["target"],
@@ -645,13 +1076,23 @@ class Jobs:
                 "problem": prob,
             })
 
+        remedy: dict[str, Any] | None = None
+        if acc["paid_queries"]:
+            paid_req = self._build_paid_fetch_input(job)
+            remedy = build_payment_required_remedy(request=paid_req, paid_sources=acc["paid_sources"])
+
         return {
-            "estimatedBytes": int(total_bytes),
+            "estimatedBytes": int(acc["total_bytes"]),
+            "estimatedDownloadBytes": int(acc["total_dl"]),
             "freeBytes": self.free_bytes(),
-            "estimatedSeconds": round(est_seconds, 2),
-            "paidRequired": bool(paid_queries),
+            "estimatedSeconds": self._estimate_duration_seconds(acc["by_source"]),
+            "paidRequired": bool(acc["paid_queries"]),
+            "paidSources": acc["paid_sources"],
+            "conflicts": acc["conflicts"],
+            "remedy": remedy,
             "planFailures": plan_failures,
-            "_paidQueries": paid_queries,
+            "_paidQueries": acc["paid_queries"],
+            "_estimatedItems": len(items) + extra_items,
         }
 
     def estimate_bytes(self, job: Job) -> int:
@@ -661,15 +1102,22 @@ class Jobs:
         details = self.estimate_details(job)
         return {
             "estimatedBytes": details["estimatedBytes"],
+            "estimatedDownloadBytes": details["estimatedDownloadBytes"],
             "freeBytes": details["freeBytes"],
             "estimatedSeconds": details["estimatedSeconds"],
             "paidRequired": details["paidRequired"],
+            "paidSources": details["paidSources"],
+            "conflicts": details["conflicts"],
+            "remedy": details["remedy"],
         }
 
-    async def estimate(self, job: Job) -> dict[str, Any]:
-        """Full estimation including free Databento USD cost via metadata.get_cost and unplanned-kind failures."""
-        details = await in_worker(self.estimate_details, job)
+    async def estimate(
+        self, job: Job, *, include_cost: bool = True, remaining_only: bool = False
+    ) -> dict[str, Any]:
+        """Full estimation (``include_cost=True`` queries upstream USD cost per gap) or fast local check (``include_cost=False``)."""
+        details = await in_worker(self.estimate_details, job, remaining_only=remaining_only)
         paid_queries = details.pop("_paidQueries", [])
+        est_items = details.pop("_estimatedItems", None)
         plan_failures = details.pop("planFailures", [])
         if plan_failures:
             existing_keys = {
@@ -682,23 +1130,104 @@ class Jobs:
                     job.record["expansionFailures"].append(item)
                     existing_keys.add(key)
         cost_usd: float | None = None
-        if paid_queries:
+        if include_cost and paid_queries:
             total_cost = 0.0
-            grouped: dict[tuple[str, str, str, int, int], list[str]] = {}
-            for sid, kind, sym, tf, lo, hi in paid_queries:
-                grouped.setdefault((sid, kind, tf, lo, hi), []).append(sym)
-            for (sid, kind, tf, lo, hi), syms in grouped.items():
+            unknown_cost = False
+            grouped: dict[tuple[str, str, str, int, int, int], list[Any]] = {}
+            for sid, kind, target_obj, tf, lo, hi, scale in paid_queries:
+                grouped.setdefault((sid, kind, tf, lo, hi, scale), []).append(target_obj)
+            for (sid, kind, tf, lo, hi, scale), target_objs in grouped.items():
                 entry = self.market.registry.entries.get(sid)
                 estimator = getattr(entry.source, "estimate_cost", None) if entry else None
-                if estimator is not None:
+                if estimator is None:
+                    unknown_cost = True
+                    break
+                syms = [t_obj.instrument["symbol"] for t_obj in target_objs]
+                try:
+                    part_cost = await estimator(sid, syms, tf, lo, hi, kind=kind, targets=target_objs)
+                except TypeError:
                     try:
-                        total_cost += float(await estimator(sid, syms, tf, lo, hi, kind=kind))
+                        part_cost = await estimator(sid, syms, tf, lo, hi, kind=kind)
                     except TypeError:
-                        total_cost += float(await estimator(sid, syms, tf, lo, hi))
-            cost_usd = round(total_cost, 6)
+                        part_cost = await estimator(sid, syms, tf, lo, hi)
+                if part_cost is None:
+                    unknown_cost = True
+                    break
+                total_cost += float(part_cost) * scale
+            cost_usd = None if unknown_cost else round(total_cost, 6)
         details["estimatedCostUsd"] = cost_usd
         details["failures"] = job.record["expansionFailures"][:MAX_FAILURES_LISTED]
+        if est_items is not None:
+            job._estimated_items = int(est_items)
         return details
+
+    async def check_max_cost(
+        self,
+        job: Job,
+        *,
+        max_cost_override: float | None = None,
+        remaining_only: bool = False,
+    ) -> float | None:
+        """Enforce optional ``maxCostUsd`` ceiling (+10% tolerance) before running any paid usage-billed job."""
+        req = job.record.get("request") or {}
+        if not self._is_paid_job(job):
+            return None
+        cap = max_cost_override if max_cost_override is not None else req.get("maxCostUsd")
+        if cap is None:
+            return None
+        effective_cap = float(cap)
+        if remaining_only and max_cost_override is None:
+            items = job.record.get("items") or []
+            base_done = int(job.record.get("budgetBaseDone") or 0)
+            done_since = max(0, sum(1 for item in items if item.get("state") == "done") - base_done)
+            total_since = max(1, len(items) - base_done)
+            init_est = job.record.get("initialEstimatedCostUsd")
+            if done_since > 0 and init_est is not None:
+                spent_est = float(init_est) * (done_since / total_since)
+                effective_cap = max(0.0, effective_cap - spent_est)
+        est = await self.estimate(job, include_cost=True, remaining_only=remaining_only)
+        live_cost = est.get("estimatedCostUsd")
+        if live_cost is None:
+            if est.get("paidRequired"):
+                raise MarketError(
+                    "cost_exceeded",
+                    t(
+                        "Cannot verify maxCostUsd limit (${limit:.4f}) because the source does not provide cost estimates; omit maxCostUsd to proceed",
+                        limit=effective_cap,
+                    ),
+                    status=409,
+                    details={
+                        "estimatedCostUsd": None,
+                        "maxCostUsd": effective_cap,
+                        "allowedMaxCostUsd": round(effective_cap * 1.10, 6),
+                        "paidSources": list(est.get("paidSources") or ()),
+                    },
+                    execution="not_started",
+                    effects="none",
+                )
+            return None
+        limit_usd = effective_cap * 1.10
+        if float(live_cost) > limit_usd + 1e-9:
+            raise MarketError(
+                "cost_exceeded",
+                t(
+                    "Estimated cost (${actual:.4f}) exceeds maxCostUsd limit (${limit:.4f} + 10%)",
+                    actual=float(live_cost),
+                    limit=effective_cap,
+                ),
+                status=409,
+                details={
+                    "estimatedCostUsd": float(live_cost),
+                    "maxCostUsd": effective_cap,
+                    "allowedMaxCostUsd": round(limit_usd, 6),
+                },
+                execution="not_started",
+                effects="none",
+            )
+        if not remaining_only:
+            job.record["initialEstimatedCostUsd"] = float(live_cost)
+            job.record.setdefault("budgetBaseDone", 0)
+        return float(live_cost)
 
     def check_space(self, job: Job) -> None:
         space = self.space(job)
@@ -714,6 +1243,7 @@ class Jobs:
                 t("This download requires a usage-billed source; estimate cost first and confirm with billing='paid'"),
                 status=402,
                 details=space,
+                remedy=space.get("remedy"),
             )
 
     # ── running ─────────────────────────────────────────────────────────────
@@ -724,7 +1254,7 @@ class Jobs:
         job.task = self.market.track_task(asyncio.ensure_future(self.run(job)))
         self.on_started(job)
 
-    def plan(self, job: Job, item: dict):
+    def plan(self, job: Job, item: dict, *, conflict_policy: str = "keep_preferred"):
         """The stored series an item fills: bars, or a crypto capability (funding, open interest, ...); None for
         research kinds, which are documents."""
         kind = item["kind"]
@@ -742,7 +1272,16 @@ class Jobs:
             series = market_data_series(model, kind["kind"], timeframe=kind.get("timeframe"))
         else:
             return None
-        return self.market.data.plan(item["instrument"], series, job.record["start"], environment=job.record["environment"])
+        req = job.record.get("request") or {}
+        return self.market.data.plan(
+            item["instrument"],
+            series,
+            job.record["start"],
+            environment=job.record["environment"],
+            source_override=req.get("source"),
+            replace_source=bool(req.get("replaceSource", False)),
+            conflict_policy=conflict_policy,
+        )
 
     def window(self, job: Job, plan) -> tuple[int, int]:
         """The job's range for one instrument. Dates are the instrument's own trading dates: a Shanghai
@@ -771,18 +1310,45 @@ class Jobs:
         record.update(state="running", interruption=None)
         await self.save_async(job)
         self.notify(job)
-        from .routing import BILLING
         token = PRIORITY.set(JOBS)
-        billing_token = BILLING.set((record.get("request") or {}).get("billing", "free"))
         try:
             pending = [item for item in record["items"] if item["state"] == "pending"]
             pending = await self.run_bulk(job, pending)
+
+            # Pin each pending research item's initially-ranked source so a forbidden/unsubscribed
+            # failure on item 1 fails the rest of that same (kind, source) batch consistently instead
+            # of silently falling back to a lower-ranked source mid-job.
+            req_meta = record.get("request") or {}
+            forbidden_batch: dict[tuple[str, str], MarketError] = {}
+
+            def _resolve_initial_research_sources() -> dict[int, str | None]:
+                resolved_map: dict[int, str | None] = {}
+                for item in pending:
+                    k_name = item["kind"]["kind"]
+                    if k_name == "bars" or k_name in SERIES_CAPABILITIES or k_name in ("actions", "factors"):
+                        continue
+                    exp_src = item["kind"].get("source") or req_meta.get("source")
+                    pit_m = item["kind"].get("pitMode") or req_meta.get("pitMode")
+                    try:
+                        resolved_map[id(item)] = self.market.research.source_for(
+                            item["instrument"], k_name, pit_mode=pit_m, source=exp_src
+                        )
+                    except MarketError:
+                        resolved_map[id(item)] = exp_src
+                return resolved_map
+
+            initial_research_sources = await in_worker(_resolve_initial_research_sources) if pending else {}
 
             pending_iter = iter(pending)
 
             async def worker():
                 for item in pending_iter:
-                    await self.run_item(job, item)
+                    await self.run_item(
+                        job,
+                        item,
+                        initial_research_sources=initial_research_sources,
+                        forbidden_batch=forbidden_batch,
+                    )
 
             # Bounded worker pool: cancels in milliseconds even for 10k+ item market-wide downloads.
             if pending:
@@ -801,7 +1367,6 @@ class Jobs:
                 record["state"] = "interrupted"
             raise
         finally:
-            BILLING.reset(billing_token)
             PRIORITY.reset(token)
             job.done.set()   # not running: completed, cancelled or interrupted
             self.notify(job)
@@ -821,7 +1386,7 @@ class Jobs:
             if plan is None or plan.source_id is None or plan.source_id not in self.market.registry.entries:
                 continue
             entry = self.market.registry.entry(plan.source_id)
-            if "bulk" not in entry.descriptor["supports"] or plan.key.timeframe != "1d":
+            if "bulk" not in entry.descriptor["supports"] or plan.key.timeframe != "1d" or plan.replace_source is not None:
                 continue
             groups.setdefault((plan.source_id, item["instrument"]["venueId"]), []).append((item, plan))
         handled: set[int] = set()
@@ -903,13 +1468,31 @@ class Jobs:
             self.notify(job)
         return [item for item in pending if id(item) not in handled]
 
-    async def run_item(self, job: Job, item: dict) -> None:
+    async def run_item(
+        self,
+        job: Job,
+        item: dict,
+        *,
+        initial_research_sources: dict[int, str | None] | None = None,
+        forbidden_batch: dict[tuple[str, str], MarketError] | None = None,
+    ) -> None:
+        kind_name = item["kind"]["kind"]
+        init_src = initial_research_sources.get(id(item)) if initial_research_sources else None
+        if forbidden_batch and init_src and (kind_name, init_src) in forbidden_batch:
+            item.update(state="failed", problem=forbidden_batch[(kind_name, init_src)].problem())
+            self.save_progress(job)
+            self.notify(job)
+            return
         while True:
             try:
-                rows = await self.fill_item(job, item)
+                rows = await self.fill_item(job, item, pinned_research_source=init_src)
             except MarketError as exc:
                 if await self.wait_out(job, exc):
                     continue
+                if forbidden_batch is not None and exc.code in ("forbidden", "unauthorized") and exc.source_id:
+                    forbidden_batch[(kind_name, exc.source_id)] = exc
+                elif forbidden_batch and init_src and (kind_name, init_src) in forbidden_batch:
+                    exc = forbidden_batch[(kind_name, init_src)]
                 item.update(state="failed", problem=exc.problem())
                 break
             except OSError as exc:
@@ -922,7 +1505,7 @@ class Jobs:
         self.save_progress(job)
         self.notify(job)
 
-    async def fill_item(self, job: Job, item: dict) -> int:
+    async def fill_item(self, job: Job, item: dict, *, pinned_research_source: str | None = None) -> int:
         kind = item["kind"]["kind"]
         data = self.market.data
         if kind == "bars" or kind in SERIES_CAPABILITIES:
@@ -936,20 +1519,32 @@ class Jobs:
             before_ptr = await in_worker(data.store.pointer, plan.key)
             before_rows = int(before_ptr["rows"]) if before_ptr and before_ptr.get("rows") is not None else 0
             t0 = time.perf_counter()
-            fill = await data.fill(plan, start, end, limit=None,
-                                   retry_unavailable=True)
+            fill = await data.fill(
+                plan, start, end, billing=self._billing_policy(job), limit=None, retry_unavailable=True
+            )
             fill_elapsed = time.perf_counter() - t0
-            if fill.problem is not None:
-                raise MarketError(fill.problem["code"], fill.problem["message"], source_id=fill.problem.get("sourceId"),
-                                  status=fill.problem.get("status"),
-                                  retry_at=int(fill.problem["retryAt"]) if fill.problem.get("retryAt") else None)
             pointer = await in_worker(data.store.pointer, plan.key)
             after_rows = int(pointer["rows"]) if pointer and pointer.get("rows") is not None else 0
+            if fill.problem is not None:
+                pending_tail = (
+                    fill.problem.get("code") == "no_data"
+                    and bool(fill.problem.get("retryAt"))
+                    and after_rows > 0
+                )
+                if not pending_tail:
+                    raise MarketError(
+                        fill.problem["code"],
+                        fill.problem["message"],
+                        source_id=fill.problem.get("sourceId"),
+                        status=fill.problem.get("status"),
+                        retry_at=int(fill.problem["retryAt"]) if fill.problem.get("retryAt") else None,
+                    )
             if after_rows > before_rows:
                 await in_worker(self._record_rate, plan.source_id, after_rows - before_rows, fill_elapsed)
             if kind == "bars" and item["instrument"]["identityVersion"] == 2:
                 await data.fill_actions(plan, start, end, None, job.record["environment"])
             return after_rows
+        progress = None
         if kind in ("shares", "classification"):
             def progress(source, part):
                 provider = self.market.source_ref(source)
@@ -959,10 +1554,28 @@ class Jobs:
                 if now - job.activity_at >= .5:
                     job.activity_at = now
                     self.notify(job)
-            return await self.market.research.fetch(item["instrument"], item["kind"], job.record["start"],
-                                                    job.record["end"], job.record["environment"], progress=progress)
-        return await self.market.research.fetch(item["instrument"], item["kind"], job.record["start"],
-                                                job.record["end"], job.record["environment"])
+        req = job.record.get("request") or {}
+        explicit_source = item["kind"].get("source") or req.get("source")
+        effective_source = explicit_source or pinned_research_source
+        pit_mode = item["kind"].get("pitMode") or req.get("pitMode")
+        if effective_source is None:
+            from .research_parts.storage import effective_pit_mode
+
+            effective_pit = effective_pit_mode(kind, pit_mode)
+            if self.market.research.source_for(item["instrument"], kind, pit_mode=effective_pit) is None:
+                hint_exc = self._unconfigured_free_setting_error(item["instrument"], kind, effective_pit or "strict")
+                if hint_exc is not None:
+                    raise hint_exc
+        return await self.market.research.fetch(
+            item["instrument"],
+            item["kind"],
+            job.record["start"],
+            job.record["end"],
+            job.record["environment"],
+            pit_mode=pit_mode,
+            source=effective_source,
+            **({"progress": progress} if progress else {}),
+        )
 
     async def wait_out(self, job: Job, exc: MarketError) -> bool:
         """Wait out a rate limit (429) or lost network on the SAME source;
@@ -1024,20 +1637,97 @@ class Jobs:
                 await self.interrupt(job, "workspace_closed")
 
     def workspace_opened(self, workspace_id: str) -> None:
-        """Resume unfinished jobs owned by the reopened workspace."""
+        """Resume unfinished free jobs owned by the reopened workspace.
+
+        Paid (``billing='paid'``) jobs stay ``interrupted`` until the user explicitly reviews and resumes them.
+        """
         for job in self.jobs.values():
             if job.record["workspaceId"] == workspace_id and job.record["state"] == "interrupted":
+                if (job.record.get("request") or {}).get("billing", "free") == "paid":
+                    continue
                 self.start(job)
 
-    async def control(self, op: str, job_id: str, workspace_id: str | None) -> dict:
+    async def inspect_resume(self, job_id: str, workspace_id: str | None) -> dict[str, Any]:
+        """Inspect remaining unfinished items and live upstream cost estimate for resuming ``job_id``."""
         job = self.get(job_id)
         if job.record["workspaceId"] != workspace_id:
             raise MarketError("not_found", t("No fetch job {job_id} in this workspace", job_id=job_id))
+        est = await self.estimate(job, include_cost=True, remaining_only=True)
+        items = job.record["items"]
+        done = sum(1 for item in items if item.get("state") == "done")
+        total = len(items)
+        req = job.record.get("request") or {}
+        return {
+            "jobId": job.id,
+            "state": job.record["state"],
+            "billing": "paid" if self._is_paid_job(job) else "free",
+            "done": done,
+            "total": total,
+            "remainingSeries": max(0, total - done),
+            "remainingBytes": int(est["estimatedBytes"]),
+            "remainingDownloadBytes": est.get("estimatedDownloadBytes"),
+            "freeBytes": int(est["freeBytes"]),
+            "estimatedSeconds": est.get("estimatedSeconds"),
+            "estimatedCostUsd": est.get("estimatedCostUsd"),
+            "paidSources": list(est.get("paidSources") or ()),
+            "interruption": job.record.get("interruption"),
+            "maxCostUsd": req.get("maxCostUsd"),
+        }
+
+    async def control(
+        self,
+        op: str,
+        job_id: str,
+        workspace_id: str | None,
+        *,
+        max_cost_usd: float | None = None,
+    ) -> dict:
+        job = self.get(job_id)
+        if job.record["workspaceId"] != workspace_id:
+            raise MarketError("not_found", t("No fetch job {job_id} in this workspace", job_id=job_id))
+        if op == "inspect_resume":
+            return await self.inspect_resume(job_id, workspace_id)
         if op == "cancel":
             await self.cancel(job_id)
         elif op == "retry_failed":
+            if self._is_paid_job(job):
+                raise MarketError(
+                    "payment_required",
+                    t("Paid download {job_id} requires resume_paid with cost review", job_id=job_id),
+                    status=402,
+                    details={"jobId": job_id, "billing": "paid"},
+                    remedy=build_resume_paid_remedy(job_id),
+                )
             self.retry_failed(job_id)
+        elif op == "resume_paid":
+            state = job.record["state"]
+            failed_items = [item for item in job.record["items"] if item.get("state") == "failed"]
+            if state in ("running", "waiting", "queued"):
+                raise MarketError("conflict", t("Download is already running"))
+            if state not in ("interrupted", "cancelled") and not failed_items:
+                raise MarketError("conflict", t("Only interrupted or failed downloads can be resumed"))
+            live_cost = await self.check_max_cost(job, max_cost_override=max_cost_usd, remaining_only=True)
+            if max_cost_usd is not None:
+                job.record.setdefault("request", {})["maxCostUsd"] = float(max_cost_usd)
+                job.record["budgetBaseDone"] = sum(
+                    1 for item in job.record["items"] if item.get("state") == "done"
+                )
+                if live_cost is not None:
+                    job.record["initialEstimatedCostUsd"] = float(live_cost)
+            for item in failed_items:
+                item["state"] = "pending"
+                item["problem"] = None
+            job.done.clear()
+            self.start(job)
         else:
+            if self._is_paid_job(job):
+                raise MarketError(
+                    "payment_required",
+                    t("Paid download {job_id} requires resume_paid with cost review", job_id=job_id),
+                    status=402,
+                    details={"jobId": job_id, "billing": "paid"},
+                    remedy=build_resume_paid_remedy(job_id),
+                )
             self.resume(job_id)
         return {"state": job.record["state"]}
 
@@ -1090,6 +1780,15 @@ class Jobs:
             raise MarketError("conflict", t("Only interrupted downloads can be resumed"))
         job.done.clear()
         self.start(job)
+
+    def _cancel_now(self, job: Job) -> None:
+        """Immediately stop a running job synchronously (safe from CancelledError handlers)."""
+        job.record["state"] = "cancelled"
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
+        job.done.set()
+        self.notify(job)
+        self.market.track_task(asyncio.ensure_future(self.save_async(job)))
 
     async def cancel(self, job_id: str) -> None:
         job = self.get(job_id)

@@ -18,7 +18,7 @@ import os
 import shutil
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,14 +28,15 @@ from talyx_sdk.i18n import t
 from ..derived import derived_of, parse_derived_suffix
 from ..marketdata import market_timeframe
 from . import history
-from .process import PineProcess, WorkerGone, extract_log_error_summary
+from .process import PineProcess, WorkerGone
 from .visible import VIEW
 
 LOG = logging.getLogger(__name__)
 
 START_SECONDS = 120.0
 STEP_SECONDS = 10.0
-DESCRIBE_SECONDS = 15.0
+DESCRIBE_START_SECONDS = 15.0
+DESCRIBE_SECONDS = 10.0
 SMOKE_SECONDS = 8.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
 SLEEP_JUMP_SECONDS = 3.0  # monotonic gap larger than this indicates OS sleep/suspend/process freeze
@@ -129,6 +130,7 @@ class Instance:
     run: int = 0  # each start is a new run; messages of an earlier run are dropped
     signals: dict | None = None  # external signal snapshot for reads_signals instances
     isolated: bool = False  # standalone snapshot instance (never shared in PineEngine.instances)
+    sec_crash_retries: int = 0  # silent one-time auto-retry budget for transient security child crashes
 
     def share_key(self) -> tuple:
         return (self.key, self.definition, json.dumps(self.params, sort_keys=True))
@@ -258,6 +260,7 @@ class Worker:
         self.active: Instance | None = None
         self.last_tick: float = time.monotonic()
         self.silent_restart: bool = False
+        self.inflight_describes: int = 0
         self.started = asyncio.ensure_future(self.process.start())
         self.started.add_done_callback(lambda _: engine.health_changed())
         self.watchdog = asyncio.ensure_future(self.watch())
@@ -288,13 +291,55 @@ class Worker:
             return "down", str(None if self.started.cancelled() else self.started.exception()) or "did not start"
         return "ok", None
 
+    def _handle_error(self, instance: Instance, message: dict) -> bool:
+        """Process a worker ``op == 'error'`` message; return True when retried silently."""
+        instance.clear_pending()
+        instance.elapsed = 0.0
+        instance.running = False
+        sec_crash = bool(message.pop("securityChildCrash", False))
+        deterministic = bool(message.pop("deterministicScriptError", False))
+        sec_detail = str(message.pop("securityChildDetail", "") or "")
+        if "series" in message:  # a series the script reads that the worker could not get: said in words
+            message["message"] = worker_series_error(*message.pop("series"))
+            return False
+        if not sec_crash:
+            return False
+        err_msg = str(message.get("message") or "")
+        LOG.warning(
+            "Pine security child failed (%s, id=%s, deterministic=%s, retry=%d): %s%s",
+            self.process.log.name,
+            instance.id,
+            deterministic,
+            instance.sec_crash_retries,
+            err_msg,
+            f" [{sec_detail}]" if sec_detail else "",
+        )
+        if (
+            not deterministic
+            and instance.sec_crash_retries < 1
+            and instance.listeners
+            and instance.key in self.engine.feeds
+        ):
+            instance.sec_crash_retries += 1
+            self.start(instance)
+            return True
+        if not deterministic:
+            message["message"] = t("Calculation interrupted, please retry")
+            message["line"] = None
+        return False
+
     def received(self, message: dict) -> None:
+        op = message["op"]
+        if op == "idle":
+            now = time.monotonic()
+            self._shift_sleep(now)
+            self._pause_active(now)
+            return
         instance = self.instances.get(message["id"])
         if instance is None or message.pop("run") != instance.run:
             return  # stopped meanwhile, or written by a run started over since
         now = time.monotonic()
         self._shift_sleep(now)
-        op = message["op"]
         if op == "running":
             if self.active is not instance:
                 self._pause_active(now)
@@ -322,27 +367,16 @@ class Worker:
             instance.complete_steps(1 + max(0, skipped))
             instance.elapsed = 0.0
             instance.since = now
-        if op == "error":
-            instance.clear_pending()
-            instance.elapsed = 0.0
-            instance.running = False
-            if "series" in message:  # a series the script reads that the worker could not get: said in words
-                message["message"] = worker_series_error(*message.pop("series"))
-            else:
-                err_msg = str(message.get("message") or "")
-                if "died unexpectedly" in err_msg or "exit code" in err_msg:
-                    tail = self.process.log_tail()
-                    summary = extract_log_error_summary(tail)
-                    LOG.warning(
-                        "Pine security child failed (%s, id=%s): %s%s",
-                        self.process.log.name,
-                        instance.id,
-                        err_msg,
-                        f" | log: {summary}" if summary else "",
-                    )
-                    if summary and summary not in err_msg:
-                        message["message"] = f"{err_msg} — {summary}"[:2000]
+        if op == "replace":
+            instance.sec_crash_retries = 0
+        if op == "error" and self._handle_error(instance, message):
+            return
         item = instance.apply(message)
+        if op == "error" and not instance.listeners:
+            share = instance.share_key()
+            if share in self.engine._warm_instances:
+                self.engine._evict_warm_share(share)
+                return
         for listener in list(instance.listeners):
             listener(item)
         if op in ("replace", "error") and self.engine.release_waiting:
@@ -428,6 +462,9 @@ class PineEngine:
         # A feed nothing reads any more is let go after this long: an input change starts the
         # new instance before it asks for the feeds it shares with the old one.
         self.grace = 5.0
+        self.warm_grace = 45.0
+        self.warm_max = 16
+        self._warm_instances: OrderedDict[tuple, tuple[Instance, asyncio.TimerHandle]] = OrderedDict()
         self.release_waiting = False  # a release waits for instances still asking for their feeds
         # Chart's health item: each listener gets ``health()`` whenever the pool's state changes.
         self.health_listeners: list[Callable[[dict], None]] = []
@@ -526,6 +563,7 @@ class PineEngine:
                     worker.process.send({"op": "bar", "series": key, "bar": forming, "closed": False,
                                          **({"seq": forming_seq} if forming_seq is not None else {})})
                 for instance in [item for item in worker.instances.values() if item.key == key]:
+                    instance.sec_crash_retries = 0
                     worker.start(instance)
         for instance in [item for item in list(self.abandoned) if item.key == key and item.listeners]:
             self._schedule_revive(instance)
@@ -610,8 +648,8 @@ class PineEngine:
         supplied = self.supplies.get(need)
         should_replace = (
             supplied is None
-            or (scope != "" and (supplied[1] != start or supplied[2] != end))
-            or (scope == "" and start is not None and (supplied[1] is None or start < supplied[1]))
+            or (scope != "" and supplied[2] != end)
+            or (start is not None and (supplied[1] is None or start < supplied[1]))
         )
         if should_replace:
             if supplied is not None:
@@ -785,6 +823,7 @@ class PineEngine:
                         worker.process.send({"op": "feed_drop", "scope": scope, "symbol": symbol, "timeframe": timeframe})
 
     def drop_series(self, key: str) -> None:
+        self.evict_warm_for_series(key)
         del self.feeds[key]
         for worker in self.workers.values():
             if key in worker.series:
@@ -808,11 +847,18 @@ class PineEngine:
         return self.workers[(sites, index)]
 
     def place(self, sites: tuple[str, ...], params: dict) -> Worker:
-        """The environment's least loaded process (by instance count), or its visible-range process."""
+        """The environment's least busy process (preferring fewer actively warming/computing
+        instances, then fewer live-listener instances, then total instances), or its visible-range process."""
         if VIEW in params:
             return self.worker(sites, view_index(sites))
-        return min((self.worker(sites, index) for index in range(pool_size(sites))),
-                   key=lambda worker: len(worker.instances))
+        return min(
+            (self.worker(sites, index) for index in range(pool_size(sites))),
+            key=lambda worker: (
+                sum(1 for inst in worker.instances.values() if inst.pending or inst.running),
+                sum(1 for inst in worker.instances.values() if inst.listeners),
+                len(worker.instances),
+            ),
+        )
 
     async def warm(self) -> None:
         """The default pool's processes, started side by side before anything is asked."""
@@ -824,6 +870,10 @@ class PineEngine:
         with a replace (or an error). When ``isolated=True``, starts a private one-off instance
         without registering in ``self.instances`` so active chart instances are never disturbed."""
         share = (key, definition, json.dumps(params, sort_keys=True))
+        if not isolated:
+            warm = self._warm_instances.pop(share, None)
+            if warm is not None:
+                warm[1].cancel()
         instance = None if isolated else self.instances.get(share)
         if instance is None:
             instance = Instance(uuid.uuid4().hex, key, definition, params, signals=signals, isolated=isolated)
@@ -922,12 +972,12 @@ class PineEngine:
             "stage": True,
         })
 
-    def detach(self, instance: Instance, listener: Listener) -> None:
-        instance.listeners.remove(listener)
-        if instance.listeners:
-            return
+    def _stop_instance_now(self, instance: Instance) -> None:
         self.abandoned.discard(instance)
         share = instance.share_key()
+        warm = self._warm_instances.pop(share, None)
+        if warm is not None:
+            warm[1].cancel()
         if self.instances.get(share) is instance:
             del self.instances[share]
         worker = self.workers.get(instance.worker)  # a stopped instance's worker may be gone
@@ -936,7 +986,74 @@ class PineEngine:
                 worker.active = None
             if worker.instances.pop(instance.id, None) is not None and worker.state()[0] == "ok":
                 worker.process.send({"op": "stop", "id": instance.id})
-        asyncio.get_running_loop().call_later(self.grace, self.release_secondaries)
+        if not self.closing:
+            try:
+                asyncio.get_running_loop().call_later(self.grace, self.release_secondaries)
+            except RuntimeError:
+                pass
+
+    def _evict_warm_share(self, share: tuple) -> None:
+        entry = self._warm_instances.pop(share, None)
+        if entry is None:
+            return
+        instance, handle = entry
+        handle.cancel()
+        if instance.listeners:
+            return
+        self._stop_instance_now(instance)
+
+    def evict_warm_for_series(self, key: str) -> None:
+        """Immediately stop all warm-cached zero-listener instances on series ``key``."""
+        targets = [share for share, (inst, _h) in list(self._warm_instances.items()) if inst.key == key]
+        for share in targets:
+            self._evict_warm_share(share)
+
+    def evict_warm_matching(self, predicate: Callable[[Instance], bool]) -> None:
+        """Immediately stop warm-cached zero-listener instances matching ``predicate``."""
+        targets = [share for share, (inst, _h) in list(self._warm_instances.items()) if predicate(inst)]
+        for share in targets:
+            self._evict_warm_share(share)
+
+    def flush_warm(self) -> None:
+        """Immediately stop every warm-cached zero-listener instance."""
+        for share in list(self._warm_instances):
+            self._evict_warm_share(share)
+
+    def _is_warm_eligible(self, instance: Instance) -> bool:
+        feed = self.feeds.get(instance.key)
+        return (
+            not self.closing
+            and not instance.isolated
+            and self.warm_grace > 0
+            and self.warm_max > 0
+            and instance.error is None
+            and not instance.stuck
+            and feed is not None
+            and not feed.get("replay", False)
+            and not feed.get("historical", False)
+            and VIEW not in instance.params
+            and instance.signals is None
+            and "@" not in instance.key
+        )
+
+    def detach(self, instance: Instance, listener: Listener, *, keep_warm: bool = False) -> None:
+        instance.listeners.remove(listener)
+        if instance.listeners:
+            return
+        if keep_warm and self._is_warm_eligible(instance):
+            share = instance.share_key()
+            prev = self._warm_instances.pop(share, None)
+            if prev is not None:
+                prev[1].cancel()
+            handle = asyncio.get_running_loop().call_later(self.warm_grace, self._evict_warm_share, share)
+            self._warm_instances[share] = (instance, handle)
+            while len(self._warm_instances) > self.warm_max:
+                old_share, (old_inst, old_handle) = self._warm_instances.popitem(last=False)
+                old_handle.cancel()
+                if not old_inst.listeners:
+                    self._stop_instance_now(old_inst)
+            return
+        self._stop_instance_now(instance)
 
     def _schedule_revive(self, instance: Instance) -> None:
         """Re-place and start an abandoned/stuck instance on a live worker."""
@@ -944,6 +1061,7 @@ class PineEngine:
         if not instance.listeners or instance.key not in self.feeds:
             return
         instance.stuck = False
+        instance.sec_crash_retries = 0
         instance.output = instance.error = None
         worker = self.place(instance.definition.sites, instance.params)
         instance.worker = worker.key
@@ -977,6 +1095,7 @@ class PineEngine:
             return
         self.abandoned.discard(instance)
         instance.stuck = False
+        instance.sec_crash_retries = 0
         worker = self.workers.get(instance.worker) if instance.worker is not None else None
         if worker is None or instance.id not in worker.instances or worker.state()[0] == "down":
             worker = self.place(instance.definition.sites, instance.params)
@@ -988,25 +1107,50 @@ class PineEngine:
         if instance.listeners and instance.key in self.feeds:
             worker.start(instance)
 
+    def _pick_describe_worker(self, sites: tuple[str, ...]) -> Worker:
+        def _rank(worker: Worker) -> tuple[int, int, int]:
+            st = worker.state()[0]
+            tier = 0 if st == "ok" else 1 if st in ("starting", "restarting") else 2
+            return (tier, worker.inflight_describes, len(worker.instances))
+
+        return min((self.worker(sites, index) for index in range(pool_size(sites))), key=_rank)
+
     async def describe(self, definition: Definition) -> dict:
-        worker = min((self.worker(definition.sites, index) for index in range(pool_size(definition.sites))),
-                     key=lambda item: len(item.instances))
-        try:
-            await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_SECONDS)
-            return await asyncio.wait_for(worker.process.describe(definition.path, definition.root), DESCRIBE_SECONDS)
-        except TimeoutError:
-            if worker.state()[0] == "ok":
-                worker.silent_restart = True
-                worker.process.kill()
-            return {"error": t("The indicator took too long to load"), "line": None}
-        except (WorkerGone, OSError, AssertionError, ValueError) as error:
-            return {"error": str(error) or t("The indicator process stopped while loading"), "line": None}
+        last_error: str | None = None
+        for attempt in range(2):
+            worker = self._pick_describe_worker(definition.sites)
+            worker.inflight_describes += 1
+            try:
+                await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_START_SECONDS)
+                return await asyncio.wait_for(
+                    worker.process.describe(definition.path, definition.root),
+                    DESCRIBE_SECONDS,
+                )
+            except TimeoutError:
+                if worker.state()[0] == "ok":
+                    worker.silent_restart = True
+                    worker.process.kill()
+                return {"error": t("The indicator took too long to load"), "line": None, "transient": True}
+            except WorkerGone as error:
+                last_error = str(error) or t("The indicator process stopped while loading")
+                if attempt == 0:
+                    continue
+                return {"error": last_error, "line": None, "transient": True}
+            except (OSError, AssertionError, ValueError) as error:
+                return {
+                    "error": str(error) or t("The indicator process stopped while loading"),
+                    "line": None,
+                    "transient": True,
+                }
+            finally:
+                worker.inflight_describes = max(0, worker.inflight_describes - 1)
+        return {"error": last_error or t("The indicator process stopped while loading"), "line": None, "transient": True}
 
     async def smoke(self, definition: Definition, timeout: float = SMOKE_SECONDS) -> dict:
-        worker = min((self.worker(definition.sites, index) for index in range(pool_size(definition.sites))),
-                     key=lambda item: len(item.instances))
+        worker = self._pick_describe_worker(definition.sites)
+        worker.inflight_describes += 1
         try:
-            await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_SECONDS)
+            await asyncio.wait_for(asyncio.shield(worker.started), DESCRIBE_START_SECONDS)
             return await asyncio.wait_for(worker.process.smoke(definition.path, definition.root), timeout)
         except TimeoutError:
             if worker.state()[0] == "ok":
@@ -1015,6 +1159,8 @@ class PineEngine:
             return {"error": t("Smoke run timed out after {seconds} seconds", seconds=f"{timeout:.0f}"), "line": None, "timeout": True}
         except (WorkerGone, OSError, AssertionError, ValueError) as error:
             return {"error": str(error) or t("The indicator process stopped during smoke run"), "line": None}
+        finally:
+            worker.inflight_describes = max(0, worker.inflight_describes - 1)
 
     # ── health ──
 
@@ -1084,7 +1230,19 @@ class PineEngine:
         worker.watchdog.cancel()
         worker.active = None
         silent = bool(worker.stuck) or worker.silent_restart
-        instances = [instance for instance in worker.instances.values() if instance not in worker.stuck]
+        instances = []
+        for instance in worker.instances.values():
+            if instance in worker.stuck:
+                continue
+            if not instance.listeners:
+                share = instance.share_key()
+                warm = self._warm_instances.pop(share, None)
+                if warm is not None:
+                    warm[1].cancel()
+                if self.instances.get(share) is instance:
+                    del self.instances[share]
+                continue
+            instances.append(instance)
         for instance in worker.stuck:
             instance.clear_pending()
             instance.elapsed = 0.0
@@ -1104,6 +1262,7 @@ class PineEngine:
             instance.clear_pending()
             instance.elapsed = 0.0
             instance.running = False
+            instance.sec_crash_retries = 0
             if not silent:
                 instance.output = None
                 notice = {"op": "error", "code": "worker_restarted",
@@ -1136,6 +1295,9 @@ class PineEngine:
 
     async def close(self) -> None:
         self.closing = True
+        for _share, (_inst, handle) in list(self._warm_instances.items()):
+            handle.cancel()
+        self._warm_instances.clear()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:

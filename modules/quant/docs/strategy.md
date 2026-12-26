@@ -1,31 +1,57 @@
-# Writing a Strategy in Code
+# Writing a Strategy in Code (`Strategy` Protocol)
 
-A strategy (`kind:"strategy"`) uses a Python class in `strategy.py` with `on_bars` or `on_bar`. Use one market, trading calendar and settlement currency per strategy. The 4-phase bar clock separates execution from decisions. Select instruments and dates in `data`, strategy parameters in `params`, and account, execution and comparison settings in `run`.
+A Quant strategy (`kind: "strategy"`) is a Python class in `strategy.py` executed by TALYX's Rust strategy engine (`_talyx_quant_engine`, loaded only inside isolated calculation worker subprocesses). One strategy can trade a single instrument or a multi-market, multi-calendar, multi-currency portfolio across 8 market plugins.
 
-## Save, Validate, Run
+Configure universe, timeframe, and date window in `settings.data`; tunable parameters in `settings.params`; account, execution mode, position accounting, latency, and costs in `settings.run`.
 
-1. Create a project with `quant.create_object {kind:"strategy", name, code, data:{symbols:["US:SPY"], timeframe:"1d", start:"2022-01-01", end:"2024-12-31"}, run:{capital:100000, maxPosition:0.95}}`. Omit the end to follow the latest coverage on new runs. Inspect `untilLatest` and `resolvedUntil` in each run.
-2. Before editing, get `version` and `projectDigest` from `quant.read_object`. Send them as `expectedVersion` and `expectedProjectDigest` to `quant.update_object` with the changed fields. Reconcile any conflict against a fresh read. Use `part:"options"` for code declarations and `part:"data_defaults"` for market-specific defaults and applicable settings.
-3. Check `valid` and `errors` from `quant.validate_object {mode:"code", objectId}`. This checks syntax, the entry and parameter declarations without running the strategy. Start `quant.start_run {mode:"single", objectId}` and follow the task. A stop request is pending until the task ends. Check the original task after a disconnect.
-4. Use `quant.read_run {runId}` for state, settings, warnings and metrics. Use `part:"materials"` for the saved source identity, interpreter and input manifest. Large manifests return `data.file`. Use `quant.read_run_table` for trades, orders, rebalances, daily or log, following `nextCursor` or requesting `format:"file"`.
+Read `market-rules` (`platform.ai.guide {module:"quant", topic:"market-rules"}`) for the 8 market rules, 3 capital models, margin/cost units, matching/latency/throttling, Sweep, Walk-Forward, and `verify_on_ticks`.
 
-## Native `Strategy` Protocol
+---
 
-Keep mutable state on the strategy instance. Use `ctx` for market data, the account, orders and diagnostics.
+## 1. Save, Validate, Run & Paid-Source Precheck
+
+1. **Create**: `quant.create_object {kind:"strategy", name, code, data:{symbols:["US:SPY"], timeframe:"1d", since:"2022-01-01", until:"2024-12-31"}, run:{capital:100000, maxPosition:0.95}}`. Canonical date keys are `since` and `until` (legacy aliases `start`/`end` are accepted and normalized on write). Omit `until` or set `until:"latest"` to follow latest Market coverage; to clear a saved end date via `update_object`, pass `data:{until: null}` explicitly. Check `untilLatest` and `resolvedUntil` on each run.
+2. **Inspect defaults & capabilities**: `quant.read_object {objectId, part:"data_defaults"}` returns `strategyCapabilities` (allowed timeframes including `1s`–`30s`, `eventModes`, `intrabarModes`, `positionModes`, `latencyControl`, `spreadControl`, `applicableCosts`, `applicableExchange`, derivative fields) together with real market/venue defaults. `part:"options"` returns the strategy's universe markets and all 23 built-in indicators.
+3. **Edit safely**: fetch `version` and `projectDigest` from `quant.read_object`, and send `expectedVersion` and `expectedProjectDigest` to `quant.update_object`. Updating universe/dates/timeframe/extras automatically clears any stale `data.freezeId` unless a new `freezeId` is supplied in the same patch.
+4. **Static validation**: call `quant.validate_object {mode:"code", objectId}` to check syntax, `q.param`/`q.choice`/`q.pick`/`q.table` declarations, and valid handlers (`on_bars`, `on_bar`, `on_tick`, `on_trade`, `on_aggregated_bar`, `on_timer`). Legacy `on_quote` is rejected — always use `on_tick(self, ctx, tick)`.
+5. **Run & Paid-Source Precheck**: call `quant.start_run {mode:"single"|"sweep"|"walk_forward", objectId, ...}`.
+   - Before admitting any run record, Quant runs a local `market.estimate_fetch(includeCost=False)` batch precheck across all symbols and auxiliary series (`mark`, `index`, `funding_rate`, benchmark, `^IRX`, FX, stock daily factors).
+   - Usage-billed sources fail immediately with HTTP 402 `payment_required` and **0** failed run records. AI/script callers: call `market.estimate_fetch` (with cost), confirm and call `market.fetch(billing:"paid", maxCostUsd:...)`, then retry `quant.start_run`.
+   - When a preferred source starts later than requested while a free source is deeper, interactive callers receive `source_depth_conflict`; headless/AI callers use the deeper source with an info note.
+6. **Read results**: `quant.read_run {runId, part}` (`summary`, `results`, `work`, `equity`, `periods`, `rolling`, `longShort`, `trades`, `orders`, `account`, `sectors`, `instruments`, `style`, `costs`, `crisis`, `settings`, `sweep`, `walk_forward`, `monte_carlo`, `lookahead`, `by_year`, `strategy_cost_sensitivity`, `verify_on_ticks`, `materials`, `code`, `chartLayer`) and `quant.read_run_table {runId, table}` (`trades`, `orders`, `fills`, `ledger`, `rebalances`, `daily`, `log`, `cells`, `windows`; `filter` accepts scalar or list values for multi-value matching).
+
+---
+
+## 2. Execution Modes (`run.eventMode`, `run.intrabar`, `run.positionMode`)
+
+| `eventMode` | `data.timeframe` | Primary Callback | Data Source |
+|---|---|---|---|
+| `"bars"` (default) | `"1s"`–`"30s"`, `"1m"`–`"1d"` | `on_bars(ctx, bars)` or `on_bar(ctx, bar)` | Sparse OHLCV bars (never zero-padded) |
+| `"quotes"` | `"quotes"` (or omitted) | `on_tick(ctx, tick)` | Real Bid/Ask top-of-book quote ticks |
+| `"trades"` | `"trades"` (or omitted) | `on_trade(ctx, trade)` | Real executed trade prints |
+
+- **Intrabar precision** (`eventMode="bars"` only): `"ohlc"` (default 4-phase adverse-first), `"magnifier"` (replays finer real bars `run.magnifierTimeframe`), `"tick"` (replays real `run.tickKind` `"quotes"` or `"trades"`).
+- **Real tick coverage guard**: missing or incomplete real tick coverage blocks before run creation (`no_data`, `details.code == "tick_coverage_gap"`) with explicit exits (`fill_missing_ticks`, `shrink_start`, and `switch_to_bars_or_magnifier` in bar mode). Code-selected universes (`universe="code"`) require bar mode and are rejected cleanly in pure-tick mode.
+- **Position modes (`run.positionMode`)**: `"net"` (all 8 markets; supports `target_weight`/`target_value`/`rebalance_weights`), `"dual_side"` (`CRYPTO_PERP` only; separate Long/Short legs), `"ticket"` (`MT5_CFD` only; independent ticket per opening fill).
+
+---
+
+## 3. Native `Strategy` Protocol & `ctx` API
+
+Keep all mutable state on `self` (zero module-level globals). Subclassing `q.Strategy` is optional (duck-typed) and `q.Strategy`, `q.TickView`, `q.TradeTickView`, `q.OrderView` are exported on `talyx_quant`.
 
 ```python
-"""Dual-EMA trend strategy using declarative causal indicators and ctx.* interfaces."""
+"""Dual-EMA trend strategy using unified declarative indicators and ctx.* interfaces."""
 import math
 import talyx_quant as q
 
 
-class DualEmaTrend:
+class DualEmaTrend(q.Strategy):
     def __init__(self):
         self.fast = q.param("fast", 10, min=2, max=200, step=1, label="Fast EMA")
         self.slow = q.param("slow", 30, min=5, max=500, step=1, label="Slow EMA")
 
     def on_start(self, ctx):
-        # Declarative causal indicators: batch-precomputed in backtest with O(1) PIT scaling.
         ctx.indicators.ema("ema_fast", self.fast, field="close")
         ctx.indicators.ema("ema_slow", self.slow, field="close")
 
@@ -47,87 +73,82 @@ class DualEmaTrend:
         ctx.stat("last_fill_price", fill.price)
 
     def on_order_rejected(self, ctx, order):
-        ctx.log(f"Rejected {order.symbol}: {order.reason}")
+        ctx.log(f"Rejected {order.symbol}: {order.reject_reason}", instrument=order.symbol)
 ```
 
-### Lifecycle Callbacks
-- `on_start(self, ctx)`: register declarative causal indicators on `ctx.indicators` and initialize per-instance state.
-- `on_bars(self, ctx, bars)`: multi-instrument time-step callback receiving the full cross-section `bars` (`BarsSlice`) at bar close (Phase 4).
-- `on_bar(self, ctx, bar)`: convenience single-instrument bar callback (`BarView`, called per valid symbol when `on_bars` is not defined).
-- `on_fill(self, ctx, fill)`: invoked when an order fills (`fill.price`, `fill.qty`, `fill.fee`, `fill.tax`, `fill.side`, `fill.tag`, `fill.fill_time_ns`).
-- `on_order_status(self, ctx, order)`: invoked on order state transitions (`OrderStatus`: `OPEN`, `TRIGGERED`, `FILLED`, `PARTIALLY_FILLED`, `CANCELLED`, `EXPIRED`, `UNFILLED_AT_END`).
-- `on_order_rejected(self, ctx, order)`: invoked when market rules reject an order; read `order.reason` (e.g. `t_plus_1_locked`, `limit_up`, `limit_down`, `insufficient_margin`, `halted`).
-- `on_corporate_action(self, ctx, event)`: invoked on ex-date session open before trading so any custom recursive state stored on `self` can be rescaled alongside splits/dividends.
+### Lifecycle & Event Callbacks
 
-### Context Interfaces (`ctx`)
-- **Run & bar metadata**: `ctx.bar_index`, `ctx.now_ns` (current event time in ns), `ctx.open_time_ns`, `ctx.instruments`, `ctx.max_position`, `ctx.params`.
-- **`ctx.indicators` & `ctx.indicator`**:
-  - Register in `on_start`: `ctx.indicators.register(name, kind, window=..., ...)` or helpers `sma`, `ema`, `wma`, `atr`, `rsi`, `roc`, `momentum`, `zscore`, `volatility`, `donchian_high`, `donchian_low`, `volume_sma`, `obv`.
-  - Read in `on_bars`/`on_bar`: `ctx.indicator(name, symbol=None) -> float` (returns `NaN` during warmup; check `math.isfinite`) or `ctx.indicator_row(name) -> np.ndarray` across all `ctx.instruments`.
-- **`ctx.broker`**:
-  - Explicit orders: `market`, `buy`, `sell`, `limit`, `stop_market(symbol, side, qty, trigger_price, ...)`, `take_profit(symbol, side, qty, trigger_price, ...)`, `stop_limit(symbol, side, qty, trigger_price, limit_price, ...)`, `bracket(symbol, side, qty, *, stop_loss=..., take_profit=..., limit_price=..., trigger_basis=...)`, and `oco(symbol, side, qty, *, stop_price=..., take_profit_price=...)`.
-  - High-level sizing & rebalancing: `target_weight(symbol, weight)`, `target_value(symbol, value)`, `rebalance_weights(weights_dict)` (executes reduces before increases).
-  - Closing & order management: `close(symbol, reason=...)`, `close_all(reason=...)`, `cancel(order_or_id)`, `cancel_all(symbol=None)`, `open_orders(symbol=None)`.
-- **`ctx.portfolio`**: `equity`, `cash`, `free_cash`, `cash_by_currency`, `locked_short_proceeds`, `bankrupt`, `bankruptcy_deficit`, `currency`, `positions()` (active `{symbol: Position}` dict), `position(symbol)`, `position_qty(symbol)`, `sellable_qty(symbol)` (respects T+1).
-- **`ctx.history`**: `closes(symbol, n)` (alias `pit_close_window`), `opens`, `highs`, `lows`, `volumes`, `turnovers` — point-in-time dynamic forward-adjusted history $P^{\text{pit}}(s \mid t) = P^{\text{bwd}}_s / M_P(t)$ at each event. `bar.close` is the raw close. Respect the **4 indicator scaling boundaries**:
-  1. **1-homogeneous price indicators** (SMA, EMA, WMA, ATR, Bollinger, Donchian, Slope, MACD): scale by dividing by price multiplier $M_P(t)$.
-  2. **0-homogeneous dimensionless indicators** (RSI, ROC, ADX, CCI, Z-score, Volatility): scale factor is **1** (never divide by $M_P(t)$).
-  3. **Volume indicators** (Volume SMA, OBV): scale using pure-split multiplier $M_V(t)$ only (never mix cash dividends; `turnover` is split-invariant).
-  4. **Non-homogeneous operations** (`log(P)`, `Var(P)`, absolute price thresholds, cross-asset spreads): never $O(1)$-rescaled; compute directly over a `ctx.history` window. Rescale manual recursive variables in `on_corporate_action`.
-- **`ctx.signals`** reads immutable versions. For example, `pick = q.pick("signal", None, kinds=("signal",))` receives a dictionary containing `versionId`. Call `ctx.signals.cross_section("signal")` using the declaration name. Scores must be available, unexpired and members at the decision. Without an expiry a score is valid for its first eligible decision. `latest_timestamp(name)` returns the source availability time in nanoseconds. `get(name, symbol, field=None)` returns `None` for a missing score.
-- **`ctx.plot(name, value, *, pane="price"|"own", style="line", instrument=None)`**: records indicator series (multi-instrument aware; `pane="price"` aligns to the Chart adjustment basis).
-- **`ctx.stat(name, value)`** and **`ctx.log(text, *, kind="Info", instrument=None)`**: recorded in run metrics and logs.
+In bar mode (`eventMode="bars"`), every bar executes on a strict causal 4-phase clock:
+- **Phase 1 (Open)**: ex-date corporate actions (`on_corporate_action`), CN T+1 unlock, queued `nextOpen` fills.
+- **Phase 2 (Intrabar)**: resting limit/stop/trailing-stop fills and intrabar margin checks (`ohlc` / `magnifier` / `tick`).
+- **Phase 3 (Close)**: funding/swap/borrow settlement, `nextClose` fills, mark-to-close equity.
+- **Phase 4 (Strategy)**: advance `ctx.signals` (`availableAt <= closeTime`), invoke `on_bars` / `on_bar`.
 
-### Static Declarations & Pure Helpers (`talyx_quant as q`)
-- Define one class with `on_bars` or `on_bar`. Other callbacks are optional. Use literal names, defaults and options. A declaration at module level or in a callback receives the selected value for that run.
-- `q.param("lookback", 20, min=2, max=250, step=1, unit="bars")`
-- `q.choice("horizon", 5, [1, 5, 10])` keeps numeric choices numeric.
-- `q.pick("signal", None, kinds=("signal",))` accepts a pinned `{"versionId":"..."}` in `params.signal`. You can also bind `libraryInputs` by name to a version ID.
-- `q.table("levels", [{"limit": 0.5}], columns=["limit"])` takes a list of dictionaries with matching columns.
-- Pure stateless helpers: `q.trading_day(moment_ns, timezone=, day_start=)`, `q.rebalance_period_key(day, schedule)`, `q.risk_size(...)`, `q.fit_size(...)`.
+| Callback | Signature | When Invoked |
+|---|---|---|
+| `on_start` | `on_start(self, ctx)` | Once before event 0. Register indicators on `ctx.indicators`, timers (`ctx.schedule_timer`), and aggregated bars (`ctx.subscribe_bars`). |
+| `on_bars` | `on_bars(self, ctx, bars: BarsSlice)` | Bar close (Phase 4) with all valid symbols closing at this timestamp. |
+| `on_bar` | `on_bar(self, ctx, bar: BarView)` | Single-symbol alternative when `on_bars` is omitted. |
+| `on_tick` | `on_tick(self, ctx, tick: TickView)` | Real Bid/Ask quote tick (`bid`, `ask`, `mid`, `spread`, `bid_size`, `ask_size`, `ts_ns`, `time_ms`). Never name `on_quote`. |
+| `on_trade` | `on_trade(self, ctx, trade: TradeTickView)` | Real executed trade print (`price`, `size`, `side`, `ts_ns`, `time_ms`). |
+| `on_timer` | `on_timer(self, ctx, timer_id: int, fire_ns: int)` | Periodic timer from `ctx.schedule_timer(timer_id, interval_ns, first_fire_ns=None)`. |
+| `on_aggregated_bar` | `on_aggregated_bar(self, ctx, timeframe_rank: int, bar: BarView)` | Strictly **after** a higher-TF aggregated bar closes in tick/trade mode (`ctx.subscribe_bars`, `bar.tick_count`). Zero lookahead. |
+| `on_order_accepted` | `on_order_accepted(self, ctx, order: OrderView)` | Order accepted by venue (after `latencyMs` if configured). |
+| `on_order_modified` | `on_order_modified(self, ctx, order: OrderView)` | Pending order modified. |
+| `on_order_cancelled` | `on_order_cancelled(self, ctx, order: OrderView)` | Pending order cancelled (strategy, OCO sibling, TIF expiry, WF handoff). |
+| `on_order_rejected` | `on_order_rejected(self, ctx, order: OrderView)` | Order rejected; inspect `order.reject_reason` / `order.reason` (e.g. `t_plus_1_locked`, `limit_up`, `post_only_would_cross`, `insufficient_margin`, `halted`). |
+| `on_order_status` | `on_order_status(self, ctx, order: OrderView)` | Generic status change (`OrderStatus`: `PENDING`, `OPEN`, `TRIGGERED`, `FILLED`, `PARTIALLY_FILLED`, `CANCELLED`, `REJECTED`, `EXPIRED`, `UNFILLED_AT_END`). |
+| `on_fill` | `on_fill(self, ctx, fill: Fill)` | Immediate fill receipt (`order_id`, `position_id`, `price`, `qty`, `fee`, `tax`, `spread_cost`, `impact_cost`, `fx_rate`, `side`, `tag`, `fill_time_ns`). |
+| `on_corporate_action` | `on_corporate_action(self, ctx, event: dict)` | Ex-date session open before trading so custom `self` state can adjust. |
 
-## 4-Phase Deterministic Bar Clock
+---
 
-At initialization, register indicators with `on_start`. No completed bars are visible yet, so historical windows are empty and indicator reads return NaN. A fixed-quantity order can wait for the first tradable bar. During warm-up only indicator history advances.
+## 4. `ctx.broker` Order & Position API
 
-1. **Phase 1 · Open.** Apply splits and distributions together, unlock eligible lots, settle boundary funding on the previous position, check gap liquidation and existing conditional orders, then execute queued reductions before increases. Fill callbacks use the event price, previous completed history and indicators. A target already reached at this open takes priority over a later stop.
-2. **Phase 2 · Intrabar.** When only OHLC is available, the price path moves first towards the adverse extreme of each held asset, then the opposite extreme, then the close. All price bases follow the same fractional progress through their own ranges. A resting stop, limit, newly activated child or margin crossing only sees the unconsumed path. Cross margin can therefore assume simultaneous adverse prices. A held perpetual requires a mark at every funding event. On a daily bar, 00:00 settles before opening trades. In the absence of timestamped intrabar executions, 08:00 and 16:00 settle on the post-open position before simulated OHLC fills, with a margin check after each debit.
-3. **Phase 3 · Close.** Process queued `nextClose` orders, interest and expiring orders before recording equity. A volume participation limit uses completed volume, shared across the instrument and bar. Market orders with this limit execute at close. Intrabar fills use the close timestamp as their reporting boundary. Exact opens and closes are distinct from chart labels.
-4. **Phase 4 · Decision.** Only complete observations are visible. `ctx.now_ns` is the latest availability time required for this decision. Ordinary orders start on the next eligible bar. The engine rejects overlapping input clocks that cannot be synchronized at bar boundaries.
+- **Market**: `market(symbol, side, qty, *, reduce_only=False, tag="", fill_on=None, position_side=PositionSide.NET, position_id=0, stop_loss=0.0, take_profit=0.0, stop_trigger_basis=None, is_full_close=False)` plus `buy(symbol, qty, **kwargs)` and `sell(symbol, qty, **kwargs)`.
+- **Limit**: `limit(symbol, side, qty, price, *, tif="GTC"|"GFD"|"IOC", reduce_only=False, tag="", oco_group=0, position_side=..., position_id=0, post_only=False, stop_loss=0.0, take_profit=0.0, is_full_close=None)`. With `post_only=True`, orders that would immediately cross are rejected.
+- **Stop / Take-Profit / Stop-Limit / Trailing Stop**:
+  - `stop_market(symbol, side, qty, trigger_price, *, trigger_basis=None, tif="GTC", reduce_only=True, tag="exit:stop", oco_group=0, position_side=..., position_id=0, is_full_close=None)`
+  - `take_profit(symbol, side, qty, trigger_price, *, ...)`
+  - `stop_limit(symbol, side, qty, trigger_price, limit_price, *, ...)`
+  - `trailing_stop(symbol, side, qty, *, trail_offset=0.0, trail_pct=0.0, trigger_basis=None, tif="GTC", reduce_only=True, tag="exit:trailing_stop", oco_group=0, position_side=..., position_id=0, is_full_close=None)` (`trail_offset` absolute distance or `trail_pct` fraction, e.g. `0.02` = 2%).
+- **Bracket & OCO**:
+  - `bracket(symbol, side, qty, *, stop_loss=0.0, take_profit=0.0, stop_limit_price=0.0, trail_offset=0.0, trail_pct=0.0, limit_price=0.0, trigger_basis=None, tag="entry:bracket", fill_on=None, position_side=PositionSide.NET, post_only=False)` — entry with attached OCO stop-loss (fixed, stop-limit via `stop_limit_price`, or trailing stop via `trail_offset`/`trail_pct`) and take-profit bound to the resulting `position_id`.
+  - `oco(symbol, side, qty, *, stop_price, take_profit_price, trigger_basis=None, reduce_only=True, position_side=..., position_id=0, is_full_close=None) -> tuple[Order | None, Order | None]`.
+- **Modify, Query & Cancel**:
+  - `modify_position(position_or_symbol, *, stop_loss=..., take_profit=..., trigger_basis=None, position_side=None) -> bool` — atomically attach, update, or cancel (`None` / `0.0`) SL/TP on an open position (`Position`, `position_id`, or `symbol`). Omit a field to leave it unchanged.
+  - `modify(order_or_id, *, qty=None, limit_price=None, trigger_price=None, stop_loss=None, take_profit=None, trail_offset=None, trail_pct=None) -> bool` (honors `latencyMs`).
+  - `order(order_or_id) -> OrderView | None` — look up any active **or terminal** (`FILLED`/`CANCELLED`/`REJECTED`/`EXPIRED`) order by ID.
+  - `open_orders(symbol=None) -> list[Order]`, `cancel(order_or_id, *, reason="cancelled_by_strategy") -> bool`, `cancel_all(symbol=None, *, reason="cancelled_by_strategy") -> int`.
+- **Close & Net Rebalancing**:
+  - `close_position(position_id, *, qty=None, reason="signal", fill_on=None)` — full or partial close by exact `position_id` (works in all 3 position modes).
+  - `close(symbol, *, reason="signal", fill_on=None, position_side=PositionSide.NET, position_id=0)` and `close_all(symbol=None, *, reason="signal", fill_on=None)`.
+  - `target_value(symbol, value, ...)`, `target_weight(symbol, weight, ...)`, `rebalance_weights(weights, *, close_missing=True)` — **`net` mode only** (raises `ValueError` in `dual_side`/`ticket`); reduces execute before increases.
 
-## Validation and publication
+---
 
-- Validate the grid with `quant.validate_object {mode:"sweep", objectId, axes}`. For the example above, `axes` could be `[{"name":"fast","values":[5,10,15]}]`. Run `quant.start_run {mode:"sweep", objectId, axes}`. Add `ofRunId` to base the sweep on the saved inputs of a completed run from that project.
-- Choose a completed `cell` from `quant.read_run_table {runId, table:"cells"}`. Pass it with the run ID for cell-specific reads, analysis, apply and publication. If only a lightweight result exists, execute `quant.analyze_run {kind:"expand_cell", runId, cell}` and wait for the report. Publish via `quant.publish_snapshot {source:"from_run", runId, cell, name}`. Applying the cell with `quant.manage_run` requires `op:"apply"`, the run ID, cell and current edit baselines. Inspect `commonCodeDiff`, `extraFiles` and `nonTextFiles` for material left unchanged.
-- For walk-forward preflight put `windowType`, `trainMonths`, `testMonths` and optional `warmupBars` in `window` alongside `mode:"walk_forward"`, `objectId` and `axes`. To execute, send the window fields at the top level, e.g. `quant.start_run {mode:"walk_forward", objectId, axes, windowType:"rolling", trainMonths:12, testMonths:3, pickBy:"sharpe"}`. Use `"anchored"` for expanding training.
-- `quant.analyze_run` executes code for `lookahead`, `by_year` and `strategy_cost_sensitivity`. An inconclusive truncation check may indicate short history or nondeterminism. A clean result covers the tested decisions only. `quant.read_run` with `part:"monte_carlo"` simulates trade order from the existing report.
+## 5. `ctx.portfolio`, `ctx.history`, Unified 23 Indicators & Auxiliary Data
 
-`maxPosition` is a fraction of pre-fill equity. It limits absolute single-instrument exposure including the contract multiplier. Reductions remain possible above the cap. Reversals first release the old exposure, then check the new exposure and margin.
-
-Daily risk-free rates enter each training, validation and annual slice independently. Walk-forward windows share one original trading-date anchor. They start flat and close any remaining position through the normal matcher, including fees and execution costs. A blocked exit or a training window with no comparable score stops validation. The published return table contains only the stitched out-of-sample periods. Each row carries its own availability instant.
-
-Sweeps report an estimate of independent trials based on the squared Frobenius norm of the correlation matrix after dropping failed, constant, idle and duplicate paths. The estimate can be unstable in short samples. Sensitivity reruns vary trading costs or starting capital, with financing and funding rates held fixed.
-
-## 6 Market Rules Plugins & 3 Capital Models
-
-- **6 Market Rules**:
-  1. **CN A-shares**: real unadjusted prices, board lot rounding (`min=100, inc=100` mainboard; `min=200, inc=1` STAR; `min=100, inc=1` BSE; full-close odd lots allowed), T+1 lock, daily price limits from Market `terms`, sell-side stamp duty.
-  2. **US Equities**: real unadjusted prices, historical corporate actions & splits, margin/shorting support.
-  3. **HK Equities**: per-stock `board_lot`, 3-tier dynamic tick spread, historical stamp duty from Market `terms`.
-  4. **Crypto Spot**: 24/7 calendar, fractional sizes, full-cash accounting.
-  5. **Linear crypto perpetuals**: 24/7 margin wallet, timestamped funding settlements, optional mark/index trigger series, cross-margin liquidation.
-  6. **FX / Precious Metals (Standard Bars)**: supports public spot symbols (`FX:XAUUSD`, `FX:XAGUSD`) and direct quote pairs where quote currency equals account currency (mid-price fills apply `+/- half_spread`).
-- **3 Capital Models**:
-  1. **Full Cash** (CN A-shares, Crypto Spot).
-  2. **Margin Wallet** (Crypto Perpetuals, FX/Precious Metals).
-  3. **Stock Margin & Short Selling** (US/HK Equities: short proceeds locked from buying power, debit interest on negative cash, borrow fee on `|short_qty| * close` accrued on calendar days, configurable MMR defaults 25% long / 30% short).
-- **Halted / Delisted Rules**: `halted="close"` is not supported; halted instruments mark at last valid price. Delistings settle once the event has been reached using the last valid price (`exit:delisted`).
-- **Whole-Lot Rounding**: both high-level rebalancing and raw share orders round down to valid lot increments automatically (full exits allow odd-lot liquidation).
-
-Use `run.costs` for market-specific costs. Fields ending in `Bps` use basis points (`5` = 0.05%). Fields ending in `Pct` use percent (`5` = 5%). The default risk-free basis is zero. A fixed 4% annual rate uses `run.riskFree` of `{"basis":"fixed","pct":4}`.
-
-US commission defaults to $0.005 per share with a $1 minimum and a 1% cap. An explicit `commissionBps` replaces that schedule, including `0` for no commission. Hong Kong stock stamp duty uses the Market tax period and exemption for each instrument. In HKD it rounds up to the next dollar on the cumulative consideration of an order for the trading day, charging only the increment on a partial fill.
-
-## Runtime Environment
-
-Use Python 3.13. The host provides the base packages. `quant.install_packages` prepares a separate environment for extra packages. Put shared Python helpers in `<userDir>/common`. Runs capture the project, shared files, selected versions and environment at submission. A later edit affects new work. Analysis of an old run needs its recorded environment and dependencies.
+- **`ctx.portfolio`**: `equity`, `cash`, `free_cash`, `cash_by_currency`, `locked_short_proceeds`, `bankrupt`, `bankruptcy_deficit`, `currency`, `position(symbol, position_side=NET, *, position_id=0)`, `position_qty(symbol, position_side=NET)`, `sellable_qty(symbol)` (CN T+1 aware), `position_by_id(position_id)`.
+  - **`positions(symbol=None) -> list[Position]`** (alias `positions_list(symbol=None)`): always returns a **mode-invariant `list[Position]`** across `net`, `dual_side`, and `ticket` modes so switching position mode never breaks iteration.
+- **`ctx.is_warmup`**: `True` during Walk-Forward warmup replay before the active OOS test window.
+- **`ctx.history`** (Point-in-Time dynamic forward-adjusted $P^{\text{pit}}(s \mid t) = P^{\text{bwd}}_s / M_P(t)$, strictly causal, oldest-to-newest NumPy arrays where `[-1]` is current bar):
+  - OHLCV: `closes(sym, n)` (alias `pit_close_window`), `opens`, `highs`, `lows`, `volumes`, `turnovers`.
+  - Bar order flow & spread: `buy_volumes(sym, n)`, `sell_volumes(sym, n)`, `deltas(sym, n)`, `spreads(sym, n)`.
+  - Tick rolling windows (in tick/trade mode): `bids(sym, n)`, `asks(sym, n)` (plus `closes`/`opens`/`highs`/`lows`/`volumes`).
+- **Unified 23 Built-in Indicators (`ctx.indicators`, identical in bar & tick mode)**:
+  Register in `on_start` via `ctx.indicators.<method>(...)` or `ctx.indicators.register(name, kind, ...)` and read in `on_bars`/`on_bar`/`on_tick`/`on_trade` via `ctx.indicator(name, symbol)` (or `ctx.indicator_row(name)`):
+  - **Price-scaled (13)**: `sma`, `ema`, `wma`, `atr`, `bb_mid`, `bb_upper`, `bb_lower`, `donchian_high`, `donchian_low`, `slope`, `macd`, `macd_signal`, `macd_hist`.
+  - **Dimensionless (8)**: `rsi`, `roc`, `momentum`, `adx`, `cci`, `zscore`, `volatility`, `turnover_sma`.
+  - **Volume-scaled (2)**: `volume_sma`, `obv`.
+  - Non-homogeneous formulas (`log_price`, `price_variance`, `price_spread`) cannot use $O(1)$ PIT scaling and must be computed on `ctx.history`. Legacy `ctx.register_stream_indicator` / `ctx.stream_indicator` remain supported aliases in tick mode.
+- **Multi-Timeframe Anti-Lookahead (tick/trade mode)**: call `ctx.subscribe_bars(timeframe_rank, interval_ns, price_basis="mid"|"bid"|"ask"|"last")` in `on_start`; consume completed higher-TF bars strictly after close in `on_aggregated_bar(ctx, timeframe_rank, bar)`.
+- **Order Flow, Derivatives, `derived_value` & Pinned Signals** (strict `knownAt <= ctx.now_ns` / `availableAt <= ctx.now_ns`):
+  - Bar fields: `bar.buy_volume`, `bar.sell_volume`, `bar.delta`, `bar.spread` (`NaN` if unavailable).
+  - Derivatives (`data.extras`): `ctx.funding_rate(sym=None)`, `ctx.open_interest(sym=None)`, `ctx.long_short_ratio(sym=None, *, kind="long_short_account_ratio"|"top_trader_account_ratio"|"top_trader_position_ratio")`, `ctx.taker_volume(sym=None)`.
+  - Custom derived series (`data.derivedSeries`): `ctx.derived(provider, key, symbol=None)`.
+  - Pinned snapshot signals (`q.pick("signal", None, kinds=("signal",))` / `libraryInputs`, works in both bar and tick modes): `ctx.signals.cross_section("signal")`, `ctx.signals.get("signal", symbol)`, `ctx.signals.latest_timestamp("signal")`, `ctx.signals.names()`.
+  - **PIT Fundamentals (`ctx.fundamentals`)**: referencing `ctx.fundamentals` anywhere in `source/` (or setting `data.extras` / `data.rawFinancials`) auto-freezes `financials`, `shares`, `corporate_actions` (520d lookback + `includePrior=True`), and layered reporting FX (missing >60s triggers `fill_too_large`; rerun interactively with `autoFillFinancials=True` for background download). Call `ctx.fundamentals.get(symbol, metric)` for all 37 canonical metrics (`pe_ttm`, `pb_mrq`, `roe_ttm`, `market_cap`, `dividend_yield`, etc.), `ctx.fundamentals.raw(symbol, alias)` for declared `data.rawFinancials` (max 20), or `ctx.fundamentals.snapshot(symbol)` (`math.nan` for non-equities, missing, or stale filings; zero overhead when unused). Control filing-date routing via `data.filingDateMode` (`"strict"` default vs `"statutory_lag"`).
+- **Specs, Plotting & Stateless Helpers**:
+  - `ctx.spec(symbol)`, `ctx.contract_multiplier(symbol)`, `ctx.plot(name, value, pane="price"|"own", style="line"|"step", instrument=None)`, `ctx.stat(name, value)`, `ctx.log(text, kind="Info", instrument=None)`.
+  - `q.trading_day(moment_ns, timezone=, day_start=)`, `q.rebalance_period_key(day, schedule)`, `q.risk_size(risk_pct, equity, stop_distance, price, max_position, multiplier=1.0)`, `q.fit_size(free, price, margin, fee, room=0.01, multiplier=1.0)`.

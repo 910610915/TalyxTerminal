@@ -437,6 +437,7 @@ async def build_get_lists(market, value: dict, workspace_id: str | None) -> dict
                 "15m": _cap_source(m_key, "bars:15m"),
                 "5m": _cap_source(m_key, "bars:5m"),
                 "1m": _cap_source(m_key, "bars:1m"),
+                "1s": _cap_source(m_key, "bars:1s"),
                 "trades": _cap_source(m_key, "trades"),
                 "order_book": _cap_source(m_key, "order_book"),
                 "quotes": _cap_source(m_key, "quotes"),
@@ -461,6 +462,7 @@ async def build_get_lists(market, value: dict, workspace_id: str | None) -> dict
                 "15m": _cap_source(ck, "bars:15m"),
                 "5m": _cap_source(ck, "bars:5m"),
                 "1m": _cap_source(ck, "bars:1m"),
+                "1s": _cap_source(ck, "bars:1s"),
                 "trades": _cap_source(ck, "trades"),
                 "order_book": _cap_source(ck, "order_book"),
                 "funding": _cap_source(ck, "funding_rate"),
@@ -551,18 +553,32 @@ async def resolve_capabilities(market, value: dict) -> dict[str, Any]:
 
 
 async def split_fetch_for_panel(market, value: dict) -> dict[str, Any]:
-    """Split a mixed-market symbol selection into crosstalk-free ``{symbols, data}`` fetch batches."""
+    """Split a mixed-market symbol selection into crosstalk-free ``{symbols, data, billing}`` fetch batches."""
+    from ..jobs import instant
+
     symbols = list(value.get("symbols") or [])
     requested_kinds = list(value.get("data") or [])
     if not symbols or not requested_kinds:
         return {"batches": []}
+    start_ns = instant(value.get("start")) if value.get("start") else None
+    end_ns = instant(value.get("end"), end=True) if value.get("end") else None
+    source_override = str(value.get("source") or "").strip() or None
     records = await _resolve_symbol_records(market, symbols)
-    batches = await in_worker(capabilities.split_fetch_batches, market, records, requested_kinds)
+    batches = await in_worker(
+        capabilities.split_fetch_batches,
+        market,
+        records,
+        requested_kinds,
+        start=start_ns,
+        end=end_ns,
+        source_override=source_override,
+    )
     return {
         "batches": [
             {
                 "symbols": [inst["instrumentId"] for inst in batch["instruments"]],
                 "data": batch["kinds"],
+                "billing": batch.get("billing", "free"),
             }
             for batch in batches
         ]

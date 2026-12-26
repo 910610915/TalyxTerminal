@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
 import { whenText } from "./cells";
 import { columnsFor, sortRows } from "./ObjectsPage";
 import { primaryMetricOf } from "./QuantHome";
-import type { ObjectRow } from "../objects";
+import { percent, type ObjectRow } from "../objects";
 
 const T = Date.UTC(2026, 10, 3);
 const object = (over: Partial<ObjectRow> = {}): ObjectRow => ({
@@ -69,5 +70,22 @@ describe("Quant home and object table helpers", () => {
     ];
     expect(sortRows("signal", rows, { label: "Rank IC", dir: -1 }).map(row => row.id)).toEqual(["b", "a", "c"]);
     expect(sortRows("signal", rows, { label: "Name", dir: 1 }).map(row => row.id)).toEqual(["a", "b", "c"]);
+
+    // E2E sweep regressions: zero-rounded metrics must be neutral (never red/green or "-0.0%"), missing cells render em-dash.
+    expect(percent(-0.0000546, 1)).toBe("0.0%");
+    expect(primaryMetricOf(object({ kind: "allocation", keyNumbers: { totalReturn: -0.0000546 } }))).toEqual({
+      label: "Return",
+      value: "0.0%",
+    });
+    const tinyStrat = object({ kind: "strategy", keyNumbers: { totalReturn: -0.0000546, maxDrawdown: -0.0000546 } });
+    const stratCols = columnsFor("strategy");
+    const retHtml = renderToStaticMarkup(stratCols[0].show(tinyStrat) as JSX.Element);
+    const ddHtml = renderToStaticMarkup(stratCols[2].show(tinyStrat) as JSX.Element);
+    expect(retHtml).toContain("0.0%");
+    expect(retHtml).not.toContain("qv-objects-down");
+    expect(ddHtml).toContain("0.0%");
+    expect(ddHtml).not.toContain("qv-objects-down");
+    const sigMissingHtml = renderToStaticMarkup(columnsFor("signal")[2].show(object({ kind: "signal", keyNumbers: { rankIc: 0.05 } })) as JSX.Element);
+    expect(sigMissingHtml).toContain("—");
   });
 });

@@ -1,6 +1,7 @@
 """@pyne"""
 from pynecore.lib import (
     array,
+    bar_index,
     barstate,
     box,
     close,
@@ -27,7 +28,7 @@ DESCRIPTION = ("Session Volume Profile: each day's volume by price from intrabar
                "the value area and the point of control, drawn from the start of the session.")
 CATEGORY = 'Volume'
 
-def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors):
+def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, colors, loc=xloc.bar_time):
     """Boxes (up and down volume per price row) and the point-of-control line of one range (``colors``: up, down,
     point of control)."""
     top, bottom = max(highs), min(lows)
@@ -58,20 +59,23 @@ def profile(start, end, highs, lows, opens, closes, volumes, rows, value_area, c
             inside += below
     up_color, down_color, poc_color = colors
     width = (end - start) * 0.7
+    by_index = loc == xloc.bar_index
     boxes = []
     for row in range(rows):
         strength = 30 if low_row <= row <= high_row else 70
-        up_right = start + int(width * up[row] / peak)
-        down_right = up_right + int(width * down[row] / peak)
+        up_w = round(width * up[row] / peak) if by_index else int(width * up[row] / peak)
+        down_w = round(width * down[row] / peak) if by_index else int(width * down[row] / peak)
+        up_right = start + up_w
+        down_right = up_right + down_w
         row_bottom, row_top = bottom + row * step, bottom + (row + 1) * step
-        if up[row] > 0:
+        if up[row] > 0 and up_w > 0:
             boxes.append(box.new(start, row_top, up_right, row_bottom, border_color=color.new(up_color, 100),
-                                 bgcolor=color.new(up_color, strength), xloc=xloc.bar_time))
-        if down[row] > 0:
+                                 bgcolor=color.new(up_color, strength), xloc=loc))
+        if down[row] > 0 and down_w > 0:
             boxes.append(box.new(up_right, row_top, down_right, row_bottom, border_color=color.new(down_color, 100),
-                                 bgcolor=color.new(down_color, strength), xloc=xloc.bar_time))
+                                 bgcolor=color.new(down_color, strength), xloc=loc))
     middle = bottom + (poc + 0.5) * step
-    return boxes, [line.new(start, middle, end, middle, xloc=xloc.bar_time, color=poc_color, width=2)]
+    return boxes, [line.new(start, middle, end, middle, xloc=loc, color=poc_color, width=2)]
 
 
 @script.indicator('Session Volume Profile', shorttitle='SVP', overlay=True, max_boxes_count=4000,
@@ -93,8 +97,11 @@ def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
     session_volumes: Persistent[list[float]] = []
     start: Persistent[int] = 0
     end: Persistent[int] = 0
+    start_bar: Persistent[int] = -1
+    end_bar: Persistent[int] = -1
     developing_boxes: Persistent[list] = []
     developing_lines: Persistent[list] = []
+    is_sub_minute = timeframe.in_seconds() < 60
     if timeframe.change("D") or start == 0:
         if session_highs:
             for item in developing_boxes:
@@ -103,24 +110,34 @@ def main(rows: int = input.int(24, "Row size", minval=1, maxval=100),
                 line.delete(item)
             developing_boxes.clear()
             developing_lines.clear()
-            profile(start, end, session_highs, session_lows, session_opens, session_closes, session_volumes, rows,
-                    value_area, (up_volume, down_volume, poc))
+            if is_sub_minute and end_bar > start_bar >= 0:
+                sx, ex, loc = start_bar, end_bar + 1, xloc.bar_index
+            else:
+                sx, ex, loc = start, end, xloc.bar_time
+            profile(sx, ex, session_highs, session_lows, session_opens, session_closes, session_volumes, rows,
+                    value_area, (up_volume, down_volume, poc), loc)
         for values in (session_highs, session_lows, session_opens, session_closes, session_volumes):
             values.clear()
         start = time
+        start_bar = bar_index
     session_highs.extend(highs)
     session_lows.extend(lows)
     session_opens.extend(opens)
     session_closes.extend(closes)
     session_volumes.extend(volumes)
     end = time_close
+    end_bar = bar_index
     if barstate.islast and session_highs:
         for item in developing_boxes:
             box.delete(item)
         for item in developing_lines:
             line.delete(item)
-        boxes, lines = profile(start, end, session_highs, session_lows, session_opens, session_closes,
-                               session_volumes, rows, value_area, (up_volume, down_volume, poc))
+        if is_sub_minute and end_bar > start_bar >= 0:
+            sx, ex, loc = start_bar, end_bar + 1, xloc.bar_index
+        else:
+            sx, ex, loc = start, end, xloc.bar_time
+        boxes, lines = profile(sx, ex, session_highs, session_lows, session_opens, session_closes,
+                               session_volumes, rows, value_area, (up_volume, down_volume, poc), loc)
         developing_boxes.clear()
         developing_boxes.extend(boxes)
         developing_lines.clear()

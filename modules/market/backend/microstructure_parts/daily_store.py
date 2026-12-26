@@ -30,7 +30,7 @@ from ..store import (
     partition_of,
 )
 
-DAILY_CAPABILITIES = frozenset({"trades", "order_book"})
+DAILY_CAPABILITIES = frozenset({"trades", "quotes", "order_book"})
 TRADE_FLUSH_ROWS = 2000
 TRADE_FLUSH_INTERVAL_S = 5.0
 ORDERBOOK_FLUSH_INTERVAL_S = 15.0
@@ -157,10 +157,11 @@ def migrate_monthly_to_daily(store: SeriesStore) -> dict[str, int]:
             new_parts: dict[str, str] = {
                 label: name for label, name in parts.items() if not is_monthly_label(label)
             }
+            part_hashes: dict[str, str] = dict(pointer.get("partHashes") or {})
             stale: list[str] = []
             stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
             part_seq = 0
-            is_trades = key.capability == "trades"
+            is_tick = key.capability in ("trades", "quotes")
 
             for m_label in sorted(monthly_labels):
                 old_name = parts[m_label]
@@ -180,20 +181,24 @@ def migrate_monthly_to_daily(store: SeriesStore) -> dict[str, int]:
                         existing = store._read_part(directory / new_parts[d_label])
                         stale.append(new_parts[d_label])
                         part = (
-                            _merge_ticks(existing, part, "trades")
-                            if is_trades
+                            _merge_ticks(existing, part, key.capability)
+                            if is_tick
                             else bars.merge(existing, part)
                         )
                     else:
-                        part = _dedupe_ticks(part, "trades") if is_trades else bars.sort_unique(part)
+                        part = _dedupe_ticks(part, key.capability) if is_tick else bars.sort_unique(part)
                     part_seq += 1
                     new_name = f"{d_label}.{stamp}.{part_seq}.parquet"
-                    store._write_part(directory / new_name, part, compression_level=3)
+                    part_hashes[new_name] = store._write_part(directory / new_name, part, compression_level=3)
                     new_parts[d_label] = new_name
                 stats["parts_split"] += 1
 
             updated = json.loads(json.dumps(pointer))
             updated["parts"] = new_parts
+            active_names = set(new_parts.values())
+            pruned_hashes = {k: v for k, v in part_hashes.items() if k in active_names}
+            if pruned_hashes:
+                updated["partHashes"] = pruned_hashes
             updated["revision"] = int(updated.get("revision") or 0) + 1
             store._summarize(directory, updated)
             store._commit(key, directory, updated, stale)

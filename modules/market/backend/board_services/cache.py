@@ -103,6 +103,8 @@ class SingleflightCache:
                 "cn_boards", "cn_csi300", "cn_all", "cn_pools", "cn_margin",
                 "cn_lhb", "cn_lhb_seats", "hk_snapshot", "us_breadth",
             ),
+            "twse": ("tw_snapshot", "tw_screener_snapshot", "tw_institutional"),
+            "fugle": ("tw_snapshot", "tw_screener_snapshot"),
             "yfinance": ("us_top",),
         }
         prefixes: tuple[str, ...] = (f"{sid}:", f"crypto:{sid}:")

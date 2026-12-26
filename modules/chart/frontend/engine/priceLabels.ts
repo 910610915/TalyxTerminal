@@ -13,9 +13,33 @@ type Target = Parameters<IPrimitivePaneRenderer["draw"]>[0];
 /** A label at a price; `under` is a box attached below it (the countdown). */
 export interface PriceLabel { price: number; color: string; under?: { text: string } | null }
 
-/** The series' last value in its own colour, as Lightweight Charts would label it. */
-export function lastValueLabel(series: Series): PriceLabel[] {
-  const last = series.lastValueData(true);
+/** Options controlling which bar `lastValueLabel` inspects on a series. */
+export interface LastValueLabelOptions {
+  /** Always read the series' global last value regardless of visibility (used by the main price series). */
+  globalLast?: boolean;
+  /** Logical index of the series' current visible/terminal bar; when the series has no point (`na`) there, no label is shown. */
+  terminalIndex?: number | null;
+  /** Leftmost visible logical index; if `terminalIndex` lies strictly left of the viewport, omit the label. */
+  visibleFrom?: number | null;
+}
+
+/** The series' last value in its own colour, as Lightweight Charts would label it.
+    By default reads the current visible/terminal bar so historical `na` indicator plots never leave ghost labels. */
+export function lastValueLabel(series: Series, options?: LastValueLabelOptions): PriceLabel[] {
+  if (options?.globalLast) {
+    const last = series.lastValueData(true);
+    return last.noData ? [] : [{ price: last.price, color: last.color }];
+  }
+  if (options?.terminalIndex !== undefined && options.terminalIndex !== null) {
+    if (options.visibleFrom !== undefined && options.visibleFrom !== null && options.terminalIndex < Math.ceil(options.visibleFrom)) {
+      return [];
+    }
+    if (typeof series.dataByIndex === "function") {
+      const point = series.dataByIndex(options.terminalIndex, MismatchDirection.None);
+      if (point === null) return [];
+    }
+  }
+  const last = series.lastValueData(false);
   return last.noData ? [] : [{ price: last.price, color: last.color }];
 }
 
@@ -58,17 +82,44 @@ export class PriceLabels {
   /** The space Lightweight Charts gives a label beside its text: the tick and padding on both sides (5 px each at 12 px). */
   private readonly inset: number;
 
-  /** `visibleFrom`: the logical index the visible bars start at; `side`: the main scale's side, where an overlay
-      series' labels are shown; `measure`: the series whose scale and first value a series' value is read against. */
+  /** `visibleFrom`: the logical index the visible bars start at; `visibleTo`: where they end; `lastBarIndex`: the
+      chart's rightmost loaded bar index; `side`: the main scale's side, where an overlay series' labels are shown;
+      `measure`: the series whose scale and first value a series' value is read against. */
   constructor(private readonly fontSize: number, private readonly font: string,
-    private readonly chart: { visibleFrom: () => number | null; side: () => string; measure: (series: Series) => Series }) {
+    private readonly chart: {
+      visibleFrom: () => number | null;
+      visibleTo?: () => number | null;
+      lastBarIndex?: () => number;
+      side: () => string;
+      measure: (series: Series) => Series;
+    }) {
     this.height = Math.ceil(fontSize * 11 / 6);
     this.inset = fontSize / 12 * 5;
   }
 
+  /** Resolve the terminal logical index to check for a non-main series (optional bar offset and computed row count). */
+  terminalIndex(offset = 0, computedCount?: number): LastValueLabelOptions {
+    const visibleFrom = this.chart.visibleFrom();
+    const visibleTo = this.chart.visibleTo?.() ?? null;
+    const lastBar = this.chart.lastBarIndex?.() ?? null;
+    let end: number | null = lastBar;
+    if (computedCount !== undefined) {
+      if (computedCount <= 0) return { terminalIndex: -1, visibleFrom };
+      const lastComputed = computedCount - 1;
+      end = end === null ? lastComputed : Math.min(end, lastComputed);
+    }
+    if (end !== null) end += offset;
+    if (visibleTo !== null) {
+      const visEnd = Math.floor(visibleTo);
+      end = end === null ? visEnd : Math.min(end, visEnd);
+    }
+    return { terminalIndex: end, visibleFrom };
+  }
+
   /** Gives a series its labels on the scale (its own last value label must be off). */
-  attach(series: Series, labels: (series: Series) => PriceLabel[] = lastValueLabel, first = false): SeriesLabels {
-    const owner = new SeriesLabels(this, labels, first);
+  attach(series: Series, labels?: (series: Series) => PriceLabel[], first = false): SeriesLabels {
+    const resolve = labels ?? (shown => lastValueLabel(shown, this.terminalIndex()));
+    const owner = new SeriesLabels(this, resolve, first);
     series.attachPrimitive(owner);
     this.owners.set(series, owner);
     return owner;

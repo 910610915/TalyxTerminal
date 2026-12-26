@@ -78,7 +78,7 @@ def test_settings_carry_their_presentation_and_choices_picks_and_tables_are_decl
     code = ('import talyx_quant as q\n'
             'w = q.param("window", 5, min=1, max=60, step=1, label="Lookback", help="Days back", group="Signal")\n'
             'how = q.choice("how", "rank", [("rank", "Rank"), ("z", "Z-score")], group="Signal", show_if={"window": [5, 10]})\n'
-            'base = q.pick("base", kinds=["factor"], pinned="version")\n'
+            'base = q.pick("base", kinds=["signal"], pinned="version")\n'
             'rows = q.table("weights", [{"name": "a", "weight": 1.0}])\n')
     result = read_parameters(code, "factor.py")
     assert result["errors"] == []
@@ -87,7 +87,7 @@ def test_settings_carry_their_presentation_and_choices_picks_and_tables_are_decl
     assert (by_name["window"]["step"], by_name["window"]["help"], by_name["window"]["group"], by_name["window"]["file"]) == (1, "Days back", "Signal", "factor.py")
     assert by_name["how"]["type"] == "choice" and [entry["value"] for entry in by_name["how"]["options"]] == ["rank", "z"]
     assert by_name["how"]["showIf"] == {"window": [5, 10]}
-    assert (by_name["base"]["type"], by_name["base"]["kinds"], by_name["base"]["pinned"]) == ("pick", ["factor"], "version")
+    assert (by_name["base"]["type"], by_name["base"]["kinds"], by_name["base"]["pinned"]) == ("pick", ["signal"], "version")
     assert by_name["weights"]["type"] == "table"
     check_values(result["parameters"], {"how": "z"})
     with pytest.raises(ValueError, match="one of rank, z"):

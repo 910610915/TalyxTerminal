@@ -29,7 +29,8 @@ function Members({ctx,name,sina}:{ctx:ModuleContext;name:string;sina:boolean}) {
   const [result,setResult]=useState<{rows:{name:string;code:string;change:number|null}[];error?:boolean}>();
   useEffect(()=>{
     let live=true;
-    createClient(ctx).read_research({data:"sectors",market:"CN",sector:sina?"sina:"+name:name,limit:800}).then(page=>{
+    createClient(ctx).read_research({data:"sectors",market:"CN",sector:sina?"sina:"+name:name,limit:800,format:"rows"}).then(page=>{
+      if (!("rows" in page)) throw new Error("Expected inline sector constituents");
       const col=(key:string)=>page.columns.findIndex(c=>c.name===key);
       const rows=page.rows.map(r=>({name:String(r[col("name")]??""),code:String(r[col("code")]??""),change:r[col("pct")]}))
         .filter(r=>r.name).map(r=>({...r,change:typeof r.change==="number"?r.change:null}));

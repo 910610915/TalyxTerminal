@@ -186,6 +186,8 @@ class SavedLayer(Model):
     version: str
     symbol: str
     digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    markerCount: int | None = None
+    hasMarkerFile: bool = False
 
 
 class ChartDocument(Model):

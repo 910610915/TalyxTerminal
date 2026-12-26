@@ -1,4 +1,4 @@
-"""Pydantic output models for all 25 Quant public actions.
+"""Pydantic output models for all 26 Quant public actions.
 
 Key invariants:
 - ``start_run`` (``RunSummary``), ``analyze_run`` (``AnalyzeRunResult``), ``read_run``
@@ -122,12 +122,13 @@ class RunSummary(_Out):
     starred: bool = False
     publishedVersions: list[dict[str, Any]] = []
     reportBuilt: bool = True
+    engineBuildId: str | None = None
     summary: Summary | None = None
 
 
 class AnalyzeRunResult(_Out):
     runId: str
-    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell"]
+    kind: Literal["lookahead", "by_year", "strategy_cost_sensitivity", "expand_cell", "verify_on_ticks"]
     cell: int | None = None
     data: dict[str, Any] = {}
     summary: Summary | None = None
@@ -363,3 +364,27 @@ class PackagesStatusResult(_Out):
     requested: list[str] = []
     installed: list[str] = []
     installing: bool = False
+
+
+class EvaluateFormulasResult(_Out):
+    freezeId: str
+    symbols: int
+    bars: int
+    start: str | None = None
+    end: str | None = None
+    evaluated: int
+    succeeded: int
+    failed: int
+    redundantCount: int = 0
+    returned: int
+    truncated: bool = False
+    sortBy: str
+    topK: int
+    correlationThreshold: float
+    results: list[dict[str, Any]] = []
+    pairwiseCorrelation: dict[str, Any] | None = None
+    pairwiseTruncated: bool = False
+    libraryCompared: list[dict[str, str]] = []
+    libraryComparedCount: int = 0
+    libraryTruncated: bool = False
+    libraryComparedTruncated: bool = False

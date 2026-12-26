@@ -167,7 +167,16 @@ export function Events({
   const openSymbol = (ev: BoardEventRow) => {
     if (!ev.symbol && !ev.instrumentId) return;
     const c = formatRegion(ev);
-    const mkt: MarketCode = c === "CN" ? "CN" : c === "HK" ? "HK" : c === "CRYPTO" ? "CR" : "US";
+    const symU = (ev.symbol || "").trim().toUpperCase();
+    const mkt: MarketCode = c === "CN" || symU.endsWith(".SH") || symU.endsWith(".SZ") || symU.endsWith(".BJ")
+      ? "CN"
+      : c === "HK" || symU.endsWith(".HK")
+        ? "HK"
+        : c === "TW" || symU.endsWith(".TW") || symU.endsWith(".TWO")
+          ? "TW"
+          : c === "CRYPTO"
+            ? "CR"
+            : "US";
     const meta = (ev.meta ?? {}) as { companyName?: string; stockName?: string };
     setOpenInst({
       instrumentId: ev.instrumentId,
@@ -175,6 +184,7 @@ export function Events({
       code: ev.symbol || sanitizePlainText(ev.title),
       name: sanitizePlainText(String(meta.companyName || meta.stockName || ev.symbol || ev.title)),
       market: mkt,
+      ...(mkt === "TW" ? { venue: "TW" } : {}),
       dp: 2,
       sym: mkt === "US" || mkt === "CR",
       crypto: mkt === "CR",

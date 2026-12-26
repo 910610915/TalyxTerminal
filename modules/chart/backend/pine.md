@@ -8,10 +8,9 @@ covers what goes wrong when translating line by line and what PyneCore / TALYX r
 
 - **No source, no conversion.** A protected or invite-only script shows no code: tell the user it
   cannot be brought over. Do not rebuild it from its description.
-- **`strategy()`.** Chart runs indicators. Orders, positions and backtest results do not exist here
-  (`strategy.entry` and the rest do nothing). Say so, and offer to bring over what it draws: write it
-  with `@script.indicator`, keep its plots, turn its entry conditions into plots or
-  `alertcondition`s.
+- **`strategy()`.** Chart runs indicators only (`strategy.entry`, orders, positions, and backtest results do not exist here).
+  - If the user wants to backtest or migrate a trading strategy, read `platform.ai.guide {module:"quant", topic:"migration"}` and build a Quant Strategy instead of stopping at indicators.
+  - If the user only wants the script's visual overlays or alerts on a chart, rewrite it with `@script.indicator`, keep its plots, and turn its entry conditions into plots or `alertcondition`s.
 - **`import user/Lib/1 as lib`.** If you have web search / internet access, proactively search for
   the public library's published source code or official documentation first, and convert it alongside
   the script as a module in the same indicator folder (a multi-file indicator: `main.py` does
@@ -30,6 +29,7 @@ covers what goes wrong when translating line by line and what PyneCore / TALYX r
 | Pine | Here |
 |---|---|
 | `//@version=6` + `indicator("T", "S", overlay=true, format=format.volume, precision=2, max_lines_count=200)` | `"""@pyne"""` first, then `@script.indicator("T", shorttitle="S", overlay=True, ...)` on `def main(...)`; same keyword names |
+| `calc_bars_count=500` (or scripts that only need the latest `N` bars, e.g. SMC / structure / order-block scripts) | Declare `@script.indicator(..., calc_bars_count=N)` directly on `main` (do **not** only guard with `if bar_index >= last_bar_index - N:` inside `main()`). Declaring `calc_bars_count=N` trims both main-bar iteration and `request.security` sub-timeframe warmup (`time_from`) to the recent `N`-bar window |
 | `indicator(timeframe="W")` | **not supported** (fails at runtime); take the higher timeframe with `request.security` |
 | `len = input.int(14, "Length")` | **must** be a parameter default of `main`: `length: int = input.int(14, "Length")` — never inside a function body or at module top-level |
 | `input.color`, `input.enum`, `input.time`, `input.source` | same calls; `input.enum` **must** use `StrEnum` (or string enum values — integer enum values are silently ignored by Chart's settings UI); `input.time` takes UTC ms (0 = empty); always use `input.color(...)`, not bare `input(color.red)` |

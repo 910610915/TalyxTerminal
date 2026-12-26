@@ -20,6 +20,10 @@ export function useReportVisit<T extends HTMLElement = HTMLElement>() {
   useEffect(() => {
     const section = ref.current;
     if (!section) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisited(true);
+      return;
+    }
     const observer = new IntersectionObserver(entries => {
       if (entries.some(entry => entry.isIntersecting)) {
         observer.disconnect();

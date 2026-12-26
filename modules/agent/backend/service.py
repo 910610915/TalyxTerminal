@@ -112,7 +112,9 @@ class AgentService:
     def _event(self, event):
         if event["type"] == "turn" or event["type"] == "card" and event["payload"]["type"] == "approval":
             self.bots.worker.ensure(event["workspaceId"])
-        self.bots.changed(event["workspaceId"])
+        owner = self.store.conversation(event["conversationId"])
+        if owner.get("kind") in {"bot", "group"} or owner.get("botId"):
+            self.bots.changed(event["workspaceId"])
         process = self.ctx.process
         payload = {"conversationId": event["conversationId"], "workspaceId": event["workspaceId"], "seq": event["seq"]}
         process.send({"t": "event", "cap": "agent.conversation_changed"},
@@ -228,14 +230,16 @@ class AgentService:
     def thinking_choice(self, previous, changes):
         """An explicit level is remembered for its model; switching models without one takes that model's remembered level."""
         model_id = changes["modelId"] if "modelId" in changes else previous["modelId"]
+        is_chat = previous.get("kind", "chat") == "chat"
         remembered = self.store.defaults()["modelThinking"]
         if "thinking" in changes and changes["thinking"] is not None:
             if model_id is None:
                 raise ContractError("invalid_input", t("Choose a model before its thinking level"))
             level = thinking_level(self.catalogue.thinking(model_id), changes["thinking"])
-            self.store.configure_defaults({"modelThinking": {**remembered, model_id: level}})
+            if is_chat:
+                self.store.configure_defaults({"modelThinking": {**remembered, model_id: level}})
             return changes
-        if "modelId" in changes and changes["modelId"] != previous["modelId"]:
+        if is_chat and "modelId" in changes and changes["modelId"] != previous["modelId"]:
             # A remembered level the model no longer offers (its model info changed) falls back to the model's default.
             levels = self.catalogue.thinking(model_id)["levels"] if model_id is not None else []
             known = model_id in remembered and remembered[model_id] in levels

@@ -26,7 +26,7 @@ export type Wake =
 
 export type Outcome = "done" | "quiet" | "running" | "waiting" | "failed" | "stopped" | "skipped";
 /** What a run left behind without saying anything: a change or something remembered, each undoable. */
-export interface Effect { id: string; kind: "change" | "memory"; label: string; what?: string; undone?: boolean; reversible?: boolean }
+export interface Effect { id: string; kind: "change" | "memory"; label: string; what?: string; action?: string; undone?: boolean; reversible?: boolean }
 export interface Run { id: string; at: string; wake: Wake; outcome: Outcome; duration: string; cost: string; tokens: string; effects?: Effect[];
   /** A notification about the run that did not go out, and why. */
   notice: { action: string; code: string; message: string } | null }
@@ -97,7 +97,7 @@ export interface Bot {
   section?: string;
   /** Skills picked from the library (by name) and knowledge picked from the knowledge base (by path); none to begin with. */
   skills: string[]; knowledge: string[];
-  model: string; thinking: string; subagents?: boolean; permission: Permission; allowed: string[];
+  model: string; thinking: string; permission: Permission; allowed: string[];
   /** Its own memories live in Agent's memory service (the rail reads them there). */
   memoryOn: boolean;
   /** Experimental self-evolving experience into plain Markdown knowledge files (bots only). */

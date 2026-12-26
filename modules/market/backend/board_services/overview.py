@@ -19,6 +19,7 @@ from .common import (
     _to_yahoo_symbol,
     compute_breadth_buckets,
     filter_liquid_hk_movers,
+    filter_liquid_tw_movers,
     filter_liquid_us_movers,
     overlay_tencent_with_spark_guard,
     x_val,
@@ -43,12 +44,12 @@ class BoardOverviewService:
             else ("", "spot")
         )
         bench_defs = await in_worker(b.get_benchmarks, market, workspace_id)
-        live_tc, live_tc_min, cg_bundle = await self._refresh_overview_sources(
+        live_tc, live_tc_min, live_tw_mis, cg_bundle = await self._refresh_overview_sources(
             market, bench_defs, crypto_venue, crypto_mtype, force=force
         )
         return await in_worker(
             self._build_overview_payload,
-            market, workspace_id, bench_defs, live_tc, live_tc_min, cg_bundle, crypto_venue, crypto_mtype,
+            market, workspace_id, bench_defs, live_tc, live_tc_min, live_tw_mis, cg_bundle, crypto_venue, crypto_mtype,
         )
 
     async def _refresh_overview_sources(
@@ -59,10 +60,11 @@ class BoardOverviewService:
         crypto_mtype: str,
         *,
         force: bool,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]]:
         b = self.board
         live_tc: dict[str, dict[str, Any]] = {}
         live_tc_min: dict[str, dict[str, Any]] = {}
+        live_tw_mis: dict[str, dict[str, Any]] = {}
         cg_bundle: dict[str, Any] = {"bySymbol": {}, "categories": [], "global": None, "attribution": None}
         if market == "a-shares":
             y_syms = [ys for x in bench_defs if (ys := _to_yahoo_symbol(x["symbol"], "CN"))]
@@ -110,6 +112,22 @@ class BoardOverviewService:
                 b._fetch_tencent_batch(hk_pairs),
                 b._fetch_tencent_minute_batch(hk_pairs, force=force),
             )
+        elif market == "tw":
+            y_syms = [ys for x in bench_defs if (ys := _to_yahoo_symbol(x["symbol"], "TW"))]
+            tw_syms = [str(x["symbol"]) for x in bench_defs if x.get("symbol")]
+            tasks = [
+                b.refresh_tw_snapshot_if_stale(wait=(not b._tw_snapshot["rows"] or force), force=force, timeout=15.0),
+                b.refresh_tw_institutional_if_stale(wait=(b._tw_insti_flow is None or force), force=force, timeout=6.0),
+            ]
+            if y_syms:
+                tasks.append(b._fetch_yahoo_spark(y_syms, force=force, wait=True, timeout=4.0))
+            mis_idx: int | None = None
+            if tw_syms:
+                mis_idx = len(tasks)
+                tasks.append(b._tw.fetch_mis_quotes_safe(tw_syms))
+            res = await asyncio.gather(*tasks, return_exceptions=True)
+            if mis_idx is not None and isinstance(res[mis_idx], dict):
+                live_tw_mis = res[mis_idx]
         elif market == "crypto":
             spark_pairs = [(s.partition(":")[0], s.partition(":")[2]) for x in bench_defs if ":" in str(x.get("symbol") or "") for s in (str(x["symbol"]),)]
             await asyncio.gather(
@@ -131,7 +149,7 @@ class BoardOverviewService:
                     "global": cg._global_cache,
                     "attribution": getattr(cg, "descriptor", {}).get("attribution") or "Data provided by CoinGecko",
                 }
-        return live_tc, live_tc_min, cg_bundle
+        return live_tc, live_tc_min, live_tw_mis, cg_bundle
 
     def _build_overview_payload(
         self,
@@ -140,16 +158,19 @@ class BoardOverviewService:
         bench_defs: list[dict[str, Any]],
         live_tc: dict[str, dict[str, Any]],
         live_tc_min: dict[str, dict[str, Any]],
+        live_tw_mis: dict[str, dict[str, Any]],
         cg_bundle: dict[str, Any],
         crypto_venue: str,
         crypto_mtype: str,
     ) -> dict[str, Any]:
         b = self.board
-        benchmarks = self._build_benchmarks(market, bench_defs, live_tc, live_tc_min, crypto_venue, crypto_mtype)
+        benchmarks = self._build_benchmarks(
+            market, bench_defs, live_tc, live_tc_min, live_tw_mis, crypto_venue, crypto_mtype
+        )
         items, mover_pool, map_groups, cap_map_groups, pcts, total_to = self._build_market_items(
             market, bench_defs, cg_bundle, crypto_venue, crypto_mtype
         )
-        breadth = compute_breadth_buckets(pcts, cn_limits=(market == "a-shares"))
+        breadth = compute_breadth_buckets(pcts, ten_pct_limits=(market in ("a-shares", "tw")))
         breadth["turnover"] = total_to if (total_to is not None and total_to > 0) else None
         extra, errors = self._build_market_extra(market, items, cap_map_groups, cg_bundle, crypto_venue, crypto_mtype)
         available_lists = self._build_available_lists(market, workspace_id)
@@ -178,6 +199,7 @@ class BoardOverviewService:
         bench_defs: list[dict[str, Any]],
         live_tc: dict[str, dict[str, Any]],
         live_tc_min: dict[str, dict[str, Any]],
+        live_tw_mis: dict[str, dict[str, Any]],
         crypto_venue: str,
         crypto_mtype: str,
     ) -> list[dict[str, Any]]:
@@ -188,9 +210,19 @@ class BoardOverviewService:
                 crypto_live_by_sym[row_c["symbol"]] = row_c
                 if row_c.get("base"):
                     crypto_live_by_sym.setdefault(row_c["base"], row_c)
+        tw_row_by_sym: dict[str, dict[str, Any]] = {}
+        if market == "tw":
+            for row_t in b._tw_snapshot.get("rows") or b._tw_eod_snapshot.get("rows") or []:
+                tw_row_by_sym[str(row_t.get("symbol") or "").upper()] = row_t
 
         benchmarks: list[dict[str, Any]] = []
-        default_mkt = "CN" if market == "a-shares" else "US" if market == "us" else "HK" if market == "hk" else "FX"
+        default_mkt = (
+            "CN" if market == "a-shares"
+            else "US" if market == "us"
+            else "HK" if market == "hk"
+            else "TW" if market == "tw"
+            else "FX"
+        )
         for bd in bench_defs:
             sym = bd["symbol"]
             if ":" in sym:
@@ -199,12 +231,18 @@ class BoardOverviewService:
             else:
                 iid = b.market.identity.find_code(str(bd.get("market") or default_mkt), sym)
             rec = b.market.identity.record(iid) if iid else None
+            entry_kind = (
+                "spot" if market == "crypto"
+                else "index" if (rec and rec.get("assetClass") == "index")
+                else "equity" if (rec and rec.get("assetClass") in ("equity", "fund"))
+                else str(bd.get("kind") or ("index" if market != "crypto" else "spot"))
+            )
             entry = (
-                {**bd, **b._local_summary(rec, industry=""), "name": bd.get("name") or rec.get("name"), "kind": "index" if market != "crypto" else "spot", "intraday": []}
+                {**bd, **b._local_summary(rec, industry=""), "name": bd.get("name") or rec.get("name"), "kind": entry_kind, "intraday": []}
                 if rec else {
                     **bd, "instrumentId": None, "last": None, "pct": None, "prev": None,
                     "spark": [], "intradaySpark": [], "dailySpark": [], "intraday": [],
-                    "kind": "index" if market != "crypto" else "spot", "closed": not b._market_is_open(market),
+                    "kind": entry_kind, "closed": not b._market_is_open(market),
                 }
             )
             ys = _to_yahoo_symbol(sym, str(bd.get("market") or ("" if market == "crypto" else default_mkt)))
@@ -231,10 +269,48 @@ class BoardOverviewService:
                     entry["prev"] = tc_m["prev"]
                 if tc_m.get("last") is not None and entry.get("last") is None:
                     entry["last"] = tc_m["last"]
+            if market == "tw":
+                self._overlay_tw_benchmark(entry, sym, live_tw_mis, tw_row_by_sym)
             if market == "crypto":
                 self._overlay_crypto_benchmark(entry, sym, crypto_live_by_sym)
             benchmarks.append(entry)
         return benchmarks
+
+    def _overlay_tw_benchmark(
+        self,
+        entry: dict[str, Any],
+        sym: str,
+        live_tw_mis: dict[str, dict[str, Any]],
+        tw_row_by_sym: dict[str, dict[str, Any]],
+    ) -> None:
+        b = self.board
+        sym_u = sym.upper()
+        mis_q = live_tw_mis.get(sym_u)
+        if mis_q:
+            overlay_tencent_with_spark_guard(entry, {
+                "last": mis_q.get("last"),
+                "prevClose": mis_q.get("prevClose"),
+                "changePct": round(float(mis_q["changePercent"]), 2) if mis_q.get("changePercent") is not None else None,
+            })
+            if sym_u == "^TPEX":
+                tpex_s = b._tw.record_tpex_mis_sample(mis_q)
+                if not entry.get("intraday") and tpex_s.get("points"):
+                    entry["intraday"] = tpex_s["points"]
+                    entry["spark"] = tpex_s["spark"]
+                    entry["intradaySpark"] = tpex_s["spark"]
+        if entry.get("last") is None:
+            idx_row = (b._tw_snapshot.get("indices") or b._tw_eod_snapshot.get("indices") or {}).get(sym_u)
+            if idx_row:
+                entry["last"] = idx_row.get("close")
+                entry["prev"] = idx_row.get("prevClose")
+                entry["pct"] = round(float(idx_row["changePercent"]), 2) if idx_row.get("changePercent") is not None else None
+            elif sym_u in tw_row_by_sym:
+                tr = tw_row_by_sym[sym_u]
+                entry["last"] = tr.get("last")
+                entry["prev"] = tr.get("prev")
+                entry["pct"] = tr.get("pct")
+                if not entry.get("instrumentId"):
+                    entry["instrumentId"] = tr.get("instrumentId")
 
     def _overlay_crypto_benchmark(
         self, entry: dict[str, Any], sym: str, crypto_live_by_sym: dict[str, dict[str, Any]]
@@ -273,6 +349,18 @@ class BoardOverviewService:
             mover_pool = filter_liquid_hk_movers(items) or items
             pcts = [r["pct"] for r in items if r.get("pct") is not None]
             return items, mover_pool, b._hk_snapshot["mapGroups"], [], pcts, sum(r.get("turnover") or 0.0 for r in items)
+        if market == "tw" and b._tw_snapshot["rows"]:
+            items = b._tw_snapshot["rows"]
+            mover_pool = filter_liquid_tw_movers(items) or items
+            pcts = [r["pct"] for r in items if r.get("pct") is not None]
+            total_to = b._tw_snapshot.get("marketTurnover")
+            if total_to is None or total_to <= 0:
+                total_to = sum(r.get("turnover") or 0.0 for r in items)
+            map_groups = [
+                {**g, "name": t(g["name"]) if g.get("name") else g.get("name")}
+                for g in b._tw_snapshot["mapGroups"]
+            ]
+            return items, mover_pool, map_groups, [], pcts, total_to
         if market == "a-shares" and b._cn_csi300_snapshot:
             items = [{**r, "instrumentId": r.get("instrumentId") or b.market.identity.find_code("CN", r["code"])} for r in b._cn_csi300_snapshot]
             map_groups = _build_map_groups(items, weight_key="turnover", market=market, is_crypto=False)
@@ -347,7 +435,13 @@ class BoardOverviewService:
         crypto_mtype: str,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[float], float | None]:
         b = self.board
-        m_code = "CN" if market == "a-shares" else "US" if market == "us" else "HK" if market == "hk" else "crypto"
+        m_code = (
+            "CN" if market == "a-shares"
+            else "US" if market == "us"
+            else "HK" if market == "hk"
+            else "TW" if market == "tw"
+            else "crypto"
+        )
         bench_syms = {x["symbol"] for x in bench_defs} | {"000688.SH", "000016.SH", "000905.SH"}
         recs = self._load_csi300_local_recs(bench_syms) if market == "a-shares" else []
         if not recs:
@@ -359,8 +453,19 @@ class BoardOverviewService:
             )
             if m_code in ("CN", "US", "HK"):
                 recs = [r for r in recs if r.get("assetClass") == "equity" and r.get("symbol") not in bench_syms]
+            elif m_code == "TW":
+                recs = [r for r in recs if r.get("assetClass") in ("equity", "fund") and r.get("symbol") not in bench_syms]
         ind_map = b.resolve_industries(recs)
-        items = [b._local_summary(r, industry=ind_map.get(r["instrumentId"], "")) for r in recs]
+        items = [
+            b._local_summary(
+                r,
+                industry=(
+                    ind_map.get(r["instrumentId"], "")
+                    or ("ETFs" if (m_code == "TW" and r.get("assetClass") == "fund") else "")
+                ),
+            )
+            for r in recs
+        ]
         cap_map_groups: list[dict[str, Any]] = []
 
         if m_code == "crypto":
@@ -372,7 +477,14 @@ class BoardOverviewService:
             map_groups = _build_us_sp500_map_groups(sp_local or items)
         else:
             mover_pool = items
-            map_groups = _build_map_groups(items, weight_key="turnover", market=market, is_crypto=False)
+            map_groups = _build_map_groups(
+                items, weight_key="turnover", market=market, is_crypto=False, localize_default=(m_code != "TW")
+            )
+            if m_code == "TW":
+                map_groups = [
+                    {**g, "name": t(g["name"]) if g.get("name") else g.get("name")}
+                    for g in map_groups
+                ]
 
         pcts = [r["pct"] for r in items if r.get("pct") is not None]
         return items, mover_pool, map_groups, cap_map_groups, pcts, sum(r.get("turnover") or 0.0 for r in items)
@@ -478,6 +590,14 @@ class BoardOverviewService:
         elif market == "hk":
             if (msg_hk := b._localized_error("hk_snapshot")):
                 errors["hk_snapshot"] = msg_hk
+        elif market == "tw":
+            extra["snapshotMode"] = b._tw_snapshot.get("snapshotMode")
+            extra["tradeDate"] = b._tw_snapshot.get("tradeDate")
+            extra["settledExchanges"] = b._tw_snapshot.get("settledExchanges") or []
+            extra["institutionalFlow"] = b._tw_insti_flow
+            for k_err in ("tw_snapshot", "tw_institutional"):
+                if (msg := b._localized_error(k_err)):
+                    errors[k_err] = msg
         elif market == "crypto":
             extra["scopes"] = b._crypto_scopes()
             extra["activeScope"] = f"{'perp' if crypto_mtype == 'swap' else 'spot'}:{crypto_venue}"
@@ -496,14 +616,20 @@ class BoardOverviewService:
 
     def _build_available_lists(self, market: str, workspace_id: str | None) -> list[dict[str, Any]]:
         b = self.board
-        mkt_tag = "CN" if market == "a-shares" else "US" if market == "us" else "HK" if market == "hk" else "crypto"
+        mkt_tag = (
+            "CN" if market == "a-shares"
+            else "US" if market == "us"
+            else "HK" if market == "hk"
+            else "TW" if market == "tw"
+            else "crypto"
+        )
         presets = [{"id": p["id"], "name": t(p["name"]), "section": t("Lists")} for p in OFFICIAL_PRESETS if p["market"] == mkt_tag]
         user_screens = [{"id": sc["id"], "name": sc["name"], "section": t("My screens")} for sc in (b.market.screens.all(workspace_id) if workspace_id else [])]
         user_watchlists = [{"id": wl["id"], "name": wl["name"], "section": t("My watchlists")} for wl in b.market.watchlists.all()]
         return [*presets, *user_screens, *user_watchlists]
 
     async def market_breadth(self, market: str = "a-shares", *, force: bool = False) -> dict[str, Any]:
-        mkt_norm = {"CN": "a-shares", "US": "us", "HK": "hk", "CR": "crypto"}.get(market.upper(), market.lower())
+        mkt_norm = {"CN": "a-shares", "US": "us", "HK": "hk", "TW": "tw", "CR": "crypto"}.get(market.upper(), market.lower())
         ov = await self.board.overview({"market": mkt_norm, "force": force}, None)
         br = ov.get("breadth") or {}
         return {

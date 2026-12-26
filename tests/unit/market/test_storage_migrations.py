@@ -449,7 +449,7 @@ def test_csv_import_utf8_negative_volume_backward_history_and_gaps(tmp_path):
 
         # Non-UTF8 file gives clean localized message (no raw Python codec error).
         (folder / "BAD.csv").write_bytes(b"\xff\xfe\x00\x00invalid")
-        parsed_bad = await market.write_data._parse(str(folder / "BAD.csv"), {}, read_bytes)
+        parsed_bad = (await market.write_data.scan([str(folder / "BAD.csv")], {}, read_bytes))[0]
         assert parsed_bad["problem"] == "File is not readable UTF-8 text"
 
         # Negative volume row is rejected.
@@ -501,7 +501,10 @@ def test_rename_spans_same_day_actions_sec_10q_and_p2_invariants(tmp_path):
         {"accn": "0001-25-0001", "form": "10-Q", "fp": "Q2", "end": "2024-09-28", "filed": "2025-05-02", "val": 340e9},
     ]}}}}}
     sec_rows = sec.facts_rows(sec_data)
-    assert len(sec_rows) == 1 and sec_rows[0]["value"] == "350000000000"
+    assert {r["metric"]: r["value"] for r in sec_rows} == {
+        "total_assets_mrq": "350000000000",
+        "raw:sec:us-gaap:Assets": "350000000000",
+    }
 
     # M-P2-10, M-P2-11, M-P2-12, UD-M2:
     assert "e" not in coingecko._decimal(1.23e-7).lower()

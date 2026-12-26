@@ -12,7 +12,6 @@ import {
   lookaheadPlainText,
   normalizeSignalRunRow,
   normalizeSignalRunSummary,
-  shouldAutoExpandSignalRuns,
   SIGNAL_MODES,
   signalApi,
   signalDiffEntries,
@@ -33,14 +32,30 @@ describe("Signal Research 4-mode logic & projections", () => {
     expect(SIGNAL_MODES.map(signalModeLabel)).toEqual(["Formula", "Multi-factor", "Tabular ML", "Code"]);
   });
 
-  it("enforces Runs dock auto-expand rule (collapsed at <=1 run, expanded at >=2)", () => {
-    expect(shouldAutoExpandSignalRuns(0, null)).toBe(false);
-    expect(shouldAutoExpandSignalRuns(1, null)).toBe(false);
-    expect(shouldAutoExpandSignalRuns(2, null)).toBe(true);
-    expect(shouldAutoExpandSignalRuns(5, null)).toBe(true);
-    // Respects explicit user collapse/expand toggle
-    expect(shouldAutoExpandSignalRuns(4, false)).toBe(false);
-    expect(shouldAutoExpandSignalRuns(1, true)).toBe(true);
+  it("parses backend timeframe CapabilityOption entries from readOptions", async () => {
+    const call = vi.fn(async () => ({
+      mode: "formula",
+      effective: { run: {}, params: {} },
+      modes: SIGNAL_MODES,
+      operators: ["CSRank"],
+      operatorSpecs: [],
+      fields: ["$close"],
+      alpha158Count: 157,
+      returnClocks: ["close_to_close"],
+      algorithms: ["ridge"],
+      minNames: 3,
+      parameters: [],
+      codeErrors: [],
+      timeframes: [
+        { id: "1h", enabled: false, disabled: true, reason: "Index members use daily bars." },
+        { id: "1d", enabled: true, disabled: false, reason: null },
+      ],
+    }));
+    const opts = await signalApi({ actions: { call } } as unknown as ModuleContext).readOptions("sig_1");
+    expect(opts.timeframes).toEqual([
+      { id: "1h", enabled: false, disabled: true, reason: "Index members use daily bars." },
+      { id: "1d", enabled: true, disabled: false, reason: null },
+    ]);
   });
 
   it("returns 6 common tabs by default and 7th conditional windows tab for multi-factor / ML runs", () => {
@@ -311,6 +326,22 @@ describe("Signal Research 4-mode logic & projections", () => {
     expect(res.valid).toBe(true);
     expect(res.warnings).toHaveLength(1);
     expect(res.warnings[0].message).toContain("$vwap");
+    expect(call.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      "quant.validate_object",
+      { mode: "formula", formula: "CSRank($vwap)", objectId: "obj_1" },
+    ]);
+
+    // Clearing the last rawFinancials entry explicitly sends rawFinancials: [] (prevents stale saved alias race)
+    await signalApi({ actions: { call } } as unknown as ModuleContext).validateFormula("CSRank($raw_fin.gone)", "obj_1", []);
+    expect(call.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      "quant.validate_object",
+      { mode: "formula", formula: "CSRank($raw_fin.gone)", objectId: "obj_1", rawFinancials: [] },
+    ]);
+    await signalApi({ actions: { call } } as unknown as ModuleContext).validateFormula("CSRank($raw_fin.gone)", "obj_1", null);
+    expect(call.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      "quant.validate_object",
+      { mode: "formula", formula: "CSRank($raw_fin.gone)", objectId: "obj_1", rawFinancials: [] },
+    ]);
 
     expect(TABULAR_ML_HYPERPARAMS.lightgbm.map(h => h.key)).toContain("n_estimators");
     expect(TABULAR_ML_HYPERPARAMS.xgboost.map(h => h.key)).toContain("max_depth");
@@ -322,14 +353,22 @@ describe("Signal Research 4-mode logic & projections", () => {
     const rows = flattenSignalSettings({
       returnClock: "next_open_to_next_open",
       extremes: "mad3",
+      holding: 5,
+      delay: 1,
+      costBps: 5,
+      borrowPct: 0.3,
       filters: { halted: true, newListingDays: 60 },
       hyperparams: { learning_rate: 0.05 },
     });
     expect(rows).toEqual([
       ["Return clock", "Next open → Next open"],
       ["Extremes", "MAD × 3"],
+      ["Holding", "5 bars"],
+      ["Delay", "1 bars"],
+      ["Trade cost", "5 bps"],
+      ["Short borrow", "0.3%"],
       ["Exclude halted bars", "On"],
-      ["Min listing age", "60"],
+      ["Min listing age", "60d"],
       ["Learning rate", "0.05"],
     ]);
 

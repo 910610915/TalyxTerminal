@@ -246,6 +246,120 @@ table.fx-g tr[data-selected] td:first-child {
   margin: 0;
 }
 
+.qx-intercept-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+  font-size: var(--tx-size-sm);
+}
+
+.qx-intercept-body > p {
+  margin: 0;
+  white-space: normal;
+}
+
+.qx-intercept-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+  padding: var(--tx-space-2);
+  background: var(--tx-bg);
+  border-radius: var(--tx-radius-sm);
+}
+
+.qx-intercept-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  font-size: var(--tx-size-xs);
+}
+
+.qx-statutory-note {
+  padding: var(--tx-space-1) var(--tx-space-3);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading-note);
+}
+
+.qx-raw-fin {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+  padding: var(--tx-space-1) var(--tx-space-3) var(--tx-space-1-half);
+}
+
+.qx-raw-fin-toggle {
+  justify-content: space-between;
+  width: 100%;
+}
+
+.qx-raw-fin-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1-half);
+  padding-top: var(--tx-space-1);
+}
+
+.qx-raw-fin-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+}
+
+.qx-raw-fin-item {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  min-width: 0;
+  font-size: var(--tx-size-xs);
+}
+
+.qx-raw-fin-alias {
+  flex: none;
+}
+
+.qx-raw-fin-metric {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qx-raw-fin-add {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-1);
+}
+
+.qx-raw-fin-err {
+  margin: 0;
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading-note);
+}
+
+.qx-spec-footnotes {
+  margin: var(--tx-space-2) var(--tx-space-3) 0;
+  padding-top: var(--tx-space-2);
+  border-top: var(--tx-hairline) solid var(--tx-line);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-2);
+}
+
+.qx-spec-footnotes-head {
+  color: var(--tx-text-3);
+  margin-bottom: var(--tx-space-1);
+}
+
+.qx-spec-footnotes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-half);
+}
+
 @container qx (max-width: 620px) {
   .fx-head {
     height: auto;

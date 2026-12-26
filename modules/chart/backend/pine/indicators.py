@@ -12,6 +12,7 @@ import ast
 import asyncio
 import hashlib
 import shutil
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from ..derived_native import (
     derived_definition,
     is_derived_indicator,
 )
-from ..feeds import Feed, Hub, ProjectedFeed
+from ..feeds import Feed, Hub, ProjectedFeed, is_feed_historical
 from ..marketdata import market_timeframe
 from ..orderflow import (
     NativeInstance,
@@ -39,9 +40,9 @@ from ..orderflow import (
 )
 from . import signals as pine_signals
 from . import visible
-from .engine import Definition, Instance, PineEngine, series_unavailable
+from .engine import Definition, Instance, PineEngine, pool_size, series_unavailable
 from .history import FIELDS as PINE_FIELDS
-from .symbols import split_symbol
+from .symbols import iter_project_py_files, split_symbol
 
 BUILTIN = Path(__file__).parents[1] / "builtin"
 INTRABARS = 200_000  # bars a request.security feed holds at most: TradingView's lower-timeframe limit
@@ -77,6 +78,7 @@ class Catalog:
         self.engine, self.user_dir = engine, user_dir
         user_dir.mkdir(parents=True, exist_ok=True)  # Chart declares it to Developer: it exists from the start
         self.described: dict[tuple[str, str, str], dict] = {}
+        self._inflight: dict[tuple[str, str, str], asyncio.Task[dict]] = {}
 
     def definition(self, ref: dict) -> Definition:
         if is_native_builtin(ref):
@@ -92,7 +94,7 @@ class Catalog:
         if not path.is_relative_to(self.user_dir.resolve()):
             raise ContractError("not_found", t("No indicator {id}", id=ref['id']))
         if path.is_dir():
-            files = [item for item in path.rglob("*.py") if "__pycache__" not in item.parts]
+            files = iter_project_py_files(path)
             return Definition(digest=digest_of(files, path), path=path / "main.py", root=path)
         if path.suffix == ".py" and path.is_file():
             return Definition(digest=digest_of([path], path.parent), path=path)
@@ -153,42 +155,99 @@ class Catalog:
                 if path.suffix == ".py" or path.is_dir() and (path / "main.py").is_file()]
         return builtin + user
 
+    def _static_metadata(self, definition: Definition) -> tuple[dict, bool, bool, list[str]]:
+        try:
+            constants = constants_of(definition.path)
+        except (SyntaxError, UnicodeDecodeError, ValueError, OSError):
+            constants = {"description": "", "category": "Other", "alertConditions": []}
+        code_channels = list(
+            pine_signals.extract_channel_literals(
+                definition.digest,
+                definition.path,
+                definition.root,
+                include_input_defaults=False,
+            )
+        )
+        return constants, self.reads_view(definition), self.reads_signals(definition), code_channels
+
+    async def _describe_uncached(self, ref: dict, definition: Definition, key: tuple[str, str, str]) -> dict:
+        reply = await self.engine.describe(definition)
+        base = {"source": ref["source"], "id": ref["id"], "digest": definition.digest}
+        if "ok" in reply:   # code that failed to load may not even parse: only loaded code is read for these
+            constants, visible_range, reads_signals, code_channels = await asyncio.to_thread(
+                self._static_metadata, definition
+            )
+            entry = {
+                **base,
+                "visibleRange": visible_range,
+                "readsSignals": reads_signals,
+                "codeSignalChannels": code_channels,
+                **constants,
+                **reply["ok"],
+                "error": None,
+                "line": None,
+            }
+            self.described[key] = entry
+            return entry
+        entry = {
+            **base,
+            "visibleRange": False,
+            "readsSignals": False,
+            "codeSignalChannels": [],
+            "description": "",
+            "category": "Other",
+            "alertConditions": [],
+            "title": ref["id"],
+            "shortTitle": ref["id"],
+            "overlay": False,
+            "inputs": [],
+            "error": reply["error"],
+            "line": reply["line"],
+        }
+        # Never poison the digest cache with transient worker/timeout failures.
+        if not reply.get("transient"):
+            self.described[key] = entry
+        return entry
+
     async def describe(self, ref: dict) -> dict:
         if is_native_builtin(ref):
             return native_catalog_entry(ref)
-        definition = self.definition(ref)
+        definition = await asyncio.to_thread(self.definition, ref)
         key = (ref["source"], ref["id"], definition.digest)
         cached = self.described.get(key)
-        if cached is None:
-            reply = await self.engine.describe(definition)
-            base = {"source": ref["source"], "id": ref["id"], "digest": definition.digest}
-            if "ok" in reply:   # code that failed to load may not even parse: only loaded code is read for these
-                try:
-                    constants = constants_of(definition.path)
-                except (SyntaxError, UnicodeDecodeError, ValueError):
-                    constants = {"description": "", "category": "Other", "alertConditions": []}
-                code_channels = list(
-                    pine_signals.extract_channel_literals(
-                        definition.digest,
-                        definition.path,
-                        definition.root,
-                        include_input_defaults=False,
-                    )
-                )
-                cached = {**base, "visibleRange": self.reads_view(definition),
-                          "readsSignals": self.reads_signals(definition),
-                          "codeSignalChannels": code_channels, **constants,
-                          **reply["ok"], "error": None, "line": None}
-            else:
-                cached = {**base, "visibleRange": False, "readsSignals": False, "codeSignalChannels": [],
-                          "description": "", "category": "Other",
-                          "alertConditions": [], "title": ref["id"], "shortTitle": ref["id"], "overlay": False,
-                          "inputs": [], "error": reply["error"], "line": reply["line"]}
-            self.described[key] = cached
-        return cached
+        if cached is not None:
+            return cached
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(self._describe_uncached(ref, definition, key))
+            self._inflight[key] = task
+
+            def _cleanup(done: asyncio.Task[dict], k: tuple[str, str, str] = key) -> None:
+                if self._inflight.get(k) is done:
+                    del self._inflight[k]
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def entries(self) -> list[dict]:
-        return [await self.describe(ref) for ref in self.refs()]
+        refs = await asyncio.to_thread(self.refs)
+        sem = asyncio.Semaphore(max(2, pool_size(())))
+
+        async def _one(ref: dict) -> dict | None:
+            async with sem:
+                try:
+                    return await self.describe(ref)
+                except FileNotFoundError:
+                    return None
+                except ContractError as error:
+                    if error.code == "not_found":
+                        return None
+                    raise
+
+        results = await asyncio.gather(*(_one(ref) for ref in refs))
+        return [entry for entry in results if entry is not None]
 
 
 def pine_bar(columns: dict, index: int) -> dict:
@@ -236,7 +295,7 @@ class PineLink:
             forming,
             whole=raw.whole.is_set(),
             replay=replay,
-            historical=bool(getattr(raw, "has_more_after", False) or getattr(raw, "_historical", False)),
+            historical=is_feed_historical(raw),
             forming_seq=getattr(feed, "forming_seq", None) if not feed.projected and feed.forming is not None else None,
             end=replay_end,
         )
@@ -353,7 +412,7 @@ class Pins:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(definition.path, target)
             else:
-                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                sources = iter_project_py_files(definition.root)
                 for source in sources:
                     target = staging / source.relative_to(definition.root)
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -366,7 +425,7 @@ class Pins:
                 shutil.copyfile(definition.path, tmp)
                 tmp.replace(expected.path)
             else:
-                sources = [item for item in definition.root.rglob("*.py") if "__pycache__" not in item.parts]
+                sources = iter_project_py_files(definition.root)
                 for source in sources:
                     target = copy / source.relative_to(definition.root)
                     if target.exists():
@@ -406,10 +465,16 @@ class Indicators:
     def __init__(self, engine: PineEngine, catalog: Catalog, hub: Hub):
         self.engine, self.catalog, self.hub = engine, catalog, hub
         self.links: dict[str, PineLink] = {}
+        self.warm_grace = 44.0
+        self.warm_max = 8
+        self._warm_links: OrderedDict[str, tuple[PineLink, asyncio.TimerHandle]] = OrderedDict()
         self.native = NativeOrderFlowManager()
         self.derived = NativeDerivedManager(hub.market)
         engine.supply = self.supply
         engine.supply_scoped = self.supply_scoped
+        add_evict = getattr(hub, "add_warm_evict_listener", None)
+        if callable(add_evict):
+            add_evict(self.evict_warm_key)
 
     def supply(self, symbol: str, timeframe: str, start: int | None) -> Callable[[], None]:
         task = asyncio.ensure_future(self.follow_secondary(symbol, timeframe, start))
@@ -477,6 +542,10 @@ class Indicators:
                     instrument, = await market.records([lookup])
                     if derived and derived[1] in PRICE_SUFFIXES and instrument["marketType"] not in ("swap", "future"):
                         raise ContractError("unsupported", t("Market has mark and index prices for futures and perpetual contracts only"))
+                    if derived and derived[1] in PRICE_SUFFIXES:
+                        from vocabulary.identity import is_sub_minute_timeframe
+                        if is_sub_minute_timeframe(series_timeframe):
+                            raise ContractError("unsupported", t("Mark and index prices are available on 1m and longer timeframes only"))
                     if points:  # Market's open interest or funding as bars (derived.py); it fails through ``failed``
                         feed = PointsFeed(market, instrument, derived[1], series_timeframe, failed,
                                           start_ms=start, end_ms=end)
@@ -527,6 +596,9 @@ class Indicators:
                                     problem.get("message") or t("That didn't go through"), execution="failed")
             return await self.derived.attach(feed, ref, params, listener)
         definition = definition or self.catalog.definition(ref)
+        warm_link = self._warm_links.pop(feed.key, None)
+        if warm_link is not None:
+            warm_link[1].cancel()
         link = self.links.get(feed.key)
         if link is None:
             if not await feed.wait_ready():
@@ -552,16 +624,86 @@ class Indicators:
             return
         await self.engine.retry_instance(instance)
 
-    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance, listener: Callable[[dict], None]) -> None:
+    def evict_warm_key(self, key: str) -> None:
+        """Drop any warm-cached link and warm engine instances bound to feed ``key``."""
+        entry = self._warm_links.pop(key, None)
+        if entry is not None:
+            link, handle = entry
+            handle.cancel()
+        else:
+            link = self.links.get(key)
+        self.engine.evict_warm_for_series(key)
+        if link is not None and link.users == 0 and self.links.get(key) is link:
+            del self.links[key]
+            link.close()
+
+    def evict_warm_instrument(self, instrument_id: str) -> None:
+        """Drop warm links & instances for ``instrument_id`` when switching away from that instrument."""
+        targets = [
+            key for key, (link, _h) in list(self._warm_links.items())
+            if link.feed.instrument.get("instrumentId") == instrument_id
+        ]
+        for key in targets:
+            self.evict_warm_key(key)
+
+    def evict_warm_digest(self, digest: str) -> None:
+        """Drop warm engine instances whose definition digest matches ``digest``."""
+        self.engine.evict_warm_matching(lambda inst: inst.definition.digest == digest)
+
+    def evict_warm_user_indicators(self) -> None:
+        """Drop warm engine instances for user indicators whenever source files on disk are reloaded."""
+        user_root = self.catalog.user_dir.resolve()
+
+        def _is_user(inst: Instance) -> bool:
+            if inst.definition.root is not None:
+                return True
+            try:
+                return inst.definition.path.resolve().is_relative_to(user_root)
+            except OSError:
+                return False
+
+        self.engine.evict_warm_matching(_is_user)
+
+    def flush_warm(self) -> None:
+        """Immediately tear down every warm link and warm engine instance (e.g. workspace/app shutdown)."""
+        self.engine.flush_warm()
+        for key in list(self._warm_links):
+            self.evict_warm_key(key)
+
+    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance,
+               listener: Callable[[dict], None], *, keep_warm: bool = False) -> None:
         if isinstance(instance, NativeInstance):
             self.native.detach(instance, listener)
             return
         if isinstance(instance, NativeDerivedInstance):
             self.derived.detach(instance, listener)
             return
-        self.engine.detach(instance, listener)
+        self.engine.detach(instance, listener, keep_warm=keep_warm)
         link = self.links[feed.key]
         link.users -= 1
         if link.users == 0:
+            raw = feed.raw
+            eligible = (
+                keep_warm
+                and self.warm_grace > 0
+                and self.warm_max > 0
+                and "@" not in feed.key
+                and not is_feed_historical(raw)
+                and not getattr(raw, "replay", False)
+            )
+            if eligible:
+                prev = self._warm_links.pop(feed.key, None)
+                if prev is not None:
+                    prev[1].cancel()
+                handle = asyncio.get_running_loop().call_later(self.warm_grace, self.evict_warm_key, feed.key)
+                self._warm_links[feed.key] = (link, handle)
+                while len(self._warm_links) > self.warm_max:
+                    old_key, (_old_link, old_handle) = self._warm_links.popitem(last=False)
+                    old_handle.cancel()
+                    self.evict_warm_key(old_key)
+                return
+            prev = self._warm_links.pop(feed.key, None)
+            if prev is not None:
+                prev[1].cancel()
             del self.links[feed.key]
             link.close()

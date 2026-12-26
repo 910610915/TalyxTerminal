@@ -49,6 +49,7 @@ def main(length: int = input.int(50, "Length", minval=1)):
 
 - Start the file with `"""@pyne"""`. Helper modules that use series values (`close[1]`, `ta.*`) need it too; plain Python helpers do not.
 - `@script.indicator(title, shorttitle=..., overlay=...)` declares it (`overlay=True` draws on price, `False` in its own pane; `scale=scale.none` hides its scale at the pane's bottom fifth). Do not pass `timeframe=...` here — use `request.security` instead.
+- **Performance (`calc_bars_count`)**: If an indicator (such as SMC / order-block / multi-timeframe structure scripts) only needs the latest `N` bars rather than all 10,000 bars, declare `@script.indicator(..., calc_bars_count=N)` instead of only writing `if bar_index >= last_bar_index - N:` inside `main()`. Declaring `calc_bars_count=N` lets Chart skip earlier main bars and start `request.security` sub-timeframe warmup from the recent `N`-bar window.
 - All `input.*` calls **must** be default values of `def main(...)` parameters, never statements in function bodies or at module top-level. `input.enum` must use `StrEnum` (string values).
 - `DESCRIPTION` and `CATEGORY` are optional metadata shown in the indicator library.
 - `alertcondition(condition, title="Literal Title")` directly in `main.py` exposes alert triggers.
@@ -113,7 +114,7 @@ sentiment = request.security(syminfo.tickerid + "@assetfeed/sentiment", "1D", cl
 fear_greed = request.security("@assetfeed/fear_greed", "1D", close)
 ```
 
-External `derived_value` points align to chart bars with strict no-lookahead backward step-hold (`point.time <= bar.closeTime`). When a metric has `live: "none"`, Market serves historical points stably (`history_only`) without error. To plot an external metric directly in a subpane without writing any script, attach it as a chart indicator with `source: "derived"` and `id: "<provider>:<key>"`.
+External `derived_value` points align to chart bars with strict no-lookahead backward step-hold (`point.time <= bar.closeTime`). When a metric has `live: "none"`, Market serves historical points stably (`history_only`) without error. To plot an external metric directly in a subpane without writing any script, attach it as a chart indicator with `source: "derived"` and `name: "<provider>:<key>"`.
 
 ### External signals (`pynecore.lib.signals`)
 
@@ -134,7 +135,6 @@ Platform external signal channels (configured in **Settings → External Signals
 - **Live & replay semantics**: new signals trigger targeted single-instance refreshes (coalesced during closed-market bursts) without disturbing other indicators; bar replay injects only historical signals with `eventTime <= replay.at` and steps incrementally without live pushes.
 - **Caveats**:
   - **Alerts**: indicators that read external signals run on charts and `chart.read_data` only (not Chart alerts; use Agent Bots subscribed to `platform.signals.events` for automated signal workflows).
-  - **`@script.strategy`**: real-time forming-bar signal reactions require `calc_on_every_tick=True` in `@script.strategy(...)`; otherwise strategies evaluate on bar close only.
   - **`chart.read_data`**: returns numeric `plot(...)` columns only (not `label.new` drawings). Emit a `display=display.data_window` plot (for example, signal count or direction) when agents or scripts inspect your indicator via `read_data`.
   - **Label hover tooltips**: set `behind_chart=False` and raise `max_labels_count` (e.g. `500`) in `@script.indicator(...)`, and pass `tooltip="..."` to `label.new(...)` to show multi-line detail cards on hover across main and sub panes.
 

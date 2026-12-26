@@ -223,11 +223,10 @@ class History:
             if (private_files / cid).is_dir():
                 await asyncio.to_thread(shutil.copytree, private_files / cid, private_files / dest)
             with self.store.transaction():
-                new = {**original, "id": dest, "title": (original["title"] + " (fork)")[:160],
+                settings = self.store.runtime_settings(cid)
+                new = {**original, **settings, "id": dest, "title": (original["title"] + " (fork)")[:160],
                        "queued": [], "pinned": False, "archived": False}
                 self.store.save_conversation(new)
-                settings = self.store.runtime_settings(cid)
-                self.db.execute("INSERT OR REPLACE INTO conversation_runtime VALUES (?,?)", (dest, encode(settings)))
                 if clamped_trim is not None:
                     self.db.execute(
                         "INSERT OR REPLACE INTO context_trim_boundaries "

@@ -15,7 +15,14 @@ artifacts Market holds for 24 hours, or into a folder the user chose.
 from __future__ import annotations
 
 import asyncio
+import errno
+import functools
+import hashlib
+import os
+import shutil
+import uuid
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,10 +33,11 @@ import pyarrow.csv as pa_csv
 import pyarrow.parquet as pq
 from talyx_sdk.i18n import t
 
+from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bars, derived
-from .common import DAY_NS, MarketError, now_ns, time_range
+from .common import DAY_NS, NS, MarketError, now_ns, time_range
 from .data import SERIES_CAPABILITIES
 from .jobs import canonical, instant
 from .routing import in_worker
@@ -37,6 +45,24 @@ from .routing import in_worker
 MAX_GAPS = 2000
 MAX_FAILURES = 200
 EXPORT_CHUNK = 100
+_HARDLINK_FALLBACK_ERRNOS = frozenset(
+    code
+    for name in ("EXDEV", "EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS", "EINVAL")
+    if (code := getattr(errno, name, None)) is not None
+)
+_HARDLINK_FALLBACK_WINERRORS = frozenset({1, 17, 50})
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy ``src`` to a unique temporary file and atomically replace ``dst`` without touching existing inodes."""
+    tmp = dst.parent / f".{dst.name}.{uuid.uuid4().hex[:12]}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        with suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
 
 
 def _export_filename(content: str, file_format: str) -> str:
@@ -207,9 +233,10 @@ def _arrow_column(values) -> pa.Array:
     return pa.array(np.asarray(arr, dtype=np.float64), pa.float64(), from_pandas=True)
 
 
-async def _write_worker(func, *args):
+async def _write_worker(func, *args, **kwargs):
     # A cancelled export must wait for its writer before closing or removing the staged file.
-    task = asyncio.create_task(in_worker(func, *args))
+    call = functools.partial(func, *args, **kwargs) if kwargs else (functools.partial(func, *args) if args else func)
+    task = asyncio.create_task(in_worker(call))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -287,8 +314,15 @@ class Exports:
             # Series go to a worker thread a chunk at a time: one hop per series made each wait for the Host's busy event
             # loop (595 daily series took 12 s in the Host against 4 s alone); between chunks a cancel still lands.
             todo = [item for item in series_items if item[1].seriesId not in failed]
-            quote_todo = [item for item in todo if item[1].capability == "quotes"]
-            other_todo = [item for item in todo if item[1].capability != "quotes"]
+            internal_handoff = destination is None
+            partitioned_todo = [
+                item for item in todo
+                if _supports_partitioned_export(
+                    self.market, item[0], item[1], item[2], file_format, environment,
+                    internal_handoff=internal_handoff,
+                )
+            ]
+            other_todo = [item for item in todo if item not in partitioned_todo]
             content_schemas = await _write_worker(self._collect_content_schemas, other_todo, environment) if other_todo else {}
             for chunk_start in range(0, len(other_todo), EXPORT_CHUNK):
                 chunk = other_todo[chunk_start:chunk_start + EXPORT_CHUNK]
@@ -297,10 +331,11 @@ class Exports:
                 if progress:
                     progress({"done": chunk_start + len(chunk), "total": len(todo), "waitingFor": None,
                               "waitingUntil": None, "message": t("exporting")})
-            if quote_todo:
+            if partitioned_todo:
                 quote_files = await _write_worker(
-                    self._prepare_quote_files, quote_todo, folder, file_format,
+                    self._prepare_partitioned_files, partitioned_todo, folder, file_format,
                     value.get("allowEmpty", False), failures, gaps, environment,
+                    allow_hardlink=(destination is None),
                 )
             for selection in research_items:
                 await self.research_file(selection, folder, file_format, writers, value)
@@ -310,10 +345,13 @@ class Exports:
         files = []
         for qf in quote_files:
             staged_path = Path(qf.pop("_path"))
+            cached_sha = qf.pop("_sha256", None)
             artifact = None
             path = str(staged_path) if destination else None
             if not destination:
-                artifact = await self.market.handoff.publish(staged_path, "market-data", staged_path.name)
+                artifact = await self.market.handoff.publish(
+                    staged_path, "market-data", staged_path.name, sha256=cached_sha
+                )
             files.append({**qf, "artifact": artifact, "path": path})
         for content, writer in writers.items():
             if writer.rows == 0:
@@ -325,13 +363,194 @@ class Exports:
             files.append({"content": content, "series": writer.series, "artifact": artifact, "rows": writer.rows,
                           "instruments": writer.instruments, "columns": writer.columns,
                           "range": time_range(writer.first, writer.last + 1) if writer.first is not None else None,
-                          "sources": list(writer.sources.values()), "path": path})
+                          "sources": list(writer.sources.values()), "path": path, "layout": "canonical_long"})
         if not files and not value.get("allowEmpty"):
             raise MarketError("no_data", t("Nothing to export: no selected series has stored rows"),
                               details={"failures": failures[:20]})
         return {"files": files, "gaps": gaps[:MAX_GAPS], "failures": failures[:MAX_FAILURES]}
 
-    def _prepare_quote_files(
+    def _export_full_part(
+        self,
+        plan,
+        label: str,
+        part_path: Path,
+        target_path: Path,
+        lo: int,
+        hi: int,
+        *,
+        allow_hardlink: bool,
+    ) -> tuple[int, list[str], int, int, str | None] | None:
+        meta = pq.read_metadata(part_path)
+        nrows = meta.num_rows
+        if nrows == 0:
+            return None
+        col_names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+        time_idx = col_names.index("time") if "time" in col_names else 0
+        stats0 = meta.row_group(0).column(time_idx).statistics if meta.num_row_groups else None
+        stats_last = meta.row_group(meta.num_row_groups - 1).column(time_idx).statistics if meta.num_row_groups else None
+        first_ns = int(stats0.min) if stats0 and stats0.has_min_max else lo
+        last_ns = int(stats_last.max) if stats_last and stats_last.has_min_max else hi - 1
+        cached_sha: str | None = None
+        if allow_hardlink:
+            try:
+                os.link(part_path, target_path)
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if exc.errno not in _HARDLINK_FALLBACK_ERRNOS and winerr not in _HARDLINK_FALLBACK_WINERRORS:
+                    raise
+                if target_path.exists():
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target_path)) from exc
+                _atomic_copy_file(part_path, target_path)
+            cached_sha = self.market.store.part_sha256(plan.key, label, part_path)
+        else:
+            if target_path.exists():
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target_path))
+            _atomic_copy_file(part_path, target_path)
+        return nrows, col_names, first_ns, last_ns, cached_sha
+
+    @staticmethod
+    def _export_sliced_part(
+        cap: str,
+        part_path: Path,
+        target_path: Path,
+        start: int | None,
+        end: int | None,
+        file_format: str,
+    ) -> tuple[int, list[str], int, int] | None:
+        if target_path.exists():
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target_path))
+        tbl = _read_part_pruned(part_path, start, end)
+        if tbl.num_rows == 0:
+            return None
+        if cap == "quotes":
+            tbl = pa.table({
+                "time": pc.cast(tbl.column("time"), pa.int64()),
+                "bid": pc.cast(tbl.column("bid"), pa.float64()),
+                "ask": pc.cast(tbl.column("ask"), pa.float64()),
+                "flags": pc.cast(tbl.column("flags"), pa.int32()),
+            })
+        col_names = list(tbl.column_names)
+        if file_format == "parquet":
+            pq.write_table(tbl, target_path, compression="zstd", compression_level=3)
+        else:
+            with target_path.open("wb") as fh:
+                fh.write((",".join(col_names) + "\n").encode())
+                writer = pa_csv.CSVWriter(fh, tbl.schema, write_options=pa_csv.WriteOptions(include_header=False))
+                writer.write_table(tbl)
+                writer.close()
+        return tbl.num_rows, col_names, int(tbl.column("time")[0].as_py()), int(tbl.column("time")[-1].as_py())
+
+    def _export_partition_entry(
+        self,
+        plan,
+        series: MarketSeries,
+        inst_id: str,
+        label: str,
+        part_path: Path,
+        target_path: Path,
+        lo: int,
+        hi: int,
+        start: int | None,
+        end: int | None,
+        file_format: str,
+        sources: list[dict],
+        *,
+        allow_hardlink: bool,
+    ) -> dict | None:
+        cap = series.capability
+        full_part = (start is None or start <= lo) and (end is None or end >= hi)
+        if file_format == "parquet" and full_part:
+            res = self._export_full_part(plan, label, part_path, target_path, lo, hi, allow_hardlink=allow_hardlink)
+            if res is None:
+                return None
+            nrows, col_names, first_ns, last_ns, cached_sha = res
+        else:
+            res2 = self._export_sliced_part(cap, part_path, target_path, start, end, file_format)
+            if res2 is None:
+                return None
+            nrows, col_names, first_ns, last_ns = res2
+            cached_sha = None
+        content_prefix = f"ohlcv:{series.timeframe}" if cap == "ohlcv" else cap
+        return {
+            "_path": str(target_path),
+            "_sha256": cached_sha,
+            "content": f"{content_prefix}:{inst_id}:{label}",
+            "series": [series.seriesId],
+            "rows": nrows,
+            "instruments": 1,
+            "columns": col_names,
+            "range": time_range(first_ns, last_ns + 1),
+            "sources": sources,
+            "layout": "raw_partition",
+            "instrumentId": inst_id,
+            "timeframe": series.timeframe,
+            "timeUnit": "ns",
+        }
+
+    def _prepare_one_partitioned(
+        self,
+        instrument: dict,
+        series: MarketSeries,
+        start: int | None,
+        end: int | None,
+        folder: Path,
+        file_format: str,
+        allow_empty: bool,
+        failures: list[dict],
+        environment: str,
+        *,
+        allow_hardlink: bool,
+        item_idx: int = 0,
+    ) -> list[dict]:
+        from .store import partition_bounds, partition_unit
+
+        inst_id = instrument["instrumentId"]
+        plan = self.market.data.plan(instrument, series, start, local_only=True, environment=environment)
+        cap = series.capability
+        unit = partition_unit(plan.base, plan.key.capability)
+        out: list[dict] = []
+        source_id = plan.source_id
+        with self.market.store.pin(plan.key) as (pointer, _pinned_paths):
+            if pointer and pointer.get("source"):
+                source_id = pointer["source"]
+            source_ref = self.market.source_ref(source_id)
+            sources = [source_ref] if source_ref else []
+            directory = self.market.store.directory(plan.key)
+            safe_inst = inst_id.replace(":", "_")
+            ext = ".parquet" if file_format == "parquet" else ".csv"
+            file_prefix = f"ohlcv_{series.timeframe}" if cap == "ohlcv" else cap
+            series_tag = hashlib.sha256(series.seriesId.encode("utf-8")).hexdigest()[:8]
+            for label in sorted((pointer or {}).get("parts") or ()):
+                p_unit = "day" if len(label) == 10 else "month" if len(label) == 7 else "year" if len(label) == 4 else unit
+                lo, hi = partition_bounds(p_unit, label)
+                if (end is not None and lo >= end) or (start is not None and hi <= start):
+                    continue
+                entry = self._export_partition_entry(
+                    plan, series, inst_id, label,
+                    directory / pointer["parts"][label],
+                    folder / f"{file_prefix}_{safe_inst}_{label}_s{item_idx}_{series_tag}{ext}",
+                    lo, hi, start, end, file_format, sources,
+                    allow_hardlink=allow_hardlink,
+                )
+                if entry is not None:
+                    out.append(entry)
+        if not out and not allow_empty:
+            failures.append({
+                "instrumentId": inst_id,
+                "seriesId": series.seriesId,
+                "problem": {
+                    "code": "no_data",
+                    "message": t("No stored rows for {symbol}", symbol=instrument["symbol"]),
+                    "sourceId": source_id,
+                    "status": None,
+                    "retryAt": None,
+                },
+            })
+        return out
+
+    def _prepare_partitioned_files(
         self,
         items: list,
         folder: Path,
@@ -340,92 +559,22 @@ class Exports:
         failures: list[dict],
         gaps: list[dict],
         environment: str,
+        *,
+        allow_hardlink: bool = False,
     ) -> list[dict]:
-        """Emit one immutable monthly Parquet/CSV file per (instrument, YYYY-MM) with fixed columns
-        ``time`` (int64 ns), ``bid`` (float64), ``ask`` (float64), ``flags`` (int32)."""
-        import shutil
-
-        from .store import partition_bounds, partition_unit
-
+        """Generic partitioned zero-copy export for ``quotes``, and internal handoff ``trades`` / unadjusted ``< 1m`` bars."""
         out: list[dict] = []
-        for instrument, series, start, end in items:
-            inst_id = instrument["instrumentId"]
-            plan = self.market.data.plan(instrument, series, start, local_only=True, environment=environment)
-            parts = self.market.store.part_paths(plan.key, start, end)
-            unit = partition_unit(plan.base, plan.key.capability)
-            pointer = self.market.store.pointer(plan.key)
-            source_id = (pointer or {}).get("source") or plan.source_id
-            source_ref = self.market.source_ref(source_id)
-            sources = [source_ref] if source_ref else []
-            emitted = 0
-            for label, part_path in parts:
-                part_unit = "day" if len(label) == 10 else "month" if len(label) == 7 else "year" if len(label) == 4 else unit
-                lo, hi = partition_bounds(part_unit, label)
-                full_part = (start is None or start <= lo) and (end is None or end >= hi)
-                safe_inst = inst_id.replace(":", "_")
-                ext = ".parquet" if file_format == "parquet" else ".csv"
-                target_path = folder / f"quotes_{safe_inst}_{label}{ext}"
-                if file_format == "parquet" and full_part:
-                    shutil.copy2(part_path, target_path)
-                    meta = pq.read_metadata(target_path)
-                    nrows = meta.num_rows
-                    if nrows == 0:
-                        target_path.unlink(missing_ok=True)
-                        continue
-                    stats0 = meta.row_group(0).column(0).statistics
-                    stats_last = meta.row_group(meta.num_row_groups - 1).column(0).statistics
-                    first_ns = int(stats0.min) if stats0 and stats0.has_min_max else lo
-                    last_ns = int(stats_last.max) if stats_last and stats_last.has_min_max else hi - 1
-                else:
-                    tbl = pq.read_table(part_path)
-                    times = tbl.column("time").to_numpy()
-                    i0 = 0 if start is None else int(times.searchsorted(start))
-                    i1 = len(times) if end is None else int(times.searchsorted(end))
-                    tbl = tbl.slice(i0, max(0, i1 - i0))
-                    if tbl.num_rows == 0:
-                        continue
-                    # Enforce exact agreed schema: time int64, bid float64, ask float64, flags int32.
-                    tbl = pa.table({
-                        "time": pc.cast(tbl.column("time"), pa.int64()),
-                        "bid": pc.cast(tbl.column("bid"), pa.float64()),
-                        "ask": pc.cast(tbl.column("ask"), pa.float64()),
-                        "flags": pc.cast(tbl.column("flags"), pa.int32()),
-                    })
-                    if file_format == "parquet":
-                        pq.write_table(tbl, target_path, compression="zstd", compression_level=6)
-                    else:
-                        with target_path.open("wb") as fh:
-                            fh.write(b"time,bid,ask,flags\n")
-                            writer = pa_csv.CSVWriter(fh, tbl.schema, write_options=pa_csv.WriteOptions(include_header=False))
-                            writer.write_table(tbl)
-                            writer.close()
-                    nrows = tbl.num_rows
-                    first_ns = int(tbl.column("time")[0].as_py())
-                    last_ns = int(tbl.column("time")[-1].as_py())
-                emitted += 1
-                out.append({
-                    "_path": str(target_path),
-                    "content": f"quotes:{inst_id}:{label}",
-                    "series": [series.seriesId],
-                    "rows": nrows,
-                    "instruments": 1,
-                    "columns": ["time", "bid", "ask", "flags"],
-                    "range": time_range(first_ns, last_ns + 1),
-                    "sources": sources,
-                })
-            if not emitted and not allow_empty:
-                failures.append({
-                    "instrumentId": inst_id,
-                    "seriesId": series.seriesId,
-                    "problem": {
-                        "code": "no_data",
-                        "message": t("No stored rows for {symbol}", symbol=instrument["symbol"]),
-                        "sourceId": source_id,
-                        "status": None,
-                        "retryAt": None,
-                    },
-                })
+        for idx, (instrument, series, start, end) in enumerate(items):
+            out.extend(
+                self._prepare_one_partitioned(
+                    instrument, series, start, end, folder, file_format, allow_empty, failures, environment,
+                    allow_hardlink=allow_hardlink, item_idx=idx,
+                )
+            )
         return out
+
+    # Preserve legacy internal method name for any direct callers.
+    _prepare_quote_files = _prepare_partitioned_files
 
     def _collect_content_schemas(self, items: list, environment: str) -> dict[str, pa.Schema]:
         """Unify Arrow schemas per output file from Parquet part footers so heterogeneous columns never fail."""
@@ -584,6 +733,61 @@ class Exports:
             cursor = page["nextCursor"]
             if cursor is None:
                 break
+
+
+def _supports_partitioned_export(
+    market,
+    instrument: dict,
+    series: MarketSeries,
+    start: int | None,
+    file_format: str,
+    environment: str,
+    *,
+    internal_handoff: bool = True,
+) -> bool:
+    """True for ``quotes`` (always partitioned), and internal handoff ``trades`` / unadjusted ``< 1m`` bars (parquet)."""
+    if series.capability == "quotes":
+        return True
+    if not internal_handoff or file_format != "parquet":
+        return False
+    if series.capability == "trades":
+        return True
+    if (
+        series.capability == "ohlcv"
+        and series.timeframe
+        and series.adjustment in ("raw", "not_applicable")
+    ):
+        step = timeframe_nanoseconds(series.timeframe)
+        if step is not None and step < 60 * NS:
+            plan = market.data.plan(instrument, series, start, local_only=True, environment=environment)
+            return plan.base == series.timeframe
+    return False
+
+
+def _read_part_pruned(part_path: Path, start: int | None, end: int | None) -> pa.Table:
+    """Read only Parquet row groups overlapping ``[start, end)`` by ``time`` min/max statistics, then slice."""
+    with pq.ParquetFile(part_path) as pf:
+        meta = pf.metadata
+        col_names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+        time_idx = col_names.index("time") if "time" in col_names else 0
+        matching: list[int] = []
+        for rg in range(meta.num_row_groups):
+            stats = meta.row_group(rg).column(time_idx).statistics
+            if stats is not None and stats.has_min_max:
+                if end is not None and stats.min >= end:
+                    continue
+                if start is not None and stats.max < start:
+                    continue
+            matching.append(rg)
+        if not matching:
+            return pf.schema_arrow.empty_table()
+        tbl = pf.read_row_groups(matching, use_threads=False)
+    if tbl.num_rows == 0 or (start is None and end is None):
+        return tbl
+    times = tbl.column("time").to_numpy()
+    i0 = 0 if start is None else int(times.searchsorted(start, side="left"))
+    i1 = len(times) if end is None else int(times.searchsorted(end, side="left"))
+    return tbl.slice(i0, max(0, i1 - i0))
 
 
 def _with_adjustment(series: MarketSeries, adjustment: str) -> dict:

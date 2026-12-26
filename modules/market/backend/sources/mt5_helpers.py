@@ -6,6 +6,7 @@ from subprocess IPC and live streaming loops.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,6 +32,19 @@ _ATHENS = ZoneInfo("Europe/Athens")
 _TIMEFRAMES = ("1m", "2m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d")
 MT5_HISTORY_PAGE_BARS = 2_000
 MT5_CHUNK_BARS = 1_000
+MT5_TICK_CHUNK_NS = 6 * 3600 * NS
+
+
+def spread_points_to_price_diff(spread_points: np.ndarray | float, point: float | None):
+    """Convert MT5 integer spread points into price-difference float64 (``points * point``)."""
+    if point is None or not math.isfinite(point) or point <= 0.0:
+        if isinstance(spread_points, np.ndarray):
+            return np.full(len(spread_points), np.nan, dtype=np.float64)
+        return math.nan
+    dec = max(2, int(round(-math.log10(point))) + 2) if point < 1.0 else 4
+    if isinstance(spread_points, np.ndarray):
+        return np.round(spread_points.astype(np.float64) * point, dec)
+    return round(float(spread_points) * point, dec)
 
 # Preset timezone rules selectable when auto-inference is ambiguous.
 TZ_CHOICES = ("auto", "eu", "ny17", "utc", *(f"fixed:{h}" for h in range(-12, 15)))
@@ -148,15 +162,18 @@ def server_to_utc_ns_array(server_ms: np.ndarray, rule: str) -> np.ndarray:
 
 
 def parse_mt5_trade_ticks(res: dict[str, Any], rule: str, start: int, stop: int) -> dict[str, np.ndarray]:
-    """Convert MT5 ``COPY_TICKS_TRADE`` worker reply into ``{time, price, size, side}`` arrays."""
-    t_msc = res.get("time_msc") or []
-    if not t_msc:
+    """Convert MT5 ``COPY_TICKS_TRADE`` worker reply (JSON lists or Parquet arrays) into ``{time, price, size, side}``."""
+    t_msc = res.get("time_msc")
+    if t_msc is None or len(t_msc) == 0:
         return {}
     server_ms = np.asarray(t_msc, dtype=np.int64)
     times = server_to_utc_ns_array(server_ms, rule)
-    prices = np.asarray(res.get("last") or [], dtype=np.float64)
-    sizes = np.asarray(res.get("volume") or [], dtype=np.float64)
-    flags = np.asarray(res.get("flags") or [], dtype=np.int32)
+    raw_last = res.get("last")
+    raw_vol = res.get("volume")
+    raw_flags = res.get("flags")
+    prices = np.asarray(raw_last if raw_last is not None else (), dtype=np.float64)
+    sizes = np.asarray(raw_vol if raw_vol is not None else (), dtype=np.float64)
+    flags = np.asarray(raw_flags if raw_flags is not None else (), dtype=np.int32)
     buy_mask = (flags & TICK_FLAG_BUY) != 0
     sell_mask = (flags & TICK_FLAG_SELL) != 0
     sides = np.where(buy_mask & ~sell_mask, 1, np.where(sell_mask & ~buy_mask, -1, 0)).astype(np.int8)
@@ -304,11 +321,12 @@ def symbol_to_cfd_material(
         "swapMode": int(raw.get("swapMode") or 0),
         "swapLong": _dec(raw.get("swapLong") or 0.0),
         "swapShort": _dec(raw.get("swapShort") or 0.0),
-        "swapRollover3Days": int(raw.get("swapRollover3Days") if raw.get("swapRollover3Days") is not None else 3),
+        "swapRollover3Days": int(raw["swapRollover3Days"]) if raw.get("swapRollover3Days") is not None else 3,
         "marginRate": None,
         "marginRates": None,
         "marginInitial": _dec(raw["marginInitial"]) if raw.get("marginInitial") else None,
         "marginMaintenance": _dec(raw["marginMaintenance"]) if raw.get("marginMaintenance") else None,
+        "marginHedged": _dec(raw["marginHedged"]) if raw.get("marginHedged") is not None else None,
         "spread": int(raw.get("spread") or 0),
         "spreadFloat": bool(raw.get("spreadFloat", True)),
         "stopsLevel": int(raw.get("stopsLevel") or 0),

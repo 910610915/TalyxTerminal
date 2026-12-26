@@ -122,6 +122,48 @@ def merged_actions(actions: list[CorporateAction]) -> list[CorporateAction]:
     return result
 
 
+def _locate_ex_bar(
+    n_bars: int,
+    valid_idx: np.ndarray,
+    *,
+    sess_col: np.ndarray | None,
+    ex_session_id: int,
+    close_times_ns: np.ndarray | None,
+    bar_close_col: np.ndarray | None,
+    open_times_ns: np.ndarray,
+    ex_time_ns: int,
+) -> int:
+    """Locate the first bar index on/after an ex-date without relying on non-monotonic union ``open_times_ns``."""
+    if sess_col is not None:
+        if len(sess_col) <= 1 or bool(np.all(sess_col[1:] >= sess_col[:-1])):
+            return int(np.searchsorted(sess_col, ex_session_id, side="left"))
+        if len(valid_idx) > 0:
+            v_sess = sess_col[valid_idx]
+            if len(v_sess) <= 1 or bool(np.all(v_sess[1:] >= v_sess[:-1])):
+                vpos = int(np.searchsorted(v_sess, ex_session_id, side="left"))
+                return int(valid_idx[vpos]) if vpos < len(valid_idx) else n_bars
+            hits = valid_idx[v_sess >= ex_session_id]
+            return int(hits[0]) if len(hits) > 0 else n_bars
+        hits = np.flatnonzero(sess_col >= ex_session_id)
+        return int(hits[0]) if len(hits) > 0 else n_bars
+
+    if bar_close_col is not None and len(valid_idx) > 0:
+        v_close = bar_close_col[valid_idx]
+        if bool(np.all(v_close > 0)) and (len(v_close) <= 1 or bool(np.all(v_close[1:] >= v_close[:-1]))):
+            vpos = int(np.searchsorted(v_close, ex_time_ns, side="left"))
+            return int(valid_idx[vpos]) if vpos < len(valid_idx) else n_bars
+    if close_times_ns is not None and (len(close_times_ns) <= 1 or bool(np.all(close_times_ns[1:] >= close_times_ns[:-1]))):
+        return int(np.searchsorted(close_times_ns, ex_time_ns, side="left"))
+    if len(open_times_ns) <= 1 or bool(np.all(open_times_ns[1:] >= open_times_ns[:-1])):
+        return int(np.searchsorted(open_times_ns, ex_time_ns, side="left"))
+    if len(valid_idx) > 0:
+        v_open = open_times_ns[valid_idx]
+        hits = valid_idx[v_open >= ex_time_ns]
+        return int(hits[0]) if len(hits) > 0 else n_bars
+    hits = np.flatnonzero(open_times_ns >= ex_time_ns)
+    return int(hits[0]) if len(hits) > 0 else n_bars
+
+
 def compute_exact_multipliers(
     open_times_ns: np.ndarray,
     raw_close: np.ndarray,
@@ -129,6 +171,8 @@ def compute_exact_multipliers(
     actions_by_symbol: list[list[CorporateAction]],
     *,
     session_ids: np.ndarray | None = None,
+    close_times_ns: np.ndarray | None = None,
+    bar_close_times_ns: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact float64 backward cumulative multipliers ``(mp, mv)`` from corporate actions.
 
@@ -137,8 +181,8 @@ def compute_exact_multipliers(
     - ``V_bwd(s) = raw_vol(s) / mv[s]`` and ``V_pit(s | t) = V_bwd(s) * mv[t]``.
     - Cash dividends affect ONLY ``mp``, NEVER ``mv`` (pure-split volume multiplier).
     - Never reads Market's 4-decimal rounded adjusted prices.
-    - Matches ex-date against exchange-local ``session_ids[:, s]`` when available
-      (never UTC ``open_times_ns`` which shifts CN/HK/FX by 1 bar).
+    - Matches ex-date against exchange-local ``session_ids[:, s]`` or monotonic ``close_times_ns`` /
+      per-symbol valid bars (never assumes union staggered ``open_times_ns`` is monotonic).
     """
     n_bars, n_syms = raw_close.shape
     mp = np.ones((n_bars, n_syms), dtype=np.float64)
@@ -153,11 +197,19 @@ def compute_exact_multipliers(
             else sorted(actions, key=lambda a: a.ex_time_ns)
         )
         sess_col = session_ids[:, s] if session_ids is not None else None
+        bar_close_col = bar_close_times_ns[:, s] if bar_close_times_ns is not None else None
+        valid_idx = np.flatnonzero(valid[:, s])
         for act in sorted_acts:
-            if sess_col is not None:
-                pos = int(np.searchsorted(sess_col, act.ex_session_id, side="left"))
-            else:
-                pos = int(np.searchsorted(open_times_ns, act.ex_time_ns, side="left"))
+            pos = _locate_ex_bar(
+                n_bars,
+                valid_idx,
+                sess_col=sess_col,
+                ex_session_id=act.ex_session_id,
+                close_times_ns=close_times_ns,
+                bar_close_col=bar_close_col,
+                open_times_ns=open_times_ns,
+                ex_time_ns=act.ex_time_ns,
+            )
             if pos <= 0:
                 continue
             r = float(act.split_ratio)
@@ -265,6 +317,12 @@ class MarketData:
     bwd_close: np.ndarray  # (T, S) float64 = raw_close * mp
     bwd_volume: np.ndarray  # (T, S) float64 = raw_volume / mv
 
+    # Optional bar order-flow & spread fields from Market (v0.4.0)
+    buy_volume: np.ndarray | None = None
+    sell_volume: np.ndarray | None = None
+    delta: np.ndarray | None = None
+    spread: np.ndarray | None = None
+
     # Optional reference price slots (mark / index OHLC for perp trigger & liquidation)
     mark_open: np.ndarray | None = None
     mark_high: np.ndarray | None = None
@@ -306,6 +364,13 @@ class MarketData:
     # Optional signal snapshot tables keyed by signal name:
     # {signal_name: {"times_ns": int64 array sorted, "values": dict[field, (K, S) float64]}}
     signals: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    # Optional causal derivative & derived_value series keyed by capability or "derived:<provider>.<key>":
+    # {series_name: {symbol_or_id_or_global: [{"time_ns": int, "known_ns": int, ...}, ...]}}
+    extra_series: dict[str, dict[str, list[dict[str, Any]]]] = field(default_factory=dict)
+
+    # Optional compact pure-Python PIT fundamentals dataset (loaded only when "financials" extra is frozen)
+    fundamentals: Any = None
 
     # Cached metadata & hot-path fast-check flags
     daily_day_ids: np.ndarray = field(init=False)
@@ -437,7 +502,9 @@ def _compute_impact_stats(
     adv_out = np.zeros((n_bars, n_syms), dtype=np.float64)
     if n_bars < 2:
         return vol_out, adv_out
-    step = int(np.median(np.diff(open_times_ns))) if n_bars > 1 else NS_PER_DAY
+    diffs = np.diff(open_times_ns)
+    pos_diffs = diffs[diffs > 0]
+    step = int(np.median(pos_diffs)) if len(pos_diffs) > 0 else NS_PER_DAY
     fallback_bpd = max(1.0, NS_PER_DAY / float(step)) if 0 < step < NS_PER_DAY else 1.0
 
     for s in range(n_syms):
@@ -518,6 +585,12 @@ def build_market_data(
     fx_rates: np.ndarray | None = None,
     tax_fx_rates: np.ndarray | None = None,
     margin_fx_rates: np.ndarray | None = None,
+    buy_volume: np.ndarray | None = None,
+    sell_volume: np.ndarray | None = None,
+    delta: np.ndarray | None = None,
+    spread: np.ndarray | None = None,
+    extra_series: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
+    fundamentals: Any = None,
 ) -> MarketData:
     """Build a contiguous ``MarketData`` object ready for ``ClockEngine`` or ``shared_memory`` sweeps."""
     o_ns = np.ascontiguousarray(open_times_ns, dtype=np.int64)
@@ -557,7 +630,7 @@ def build_market_data(
 
     funding_warnings: list[dict[str, Any]] = []
     if n_bars > 0:
-        start_ns, end_ns = int(o_ns[0]), int(c_ns[-1])
+        start_ns, end_ns = int(o_ns.min()), int(c_ns[-1])
         for s, spec in enumerate(specs):
             if spec.market == "CRYPTO_PERP":
                 funding_warnings.extend(detect_funding_gaps(fe_list[s], spec.symbol, start_ns, end_ns))
@@ -567,6 +640,11 @@ def build_market_data(
         if bar_open_times_ns is not None
         else None
     )
+    b_close_2d = (
+        np.ascontiguousarray(np.asarray(bar_close_times_ns, dtype=np.int64).reshape(n_bars, n_syms), dtype=np.int64)
+        if bar_close_times_ns is not None
+        else None
+    )
     eff_open_2d = np.where(b_open_2d > 0, b_open_2d, o_ns[:, None]) if b_open_2d is not None else o_ns
     session_ids = compute_session_ids(eff_open_2d, specs)
 
@@ -574,7 +652,15 @@ def build_market_data(
         mp_arr = np.ascontiguousarray(mp.reshape(n_bars, n_syms), dtype=np.float64)
         mv_arr = np.ascontiguousarray(mv.reshape(n_bars, n_syms), dtype=np.float64)
     else:
-        mp_arr, mv_arr = compute_exact_multipliers(o_ns, rc, valid, ca_list, session_ids=session_ids)
+        mp_arr, mv_arr = compute_exact_multipliers(
+            o_ns,
+            rc,
+            valid,
+            ca_list,
+            session_ids=session_ids,
+            close_times_ns=c_ns,
+            bar_close_times_ns=b_close_2d,
+        )
 
     bwd_open = np.ascontiguousarray(ro * mp_arr, dtype=np.float64)
     bwd_high = np.ascontiguousarray(rh * mp_arr, dtype=np.float64)
@@ -625,6 +711,10 @@ def build_market_data(
         raw_close=rc,
         raw_volume=rv,
         raw_turnover=rt,
+        buy_volume=_opt_2d(buy_volume),
+        sell_volume=_opt_2d(sell_volume),
+        delta=_opt_2d(delta),
+        spread=_opt_2d(spread),
         valid=valid,
         mp=mp_arr,
         mv=mv_arr,
@@ -650,6 +740,8 @@ def build_market_data(
         funding_warnings=funding_warnings,
         data_warnings=data_warnings,
         signals=dict(signals or {}),
+        extra_series=dict(extra_series or {}),
+        fundamentals=fundamentals,
     )
 
 
@@ -665,6 +757,10 @@ _SHM_ARRAY_FIELDS = (
     "raw_close",
     "raw_volume",
     "raw_turnover",
+    "buy_volume",
+    "sell_volume",
+    "delta",
+    "spread",
     "valid",
     "mp",
     "mv",
@@ -725,6 +821,8 @@ def market_data_meta(data: MarketData) -> dict[str, Any]:
             sig_name: list(sig_obj["values"].keys())
             for sig_name, sig_obj in data.signals.items()
         },
+        "extra_series": data.extra_series,
+        "fundamentals": data.fundamentals,
     }
 
 
@@ -746,4 +844,6 @@ def market_data_from_shared(meta: dict[str, Any], arrays: dict[str, np.ndarray])
         funding_warnings=meta["funding_warnings"],
         data_warnings=meta["data_warnings"],
         signals=signals,
+        extra_series=meta.get("extra_series") or {},
+        fundamentals=meta.get("fundamentals"),
     )

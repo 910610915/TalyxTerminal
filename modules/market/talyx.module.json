@@ -151,6 +151,96 @@
         "type": "object",
         "additionalProperties": false
       }
+    },
+    "fetch_confirm": {
+      "description": "Paid / usage-billed data fetch confirmation dialog: live cost estimate, max-cost ceiling validation, download/disk size breakdown, execution progress, and resume support.",
+      "props": {
+        "type": "object",
+        "properties": {
+          "request": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Single public estimate_fetch / fetch input payload."
+          },
+          "requests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Multiple paid fetch batches when a mixed selection splits into separate requests."
+          },
+          "freeRequests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            },
+            "description": "Optional free fetch batches submitted alongside paid requests under billing='free'."
+          },
+          "jobId": {
+            "type": "string",
+            "description": "Interrupted paid job id to resume with maxCostUsd verification."
+          },
+          "sourceId": {
+            "type": "string",
+            "description": "Optional source id hint (from payment_required remedy)."
+          },
+          "paidSources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional paid source names to display before live estimation returns."
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 160,
+            "description": "Optional dialog title override."
+          }
+        },
+        "additionalProperties": false
+      },
+      "emits": {
+        "completed": {
+          "type": "object",
+          "properties": {
+            "jobIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "type": "integer"
+            },
+            "bytes": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        "cancelled": {
+          "type": "object",
+          "additionalProperties": false
+        },
+        "failed": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      }
     }
   },
   "provides": {
@@ -292,7 +382,8 @@
             "sec"
           ],
           "kinds": [
-            "financials"
+            "financials",
+            "shares"
           ],
           "assetClasses": [
             "equity"
@@ -359,6 +450,7 @@
             "actions",
             "classification",
             "shares",
+            "financials",
             "members",
             "st"
           ],
@@ -386,7 +478,8 @@
           "kinds": [
             "bars",
             "weights",
-            "shares"
+            "shares",
+            "financials"
           ],
           "assetClasses": [
             "equity",
@@ -415,6 +508,30 @@
               "secret": true,
               "required": true
             }
+          ]
+        }
+      },
+      {
+        "id": "twse",
+        "descriptor": {
+          "name": "TWSE / TPEx",
+          "sourceIds": [
+            "twse"
+          ],
+          "kinds": [
+            "listings",
+            "quotes"
+          ],
+          "assetClasses": [
+            "equity",
+            "fund",
+            "index"
+          ],
+          "credentials": "none",
+          "paid": false,
+          "supports": [
+            "catalog",
+            "quotes"
           ]
         }
       },
@@ -537,7 +654,9 @@
           ],
           "kinds": [
             "bars",
-            "listings"
+            "listings",
+            "financials",
+            "shares"
           ],
           "assetClasses": [
             "equity"
@@ -546,7 +665,8 @@
           "paid": true,
           "supports": [
             "history",
-            "catalog"
+            "catalog",
+            "research"
           ],
           "settings": [
             {
@@ -585,6 +705,7 @@
           ],
           "credentials": "required",
           "paid": true,
+          "usageBilled": true,
           "supports": [
             "history",
             "configure"
@@ -851,6 +972,14 @@
               "secret": false,
               "required": false,
               "default": "auto"
+            },
+            {
+              "name": "autoLaunchOnStartup",
+              "label": "Launch MetaTrader 5 when TALYX starts",
+              "type": "boolean",
+              "secret": false,
+              "required": false,
+              "default": false
             }
           ]
         }
@@ -911,7 +1040,9 @@
           "kinds": [
             "listings",
             "dragon_tiger",
-            "margin"
+            "margin",
+            "financials",
+            "shares"
           ],
           "assetClasses": [
             "equity"

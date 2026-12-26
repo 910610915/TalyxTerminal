@@ -229,7 +229,7 @@ def test_engine_withdraws_ready_on_expansion_and_stops_old_instances_before_repl
     asyncio.run(main())
 
 
-def test_child_crash_surfaces_log_traceback_summary_to_host_log_and_error_message(tmp_path: Path, caplog) -> None:
+def test_child_crash_surfaces_isolated_error_without_scraping_noise(tmp_path: Path, caplog) -> None:
     log_file = tmp_path / "pine-default-1.log"
     sample_script = (tmp_path / "indicators" / "smc.py").as_posix()
     log_file.write_text(
@@ -243,6 +243,8 @@ def test_child_crash_surfaces_log_traceback_summary_to_host_log_and_error_messag
     summary = extract_log_error_summary(log_file.read_text(encoding="utf-8"))
     assert "TypeError: list indices must be integers or slices, not float" in summary
     assert "line 345" in summary
+    # Non-traceback log tail (e.g. a stray print("0")) must never produce a garbage "— 0" suffix.
+    assert extract_log_error_summary("print noise\n0\n") == ""
 
     engine = PineEngine(tmp_path / "logs")
     worker = object.__new__(Worker)
@@ -269,13 +271,20 @@ def test_child_crash_surfaces_log_traceback_summary_to_host_log_and_error_messag
             "run": 1,
             "op": "error",
             "code": "script_error",
-            "message": "RuntimeError: Security process for 'sec_1' died unexpectedly (exit code: 1)",
-            "line": None,
+            "message": (
+                "RuntimeError: Security process for 'sec_1' died unexpectedly (exit code: 1) — "
+                f'TypeError: list indices must be integers or slices, not float (File "{sample_script}", line 345)'
+            ),
+            "line": 345,
+            "securityChildCrash": True,
+            "deterministicScriptError": True,
         })
 
     assert len(received) == 1
     assert "TypeError: list indices must be integers or slices, not float" in received[0]["message"]
     assert "line 345" in received[0]["message"]
+    assert "securityChildCrash" not in received[0]
+    assert "deterministicScriptError" not in received[0]
     assert any("TypeError: list indices must be integers or slices, not float" in rec.message for rec in caplog.records)
 
 

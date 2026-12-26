@@ -32,7 +32,7 @@ from vocabulary.instruments import (
 )
 
 from .derived import parse_derived_id
-from .feeds import Feed, ProjectedFeed
+from .feeds import Feed, ProjectedFeed, is_feed_historical
 from .marketdata import Market
 from .pine.engine import Definition
 from .pine.symbols import color_param
@@ -371,11 +371,7 @@ class NativeDerivedInstance:
 
     @property
     def _wants_bounded(self) -> bool:
-        return bool(
-            getattr(self.raw, "has_more_after", False)
-            or getattr(self.raw, "_historical", False)
-            or self._is_replay
-        )
+        return bool(is_feed_historical(self.raw) or self._is_replay)
 
     def _window_bounds(self) -> tuple[int | None, int | None]:
         times = self.feed.columns.get("time") or ()

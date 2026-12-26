@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
-import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -25,14 +23,13 @@ from talyx_sdk.migration import (
     backup_sqlite,
     copy_safe_tree,
     inspect_import_version,
-    is_symlink_or_junction,
     safe_tree_size,
     sanitize_exported_sqlite,
     sqlite_estimated_export_bytes,
 )
 
-from . import redirects
-from .store import Store
+from . import redirects, research
+from .store import Store, migrate_v2_to_v3
 
 LOG = logging.getLogger("talyx.chart.profile_migration")
 
@@ -219,45 +216,8 @@ def _pause_active_alerts(store: Store, *, alerts=None) -> int:
     return paused
 
 
-def _collect_referenced_layer_digests(store: Store) -> set[str]:
-    """Return every research-layer sidecar digest still referenced by any chart's document or saved_document."""
-    digests: set[str] = set()
-    tables = {row[0] for row in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "charts" not in tables:
-        return digests
-    for raw_doc, raw_saved in store.db.execute("SELECT document, saved_document FROM charts").fetchall():
-        for raw in (raw_doc, raw_saved):
-            if not raw:
-                continue
-            with contextlib.suppress(ValueError):
-                doc = json.loads(raw)
-                if isinstance(doc, dict) and isinstance(doc.get("layers"), list):
-                    for layer in doc["layers"]:
-                        if isinstance(layer, dict):
-                            digest = layer.get("digest")
-                            if isinstance(digest, str) and digest:
-                                digests.add(digest)
-    return digests
-
-
-def _prune_unreferenced_research_layers(data_dir: Path, referenced_digests: set[str]) -> int:
-    """Remove orphaned target ``data/research_layers`` files not referenced by any imported chart."""
-    layers_dir = data_dir / "research_layers"
-    if not layers_dir.is_dir() or is_symlink_or_junction(layers_dir):
-        return 0
-    removed = 0
-    for child in list(layers_dir.iterdir()):
-        if is_symlink_or_junction(child):
-            continue
-        if child.is_file() and child.suffix == ".json" and child.stem in referenced_digests:
-            continue
-        with contextlib.suppress(OSError):
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-            removed += 1
-    return removed
+_collect_referenced_layer_digests = research.collect_referenced_layer_digests
+_prune_unreferenced_research_layers = research.prune_unreferenced_research_layers
 
 
 async def post_import(ctx, context: PostImportContext, *, app=None) -> PostImportReportPart:
@@ -282,6 +242,8 @@ async def post_import(ctx, context: PostImportContext, *, app=None) -> PostImpor
             if not layers_included:
                 await asyncio.to_thread(_prune_unreferenced_research_layers, data_dir, set())
             return PostImportReportPart()
+        if context.archiveFormatVersion < 3:
+            await asyncio.to_thread(migrate_v2_to_v3, data_dir)
         store = Store(db_path)
         alerts = None
         charts = None

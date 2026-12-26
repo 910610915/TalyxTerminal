@@ -8,16 +8,19 @@ Layer 2 (Workbench): applies workbench-specific admission rules on top of Layer 
 - ``freeze``: accepts any valid Market instrument with bar history.
 - ``signal`` / ``allocation`` / ``notebook``: accepts return-research assets including TW equities,
   indices/rates, Yahoo ``=X``/``=F``, Dukascopy FX, crypto, tokenized equities, and MT5 CFDs.
-- ``strategy``: allows CN/HK/US equities & ETFs, crypto spot & linear perpetuals, exchange
+- ``strategy``: allows CN/HK/US/TW equities & ETFs, crypto spot & linear perpetuals, exchange
   tokenized equities (spot/linear perp), the 13 Dukascopy FX/precious-metal symbols, and MT5 CFDs;
-  explicitly rejects TW equities (no corporate actions), indices/rates, Yahoo ``=F``/``=X``,
-  crypto inverse/delivery/options, and unknown equity markets (never silently falls back to US).
+  explicitly rejects indices/rates, Yahoo ``=F``/``=X``, crypto inverse/delivery/options, and
+  unknown equity markets (never silently falls back to US).
 """
 from __future__ import annotations
 
+import ast
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from vocabulary.identity import timeframe_ms
 
 from .i18n import t
 
@@ -74,11 +77,19 @@ CURRENCY_DEFAULT_CAPITAL: dict[str, float] = {
     "SGD": 10_000.0,
 }
 
-# Equity markets keep 100,000 in their local currency by default.
+# Equity markets default to sensible local-currency initial capital.
 EQUITY_DEFAULT_CAPITAL: dict[str, float] = {
     "CN": 100_000.0,
     "HK": 100_000.0,
     "US": 100_000.0,
+    "TW": 5_000_000.0,
+}
+
+_EQUITY_LOCAL_CURRENCIES: dict[str, tuple[str, ...]] = {
+    "CN": ("", "CNY", "CNH"),
+    "HK": ("", "HKD"),
+    "US": ("", "USD"),
+    "TW": ("", "TWD"),
 }
 
 
@@ -86,12 +97,12 @@ def default_capital_for(market: str, currency: str | None) -> float:
     """Return a sensible currency-aware default initial capital for a market + currency."""
     mkt = str(market or "").strip().upper()
     ccy = str(currency or "").strip().upper()
-    if mkt in EQUITY_DEFAULT_CAPITAL and ccy in ("", "USD", "CNY", "HKD", "CNH"):
+    if mkt in EQUITY_DEFAULT_CAPITAL and ccy in _EQUITY_LOCAL_CURRENCIES.get(mkt, ("",)):
         return EQUITY_DEFAULT_CAPITAL[mkt]
     if ccy in CURRENCY_DEFAULT_CAPITAL:
         return CURRENCY_DEFAULT_CAPITAL[ccy]
-    if mkt in ("CN", "HK", "US"):
-        return 100_000.0
+    if mkt in EQUITY_DEFAULT_CAPITAL:
+        return EQUITY_DEFAULT_CAPITAL[mkt]
     return 10_000.0
 
 
@@ -339,10 +350,15 @@ def classify_instrument(
     if asset_class in FX_METAL_CLASSES or venue == "FX" or is_yahoo_fx:
         pair = _normalized_fx_pair(symbol)
         is_dukascopy = (
-            pair in DUKASCOPY_FX_CODES
-            and not is_yahoo_fx
+            not is_yahoo_fx
             and source != "yfinance"
-            and (venue in ("", "FX", "DUKASCOPY") or asset_class in FX_METAL_CLASSES)
+            and (
+                bool(terms and isinstance(terms.get("fx"), Mapping))
+                or (
+                    pair in DUKASCOPY_FX_CODES
+                    and (venue in ("", "FX", "DUKASCOPY") or asset_class in FX_METAL_CLASSES)
+                )
+            )
         )
         market = "FX"
         ccy = _infer_currency(record, market, terms)
@@ -361,10 +377,19 @@ def classify_instrument(
             available_formula_fields=("open", "high", "low", "close"),
         )
 
+    stock_terms = terms.get("stock") if (terms and isinstance(terms.get("stock"), Mapping)) else None
+
     # Equities & ETFs/Funds by explicit venue or suffix — NEVER silently fallback unknown equities to US!
     if venue in CN_VENUES or symbol_upper.endswith((".SH", ".SS", ".SZ", ".BJ")):
         market = "CN"
         ccy = _infer_currency(record, market, terms)
+        settlement = stock_terms.get("settlement") if isinstance(stock_terms, Mapping) else None
+        has_t1 = (
+            int(settlement["sellAfterTradingDays"]) > 0
+            if isinstance(settlement, Mapping) and settlement.get("sellAfterTradingDays") is not None
+            else True
+        )
+        has_duty = bool(stock_terms.get("taxes")) if isinstance(stock_terms, Mapping) else True
         return AssetCapability(
             market=market,
             asset_class=asset_class or "equity",
@@ -374,8 +399,8 @@ def classify_instrument(
             currency=ccy,
             has_corporate_actions=True,
             has_real_volume=True,
-            has_stamp_duty=True,
-            has_t_plus_one=True,
+            has_stamp_duty=has_duty,
+            has_t_plus_one=has_t1,
             has_borrow_fee=True,
             has_industry_shares=True,
             available_formula_fields=("open", "high", "low", "close", "volume", "turnover", "vwap", "shares", "size", "industry"),
@@ -384,6 +409,13 @@ def classify_instrument(
     if venue in HK_VENUES or symbol_upper.endswith(".HK"):
         market = "HK"
         ccy = _infer_currency(record, market, terms)
+        settlement = stock_terms.get("settlement") if isinstance(stock_terms, Mapping) else None
+        has_t1 = (
+            int(settlement["sellAfterTradingDays"]) > 0
+            if isinstance(settlement, Mapping) and settlement.get("sellAfterTradingDays") is not None
+            else False
+        )
+        has_duty = bool(stock_terms.get("taxes")) if isinstance(stock_terms, Mapping) else True
         return AssetCapability(
             market=market,
             asset_class=asset_class or "equity",
@@ -393,7 +425,8 @@ def classify_instrument(
             currency=ccy,
             has_corporate_actions=True,
             has_real_volume=True,
-            has_stamp_duty=True,
+            has_stamp_duty=has_duty,
+            has_t_plus_one=has_t1,
             has_borrow_fee=True,
             has_industry_shares=True,
             available_formula_fields=("open", "high", "low", "close", "volume", "turnover", "vwap", "shares", "size", "industry"),
@@ -402,6 +435,13 @@ def classify_instrument(
     if venue in TW_VENUES or symbol_upper.endswith((".TW", ".TWO")):
         market = "TW"
         ccy = _infer_currency(record, market, terms)
+        settlement = stock_terms.get("settlement") if isinstance(stock_terms, Mapping) else None
+        has_t1 = (
+            int(settlement["sellAfterTradingDays"]) > 0
+            if isinstance(settlement, Mapping) and settlement.get("sellAfterTradingDays") is not None
+            else False
+        )
+        has_duty = bool(stock_terms.get("taxes")) if isinstance(stock_terms, Mapping) else True
         return AssetCapability(
             market=market,
             asset_class=asset_class or "equity",
@@ -409,8 +449,11 @@ def classify_instrument(
             venue_id=venue_raw,
             symbol=symbol,
             currency=ccy,
-            has_corporate_actions=False,
+            has_corporate_actions=True,
             has_real_volume=True,
+            has_stamp_duty=has_duty,
+            has_t_plus_one=has_t1,
+            has_borrow_fee=True,
             has_industry_shares=True,
             available_formula_fields=("open", "high", "low", "close", "volume", "turnover", "vwap", "shares", "size", "industry"),
         )
@@ -483,7 +526,7 @@ def workbench_admission(
         return AdmissionDecision(allowed=True, workbench=wb, capability=cap)
 
     if wb == "strategy":
-        if cap.market in ("CN", "HK", "US"):
+        if cap.market in ("CN", "HK", "US", "TW"):
             return AdmissionDecision(allowed=True, workbench=wb, capability=cap)
 
         if cap.market == "MT5_CFD":
@@ -561,18 +604,6 @@ def workbench_admission(
                 ),
             )
 
-        if cap.market == "TW":
-            return AdmissionDecision(
-                allowed=False,
-                workbench=wb,
-                capability=cap,
-                code="tw_no_corporate_actions",
-                reason=t(
-                    "{symbol}: Taiwan equities currently lack corporate-action (split/dividend) history for Strategy execution accounting. Use Signal, Allocation, or Notebook for return research.",
-                    symbol=label,
-                ),
-            )
-
         if cap.market == "INDEX":
             return AdmissionDecision(
                 allowed=False,
@@ -615,7 +646,7 @@ def workbench_admission(
             capability=cap,
             code="unsupported_market",
             reason=t(
-                "{symbol}: market/venue '{venue}' is not supported for Strategy execution accounting. Supported Strategy markets: CN/HK/US equities & ETFs, crypto spot & linear perpetuals, exchange tokenized equities, 13 Dukascopy FX/metals, and MT5 CFDs.",
+                "{symbol}: market/venue '{venue}' is not supported for Strategy execution accounting. Supported Strategy markets: CN/HK/US/TW equities & ETFs, crypto spot & linear perpetuals, exchange tokenized equities, 13 Dukascopy FX/metals, and MT5 CFDs.",
                 symbol=label,
                 venue=cap.venue_id or cap.asset_class or "unknown",
             ),
@@ -626,10 +657,62 @@ def workbench_admission(
 
 # ── Cross-market parameter ownership & pruning ────────────────────────────────
 
+ALL_STRATEGY_TIMEFRAMES: tuple[str, ...] = (
+    "1s", "5s", "10s", "15s", "30s",
+    "1m", "2m", "5m", "10m", "15m", "20m", "30m",
+    "1h", "4h", "6h", "8h", "12h", "1d",
+)
+SUB_MINUTE_TIMEFRAMES: frozenset[str] = frozenset({"1s", "5s", "10s", "15s", "30s"})
+STANDARD_BAR_TIMEFRAMES: frozenset[str] = frozenset(
+    tf for tf in ALL_STRATEGY_TIMEFRAMES if tf not in SUB_MINUTE_TIMEFRAMES
+)
+
+POSITION_MODES_BY_MARKET: dict[str, tuple[str, ...]] = {
+    "CN": ("net",),
+    "US": ("net",),
+    "HK": ("net",),
+    "TW": ("net",),
+    "CRYPTO_SPOT": ("net",),
+    "FX": ("net",),
+    "CRYPTO_PERP": ("net", "dual_side"),
+    "MT5_CFD": ("net", "ticket"),
+}
+
+
+def allowed_position_modes_for_markets(markets: Iterable[str]) -> list[str]:
+    """Intersection of allowed positionModes across participating markets (always includes 'net')."""
+    mkt_list = [str(m or "").upper() for m in markets if m]
+    if not mkt_list:
+        return ["net"]
+    sets = [set(POSITION_MODES_BY_MARKET.get(m, ("net",))) for m in mkt_list]
+    common = set.intersection(*sets) if sets else {"net"}
+    ordered = [mode for mode in ("net", "dual_side", "ticket") if mode in common]
+    return ordered or ["net"]
+
+
+def strategy_admission_rules() -> dict[str, Any]:
+    """Export canonical Strategy admission metadata so frontend shares one single source of truth."""
+    return {
+        "strategy": {
+            "markets": list(POSITION_MODES_BY_MARKET.keys()),
+            "usVenues": sorted(US_VENUES),
+            "cnVenues": sorted(CN_VENUES),
+            "hkVenues": sorted(HK_VENUES),
+            "twVenues": sorted(TW_VENUES),
+            "cryptoVenues": sorted(CRYPTO_VENUES),
+            "dukascopyFxCodes": sorted(DUKASCOPY_FX_CODES),
+            "equityAssetClasses": sorted(EQUITY_ASSET_CLASSES),
+            "fxMetalAssetClasses": sorted(FX_METAL_CLASSES),
+            "blockedAssetClasses": sorted(INDEX_RATE_CLASSES),
+        }
+    }
+
+
 _COST_KEYS_BY_MARKET: dict[str, set[str]] = {
     "CN": {"commissionBps", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "borrowPct", "marginInterestPct"},
     "HK": {"commissionBps", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "borrowPct", "marginInterestPct"},
     "US": {"commissionBps", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "borrowPct", "marginInterestPct"},
+    "TW": {"commissionBps", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "borrowPct", "marginInterestPct"},
     "CRYPTO_SPOT": {"feePct", "makerPct", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "marginInterestPct"},
     "CRYPTO_PERP": {"feePct", "makerPct", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "funding"},
     "FX": {"commissionBps", "halfSpreadAbs", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct"},
@@ -637,13 +720,14 @@ _COST_KEYS_BY_MARKET: dict[str, set[str]] = {
 }
 
 _EXCHANGE_KEYS_BY_MARKET: dict[str, set[str]] = {
-    "CN": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct", "stopTrigger"},
-    "HK": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct", "stopTrigger"},
-    "US": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct", "stopTrigger"},
-    "CRYPTO_SPOT": {"leverage", "liquidation", "maintenancePct", "stopTrigger"},
+    "CN": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct"},
+    "HK": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct"},
+    "US": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct"},
+    "TW": {"leverage", "liquidation", "maintenancePct", "shortMaintenancePct"},
+    "CRYPTO_SPOT": {"leverage", "liquidation", "maintenancePct"},
     "CRYPTO_PERP": {"leverage", "liquidation", "maintenancePct", "stopTrigger"},
-    "FX": {"leverage", "liquidation", "maintenancePct", "stopTrigger"},
-    "MT5_CFD": {"leverage", "liquidation", "maintenancePct", "stopTrigger"},
+    "FX": {"leverage", "liquidation", "maintenancePct"},
+    "MT5_CFD": {"leverage", "liquidation", "maintenancePct"},
 }
 
 
@@ -658,37 +742,404 @@ def allowed_run_keys_for_markets(markets: Iterable[str]) -> dict[str, set[str]]:
     return {"costs": cost_keys, "exchange": exchange_keys}
 
 
+def _safe_tf_ms(tf: str | None) -> int | None:
+    if not tf or not isinstance(tf, str):
+        return None
+    try:
+        ms = timeframe_ms(tf.strip(), approximate_calendar=True)
+        return int(ms) if ms and ms > 0 else None
+    except ValueError:
+        return None
+
+
+def _pop_keys(out: dict[str, Any], removed: list[str], keys: Iterable[str]) -> None:
+    for key in keys:
+        if key in out:
+            out.pop(key, None)
+            removed.append(key)
+
+
+def _prune_market_run_fields(
+    out: dict[str, Any],
+    removed: list[str],
+    mkt_set: set[str],
+    *,
+    drop_empty_sections: bool = False,
+) -> None:
+    allowed = allowed_run_keys_for_markets(mkt_set)
+    for section in ("costs", "exchange"):
+        raw_sec = out.get(section)
+        valid_keys = allowed[section]
+        if not isinstance(raw_sec, Mapping) or not valid_keys:
+            continue
+        cleaned = {k: v for k, v in raw_sec.items() if k in valid_keys}
+        removed.extend(f"{section}.{k}" for k in raw_sec if k not in valid_keys)
+        if cleaned or not drop_empty_sections:
+            out[section] = cleaned
+        else:
+            out.pop(section, None)
+    allowed_pm = allowed_position_modes_for_markets(mkt_set)
+    if out.get("positionMode") is not None and out["positionMode"] not in allowed_pm:
+        out["positionMode"] = allowed_pm[0]
+        removed.append("positionMode")
+    if out.get("positionMode", "net") == "net":
+        _pop_keys(out, removed, ("hedgedMarginMode",))
+
+
+def _prune_magnifier_fields(
+    out: dict[str, Any],
+    removed: list[str],
+    allowed_magnifier_timeframes: Iterable[str] | None,
+    primary_timeframe: str | None,
+) -> None:
+    primary_ms = _safe_tf_ms(primary_timeframe)
+    if out.get("intrabar") != "magnifier" and "magnifierTimeframe" not in out:
+        return
+    if allowed_magnifier_timeframes is not None:
+        allowed_mag = [
+            str(tf) for tf in allowed_magnifier_timeframes
+            if (ms := _safe_tf_ms(str(tf))) is not None and (primary_ms is None or ms < primary_ms)
+        ]
+        if not allowed_mag:
+            _pop_keys(out, removed, ("magnifierTimeframe",))
+            if out.get("intrabar") == "magnifier":
+                _pop_keys(out, removed, ("intrabar",))
+        elif out.get("magnifierTimeframe") is not None and str(out["magnifierTimeframe"]) not in set(allowed_mag):
+            _pop_keys(out, removed, ("magnifierTimeframe",))
+        return
+    if primary_ms is None:
+        return
+    if primary_ms <= 1_000:
+        _pop_keys(out, removed, ("magnifierTimeframe",))
+        if out.get("intrabar") == "magnifier":
+            _pop_keys(out, removed, ("intrabar",))
+    elif out.get("magnifierTimeframe") is not None:
+        mag_ms = _safe_tf_ms(str(out["magnifierTimeframe"]))
+        if mag_ms is None or mag_ms >= primary_ms:
+            _pop_keys(out, removed, ("magnifierTimeframe",))
+
+
 def prune_run_settings_for_markets(
     run_settings: Mapping[str, Any] | None,
     markets: Iterable[str],
+    *,
+    allowed_event_modes: Iterable[str] | None = None,
+    allowed_intrabar_modes: Iterable[str] | None = None,
+    allowed_tick_kinds: Iterable[str] | None = None,
+    allowed_magnifier_timeframes: Iterable[str] | None = None,
+    primary_timeframe: str | None = None,
+    drop_empty_sections: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Strip market-incompatible cost/exchange keys when switching symbols across markets.
+    """Strip or reset market- and timeframe-incompatible run settings when switching universes.
 
     Returns ``(pruned_run_settings, removed_dot_paths)``.
     """
     if not isinstance(run_settings, Mapping):
         return {}, []
     mkt_set = {str(m or "").upper() for m in markets if m}
-    if not mkt_set:
-        return dict(run_settings), []
-    allowed = allowed_run_keys_for_markets(mkt_set)
     out = dict(run_settings)
     removed: list[str] = []
-    for section in ("costs", "exchange"):
-        raw_sec = out.get(section)
-        if not isinstance(raw_sec, Mapping):
-            continue
-        valid_keys = allowed[section]
-        if not valid_keys:
-            continue
-        cleaned = {}
-        for k, v in raw_sec.items():
-            if k in valid_keys:
-                cleaned[k] = v
-            else:
-                removed.append(f"{section}.{k}")
-        out[section] = cleaned
+
+    if mkt_set:
+        _prune_market_run_fields(out, removed, mkt_set, drop_empty_sections=drop_empty_sections)
+
+    if allowed_event_modes is not None:
+        allowed_em = [m for m in ("bars", "quotes", "trades") if m in {str(x).lower() for x in allowed_event_modes if x}]
+        if out.get("eventMode") is not None and allowed_em and out["eventMode"] not in allowed_em:
+            out["eventMode"] = "bars" if "bars" in allowed_em else allowed_em[0]
+            removed.append("eventMode")
+            _pop_keys(out, removed, ("intrabar", "tickKind", "magnifierTimeframe"))
+
+    if str(out.get("eventMode") or "bars").lower() in ("quotes", "trades"):
+        _pop_keys(out, removed, ("intrabar", "tickKind", "magnifierTimeframe"))
+        return out, removed
+
+    if allowed_intrabar_modes is not None:
+        allowed_ib = {str(m).lower() for m in allowed_intrabar_modes if m}
+        if out.get("intrabar") is not None and out["intrabar"] not in allowed_ib:
+            _pop_keys(out, removed, ("intrabar", "tickKind", "magnifierTimeframe"))
+
+    if out.get("intrabar") == "tick" and allowed_tick_kinds is not None:
+        allowed_tk = [k for k in ("quotes", "trades") if k in {str(x).lower() for x in allowed_tick_kinds if x}]
+        if not allowed_tk:
+            _pop_keys(out, removed, ("intrabar", "tickKind"))
+        elif out.get("tickKind") is not None and out["tickKind"] not in allowed_tk:
+            out["tickKind"] = allowed_tk[0]
+            removed.append("tickKind")
+
+    _prune_magnifier_fields(out, removed, allowed_magnifier_timeframes, primary_timeframe)
     return out, removed
+
+
+# ── AST Static Strategy Callback Detection (Single Source of Truth = Code) ────
+
+LIFECYCLE_CALLBACKS: tuple[str, ...] = (
+    "on_start",
+    "on_bars",
+    "on_bar",
+    "on_tick",
+    "on_trade",
+    "on_timer",
+    "on_aggregated_bar",
+)
+_LIFECYCLE_SET: frozenset[str] = frozenset(LIFECYCLE_CALLBACKS)
+_EVENT_HANDLER_SET: frozenset[str] = frozenset({"on_bars", "on_bar", "on_tick", "on_trade", "on_timer", "on_aggregated_bar"})
+
+
+def _base_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _class_method_names(cls_node: ast.ClassDef) -> set[str]:
+    return {
+        item.name
+        for item in cls_node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _collect_inherited_methods(
+    cls_node: ast.ClassDef,
+    by_name: dict[str, ast.ClassDef],
+    seen: set[str] | None = None,
+) -> set[str]:
+    visited = set() if seen is None else seen
+    if cls_node.name in visited:
+        return set()
+    visited.add(cls_node.name)
+    methods = _class_method_names(cls_node)
+    for base in cls_node.bases:
+        bname = _base_name(base)
+        if bname and bname in by_name:
+            methods |= _collect_inherited_methods(by_name[bname], by_name, visited)
+    return methods
+
+
+def _find_strategy_methods(tree: ast.Module) -> set[str]:
+    top_classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    by_name = {node.name: node for node in top_classes}
+    if "Strategy" in by_name:
+        target_classes = [by_name["Strategy"]]
+    else:
+        subclasses = [node for node in top_classes if any(_base_name(base) == "Strategy" for base in node.bases)]
+        target_classes = subclasses or [
+            node for node in top_classes
+            if _collect_inherited_methods(node, by_name) & (_LIFECYCLE_SET | {"on_quote"})
+        ]
+    found: set[str] = set()
+    for cls_node in target_classes:
+        found |= _collect_inherited_methods(cls_node, by_name)
+    return found
+
+
+def _derive_callback_event_modes(found_methods: set[str]) -> tuple[list[str], str, dict[str, str]]:
+    has_bar = ("on_bars" in found_methods) or ("on_bar" in found_methods)
+    has_tick = "on_tick" in found_methods
+    has_trade = "on_trade" in found_methods
+    reasons: dict[str, str] = {}
+    if has_bar and not has_tick and not has_trade:
+        reason = t(
+            "This strategy only implements bar callbacks; to simulate fills on real ticks, select Intrabar precision -> Real ticks, or start from a tick template."
+        )
+        return ["bars"], "bars", {"quotes": reason, "trades": reason}
+    if has_tick and not has_bar and not has_trade:
+        return ["quotes"], "quotes", {
+            "bars": t("This strategy implements on_tick (Bid/Ask quote ticks) without bar callbacks (on_bars/on_bar)."),
+            "trades": t("This strategy implements on_tick (Bid/Ask quote ticks); define on_trade to run on trade ticks."),
+        }
+    if has_trade and not has_bar and not has_tick:
+        return ["trades"], "trades", {
+            "bars": t("This strategy implements on_trade (trade ticks) without bar callbacks (on_bars/on_bar)."),
+            "quotes": t("This strategy implements on_trade (trade ticks); define on_tick to run on quote ticks."),
+        }
+    if has_bar or has_tick or has_trade:
+        supported = [mode for mode, ok in (("bars", has_bar), ("quotes", has_tick), ("trades", has_trade)) if ok]
+        if not has_bar:
+            reasons["bars"] = t("This strategy does not implement bar callbacks (on_bars or on_bar).")
+        if not has_tick:
+            reasons["quotes"] = t("This strategy does not implement on_tick for Bid/Ask quote ticks.")
+        if not has_trade:
+            reasons["trades"] = t("This strategy does not implement on_trade for trade ticks.")
+        return supported, supported[0], reasons
+    if "on_timer" in found_methods:
+        return ["bars", "quotes", "trades"], "bars", {}
+    if "on_aggregated_bar" in found_methods:
+        return ["quotes", "trades"], "quotes", {
+            "bars": t("on_aggregated_bar runs on aggregated tick streams (quote ticks or trade ticks).")
+        }
+    return ["bars", "quotes", "trades"], "bars", {}
+
+
+def inspect_strategy_callbacks(source: str | None) -> dict[str, Any]:
+    """Statically inspect Strategy Python source via AST to derive supported event modes.
+
+    Never executes user code and handles syntax errors gracefully without crashing callers.
+    """
+    all_modes = ["bars", "quotes", "trades"]
+    if not isinstance(source, str) or not source.strip():
+        return {
+            "parsed": False, "parseError": None, "callbacks": [], "hasEventHandler": False,
+            "hasLegacyOnQuote": False, "supportedEventModes": all_modes,
+            "recommendedEventMode": "bars", "eventModeReasons": {},
+        }
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError) as exc:
+        return {
+            "parsed": False,
+            "parseError": {
+                "line": int(getattr(exc, "lineno", None) or 1),
+                "column": int(getattr(exc, "offset", None) or 0),
+                "message": str(getattr(exc, "msg", None) or exc),
+            },
+            "callbacks": [], "hasEventHandler": False, "hasLegacyOnQuote": False,
+            "supportedEventModes": all_modes, "recommendedEventMode": "bars", "eventModeReasons": {},
+        }
+
+    found_methods = _find_strategy_methods(tree)
+    callbacks = [name for name in LIFECYCLE_CALLBACKS if name in found_methods]
+    supported, recommended, reasons = _derive_callback_event_modes(found_methods)
+    return {
+        "parsed": True,
+        "parseError": None,
+        "callbacks": callbacks,
+        "hasEventHandler": bool(found_methods & _EVENT_HANDLER_SET),
+        "hasLegacyOnQuote": "on_quote" in found_methods,
+        "supportedEventModes": supported,
+        "recommendedEventMode": recommended,
+        "eventModeReasons": reasons,
+    }
+
+
+# ── AST Multi-File Strategy Fundamentals Detection ──────────────────────────
+
+
+def _source_uses_fundamentals(source: str) -> bool:
+    if not source or "fundamentals" not in source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ".fundamentals" in source
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "fundamentals":
+            return True
+    return False
+
+
+def read_project_python_source(directory: str | Any | None) -> str:
+    """Concatenate all ``.py`` source files under a project source directory (skipping cache/venv dirs)."""
+    if not directory:
+        return ""
+    from pathlib import Path
+
+    root = Path(directory)
+    if not root.is_dir():
+        return ""
+    skip_dirs = {"__pycache__", ".venv", "venv", ".git", "node_modules"}
+    parts: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        if any(part in skip_dirs for part in path.parts) or not path.is_file():
+            continue
+        try:
+            parts.append(path.read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            continue
+    return "\n".join(parts)
+
+
+def _code_ast_mentions_fundamentals(source: str) -> tuple[bool, bool, bool]:
+    """Inspect Python source AST for fundamentals usage.
+
+    Returns ``(uses_any_fin, uses_dynamic_or_accessor, uses_eps_yoy)``.
+    """
+    from .fundamentals import DYNAMIC_VALUATION_SET, STANDARD_FINANCIAL_SET
+
+    if not source:
+        return False, False, False
+    uses_any = False
+    uses_dyn = False
+    uses_eps_yoy = False
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        tree = None
+
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                attr = node.attr
+                if attr == "fundamentals":
+                    uses_any = True
+                    uses_dyn = True
+                elif attr in DYNAMIC_VALUATION_SET:
+                    uses_any = True
+                    uses_dyn = True
+                elif attr == "eps_yoy":
+                    uses_any = True
+                    uses_eps_yoy = True
+                elif attr in STANDARD_FINANCIAL_SET:
+                    uses_any = True
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                sv = node.value.strip()
+                name = sv[1:] if sv.startswith("$") else sv
+                if name in DYNAMIC_VALUATION_SET:
+                    uses_any = True
+                    uses_dyn = True
+                elif name == "eps_yoy":
+                    uses_any = True
+                    uses_eps_yoy = True
+                elif name in STANDARD_FINANCIAL_SET or name.startswith("raw_fin."):
+                    uses_any = True
+    else:
+        if ".fundamentals" in source:
+            uses_any = True
+            uses_dyn = True
+        for m in DYNAMIC_VALUATION_SET:
+            if m in source:
+                uses_any = True
+                uses_dyn = True
+        if "eps_yoy" in source:
+            uses_any = True
+            uses_eps_yoy = True
+        if "raw_fin." in source or any(m in source for m in STANDARD_FINANCIAL_SET):
+            uses_any = True
+    return uses_any, uses_dyn, uses_eps_yoy
+
+
+def detect_strategy_fundamentals_usage(
+    directory: str | Any | None = None,
+    *,
+    code: str | None = None,
+) -> bool:
+    """Scan ALL ``.py`` files in a strategy directory (plus optional inline code) for ``ctx.fundamentals`` usage."""
+    if code and _source_uses_fundamentals(code):
+        return True
+    if not directory:
+        return False
+    from pathlib import Path
+
+    root = Path(directory)
+    if not root.is_dir():
+        return False
+    skip_dirs = {"__pycache__", ".venv", "venv", ".git", "node_modules"}
+    for path in sorted(root.rglob("*.py")):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if _source_uses_fundamentals(text):
+            return True
+    return False
 
 
 # ── Formula field pre-check & on-demand auxiliary detection ─────────────────────
@@ -712,6 +1163,10 @@ def detect_formula_fields(text: str | None) -> set[str]:
     """Return normalized field names referenced by a signal formula or code string."""
     if not text:
         return set()
+    import re
+
+    from .fundamentals import STANDARD_FINANCIAL_SET
+
     low = text.lower()
     found: set[str] = set()
     for token, field in _FORMULA_FIELD_RE_MAP.items():
@@ -719,6 +1174,12 @@ def detect_formula_fields(text: str | None) -> set[str]:
             found.add(field)
     if "neutralize(" in low or "indrank(" in low:
         found.add("industry")
+    for m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)", text):
+        raw_name = m.group(1)
+        if raw_name in STANDARD_FINANCIAL_SET:
+            found.add(raw_name)
+        elif raw_name.startswith("raw_fin."):
+            found.add(raw_name)
     return found
 
 
@@ -727,6 +1188,8 @@ def check_formula_capabilities(
     capabilities: Iterable[AssetCapability | Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """Pre-check formula fields against universe asset capabilities and return warnings/issues."""
+    from .fundamentals import STANDARD_FINANCIAL_SET
+
     caps = [c if isinstance(c, AssetCapability) else classify_instrument(c) for c in capabilities]
     if not caps or not formula:
         return []
@@ -747,13 +1210,14 @@ def check_formula_capabilities(
                     sample=", ".join(no_vol[:3]),
                 ),
             })
-    if "shares" in used or "industry" in used:
+    fin_used = [f for f in used if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")]
+    if "shares" in used or "industry" in used or fin_used:
         no_eq = [c.symbol for c in caps if not c.has_industry_shares]
         if no_eq:
             issues.append({
                 "code": "missing_equity_metadata",
                 "severity": "warning",
-                "fields": sorted(f for f in ("shares", "industry") if f in used),
+                "fields": sorted({*(f for f in ("shares", "industry") if f in used), *fin_used}),
                 "symbols": no_eq[:10],
                 "count": len(no_eq),
                 "message": t(
@@ -771,11 +1235,13 @@ def required_signal_extras(
     code_text: str | None = None,
     capabilities: Iterable[AssetCapability] | None = None,
 ) -> list[str]:
-    """Determine which optional Signal freeze extras (``industry``, ``shares``) are genuinely needed.
+    """Determine which optional Signal freeze extras (``industry``, ``shares``, ``financials``, ``corporate_actions``, ``fx``) are genuinely needed.
 
     Avoids unconditionally fetching equity-only metadata for pure FX/crypto/index runs or simple
     price-only formulas.
     """
+    from .fundamentals import DYNAMIC_VALUATION_SET, STANDARD_FINANCIAL_SET
+
     cfg = settings or {}
     caps = list(capabilities or [])
     has_any_equity = (not caps) or any(c.has_industry_shares for c in caps)
@@ -784,6 +1250,9 @@ def required_signal_extras(
 
     need_industry = False
     need_shares = False
+    need_financials = False
+    need_actions = False
+    need_fx = False
 
     post = cfg.get("post") or cfg.get("postProcess") or {}
     neut = str(post.get("neutralize") or cfg.get("neutralize") or "none").strip().lower()
@@ -791,22 +1260,69 @@ def required_signal_extras(
         need_industry = True
     if neut in ("size", "both", "industry_size", "industry+size"):
         need_shares = True
+        need_fx = True
 
     mode = str(cfg.get("mode") or "").strip().lower()
     formula = str(cfg.get("formula") or cfg.get("expression") or "")
     label_formula = str(cfg.get("labelFormula") or "")
+    raw_params = cfg.get("params")
+    params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
+    raw_custom_formulas = params.get("customFormulas")
+    raw_data_cfg = cfg.get("data")
+    data_cfg: Mapping[str, Any] = raw_data_cfg if isinstance(raw_data_cfg, Mapping) else {}
+    if not label_formula and isinstance(params.get("labelFormula"), str):
+        label_formula = str(params["labelFormula"])
+
     fields = detect_formula_fields(formula) | detect_formula_fields(label_formula)
+    if isinstance(raw_custom_formulas, Mapping):
+        for cf_expr in raw_custom_formulas.values():
+            if isinstance(cf_expr, str):
+                fields |= detect_formula_fields(cf_expr)
+    elif isinstance(raw_custom_formulas, (list, tuple)):
+        for cf_item in raw_custom_formulas:
+            if isinstance(cf_item, str):
+                fields |= detect_formula_fields(cf_item)
+            elif isinstance(cf_item, Mapping):
+                expr = cf_item.get("formula") or cf_item.get("expression")
+                if isinstance(expr, str):
+                    fields |= detect_formula_fields(expr)
+
     if "industry" in fields:
         need_industry = True
-    if "shares" in fields or "size" in fields:
+    if "shares" in fields:
         need_shares = True
+    if "size" in fields:
+        need_shares = True
+        need_fx = True
+
+    used_fin = {f for f in fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
+    if used_fin or bool(data_cfg.get("rawFinancials")):
+        need_financials = True
+        if "eps_yoy" in used_fin:
+            need_actions = True
+        if used_fin & DYNAMIC_VALUATION_SET:
+            need_shares = True
+            need_actions = True
 
     if mode == "code" or code_text:
         text = str(code_text or "")
+        code_fields = detect_formula_fields(text)
         if any(tok in text for tok in (".industry", "industry", "IndRank", "Neutralize")):
             need_industry = True
-        if any(tok in text for tok in (".shares", ".size", "shares", "mktcap", "market_cap")):
+        if any(tok in text for tok in (".shares", "shares", "mktcap", "market_cap")):
             need_shares = True
+        if ".size" in text or "size" in code_fields:
+            need_shares = True
+            need_fx = True
+        ast_any, ast_dyn, ast_eps = _code_ast_mentions_fundamentals(text)
+        code_fin_fields = {f for f in code_fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
+        if ast_any or code_fin_fields:
+            need_financials = True
+        if ast_eps or "eps_yoy" in code_fin_fields:
+            need_actions = True
+        if ast_dyn or (code_fin_fields & DYNAMIC_VALUATION_SET):
+            need_shares = True
+            need_actions = True
 
     # Factor-attribution style check on equity runs can use shares/industry when explicitly enabled
     if bool(cfg.get("includeStyleExposure")) or bool(cfg.get("includeSectorBreakdown")):
@@ -818,6 +1334,12 @@ def required_signal_extras(
         extras.append("industry")
     if need_shares:
         extras.append("shares")
+    if need_financials:
+        extras.append("financials")
+    if need_actions:
+        extras.append("corporate_actions")
+    if need_fx:
+        extras.append("fx")
     return extras
 
 
@@ -836,10 +1358,10 @@ def report_projection_for_markets(
     ccy_list = sorted({str(c or "").upper() for c in currencies if c})
     mkt_set = set(mkt_list)
 
-    has_tax = bool(mkt_set & {"CN", "HK"})
+    has_tax = bool(mkt_set & {"CN", "HK", "TW"})
     has_funding = "CRYPTO_PERP" in mkt_set
     has_swap = "MT5_CFD" in mkt_set
-    has_borrow = bool((mkt_set & {"CN", "HK", "US"}) and (has_shorting or has_margin))
+    has_borrow = bool((mkt_set & {"CN", "HK", "US", "TW"}) and (has_shorting or has_margin))
     has_non_mt5_fx = "FX" in mkt_set
     has_t_plus_one = "CN" in mkt_set
 

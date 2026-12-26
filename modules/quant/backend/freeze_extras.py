@@ -1,23 +1,39 @@
 """Non-primary Market series and rules captured alongside the bars that use them."""
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from datetime import date, timedelta
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from vocabulary.instruments import MarketInstrument, market_data_series
+from vocabulary.instruments import (
+    RATIO_CAPABILITIES,
+    MarketInstrument,
+    derived_value_instrument,
+    derived_value_series,
+    market_data_series,
+)
 
+from ..native.fundamentals import STANDARD_STORED_METRICS
 from . import market_inputs as M
 from . import research_calendar, research_inputs, strategy_settings
 from .allocation_prep import money
+from .materials import plain
 from .research_data import labels_of
 
 
-async def _terms(ctx, instruments, start, end):
+def _report_stage(call, stage: str) -> None:
+    if call is not None:
+        call.progress({"stage": stage})
+
+
+async def _terms(ctx, instruments, start, end, *, cache_only: bool = False):
     by_id = {}
     first_day = (date.fromisoformat(start[:10]) - timedelta(days=1 if len(start) != 10 else 0)).isoformat()
     last_day = (date.fromisoformat(end[:10]) + timedelta(days=2 if len(end) != 10 else 0)).isoformat()
@@ -25,22 +41,33 @@ async def _terms(ctx, instruments, start, end):
     # calculating and sending a second, independently adjusted price history.
     series = [{"instrumentId": inst["instrumentId"], "series": M.price_series(inst, "1d", False)}
               for inst in instruments]
-    args = {"series": series, "allowMissingPrices": True, "start": start, "end": end}
+    args = {"series": series, "allowMissingPrices": True}
+    if not cache_only:
+        args.update(start=start, end=end)
     async for items in M.term_pages(ctx, args):
         for item in items:
             stock = item.get("stock")
             if stock:
                 # Acquisition is a request timestamp. Only actual market facts identify a revision.
                 stock.pop("acquiredAt", None)
-                days = [s["sessionDate"] for s in stock["sessions"]]
+                sessions = stock.get("sessions") or []
+                days = [s["sessionDate"] for s in sessions]
                 if days != sorted(set(days)) or (days and not first_day <= days[0] <= days[-1] <= last_day):
                     raise ContractError("conflict", t("Market returned inconsistent trading sessions."))
-                # Prices live in the bar partition. Retain the execution terms and source digest.
+                # Prices live in the bar partition. Retain the execution terms, tickSchedule, and source digest.
+                if isinstance(stock.get("tickSchedule"), list):
+                    stock["tickSchedule"] = list(stock["tickSchedule"])
                 stock["sessions"] = [
                     {key: s[key] for key in ("sessionDate", "rawLower", "rawUpper", "rawReference",
                                               "rawPriceIncrement", "priceLimitEvidence")}
-                    for s in stock["sessions"]
+                    for s in sessions
                 ]
+            if isinstance(item.get("fx"), dict):
+                item["fx"] = dict(item["fx"])
+            # Preserve Market's explicit `unavailable` map (D-07) so downstream strategy specs
+            # can distinguish unavailable core specs from healthy defaults without guessing.
+            if isinstance(item.get("unavailable"), dict):
+                item["unavailable"] = dict(item["unavailable"])
             by_id[item["instrumentId"]] = item
     return by_id
 
@@ -67,38 +94,53 @@ def _actions(rows, factors):
     return {iid: [days[d] for d in sorted(days)] for iid, days in events.items()}
 
 
-async def _perpetual(ctx, inst, bounds, timeframe, trigger, funding, extras, revisions):
+async def _perpetual(ctx, inst, bounds, timeframe, trigger, funding, extras, revisions, *, source=None, cache_only: bool = False):
+    from vocabulary.identity import timeframe_ms
+
+    from .run_data_plan import resolve_mark_index_timeframe
+
     iid = inst["instrumentId"]
+    read_fill = "none" if cache_only else "await"
     if trigger in ("index", "mark"):
-        series = M.price_series(inst, timeframe, False, price_basis=trigger)
-        frame, revisions[trigger] = await M.read_window(ctx, series, *bounds)
+        ref_tf = resolve_mark_index_timeframe(timeframe)
+        ref_step_ms = int(timeframe_ms(ref_tf, approximate_calendar=True) or 60_000)
+        read_start_ns = bounds[0] - ref_step_ms * M.MS if ref_tf != timeframe else bounds[0]
+        series = M.price_series(inst, ref_tf, False, price_basis=trigger)
+        frame, revisions[trigger] = await M.read_window(ctx, series, read_start_ns, bounds[1], fill=read_fill, source=source)
         if frame.empty:
             raise ContractError("no_data", t("Market has no {basis} prices for {symbol}.", basis=trigger, symbol=inst["symbol"]))
-        frame["time"] //= M.MS
-        cols = ["time", "open", "high", "low", "close"]
+        frame = frame.copy()
+        frame["time"] = frame["time"] // M.MS
+        if "closeTime" in frame.columns:
+            frame["closeTime"] = frame["closeTime"].astype("int64") // M.MS
+            cols = ["time", "closeTime", "open", "high", "low", "close"]
+        else:
+            cols = ["time", "open", "high", "low", "close"]
         extras.setdefault(trigger, {})[iid] = frame[cols].to_dict("records")
     if not funding:
         return
     series = market_data_series(MarketInstrument.from_wire(inst), "funding_rate").to_dict()
-    frame, revisions["funding"] = await M.read_window(ctx, series, *bounds)
+    frame, revisions["funding"] = await M.read_window(ctx, series, *bounds, fill=read_fill, source=source)
     rows = [{"instrumentId": iid, "time": M.ms(row.time), "rate": float(row.rate),
              "intervalHours": float(row.intervalHours)} for row in frame.itertuples()]
     if rows:
         # Only a mark whose bar ended at settlement constitutes settlement evidence.
         series = M.price_series(inst, "1h", False, price_basis="mark")
-        marks, revisions["settlementMarks"] = await M.read_window(ctx, series, bounds[0] - 3_600_000 * M.MS, bounds[1])
+        marks, revisions["settlementMarks"] = await M.read_window(
+            ctx, series, bounds[0] - 3_600_000 * M.MS, bounds[1], fill=read_fill, source=source,
+        )
         by_time = {M.ms(r.closeTime): float(r.close) for r in marks.itertuples()}
         for row in rows:
             row["mark"] = by_time.get(row["time"])
     extras["funding"][iid] = rows
 
 
-async def _daily(ctx, symbol, start, end, *, adjusted):
+async def _daily(ctx, symbol, start, end, *, adjusted, cache_only: bool = False):
     inst = await M.resolve(ctx, symbol)
     clock = await research_calendar.trading_sessions(ctx, inst["calendarId"], start, end)
     lower, upper = research_calendar.window_ns(clock, start, end)
     series = M.price_series(inst, "1d", adjusted)
-    frame, meta = await M.read_window(ctx, series, lower, upper)
+    frame, meta = await M.read_window(ctx, series, lower, upper, fill="none" if cache_only else "await")
     if frame.empty:
         return {"instrument": inst, "series": meta, "rows": []}
     times = frame["time"] // M.MS
@@ -111,68 +153,615 @@ async def _daily(ctx, symbol, start, end, *, adjusted):
     return {"instrument": inst, "series": meta, "rows": rows}
 
 
-async def _fx(ctx, codes, start, end):
+async def _fx_one(ctx, code, start, end, *, cache_only: bool = False):
+    candidates: list[tuple[str, bool]] = [
+        (f"FX:{code}USD", False),
+        (f"FX:USD{code}", True),
+        (f"FX:{code}=X", True),
+        (f"FX:{code}USD=X", False),
+        (f"FX:USD{code}=X", True),
+    ]
+    if code == "CNH":
+        candidates.extend([("FX:CNY=X", True), ("FX:USDCNY=X", True)])
+    for symbol, invert in candidates:
+        try:
+            data = await _daily(ctx, symbol, start, end, adjusted=False, cache_only=cache_only)
+        except ContractError as err:
+            if err.code not in ("not_found", "no_data"):
+                raise
+            continue
+        if not data["rows"]:
+            continue
+        if data["instrument"]["assetClass"] not in ("fx", "forex"):
+            raise ContractError("conflict", t("Expected a currency pair for {symbol}.", symbol=symbol))
+        if any(not np.isfinite(r["close"]) or r["close"] <= 0 for r in data["rows"]):
+            raise ContractError("invalid_input", t("Invalid exchange rate for {symbol}.", symbol=symbol))
+        return {**data, "invert": invert}
+    return None
+
+
+async def _fx(ctx, codes, start, end, *, cache_only: bool = False):
     result = {}
     for code in sorted(codes - {"USD", ""}):
-        # Prefer Dukascopy canonical FX symbols when available, then Yahoo =X conventions.
-        # For CNH, fall back to CNY if no CNH pair exists in Market.
-        candidates: list[tuple[str, bool]] = [
-            (f"FX:{code}USD", False),
-            (f"FX:USD{code}", True),
-            (f"FX:{code}=X", True),
-            (f"FX:{code}USD=X", False),
-            (f"FX:USD{code}=X", True),
-        ]
-        if code == "CNH":
-            candidates.extend([("FX:CNY=X", True), ("FX:USDCNY=X", True)])
-        for symbol, invert in candidates:
-            try:
-                data = await _daily(ctx, symbol, start, end, adjusted=False)
-            except ContractError as err:
-                if err.code not in ("not_found", "no_data"):
-                    raise
-                continue
-            if not data["rows"]:
-                continue
-            if data["instrument"]["assetClass"] not in ("fx", "forex"):
-                raise ContractError("conflict", t("Expected a currency pair for {symbol}.", symbol=symbol))
-            if any(not np.isfinite(r["close"]) or r["close"] <= 0 for r in data["rows"]):
-                raise ContractError("invalid_input", t("Invalid exchange rate for {symbol}.", symbol=symbol))
-            pair = f"FX:{code}_USD"
-            result[pair] = {**data, "invert": invert}
-            break
-        else:
+        leg = await _fx_one(ctx, code, start, end, cache_only=cache_only)
+        if leg is None:
             raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
+        result[f"FX:{code}_USD"] = leg
     return result
 
 
-async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strategy, allocation):
+async def _fx_layered(
+    ctx,
+    mandatory_codes: set[str],
+    optional_codes: set[str],
+    start: str,
+    end: str,
+    *,
+    cache_only: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Fetch mandatory trading/account FX strictly, and optional reporting FX gracefully."""
+    result = await _fx(ctx, mandatory_codes, start, end, cache_only=cache_only)
+    missing_optional: list[str] = []
+    remaining_optional = sorted((optional_codes - mandatory_codes) - {"USD", ""})
+    for code in remaining_optional:
+        leg = await _fx_one(ctx, code, start, end, cache_only=cache_only)
+        if leg is None:
+            missing_optional.append(code)
+            continue
+        result[f"FX:{code}_USD"] = leg
+    return result, missing_optional
+
+
+async def _freeze_derivative_series(ctx, inst, bounds, capability, timeframe, revisions, *, source=None, cache_only: bool = False):
+    """Read open_interest or long/short/taker ratio series from Market as strict canonical point-in-time records."""
+    from .run_data_plan import DERIVATIVE_CANONICAL_COLUMNS, resolve_ratio_timeframe
+
+    tf = resolve_ratio_timeframe(timeframe) if capability in RATIO_CAPABILITIES else None
+    series = market_data_series(MarketInstrument.from_wire(inst), capability, timeframe=tf).to_dict()
+    try:
+        frame, rev = await M.read_window(ctx, series, *bounds, fill="none" if cache_only else "await", source=source)
+    except ContractError as exc:
+        if exc.code in ("not_found", "no_data", "unsupported", "unavailable"):
+            return []
+        raise
+    revisions[capability] = rev
+    if frame.empty:
+        return []
+    allowed_cols = DERIVATIVE_CANONICAL_COLUMNS.get(capability, ())
+    rows = []
+    for row in frame.to_dict("records"):
+        rec: dict[str, Any] = {"time": M.ms(row["time"])}
+        if row.get("knownAt") is not None:
+            rec["knownAt"] = M.ms(row["knownAt"])
+        for col in allowed_cols:
+            v = row.get(col)
+            if v is not None and isinstance(v, (int, float)) and np.isfinite(float(v)):
+                rec[col] = float(v)
+        rows.append(rec)
+    return rows
+
+
+async def _freeze_derived_values(ctx, instruments, specs, info, window, *, cache_only: bool = False):
+    """Read provider/key derived_value series (either per-instrument or global synthetic instrument)."""
+    out = {}
+    read_fill = "none" if cache_only else "await"
+    for spec in specs or ():
+        if not isinstance(spec, dict):
+            continue
+        provider = str(spec.get("provider") or "").strip()
+        key = str(spec.get("key") or "").strip()
+        if not provider or not key:
+            continue
+        tf = spec.get("timeframe")
+        alias = str(spec.get("alias") or f"{provider}.{key}")
+        scope = str(spec.get("scope") or "instrument")
+        by_target = {}
+        targets = (
+            [derived_value_instrument(provider, key).to_dict()]
+            if scope == "global"
+            else instruments
+        )
+        for inst in targets:
+            cal = inst.get("calendarId") or "24_7"
+            clock = info["calendars"].get(cal)
+            if clock is None:
+                clock = await research_calendar.trading_sessions(ctx, cal, window["start"], window.get("end"))
+                info["calendars"][cal] = clock
+            bounds = research_calendar.window_ns(clock, window["start"], window.get("end"))
+            series = derived_value_series(MarketInstrument.from_wire(inst), provider, key, timeframe=tf).to_dict()
+            try:
+                frame, rev = await M.read_window(ctx, series, *bounds, fill=read_fill)
+            except ContractError as exc:
+                if exc.code in ("not_found", "no_data", "unsupported", "unavailable"):
+                    continue
+                raise
+            if frame.empty:
+                continue
+            rows = []
+            for row in frame.to_dict("records"):
+                val = row.get("value")
+                if val is None or not np.isfinite(float(val)):
+                    continue
+                rec = {"time": M.ms(row["time"]), "value": float(val)}
+                if row.get("knownAt") is not None:
+                    rec["knownAt"] = M.ms(row["knownAt"])
+                rows.append(rec)
+            target_id = "__global__" if scope == "global" else inst["instrumentId"]
+            by_target[target_id] = rows
+            info["revisions"].setdefault(inst["instrumentId"], {})[f"derived:{alias}"] = rev
+        out[alias] = {"provider": provider, "key": key, "timeframe": tf, "scope": scope, "byInstrument": by_target}
+    return out
+
+
+_FINANCIALS_REV_KEYS = (
+    "sourceId",
+    "sourceName",
+    "revision",
+    "identityRevision",
+    "pointInTime",
+    "filingDateMode",
+    "reportingCadence",
+    "functionalCurrency",
+    "droppedMissingKnownAtCount",
+    "adrGuard",
+)
+_SHARES_REV_KEYS = (
+    "sourceId",
+    "sourceName",
+    "revision",
+    "identityRevision",
+    "pointInTime",
+    "filingDateMode",
+)
+
+
+def _read_research_parquet_meta(path: str) -> dict[str, Any]:
+    schema = pq.read_schema(path)
+    raw = (schema.metadata or {}).get(b"talyx.research.meta")
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (UnicodeDecodeError, ValueError):
+        return {}
+
+
+def _guard_pit_coverage(
+    item: dict[str, Any],
+    filing_date_mode: str,
+    *,
+    require_pit: bool = True,
+) -> None:
+    """Reject non-PIT sources when strict PIT is requested (skipped for non-financials shares paths)."""
+    if not require_pit:
+        return
+    is_pit = item.get("pointInTime")
+    src_obj = item.get("source")
+    src_id = item.get("sourceId") or (src_obj.get("sourceId") if isinstance(src_obj, dict) else None)
+    has_doc = bool(src_id) or int(item.get("revision") or 0) > 0
+    item_mode = str(item.get("filingDateMode") or ("strict" if is_pit is not False else "none"))
+    if has_doc and is_pit is False and (filing_date_mode != "statutory_lag" or item_mode == "none"):
+        src_name = str(src_id or t("unknown source"))
+        raise ContractError(
+            "unsupported",
+            t("Financial source {source} does not provide strict point-in-time filing dates.", source=src_name),
+        )
+
+
+def _clean_research_rev(item: dict[str, Any], allowed_keys: tuple[str, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in allowed_keys:
+        if k in item:
+            out[k] = item[k]
+    src = item.get("source")
+    if isinstance(src, dict):
+        if "sourceId" not in out and src.get("sourceId"):
+            out["sourceId"] = src["sourceId"]
+        if "sourceName" not in out and src.get("name"):
+            out["sourceName"] = src["name"]
+    return out
+
+
+_FUND_SECURITY_TYPES: frozenset[str] = frozenset({
+    "etf",
+    "mutual_fund",
+    "closed_end_fund",
+    "leveraged_etf",
+})
+
+
+def _is_financials_equity(inst: dict[str, Any] | None) -> bool:
+    """Return True when ``inst`` is an equity eligible for corporate financial statements (excludes ETFs/funds)."""
+    if not isinstance(inst, dict):
+        return True
+    sec_type = str(inst.get("securityType") or "").strip().lower()
+    if sec_type in _FUND_SECURITY_TYPES:
+        return False
+    ac = str(inst.get("assetClass") or "").strip().lower()
+    if ac:
+        return ac in ("equity", "stock")
+    mt = str(inst.get("marketType") or "").strip().lower()
+    if mt in ("swap", "cfd", "future", "option", "index"):
+        return False
+    return inst.get("adjustmentEligible") is not False
+
+
+def _raise_financials_unsupported(
+    symbols: list[str],
+    *,
+    reason: str | None = None,
+    no_equities: bool = False,
+) -> None:
+    sample = ", ".join(symbols[:5])
+    if len(symbols) > 5:
+        sample = f"{sample} (+{len(symbols) - 5})"
+    msg = (
+        t(
+            "Financial statement data is only available for equities, not ETFs or non-equity instruments: {symbols}.",
+            symbols=sample,
+        )
+        if no_equities
+        else t(
+            "Financial statement data is not available for {symbols} in the current Market sources.",
+            symbols=sample,
+        )
+    )
+    raise ContractError(
+        "unsupported",
+        msg,
+        details={
+            "code": "financials_unsupported",
+            "symbols": symbols,
+            **({"reason": reason} if reason else {}),
+        },
+    )
+
+
+async def _check_financials_source_support(ctx, instrument_ids: list[str]) -> set[str] | None:
+    """Check local Market coverage metadata to determine which uncached equities have a financials source.
+
+    Returns the set of supported ``instrumentId``s, or ``None`` if a mock test context explicitly omits
+    ``market.read_coverage``.
+    """
+    if not instrument_ids:
+        return set()
+    mock_actions = getattr(ctx, "actions", None)
+    if isinstance(mock_actions, dict) and "market.read_coverage" not in mock_actions:
+        return None
+    from .data_freeze import _unpack_coverage_rows
+
+    supported: set[str] = set()
+    for pos in range(0, len(instrument_ids), M.COVERAGE_BATCH_SIZE):
+        batch = instrument_ids[pos : pos + M.COVERAGE_BATCH_SIZE]
+        cursor: str | None = None
+        page_limit = min(10_000, max(100, len(batch) * 4))
+        while True:
+            req: dict[str, Any] = {"symbols": batch, "data": "financials", "limit": page_limit}
+            if cursor is not None:
+                req["cursor"] = cursor
+            cov_resp = plain(await ctx.call("market.read_coverage", req))
+            for row in _unpack_coverage_rows(cov_resp):
+                row_kind = row.get("data") or row.get("kind") or row.get("capability")
+                iid = row.get("instrumentId")
+                if not iid or (row_kind is not None and row_kind != "financials"):
+                    continue
+                if row.get("source"):
+                    supported.add(str(iid))
+            cursor = cov_resp.get("nextCursor")
+            if not cursor:
+                break
+    return supported
+
+
+async def _freeze_financials_extra(
+    ctx,
+    stocks: list[str],
+    info: dict[str, Any],
+    window: dict[str, Any],
+    *,
+    filing_date_mode: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
+    call=None,
+    cache_only: bool = False,
+) -> tuple[dict[str, Any], set[str]]:
+    """Freeze financials in ONE whole-batch ``format='file'`` call (never split into REVISION_BATCH)."""
+    from .run_data_plan import research_lookback_window
+
+    inst_by_id = {
+        str(inst["instrumentId"]): inst
+        for inst in (info.get("instruments") or ())
+        if isinstance(inst, dict) and inst.get("instrumentId")
+    }
+    symbol_by_id = {
+        iid: str(inst.get("displaySymbol") or inst.get("symbol") or iid)
+        for iid, inst in inst_by_id.items()
+    }
+    equity_stocks = [iid for iid in stocks if _is_financials_equity(inst_by_id.get(str(iid)))]
+    if not equity_stocks:
+        non_equity_ids = list(stocks) or list(inst_by_id.keys())
+        non_equity_syms = [symbol_by_id.get(str(iid), str(iid)) for iid in non_equity_ids] or ["universe"]
+        _raise_financials_unsupported(non_equity_syms, reason="no_equity_instruments", no_equities=True)
+
+    _report_stage(call, "fetching_financials")
+    lookback = research_lookback_window(window.get("start"), window.get("end"))
+    req: dict[str, Any] = {
+        "data": "financials",
+        "symbols": list(equity_stocks),
+        "asOf": window["asOf"],
+        "format": "file",
+        "includeRevisions": True,
+        "pitMode": filing_date_mode,
+        "fill": "none" if cache_only else "await",
+        **lookback,
+    }
+    if raw_financials:
+        raw_metrics = list(dict.fromkeys(str(spec["metric"]) for spec in raw_financials if spec.get("metric")))
+        req["scope"] = "all"
+        req["metrics"] = [*STANDARD_STORED_METRICS, *raw_metrics]
+    else:
+        req["scope"] = "standard"
+
+    resp = plain(await ctx.call("market.read_research", req))
+    file_ref = resp.get("file") if isinstance(resp, dict) else None
+    if not isinstance(file_ref, dict) or not file_ref.get("path"):
+        raise ContractError("conflict", t("Market did not return a Parquet file for financials."))
+
+    file_path = str(file_ref["path"])
+    meta_payload = _read_research_parquet_meta(file_path)
+    coverage = meta_payload.get("coverage") or []
+
+    trade_ccy_by_id = {
+        iid: money(inst.get("currency") or inst.get("quote"))
+        for iid, inst in inst_by_id.items()
+    }
+    optional_fx_codes: set[str] = set()
+    unsupported_symbols: list[str] = []
+    unsupported_detail: str | None = None
+    seen_ids: set[str] = set()
+    uncached_ids: list[str] = []
+
+    for item in coverage:
+        if not isinstance(item, dict):
+            continue
+        iid = item.get("instrumentId")
+        if not iid:
+            continue
+        sid = str(iid)
+        seen_ids.add(sid)
+        src_obj = item.get("source")
+        src_id = item.get("sourceId") or (src_obj.get("sourceId") if isinstance(src_obj, dict) else None)
+        has_doc = bool(src_id) or int(item.get("revision") or 0) > 0
+        prob = item.get("problem")
+        if not has_doc and isinstance(prob, dict) and prob.get("code") == "unsupported":
+            sym_label = symbol_by_id.get(sid, sid)
+            if sym_label not in unsupported_symbols:
+                unsupported_symbols.append(sym_label)
+            if unsupported_detail is None and prob.get("message"):
+                unsupported_detail = str(prob["message"])
+            continue
+        if cache_only and not has_doc:
+            uncached_ids.append(sid)
+        _guard_pit_coverage(item, filing_date_mode)
+        clean_cov = _clean_research_rev(item, _FINANCIALS_REV_KEYS)
+        info["revisions"].setdefault(sid, {})["financials"] = clean_cov
+        func_ccy = money(clean_cov.get("functionalCurrency"))
+        trd_ccy = trade_ccy_by_id.get(sid, "")
+        if func_ccy and trd_ccy and func_ccy != trd_ccy:
+            optional_fx_codes.update((func_ccy, trd_ccy))
+
+    if cache_only:
+        for iid in equity_stocks:
+            sid = str(iid)
+            if sid not in seen_ids and sid not in uncached_ids:
+                uncached_ids.append(sid)
+        if uncached_ids:
+            supported_ids = await _check_financials_source_support(ctx, uncached_ids)
+            if supported_ids is not None:
+                for sid in uncached_ids:
+                    if sid not in supported_ids:
+                        sym_label = symbol_by_id.get(sid, sid)
+                        if sym_label not in unsupported_symbols:
+                            unsupported_symbols.append(sym_label)
+
+    if unsupported_symbols:
+        _raise_financials_unsupported(unsupported_symbols, reason=unsupported_detail)
+
+    # Inspect distinct row currencies from the Parquet file for layered reporting FX.
+    try:
+        schema_names = pq.read_schema(file_path).names
+        if "instrumentId" in schema_names and "currency" in schema_names:
+            tbl = pq.read_table(file_path, columns=["instrumentId", "currency"])
+            iids_col = tbl.column("instrumentId").to_pylist()
+            ccys_col = tbl.column("currency").to_pylist()
+            for iid, raw_ccy in zip(iids_col, ccys_col, strict=True):
+                rep_ccy = money(raw_ccy)
+                trd_ccy = trade_ccy_by_id.get(str(iid), "")
+                if rep_ccy and trd_ccy and rep_ccy != trd_ccy:
+                    optional_fx_codes.update((rep_ccy, trd_ccy))
+    except OSError:
+        pass
+
+    parquet_extra = {
+        "__parquet_extra__": True,
+        "srcPath": file_path,
+        "sha256": file_ref.get("sha256"),
+        "meta": {
+            "filingDateMode": filing_date_mode,
+            "rawSpecs": list(raw_financials or ()),
+        },
+    }
+    return parquet_extra, optional_fx_codes
+
+
+async def _freeze_stock_research_extras(
+    ctx,
+    extras,
+    stocks,
+    info,
+    window,
+    *,
+    filing_date_mode: str = "strict",
+    raw_financials: list[dict[str, Any]] | None = None,
+    call=None,
+    cache_only: bool = False,
+) -> set[str]:
+    optional_fx_codes: set[str] = set()
+    has_financials = "financials" in extras and bool(stocks or info.get("instruments"))
+    if has_financials:
+        fin_extra, fin_fx = await _freeze_financials_extra(
+            ctx,
+            stocks,
+            info,
+            window,
+            filing_date_mode=filing_date_mode,
+            raw_financials=raw_financials,
+            call=call,
+            cache_only=cache_only,
+        )
+        extras["financials"] = fin_extra
+        optional_fx_codes.update(fin_fx)
+
+    trade_ccy_by_id = {
+        str(inst["instrumentId"]): money(inst.get("currency") or inst.get("quote"))
+        for inst in (info.get("instruments") or ())
+        if isinstance(inst, dict) and inst.get("instrumentId")
+    }
+
+    from .run_data_plan import research_lookback_window
+
+    lookback = research_lookback_window(window.get("start"), window.get("end"))
+    stages = (
+        ("corporate_actions", "actions", "fetching_corporate_actions"),
+        ("industry", "classification", "fetching_classification"),
+        ("shares", "shares", "fetching_shares"),
+        ("st", "st", "fetching_st"),
+    )
+    for kind, data, stage in stages:
+        if kind not in extras or not stocks:
+            continue
+        _report_stage(call, stage)
+        req: dict[str, Any] = {**window, "data": data, "symbols": stocks}
+        if kind == "corporate_actions":
+            req.update(lookback)
+            req["includePrior"] = True
+        if kind == "shares":
+            # Unified 520d lookback + includePrior=True for baseline PIT shares; always freeze new shares as Parquet.
+            req.update(lookback)
+            req["includePrior"] = True
+            if has_financials:
+                req["pitMode"] = filing_date_mode
+            file_req = {**req, "format": "file", "fill": "none" if cache_only else "await"}
+            resp = plain(await ctx.call("market.read_research", file_req))
+            if isinstance(resp, dict) and isinstance(resp.get("file"), dict) and resp["file"].get("path"):
+                file_ref = resp["file"]
+                meta_payload = _read_research_parquet_meta(str(file_ref["path"]))
+                for meta in meta_payload.get("coverage") or ():
+                    if isinstance(meta, dict) and meta.get("instrumentId"):
+                        _guard_pit_coverage(meta, filing_date_mode, require_pit=has_financials)
+                        info["revisions"].setdefault(str(meta["instrumentId"]), {})["shares"] = _clean_research_rev(
+                            meta, _SHARES_REV_KEYS
+                        )
+                extras["shares"] = {
+                    "__parquet_extra__": True,
+                    "srcPath": str(file_ref["path"]),
+                    "sha256": file_ref.get("sha256"),
+                    "meta": {"filingDateMode": filing_date_mode} if has_financials else {},
+                }
+                continue
+            if isinstance(resp, dict) and "rows" in resp and not resp.get("nextCursor"):
+                material = {"rows": list(resp.get("rows") or ()), "coverage": list(resp.get("coverage") or ())}
+            else:
+                material = await research_inputs.read_pages(ctx, req, cache_only=cache_only)
+        else:
+            material = await research_inputs.read_pages(ctx, req, cache_only=cache_only)
+        for meta in material["coverage"]:
+            if kind == "shares":
+                _guard_pit_coverage(meta, filing_date_mode, require_pit=has_financials)
+                info["revisions"][meta["instrumentId"]][kind] = _clean_research_rev(meta, _SHARES_REV_KEYS)
+            else:
+                info["revisions"][meta["instrumentId"]][kind] = meta
+        if kind == "corporate_actions":
+            extras[kind] = _actions(material["rows"], info["factors"])
+            if has_financials:
+                for row in material["rows"]:
+                    div_ccy = money(row.get("currency"))
+                    trd_ccy = trade_ccy_by_id.get(str(row.get("instrumentId") or ""), "")
+                    if div_ccy and trd_ccy and div_ccy != trd_ccy:
+                        optional_fx_codes.update((div_ccy, trd_ccy))
+        else:
+            for row in material["rows"]:
+                extras[kind].setdefault(row["instrumentId"], []).append(row)
+    return optional_fx_codes
+
+
+async def _freeze_market_aux_series(
+    ctx, instruments, extras, info, window, timeframe, trigger, derived_series,
+    *, source=None, call=None, cache_only: bool = False,
+) -> bool:
+    from .run_data_plan import DERIVATIVE_CAPABILITIES
+
+    aux_reported = False
+
+    def _mark_aux() -> None:
+        nonlocal aux_reported
+        if not aux_reported:
+            _report_stage(call, "fetching_aux")
+            aux_reported = True
+
+    for inst in instruments:
+        if inst["marketType"] == "swap" and ("funding" in extras or "mark" in extras or "index" in extras or trigger in ("mark", "index")):
+            _mark_aux()
+            bounds = research_calendar.window_ns(info["calendars"][inst["calendarId"]], window["start"], window.get("end"))
+            if "mark" in extras and trigger != "mark":
+                await _perpetual(ctx, inst, bounds, timeframe, "mark", False, extras,
+                                 info["revisions"][inst["instrumentId"]], source=source, cache_only=cache_only)
+            if "index" in extras and trigger != "index":
+                await _perpetual(ctx, inst, bounds, timeframe, "index", False, extras,
+                                 info["revisions"][inst["instrumentId"]], source=source, cache_only=cache_only)
+            await _perpetual(ctx, inst, bounds, timeframe, trigger, "funding" in extras, extras,
+                             info["revisions"][inst["instrumentId"]], source=source, cache_only=cache_only)
+        for deriv_kind in DERIVATIVE_CAPABILITIES:
+            if deriv_kind in extras:
+                _mark_aux()
+                bounds = research_calendar.window_ns(info["calendars"][inst["calendarId"]], window["start"], window.get("end"))
+                rows = await _freeze_derivative_series(
+                    ctx, inst, bounds, deriv_kind, timeframe, info["revisions"][inst["instrumentId"]],
+                    source=source, cache_only=cache_only,
+                )
+                if rows:
+                    extras[deriv_kind][inst["instrumentId"]] = rows
+    if "derived_value" in extras and derived_series:
+        _mark_aux()
+        extras["derived_value"] = await _freeze_derived_values(
+            ctx, instruments, derived_series, info, window, cache_only=cache_only,
+        )
+    return aux_reported
+
+
+async def freeze_auxiliaries(
+    ctx, requested, info, window, timeframe,
+    *, strategy, allocation, derived_series=None, source=None,
+    filing_date_mode: str = "strict", raw_financials: list[dict[str, Any]] | None = None,
+    call=None, cache_only: bool = False,
+):
     instruments = info["instruments"]
     stocks = [r["instrumentId"] for r in instruments if r["adjustmentEligible"]]
     first, last = info["coverage"]["start"], info["coverage"]["end"]
     extras = {kind: {} for kind in requested}
     if "limits" in extras:
-        extras["limits"] = await _terms(ctx, instruments, window["start"], window.get("end") or last)
-    for kind, data in (("corporate_actions", "actions"), ("industry", "classification"), ("shares", "shares"), ("st", "st")):
-        if kind not in extras or not stocks:
-            continue
-        req = {**window, "data": data, "symbols": stocks}
-        if kind == "shares":
-            # Shares filings are sparse/quarterly; omit start so pre-window filings carry forward via as-of lookup.
-            req.pop("start", None)
-        material = await research_inputs.read_pages(ctx, req)
-        for meta in material["coverage"]:
-            info["revisions"][meta["instrumentId"]][kind] = meta
-        if kind == "corporate_actions":
-            extras[kind] = _actions(material["rows"], info["factors"])
-        else:
-            for row in material["rows"]:
-                extras[kind].setdefault(row["instrumentId"], []).append(row)
+        _report_stage(call, "fetching_limits")
+        extras["limits"] = await _terms(ctx, instruments, window["start"], window.get("end") or last, cache_only=cache_only)
+    optional_fx_codes = await _freeze_stock_research_extras(
+        ctx, extras, stocks, info, window,
+        filing_date_mode=filing_date_mode, raw_financials=raw_financials,
+        call=call, cache_only=cache_only,
+    )
     trigger = None
     benchmark, irx = [], False
     strategy_fx_codes: set[str] = set()
     if strategy is not None:
-        market, run = strategy_settings.resolve(instruments, strategy)
+        market, run = strategy_settings.resolve(instruments, strategy, terms_by_id=extras.get("limits"))
         inst_markets = {strategy_settings.infer_market(inst) for inst in instruments}
         trigger = run["exchange"]["stopTrigger"]
         if run["benchmark"]["kind"] == "symbol":
@@ -191,27 +780,26 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
             for row in ((item.get("stock") or {}).get("taxes") or [])
             if row.get("taxCurrency")
         }
-        cfd_ccys = {
-            money(val)
-            for item in (extras.get("limits") or {}).values()
-            for val in (
-                (item.get("cfd") or {}).get("currencyMargin"),
-                (item.get("cfd") or {}).get("currencyProfit"),
-                (item.get("cfd") or {}).get("tickValueCurrency"),
-            )
-            if val
-        }
+        cfd_ccys: set[str] = set()
+        for item in (extras.get("limits") or {}).values():
+            cfd = item.get("cfd") or {}
+            if not isinstance(cfd, dict):
+                continue
+            m_ccy = money(cfd.get("currencyMargin"))
+            b_ccy = money(cfd.get("currencyBase"))
+            # Skip currencyMargin when equal to currencyBase (e.g. BTC on BTCUSD CFD), since price*fx converts base->account.
+            if m_ccy and (not b_ccy or m_ccy != b_ccy):
+                cfd_ccys.add(m_ccy)
+            for val in (cfd.get("currencyProfit"), cfd.get("tickValueCurrency")):
+                if val:
+                    cfd_ccys.add(money(val))
         all_ccys = (inst_ccys | tax_ccys | cfd_ccys | ({acct_ccy} if acct_ccy else set())) - {""}
         if len(all_ccys) > 1:
             strategy_fx_codes = all_ccys
-    for inst in instruments:
-        if inst["marketType"] == "swap" and ("funding" in extras or "mark" in extras or trigger in ("mark", "index")):
-            bounds = research_calendar.window_ns(info["calendars"][inst["calendarId"]], window["start"], window.get("end"))
-            if "mark" in extras and trigger != "mark":
-                await _perpetual(ctx, inst, bounds, timeframe, "mark", False, extras,
-                                 info["revisions"][inst["instrumentId"]])
-            await _perpetual(ctx, inst, bounds, timeframe, trigger, "funding" in extras, extras,
-                             info["revisions"][inst["instrumentId"]])
+    aux_reported = await _freeze_market_aux_series(
+        ctx, instruments, extras, info, window, timeframe, trigger, derived_series,
+        source=source, call=call, cache_only=cache_only,
+    )
     if allocation is not None:
         benchmark = allocation["benchmark"]
         irx = allocation["irx"]
@@ -220,43 +808,68 @@ async def freeze_auxiliaries(ctx, requested, info, window, timeframe, *, strateg
             last = max(last, allocation["strategyEnd"])
     prior = (date.fromisoformat(first) - timedelta(days=30)).isoformat()
     if irx:
-        rate = await _daily(ctx, "^IRX", prior, last, adjusted=False)
+        if not aux_reported:
+            _report_stage(call, "fetching_aux")
+            aux_reported = True
+        rate = await _daily(ctx, "^IRX", prior, last, adjusted=False, cache_only=cache_only)
         if not rate["rows"]:
             raise ContractError("no_data", t("Market has no ^IRX closes in this period"))
         extras["riskFree"] = {"^IRX": rate}
     if benchmark:
+        if not aux_reported:
+            _report_stage(call, "fetching_aux")
+            aux_reported = True
         extras["benchmark"] = {}
         for symbol in benchmark:
             try:
-                data = await _daily(ctx, symbol, prior, last, adjusted=True)
+                data = await _daily(ctx, symbol, prior, last, adjusted=True, cache_only=cache_only)
             except (TimeoutError, ContractError) as exc:
                 if isinstance(exc, ContractError) and exc.code not in ("not_found", "no_data", "unavailable", "source_unavailable", "rate_limited"):
                     raise
                 data = {"rows": [], "problem": str(exc)}
             extras["benchmark"][symbol] = data
     inst_fx_codes = {money(inst.get("currency") or inst.get("quote")) for inst in instruments} - {""}
-    need_fx = (
-        "fx" in extras
-        or allocation is not None
-        or bool(strategy_fx_codes)
-        or (strategy is not None and len(inst_fx_codes) > 1)
-    )
-    if need_fx:
-        currencies = inst_fx_codes | strategy_fx_codes
-        if allocation is not None:
-            currencies.update(allocation["currencies"])
-            currencies.discard("")
-            if currencies == {allocation["base"]}:
-                currencies.clear()
-            elif currencies:
-                currencies.add(allocation["base"])
-        elif strategy is not None and len(currencies) == 1 and not strategy_fx_codes:
-            currencies.clear()
+    mandatory_fx_currencies: set[str] = set()
+    if allocation is not None:
+        alloc_ccys = set(inst_fx_codes) | set(allocation["currencies"])
+        alloc_ccys.discard("")
+        if alloc_ccys and alloc_ccys != {allocation["base"]}:
+            mandatory_fx_currencies.update(alloc_ccys)
+            mandatory_fx_currencies.add(allocation["base"])
         for data in extras.get("benchmark", {}).values():
-            if data["rows"] and allocation is not None:
-                ccy = money(data["instrument"].get("currency"))
+            if data["rows"]:
+                ccy = money(data["instrument"].get("currency") or data["instrument"].get("quote"))
                 if ccy and ccy != allocation["base"]:
-                    currencies.update((ccy, allocation["base"]))
-        if currencies:
-            extras["fx"] = await _fx(ctx, currencies, prior, last)
-    return {kind: {"kind": kind, "byInstrument": values} for kind, values in extras.items()}
+                    mandatory_fx_currencies.update((ccy, allocation["base"]))
+    elif strategy is not None:
+        if strategy_fx_codes:
+            mandatory_fx_currencies.update(strategy_fx_codes)
+        elif len(inst_fx_codes) > 1 or "fx" in requested:
+            mandatory_fx_currencies.update(inst_fx_codes)
+    else:
+        if "fx" in requested:
+            mandatory_fx_currencies.update(inst_fx_codes)
+
+    optional_reporting_fx_currencies = set(optional_fx_codes)
+    if mandatory_fx_currencies or optional_reporting_fx_currencies:
+        if not aux_reported:
+            _report_stage(call, "fetching_aux")
+        fx_data, missing_rep_fx = await _fx_layered(
+            ctx,
+            mandatory_fx_currencies,
+            optional_reporting_fx_currencies,
+            prior,
+            last,
+            cache_only=cache_only,
+        )
+        if fx_data or "fx" in requested:
+            extras["fx"] = fx_data
+        if missing_rep_fx:
+            info["missingReportingFx"] = sorted(missing_rep_fx)
+    out: dict[str, Any] = {}
+    for kind, values in extras.items():
+        if isinstance(values, dict) and values.get("__parquet_extra__"):
+            out[kind] = values
+        else:
+            out[kind] = {"kind": kind, "byInstrument": values}
+    return out

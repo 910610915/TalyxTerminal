@@ -40,10 +40,20 @@ def compute(inputs, run):
     checked = validate(code)
     if not checked["valid"]:
         raise ContractError("invalid_input", checked["errors"][0]["message"], checked)
+    from .freeze_store import DataFreezeStore
+
     bars, info = inputs.freeze_store.read_bars(run["freezeId"])
     extras = {}
     for extra_kind in ("shares", "st", "fx"):
-        payload = inputs.freeze_store.read_extra(run["freezeId"], extra_kind)
+        if extra_kind == "shares" and hasattr(inputs.freeze_store, "read_shares_extra"):
+            raw_sh = inputs.freeze_store.read_shares_extra(run["freezeId"], info=info)
+            payload = DataFreezeStore.shares_extra_to_dict(raw_sh)
+        else:
+            payload = inputs.freeze_store.read_extra(run["freezeId"], extra_kind)
+            if payload is None and extra_kind == "shares" and hasattr(inputs.freeze_store, "read_extra_table"):
+                payload = DataFreezeStore.shares_extra_to_dict(
+                    inputs.freeze_store.read_extra_table(run["freezeId"], "shares")
+                )
         if payload:
             extras[extra_kind] = payload
     base_ccy = (

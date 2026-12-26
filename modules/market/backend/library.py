@@ -11,7 +11,7 @@ from functools import lru_cache
 
 from vocabulary.identity import timeframe_nanoseconds
 
-from . import calendars, derived
+from . import calendars, capabilities, derived
 from .common import DAY_NS, iso_of_ns, now_ns
 from .data import kind_of
 from .store import Spans
@@ -96,9 +96,15 @@ def series_rows(market, value: dict) -> list[dict]:
             if query not in haystack:
                 continue
         first, last = int(pointer["first"]), int(pointer["last"])
-        # Match Panel._detail's end bound (last + 1) so Library and Detail never disagree on gaps
-        # when daily/imported close_time is shorter than first + DAY_NS.
-        gaps = Spans.missing(pointer["spans"], first, last + 1)
+        # Match Panel._detail's end bound (last + 1) and exclude active unavailable spans
+        # (e.g. today's unarchived exchange window) so unpublishable ranges are not counted as repairable gaps.
+        waiting = [
+            [int(a), int(b), "unavailable"]
+            for a, b, retry, _prob in (pointer.get("unavailable") or ())
+            if int(retry) > now
+        ]
+        held = sorted([*pointer["spans"], *waiting]) if waiting else pointer["spans"]
+        gaps = Spans.missing(held, first, last + 1)
         if record.get("active") is False or record.get("delistedAt") or record.get("retiredAt"):
             status = "delisted"
         elif key.import_id:
@@ -121,6 +127,7 @@ def series_rows(market, value: dict) -> list[dict]:
             continue
         row_out = {
             "instrumentId": key.instrument_id, "symbol": symbol, "venue": venue, "kind": kind,
+            "capability": key.capability, "sessionScope": key.session_scope,
             "timeframe": key.timeframe, "priceBasis": key.price_basis, "rows": int(pointer["rows"]), "first": time_text(calendar, key.timeframe, first),
             "last": time_text(calendar, key.timeframe, last), "gaps": len(gaps), "bytes": int(pointer["bytes"]),
             "source": pointer.get("source"), "status": status, "_first": first, "_last": last, "_record": record,
@@ -143,8 +150,9 @@ def series_rows(market, value: dict) -> list[dict]:
     return rows
 
 
-def dataset_rows(series: list[dict]) -> list[dict]:
+def dataset_rows(series: list[dict], *, market=None) -> list[dict]:
     groups: dict[tuple, dict] = {}
+    sample_records: dict[tuple, tuple[dict | None, str]] = {}
     for row in series:
         key = (row["venue"], row["kind"], row["timeframe"], row.get("provider"), row.get("key"))
         group = groups.get(key)
@@ -152,6 +160,7 @@ def dataset_rows(series: list[dict]) -> list[dict]:
             group = groups[key] = {"dataset": row["venue"], "kind": row["kind"], "timeframe": row["timeframe"],
                                    "instruments": 0, "rows": 0, "first": None, "last": None, "fillableGaps": 0,
                                    "bytes": 0, "sources": [], "statuses": {}, "_first": None, "_last": None}
+            sample_records[key] = (row.get("_record"), row.get("priceBasis") or "last")
             if row["kind"] == "derived_value":
                 group["provider"] = row.get("provider")
                 group["key"] = row.get("key")
@@ -168,9 +177,15 @@ def dataset_rows(series: list[dict]) -> list[dict]:
             group["_first"], group["first"] = row["_first"], row["first"]
         if group["_last"] is None or row["_last"] > group["_last"]:
             group["_last"], group["last"] = row["_last"], row["last"]
+    if market is not None:
+        for key, group in groups.items():
+            sample_rec, price_basis = sample_records[key]
+            group["eligibleSources"] = capabilities.eligible_sources_for_dataset(
+                market, sample_rec, group["kind"], group["timeframe"], price_basis=price_basis,
+            )
     return list(groups.values())
 
 
 def library(market, value: dict) -> list[dict]:
     series = series_rows(market, value)
-    return series if value.get("group") == "instrument" else dataset_rows(series)
+    return series if value.get("group") == "instrument" else dataset_rows(series, market=market)

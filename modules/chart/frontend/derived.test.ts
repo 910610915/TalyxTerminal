@@ -226,7 +226,7 @@ describe("Chart external derived_value frontend", () => {
     expect(htmlUncovered).toContain("No data for this symbol");
     expect(htmlUncovered).not.toContain("chart-legend-error");
 
-    // 3. Disabled provider vs uninstalled provider
+    // 3. Disabled provider vs uninstalled provider: actions render to the right of the error so hover never shifts the error/refresh button
     const indDisabled = makeDerivedIndicator();
     const htmlDisabled = renderRow(
       makeChartEntry(indDisabled, { code: "source_disabled", message: "Provider module disabled" }),
@@ -234,6 +234,7 @@ describe("Chart external derived_value frontend", () => {
     );
     expect(htmlDisabled).toContain("Provider module disabled");
     expect(htmlDisabled).toContain('aria-label="Recalculate"');
+    expect(htmlDisabled.indexOf("chart-legend-error-wrap")).toBeLessThan(htmlDisabled.indexOf("chart-legend-actions"));
 
     const indUninstalled = makeDerivedIndicator();
     const htmlUninstalled = renderRow(
@@ -242,5 +243,6 @@ describe("Chart external derived_value frontend", () => {
     );
     expect(htmlUninstalled).toContain("Provider module not installed");
     expect(htmlUninstalled).not.toContain('aria-label="Recalculate"');
+    expect(htmlUninstalled.indexOf("chart-legend-error-wrap")).toBeLessThan(htmlUninstalled.indexOf("chart-legend-actions"));
   });
 });

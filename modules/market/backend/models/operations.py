@@ -189,6 +189,22 @@ class File(Model):
     """
     Set when the export went to a destination folder.
     """
+    layout: Literal["canonical_long", "raw_partition"] = "canonical_long"
+    """
+    canonical_long: standard multi-instrument long table; raw_partition: single-instrument partition file with raw store columns.
+    """
+    instrumentId: str | None = None
+    """
+    Set on raw_partition files to identify the single instrument stored in the partition.
+    """
+    timeframe: str | None = None
+    """
+    Set on raw_partition bar files to identify the stored bar timeframe.
+    """
+    timeUnit: Literal["ns", "ms"] | None = None
+    """
+    Timestamp unit of the ``time`` column on raw_partition files (``ns`` for epoch nanoseconds).
+    """
 
 
 class Gap1(Model):
@@ -320,6 +336,11 @@ class Source(Model):
     keyConfigured: bool | None
     paid: bool
     enabled: bool
+    role: Literal["preferred", "supplement", "disabled"] | None = None
+    defaultRole: Literal["preferred", "supplement"] | None = None
+    usageBilled: bool = False
+    hasCompetingOverlap: bool = False
+    category: Literal["equities", "crypto", "fx_local", "paid", "reference"] | None = None
     openTarget: str
     """
     objectId for the Market panel: source:<sourceId>.
@@ -477,6 +498,22 @@ class Period(Model):
     """
     Files the source keeps for this period. Market asks month files, then day files, then the API (depth and requestRows describe the API); history is then asked with archive naming one file.
     """
+    synthesizedFrom: Literal["trades", "quotes"] | None = None
+    """
+    Optional: indicates this period is synthesized on-the-fly from a tick stream rather than natively served.
+    """
+    downloadBytesPerDay: Annotated[int | None, Field(ge=0)] = None
+    """
+    Optional: estimated upstream download traffic in bytes per day (used to separate traffic from disk size and estimate ETA).
+    """
+    diskBytesPerDay: Annotated[int | None, Field(ge=0)] = None
+    """
+    Optional: estimated on-disk Parquet storage size in bytes per day after aggregation/compression.
+    """
+    requestsPerDay: Annotated[int | None, Field(ge=1)] = None
+    """
+    Optional: estimated HTTP requests required per archived day (e.g. 24 hourly files/day for Dukascopy).
+    """
 
 
 class DerivedMetric(Model):
@@ -553,6 +590,14 @@ class Row(Model):
     pointInTime: bool | None = False
     """
     Research kinds: publishes rows with their own publication times rather than only the current values.
+    """
+    statutoryLag: bool | None = False
+    """
+    Research kinds: source lacks reliable historical announcement timestamps and applies statutory filing deadlines.
+    """
+    completeness: Literal["full", "partial"] | None = None
+    """
+    Financials: whether the source supplies full 3-statement coverage or a partial subset.
     """
     livePeriods: list[Timeframe] | None = None
     """

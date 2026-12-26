@@ -84,6 +84,7 @@ class SinaSource(Source):
     """Default free A-share daily bar source (raw daily OHLCV, 1 req/s)."""
 
     id = "sina"
+    estimated_rows_per_sec = 4_500.0
     descriptor = {
         "name": "Sina Finance",
         "sourceIds": ["sina"],

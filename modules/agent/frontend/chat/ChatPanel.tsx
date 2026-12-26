@@ -11,7 +11,7 @@ import { SidePane } from "./SidePane";
 import { DragEdge, useDragWidth } from "./resize";
 import type { ChatListItem, Choices, Command, Schedule } from "./model";
 import { useAgentConversation, useAgentSettings, useConversations } from "../data/useAgent";
-import { activity, chatChoicesUpdate, chatFromSnapshot, chatModelChoices, childSteps, newChatChoices } from "./live";
+import { activity, changeKindLabel, chatChoicesUpdate, chatFromSnapshot, chatModelChoices, childSteps, newChatChoices } from "./live";
 import type { AgentCard } from "../data/types";
 import { useAgentNavigation } from "../navigation";
 import { botRequest } from "../bot/api";
@@ -439,7 +439,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
       footer={<><TxButton onClick={() => rewindTo(rewind!.id, rewind!.text, false)}>{t("Keep changes")}</TxButton>
         <TxButton variant="primary" onClick={() => rewindTo(rewind!.id, rewind!.text, true)}>{t("Undo changes too")}</TxButton></>}>
       {rewind && current && <ul className="chat-dialog-list">{current.items.slice(current.items.findIndex(item => item.id === rewind.id) + 1)
-        .flatMap(item => item.kind === "changes" && !item.undone ? item.changes : []).map(change => <li key={change.id}><span>{change.label}</span><span className="chat-meta">{change.what}</span></li>)}</ul>}
+        .flatMap(item => item.kind === "changes" && !item.undone ? item.changes : []).map(change => <li key={change.id}><span>{change.label}</span><span className="chat-meta">{changeKindLabel(change.what)}</span></li>)}</ul>}
     </TxDialog>
   </div>;
 }

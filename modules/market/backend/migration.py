@@ -363,7 +363,7 @@ async def _collect_configured_secret_sources(
     configured_proxy: list[str] = []
     for source_id in sorted(descriptors):
         saved = saved_sources.get(source_id, {})
-        if saved.get("enabled") is False:
+        if saved.get("role") == "disabled" or (saved.get("role") is None and saved.get("enabled") is False):
             continue
         secret_fields = _secret_field_names(descriptors[source_id])
         if secret_fields and await _source_has_secrets(ctx, source_id, secret_fields, running, require_all=False):
@@ -715,6 +715,12 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
                 _remap_workspace_store_sync(ws_store, id_map, identity)
                 # Idempotently promote legacy v6 per-workspace watchlists to global (no-op for v7 backups).
                 merge_stored_watchlists_to_global(ws_store)
+            from .source_settings import migrate_enabled_to_role
+
+            usage_billed_ids = frozenset(
+                sid for sid, desc in _source_descriptors(running).items() if desc.get("usageBilled")
+            )
+            migrate_enabled_to_role(data_dir, usage_billed_ids=usage_billed_ids)
             series_dir = data_dir / "series"
             if series_dir.is_dir():
                 from .microstructure_parts.daily_store import migrate_monthly_to_daily
@@ -722,6 +728,9 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
 
                 series_store = running.store if running is not None else SeriesStore(data_dir)
                 migrate_monthly_to_daily(series_store)
+            from .entry import upgrade_v9_canonical_financials_sync
+
+            upgrade_v9_canonical_financials_sync(data_dir, running=running)
             if exported_path.is_file():
                 with contextlib.suppress(OSError):
                     exported_path.unlink(missing_ok=True)
@@ -745,7 +754,7 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
     missing_secrets: list[MissingSecretItem] = []
     for source_id in sorted(set(saved_sources) | configured_on_source | configured_proxy_on_source):
         saved = saved_sources.get(source_id, {})
-        if saved.get("enabled") is False:
+        if saved.get("role") == "disabled" or (saved.get("role") is None and saved.get("enabled") is False):
             continue
         desc = descriptors.get(source_id)
         if desc is None:

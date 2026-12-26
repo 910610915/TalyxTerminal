@@ -5,6 +5,10 @@
 .qx-price-tools { margin-inline-start: auto; display: inline-flex; align-items: center; gap: var(--tx-space-1); flex: none; }
 .qx-price-body { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .qx-price-body > [data-module-view] { flex: 1; min-width: 0; height: 100%; }
+.qx-sliced-chart { position: relative; flex: 1 1 0; min-width: 0; min-height: 220px; width: 100%; height: 100%; overflow: hidden; user-select: none; cursor: crosshair; }
+.qx-sliced-canvas { display: block; width: 100%; height: 100%; }
+.qx-sliced-hud { position: absolute; top: var(--tx-space-1); left: var(--tx-space-2); display: flex; align-items: center; gap: var(--tx-space-2); font-size: var(--tx-size-xs); color: var(--tx-text-3); pointer-events: none; }
+.qx-sliced-hud > * { pointer-events: auto; }
 .qx-price-body > aside { flex: 0 0 max-content; max-width: 50%; overflow: auto; padding-inline-start: var(--tx-space-2); }
 /* The body takes the height it is given and the contributions list scrolls in it: a long list (an index's hundreds of names) must not
    become the body's own height, or a parent that keeps its content's height (the strategy chart above the trades) grows the chart with it. */
@@ -14,7 +18,9 @@
 .qx-sector-total { display: flex; align-items: baseline; justify-content: space-between; gap: var(--tx-space-2); }
 .qx-sector-total > :first-child { white-space: normal; }
 .qx-contribution-table tbody tr[aria-selected="true"], .qx-price-options > [aria-current] { background: var(--tx-raised); }
-.qx-price-options { display: grid; max-height: var(--tx-menu-width); overflow: auto; }
+.qx-price-search { flex: none; padding: var(--tx-space-2) var(--tx-space-2) var(--tx-space-1); }
+.qx-price-options { display: grid; padding: var(--tx-space-1) var(--tx-space-1-half) var(--tx-space-2); }
+.qx-price-custom { padding: var(--tx-space-1) var(--tx-space-2); }
 .qx-runprice[data-portfolio] .qx-price-pick { display: none; }
 .fx-rscroll > .qx-runprice, .mx-rbody > .qx-runprice { min-height: var(--tx-sheet-width); }
 .fx-rscroll > .qx-runprice { padding-inline: var(--tx-space-2-half); }

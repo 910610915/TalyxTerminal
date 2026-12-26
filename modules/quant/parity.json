@@ -56,6 +56,12 @@
   "GET /runs/{run_id}": {
     "actions": ["quant.read_run"]
   },
+  "GET /runs/{run_id}/chart/slice": {
+    "userOnly": "Viewport-sliced OHLCV and marker downsampling for the embedded strategy chart canvas."
+  },
+  "GET /strategy/capabilities": {
+    "actions": ["quant.read_object"]
+  },
   "PATCH /objects/{object_id}": {
     "actions": ["quant.update_object"]
   },
@@ -121,6 +127,9 @@
   },
   "POST /runs/{run_id}/table": {
     "actions": ["quant.read_run_table"]
+  },
+  "POST /strategy/capabilities": {
+    "actions": ["quant.read_object"]
   },
   "POST /workspace/adopt": {
     "userOnly": "Translates saved frontend panel selection IDs after a workspace is copied."

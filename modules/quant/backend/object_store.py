@@ -70,6 +70,36 @@ def _merge_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict[str,
 
 
 _UNIVERSE_KEYS = ("symbols", "list", "listId", "index", "universe")
+_PERP_ONLY_EXTRAS = frozenset({
+    "funding",
+    "funding_rate",
+    "mark",
+    "index",
+    "open_interest",
+    "long_short_account_ratio",
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "taker_volume",
+})
+_STRATEGY_STREAM_RUN_KEYS = ("eventMode", "intrabar", "magnifierTimeframe", "tickKind")
+
+
+def _clear_freeze_on_stream_mode_change(
+    args: dict[str, Any],
+    prev_run: dict[str, Any],
+    next_run: dict[str, Any],
+    next_settings: dict[str, Any],
+) -> None:
+    """DES-07: Changing stream-shaping execution modes invalidates any pinned freeze unless explicitly re-pinned."""
+    if "run" not in args:
+        return
+    incoming_data = args.get("data")
+    if isinstance(incoming_data, dict) and "freezeId" in incoming_data:
+        return
+    if any(prev_run.get(k) != next_run.get(k) for k in _STRATEGY_STREAM_RUN_KEYS):
+        if isinstance(next_settings.get("data"), dict):
+            next_settings["data"] = {k: v for k, v in next_settings["data"].items() if k != "freezeId"}
+        next_settings.pop("freezeId", None)
 
 
 def _merge_data_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
@@ -102,6 +132,15 @@ def _merge_data_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict
                 base.pop(k, None)
 
     merged = _merge_settings(base, patch)
+    # Normalize since/start and until/end aliases symmetrically on write so stale aliases never override edits (DES-09).
+    if "since" in patch and "start" not in patch:
+        merged.pop("start", None)
+    elif "start" in patch and "since" not in patch:
+        merged.pop("since", None)
+    if "until" in patch and "end" not in patch:
+        merged.pop("end", None)
+    elif "end" in patch and "until" not in patch:
+        merged.pop("until", None)
     # Canonicalize listId -> list so duplicate keys never coexist.
     if merged.get("listId") and not merged.get("list"):
         merged["list"] = merged.pop("listId")
@@ -111,10 +150,35 @@ def _merge_data_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict
         merged.pop("candidates", None)
     elif isinstance(patch.get("candidates"), dict):
         merged["candidates"] = _merge_data_settings(current.get("candidates") or {}, patch["candidates"])
+    # P0-6: Deleting the last rawFinancials entry sends [] or null — clear the key cleanly.
+    if "rawFinancials" in patch and not patch["rawFinancials"]:
+        merged.pop("rawFinancials", None)
     # Invalidate stale freezeId unless caller explicitly supplied a fresh one in this patch.
     if "freezeId" not in patch:
         merged.pop("freezeId", None)
     return merged
+
+
+def _merge_run_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Merge a strategy ``settings.run`` patch while dropping stale mutually exclusive execution keys."""
+    base = dict(current)
+    if "eventMode" in patch and patch["eventMode"] is not None:
+        next_em = patch["eventMode"]
+        if next_em != "bars" or base.get("eventMode") not in (None, "bars"):
+            for key in ("intrabar", "magnifierTimeframe", "tickKind"):
+                if key not in patch:
+                    base.pop(key, None)
+    if "intrabar" in patch:
+        next_ib = patch["intrabar"]
+        if next_ib in (None, "ohlc"):
+            for key in ("magnifierTimeframe", "tickKind"):
+                if key not in patch:
+                    base.pop(key, None)
+        elif next_ib == "magnifier" and "tickKind" not in patch:
+            base.pop("tickKind", None)
+        elif next_ib == "tick" and "magnifierTimeframe" not in patch:
+            base.pop("magnifierTimeframe", None)
+    return _merge_settings(base, patch)
 
 
 class ObjectStore:
@@ -421,6 +485,84 @@ class ObjectStore:
                 expected = {"signal", "allocation"} if record["kind"] == "strategy" else {"signal"}
                 self.references.require_kind(version_id, expected)
 
+    @staticmethod
+    def _universe_selector_changed(prev_data: dict[str, Any], next_data: dict[str, Any]) -> bool:
+        def _sig(d: dict[str, Any]) -> tuple[Any, ...]:
+            syms = d.get("symbols") or []
+            norm_syms = tuple(
+                (item.get("instrument", {}).get("instrumentId") or item.get("instrumentId") or item.get("symbol") or str(item))
+                if isinstance(item, dict) else str(item)
+                for item in syms
+            ) if isinstance(syms, list) else ()
+            idx = d.get("index")
+            idx_sig = (
+                (idx.get("symbol") or (idx.get("instrument") or {}).get("instrumentId") or (idx.get("instrument") or {}).get("symbol"))
+                if isinstance(idx, dict) else None
+            )
+            return (
+                d.get("universe"),
+                d.get("list") or d.get("listId"),
+                idx_sig,
+                norm_syms,
+            )
+
+        return _sig(prev_data) != _sig(next_data)
+
+    @staticmethod
+    def _classify_market_items(items: list[Any]) -> list[str]:
+        from ..native import capabilities as CAP
+
+        inferred: list[str] = []
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("instrument"), dict):
+                rec = item["instrument"]
+            elif isinstance(item, dict):
+                rec = item
+            else:
+                rec = {"symbol": str(item)}
+            try:
+                cap = CAP.classify_instrument(rec)
+                if cap.market and cap.market != "OTHER" and cap.market not in inferred:
+                    inferred.append(cap.market)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return inferred
+
+    @staticmethod
+    def _infer_index_market(idx: dict[str, Any]) -> list[str]:
+        from ..native import capabilities as CAP
+
+        inst = idx.get("instrument") if isinstance(idx.get("instrument"), dict) else idx
+        venue = str(inst.get("venueId") or inst.get("venue") or "").strip().upper()
+        sym = str(inst.get("symbol") or inst.get("displaySymbol") or "").strip().upper()
+        if venue in CAP.CN_VENUES or sym.startswith("CN:") or sym.endswith((".SH", ".SS", ".SZ", ".BJ")) or any(
+            code in sym for code in ("000300", "000905", "000016", "399")
+        ):
+            return ["CN"]
+        if venue in CAP.HK_VENUES or sym.startswith("HK:") or sym.endswith(".HK") or sym in ("^HSI", "^HSCE", "^HSTECH"):
+            return ["HK"]
+        if venue in CAP.TW_VENUES or sym.startswith("TW:") or sym.endswith((".TW", ".TWO")) or sym in ("^TWII", "^TPEX"):
+            return ["TW"]
+        return ["US"]
+
+    def _infer_strategy_markets_from_data(self, data: dict[str, Any]) -> list[str]:
+        scope = data.get("candidates") if data.get("universe") == "code" and isinstance(data.get("candidates"), dict) else data
+        syms = scope.get("symbols")
+        if isinstance(syms, list) and syms:
+            return self._classify_market_items(syms)
+
+        list_id = scope.get("list") or scope.get("listId")
+        if isinstance(list_id, str) and list_id.strip():
+            rec = self.records.find("qlist", list_id.strip())
+            members = rec.get("members") if isinstance(rec, dict) and not rec.get("deleted") else None
+            if isinstance(members, list) and members:
+                return self._classify_market_items(members)
+
+        idx = scope.get("index")
+        if isinstance(idx, dict) and idx:
+            return self._infer_index_market(idx)
+        return []
+
     def baseline(self, object_id, args):
         current = self.get(object_id)
         expected = args.get("expectedVersion")
@@ -466,6 +608,8 @@ class ObjectStore:
                     next_settings["data"] = _merge_data_settings(cur_data, args[section])
                     if "freezeId" not in args[section]:
                         next_settings.pop("freezeId", None)
+                elif section == "run" and current["kind"] == "strategy" and isinstance(args[section], dict) and isinstance(next_settings.get(section), dict):
+                    next_settings[section] = _merge_run_settings(next_settings[section], args[section])
                 elif isinstance(args[section], dict) and isinstance(next_settings.get(section), dict):
                     next_settings[section] = _merge_settings(next_settings[section], args[section])
                 else:
@@ -478,25 +622,37 @@ class ObjectStore:
             prev_run = dict(before_settings.get("run") or {})
             next_run = dict(next_settings.get("run") or {})
             if "data" in args and isinstance(next_settings.get("data"), dict):
-                syms = next_settings["data"].get("symbols") or []
-                if isinstance(syms, list) and syms:
-                    inferred_markets: list[str] = []
-                    for item in syms:
-                        if isinstance(item, dict) and isinstance(item.get("instrument"), dict):
-                            rec = item["instrument"]
-                        elif isinstance(item, dict):
-                            rec = item
-                        else:
-                            rec = {"symbol": str(item)}
-                        try:
-                            cap = CAP.classify_instrument(rec)
-                            if cap.market and cap.market != "OTHER":
-                                inferred_markets.append(cap.market)
-                        except (KeyError, TypeError, ValueError):
-                            continue
-                    if inferred_markets:
-                        pruned_run, _ = CAP.prune_run_settings_for_markets(next_run, inferred_markets)
-                        next_run = pruned_run
+                next_data = next_settings["data"]
+                prev_data = before_settings.get("data") if isinstance(before_settings.get("data"), dict) else {}
+                inferred_markets = self._infer_strategy_markets_from_data(next_data)
+                if inferred_markets:
+                    pruned_run, _ = CAP.prune_run_settings_for_markets(
+                        next_run,
+                        inferred_markets,
+                        primary_timeframe=next_data.get("timeframe"),
+                        drop_empty_sections=True,
+                    )
+                    next_run = pruned_run
+                    # Prune ONLY crypto-perp-only extras when switching to a non-perp universe; preserve shares/st/industry/derived_value/etc.
+                    if "CRYPTO_PERP" not in inferred_markets and isinstance(next_data.get("extras"), list):
+                        if "extras" not in (args.get("data") or {}):
+                            kept_extras = [x for x in next_data["extras"] if x not in _PERP_ONLY_EXTRAS]
+                            if kept_extras:
+                                next_data["extras"] = kept_extras
+                            else:
+                                next_data.pop("extras", None)
+                elif next_data.get("timeframe"):
+                    pruned_run, _ = CAP.prune_run_settings_for_markets(
+                        next_run,
+                        (),
+                        primary_timeframe=next_data.get("timeframe"),
+                    )
+                    next_run = pruned_run
+                if self._universe_selector_changed(prev_data, next_data):
+                    incoming_data = args.get("data") if isinstance(args.get("data"), dict) else {}
+                    for stale_key in ("source", "depthConflictResolution", "autoFillTicks", "replaceSource"):
+                        if stale_key not in incoming_data:
+                            next_data.pop(stale_key, None)
             if (
                 isinstance(args.get("run"), dict)
                 and isinstance(args["run"].get("exchange"), dict)
@@ -504,8 +660,9 @@ class ObjectStore:
                 and "maxPosition" not in args["run"]
             ):
                 next_run = SS.sync_max_position_with_leverage(prev_run, next_run)
-            if next_run:
+            if "run" in next_settings or next_run or ("data" in args and "run" in before_settings):
                 next_settings["run"] = next_run
+            _clear_freeze_on_stream_mode_change(args, prev_run, next_run, next_settings)
 
         validated_settings = adapter.validate_settings(next_settings, mode=next_mode)
         next_name = _clean_name(args["name"], current["name"]) if args.get("name") is not None else current["name"]

@@ -27,19 +27,67 @@ export function activity(conversation: Conversation, failed = false): ChatActivi
   return conversation.activity.waitingApproval ? "approval" : conversation.activity.running ? "running" : failed ? "failed" : "idle";
 }
 
-const nativeActionLabels: Record<string, string> = {
-  write_file: t("Write file"), edit_file: t("Edit file"), delete: t("Delete"), run_python: t("Run Python"),
-  bot_manage: t("Manage bot"), bot_delete: t("Delete bot"), bot_read: t("Read bot"),
-  experience_promote_lesson: t("Always load this lesson"),
-};
+function nativeActionLabel(action: string): string | null {
+  switch (action) {
+    case "write_file": return t("Write file");
+    case "edit_file": return t("Edit file");
+    case "delete": return t("Delete");
+    case "run_python": return t("Run Python");
+    case "bot_manage": return t("Manage bot");
+    case "bot_delete": return t("Delete bot");
+    case "bot_read": return t("Read bot");
+    case "experience_promote_lesson": return t("Always load this lesson");
+    default: return null;
+  }
+}
 
 export function approvalAction(action: string): string {
-  if (nativeActionLabels[action]) return nativeActionLabels[action];
+  const native = nativeActionLabel(action);
+  if (native) return native;
   const [owner, ...parts] = action.split(".");
   const name = (parts.at(-1) ?? action).replaceAll("_", " ");
   const source = name.charAt(0).toUpperCase() + name.slice(1);
   const translated = translator(owner)(source);
   return language() === "en" || translated !== source ? translated : action;
+}
+
+const RAW_ACTION_LABEL = /^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+$/i;
+
+export function changeKindLabel(what: string): string {
+  switch (what) {
+    case "created": return t("Created");
+    case "updated": return t("Updated");
+    case "deleted": return t("Deleted");
+    default: return what;
+  }
+}
+
+export function changeLabel(item: {
+  label: string;
+  objectId: string | null;
+  openTarget?: { module: string; panelType: string; objectId: string } | null;
+  action?: string | null;
+}): string {
+  const raw = item.label.trim();
+  const action = item.action ?? (item.objectId === null && (item.openTarget ?? null) === null && RAW_ACTION_LABEL.test(raw) ? raw : null);
+  if (!action) return item.label;
+  const native = nativeActionLabel(action);
+  if (native) return native;
+  const [owner, ...parts] = action.split(".");
+  if (parts.length === 0) {
+    const pretty = action.replaceAll("_", " ").trim();
+    return pretty ? pretty.charAt(0).toUpperCase() + pretty.slice(1) : item.label;
+  }
+  const rest = parts.join(" ").replaceAll("_", " ").trim();
+  const actionSource = rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : action;
+  const ownT = translator(owner);
+  const translatedFull = ownT(actionSource);
+  const actionLabel = translatedFull !== actionSource ? translatedFull : actionSource;
+  if (owner.toLowerCase() === "platform") return actionLabel;
+  const ownerSource = owner.replaceAll("_", " ").trim();
+  const ownerLabel = ownerSource ? ownerSource.charAt(0).toUpperCase() + ownerSource.slice(1) : owner;
+  const ownerTranslated = ownT(ownerLabel);
+  return `${ownerTranslated} · ${actionLabel}`;
 }
 
 const errorTitles: Record<string, string> = {
@@ -82,11 +130,11 @@ function describe(card: AgentCard, retryable = false): Item[] {
       }
       const lines = Object.entries(input).map(([key,value]) => key.replaceAll("_"," ")+" · "+(typeof value === "string" ? value : JSON.stringify(value)));
       return [{kind:"approval",id,action:approvalAction(card.action),target:card.action.includes(".") ? card.action.split(".")[0] : "",
-        lines,canAlwaysAllow:!card.proposal.risks.includes("delete"),state:card.state === "consumed" ? "allowed" : card.state === "interrupted" ? "expired" : card.state,
+        lines,canAlwaysAllow:!card.proposal.risks.includes("delete") && !card.proposal.risks.includes("funds"),state:card.state === "consumed" ? "allowed" : card.state === "interrupted" ? "expired" : card.state,
         expires:card.state === "waiting" && card.expiresAt !== null ? card.expiresAt : undefined}];
     }
     case "changes": return [{kind:"changes", id, undone:card.undone, changes:card.items.map(item => ({
-      id:item.callId+":"+(item.objectId ?? ""),label:item.label,what:item.kind,reversible:item.reversible,where:item.openTarget?.module ?? undefined,
+      id:item.callId+":"+(item.objectId ?? ""),label:changeLabel(item),what:item.kind,reversible:item.reversible,where:item.openTarget?.module ?? undefined,
       target:item.openTarget ?? undefined,path:item.objectId?.startsWith("/") ? item.objectId : undefined,
     }))}];
     case "todos": return [{kind:"todo",id,items:card.items.map(item => ({text:item.content,state:item.status === "completed" ? "done" : item.status === "in_progress" ? "active" : "open"}))}];

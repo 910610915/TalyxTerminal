@@ -15,11 +15,11 @@ import pandas as pd
 import pytest
 from talyx_sdk import ContractError
 
+from modules.market.backend.sources.precious import precious_fx_terms
 from modules.quant import talyx_quant as q
 from modules.quant.backend.adapters.strategy import (
     StrategyAdapter,
     _safe_unlink_staging,
-    _write_parquet_rows,
 )
 from modules.quant.backend.data_freeze import DataFreezeStore
 from modules.quant.backend.domain_registry import AdapterRegistry
@@ -27,6 +27,7 @@ from modules.quant.backend.library import Library
 from modules.quant.backend.object_store import ObjectStore
 from modules.quant.backend.run_queue import RunQueue
 from modules.quant.backend.run_store import RunStore, TaskLinkRegistry
+from modules.quant.backend.strategy_compute import _write_parquet_rows
 from modules.quant.backend.strategy_inputs import (
     load_market_data_from_freeze,
     load_temp_signal_frame,
@@ -42,7 +43,7 @@ from modules.quant.native.strategy_engine.clock import ClockEngine
 from modules.quant.native.strategy_engine.loader import instantiate_strategy_from_source
 from modules.quant.native.strategy_engine.market_data import build_market_data
 from modules.quant.native.strategy_engine.report import build_report
-from modules.quant.native.strategy_engine.rules import fx_default_spec
+from modules.quant.native.strategy_engine.rules import fx_spec_from_terms
 from modules.quant.native.strategy_engine.sweep import run_sweep, run_walk_forward
 from modules.quant.native.strategy_engine.types import (
     CorporateAction,
@@ -264,7 +265,7 @@ def test_e2_cn_intraday_multi_symbol_t_plus_1_lock_not_bypassed():
         InstrumentSpec(
             symbol=f"CN:60000{i}", instrument_id=f"CN:60000{i}", market="CN",
             asset_class="equity", currency="CNY", timezone="Asia/Shanghai", calendar_id="XSHG",
-            min_qty=100.0, qty_step=100.0,
+            min_qty=100.0, qty_step=100.0, sell_after_trading_days=1,
         )
         for i in range(2)
     ]
@@ -1039,7 +1040,7 @@ def test_e6_gfd_ioc_open_orders_commission_zero_fx_mark_trigger_and_indicators(t
     assert md_p.mark_low[0, 0] == 99
 
     # 3) FX symbol with underscore ("FX:XAU_USD") and full spec overrides
-    fx_spec = fx_default_spec("FX:XAU_USD", currency="USD")
+    fx_spec = fx_spec_from_terms("FX:XAU_USD", precious_fx_terms("XAUUSD"), currency="USD")
     assert fx_spec.currency == "USD"
     fid_fx = _seed_freeze(
         store, symbols=["FX:XAU_USD"], open_ns=open_ns, close_ns=close_ns,
@@ -1142,8 +1143,9 @@ def test_e6_settings_reject_held_out_none_benchmark_none_riskfree_and_most_lost(
 def test_c3_api_exports_q_strategy_on_bar_and_docs_example_executes():
     from modules.quant.quant_api.strategy import Strategy as NativeStrategyProtocol
 
-    # Per design.md, legacy Nautilus q.Strategy is NOT exported on talyx_quant; native protocol & IndicatorRegistry exist.
-    assert not hasattr(q, "Strategy")
+    # Round 2 AIQ-02: talyx_quant exports the native Strategy protocol directly (same class as quant_api.strategy.Strategy).
+    assert q.Strategy is NativeStrategyProtocol
+    assert "Strategy" in q.__all__
     assert hasattr(q, "IndicatorRegistry")
     assert "IndicatorRegistry" in q.__all__
 

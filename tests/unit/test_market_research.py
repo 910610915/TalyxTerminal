@@ -23,7 +23,7 @@ SEC = ("sec", "aapl")
 MEMBERS_2015 = ["AAPL", "BRK.B", "BF.B", "FB", "LB", "APC", "STI", "POM", "BBBY", "ANTM"]
 STOCKS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "BRK.B", "JPM", "V", "MA", "KO", "IBM", "XOM", "JNJ",
           "PG", "HD", "UNH", "WMT", "PEP", "CSCO"]
-REVENUE = "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"
+REVENUE = "raw:sec:us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"
 
 
 def run(coro):

@@ -22,7 +22,7 @@ import {
 import { t } from "../i18n";
 import { resolveInstLabels } from "./cells";
 import type { RowDropTarget } from "./QuoteTable";
-import type { BoardInstrument } from "./types";
+import type { BoardInstrument, MarketCode } from "./types";
 
 type WatchlistWriteOp = ContractTypes["write_watchlist"]["input"]["operation"];
 
@@ -52,6 +52,17 @@ export function formatDeleteWatchlistConfirm(name: string, count: number): strin
 /** Resolve watchlist row display labels, preventing duplicate "BTCUSDT BTCUSDT" when name matches code. */
 export function resolveWatchlistRowLabels(r: Pick<BoardInstrument, "name" | "code" | "sym" | "crypto" | "noCode" | "market" | "venue">) {
   return resolveInstLabels(r);
+}
+
+/** Resolve watchlist row currency, respecting crypto quote / instrument currency (e.g. USD/CNY Taiwan ETFs) before market fallback. */
+export function resolveWatchlistCurrency(
+  inst: Pick<Instrument, "quote" | "currency">,
+  mkt: MarketCode,
+  metricCcy?: string | null,
+): string {
+  const explicit = inst.quote?.trim() || inst.currency?.trim() || metricCcy?.trim();
+  if (explicit) return explicit;
+  return mkt === "CN" ? "CNY" : mkt === "HK" ? "HKD" : mkt === "TW" ? "TWD" : "USD";
 }
 
 /** Decide whether an incoming perfFill response still belongs to the active list and view. */

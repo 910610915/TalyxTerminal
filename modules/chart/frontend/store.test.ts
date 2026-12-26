@@ -8,6 +8,7 @@ import { ChartFeed } from "./feed";
 import { reportHealth } from "./health";
 import { acceptChartTarget, initialLayout, resolveTargetChartId } from "./module";
 import { defaultParams } from "./panel/IndicatorsDialog";
+import { resolveInputsAvailability } from "./panel/IndicatorSettings";
 import { resolveNewAlertMobileDefault } from "./panel/AlertDialog";
 import { failedDeliverySummary } from "./rail/AlertsPanel";
 import { arrange } from "./panel/LayoutMenu";
@@ -19,6 +20,7 @@ import {
   commit,
   newPanelUi,
   openChart,
+  refreshCatalog,
   removeComparison,
   retryChart,
   setHover,
@@ -311,6 +313,8 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
       clearedFiringIds: {},
       alertDefaults: { toast: true, sound: true, soundId: "default", soundDuration: 0, soundVolume: 80 },
       catalog: [],
+      catalogStatus: "idle",
+      catalogError: null,
       indicatorsFolder: null,
       health: { pine: { state: "ok", reason: null }, alertStore: { state: "ok", reason: null } },
       workspaceError: null,
@@ -948,5 +952,156 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
     expect(allSettled).toBe(true);
     expect(chartEntry("c1").chart!.revision).toBe(4);
     expect(chartEntry("c2").chart!.revision).toBe(4);
+  });
+
+  it("auto-retries failed /indicators/catalog without polluting workspaceError, coalesces forced refetches, and reports honest settings states", async () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    let catalogCalls = 0;
+    const sampleEntry = {
+      source: "user" as const,
+      id: "vegas.py",
+      digest: "d1",
+      visibleRange: false,
+      readsSignals: false,
+      codeSignalChannels: [],
+      description: "",
+      category: "Other",
+      alertConditions: [],
+      title: "Vegas",
+      shortTitle: "Vegas",
+      overlay: true,
+      inputs: [{ id: "len", title: "Length", type: "int", default: 144 }],
+      error: null,
+      line: null,
+    };
+
+    const ctx = makeCtx(sockets, path => {
+      if (path === "/indicators/catalog") {
+        catalogCalls += 1;
+        if (catalogCalls === 1) throw new Error("/indicators/catalog timed out");
+        return { folder: "/ind", entries: [sampleEntry] };
+      }
+      return {};
+    });
+
+    store.setState({ catalog: null, catalogStatus: "idle", catalogError: null, workspaceError: null });
+    const stop = watchWorkspace(ctx, () => undefined);
+    await vi.advanceTimersByTimeAsync(1);
+
+    // 1. Initial timeout sets catalogError/catalogStatus="error" and leaves workspaceError untouched.
+    expect(catalogCalls).toBe(1);
+    expect(store.getState().workspaceError).toBeNull();
+    expect(store.getState().catalogStatus).toBe("error");
+    expect(store.getState().catalogError).toContain("timed out");
+    expect(store.getState().catalog).toBeNull();
+
+    // Settings availability MUST refuse to show "no inputs" and MUST disable Reset while catalog failed/loading.
+    const onErr = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: false, catalogStatus: "error",
+      catalogError: "/indicators/catalog timed out", hasDefinition: false, entryError: null,
+    });
+    expect(onErr.kind).toBe("catalog_error");
+    expect(onErr.canReset).toBe(false);
+
+    const onLoad = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: false, catalogStatus: "loading",
+      catalogError: null, hasDefinition: false, entryError: null,
+    });
+    expect(onLoad.kind).toBe("loading");
+    expect(onLoad.canReset).toBe(false);
+
+    const onScriptErr = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: true, catalogStatus: "ready",
+      catalogError: null, hasDefinition: true, entryError: "SyntaxError: bad",
+    });
+    expect(onScriptErr.kind).toBe("entry_error");
+    expect(onScriptErr.canReset).toBe(false);
+
+    // 2. Exponential backoff auto-retries after 500ms, recovers catalog, and clears catalogError.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(catalogCalls).toBe(2);
+    expect(store.getState().catalogStatus).toBe("ready");
+    expect(store.getState().catalogError).toBeNull();
+    expect(store.getState().catalog?.length).toBe(1);
+
+    const onReady = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: true, catalogStatus: "ready",
+      catalogError: null, hasDefinition: true, entryError: null,
+    });
+    expect(onReady).toEqual({ kind: "ready", canReset: true });
+
+    // Stale loaded catalog with an unlisted indicator still reports loading/error honestly instead of "missing".
+    const onStaleLoading = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: true, catalogStatus: "loading",
+      catalogError: null, hasDefinition: false, entryError: null,
+    });
+    expect(onStaleLoading).toEqual({ kind: "loading", canReset: false });
+
+    const onStaleError = resolveInputsAvailability({
+      isDerived: false, catalogLoaded: true, catalogStatus: "error",
+      catalogError: "network down", hasDefinition: false, entryError: null,
+    });
+    expect(onStaleError).toEqual({ kind: "catalog_error", canReset: false, message: "network down" });
+
+    // Manual Retry clears any pending watchWorkspace backoff timer so no duplicate fetch fires later.
+    let manualCalls = 0;
+    const retryCtx = makeCtx(sockets, path => {
+      if (path === "/indicators/catalog") {
+        manualCalls += 1;
+        if (manualCalls === 1) throw new Error("transient fail");
+        return { folder: "/ind", entries: [sampleEntry] };
+      }
+      return {};
+    });
+    stop();
+    store.setState({ catalog: null, catalogStatus: "idle", catalogError: null, workspaceError: null });
+    const stop2 = watchWorkspace(retryCtx, () => undefined);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(manualCalls).toBe(1);
+    await refreshCatalog(retryCtx, { force: true });
+    expect(manualCalls).toBe(2);
+    // Advance well past the scheduled 500ms retry delay -> timer was cancelled, so no 3rd call!
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(manualCalls).toBe(2);
+    stop2();
+
+    // 3. Singleflight shares non-forced calls; force=true triggers one tail refetch after in-flight settles.
+    let resolveFirst!: (val: unknown) => void;
+    let fetchCount = 0;
+    const gatedCtx = makeCtx(sockets, path => {
+      if (path === "/indicators/catalog") {
+        fetchCount += 1;
+        if (fetchCount === 1) return new Promise(r => { resolveFirst = r; });
+        return { folder: "/ind", entries: [{ ...sampleEntry, id: "fresh.py" }] };
+      }
+      return {};
+    });
+    const p1 = refreshCatalog(gatedCtx);
+    const p2 = refreshCatalog(gatedCtx);
+    const pForced = refreshCatalog(gatedCtx, { force: true });
+    expect(fetchCount).toBe(1);
+    resolveFirst({ folder: "/ind", entries: [sampleEntry] });
+    await Promise.all([p1, p2, pForced]);
+    expect(fetchCount).toBe(2);
+    expect(store.getState().catalog?.[0]?.id).toBe("fresh.py");
+
+    // 4. Tail refetch that rejects quickly propagates its error to the force=true waiter without launching a 3rd fetch.
+    let resolveFirstErr!: (val: unknown) => void;
+    let errFetchCount = 0;
+    const failTailCtx = makeCtx(sockets, path => {
+      if (path === "/indicators/catalog") {
+        errFetchCount += 1;
+        if (errFetchCount === 1) return new Promise(r => { resolveFirstErr = r; });
+        throw new Error("tail failed");
+      }
+      return {};
+    });
+    const e1 = refreshCatalog(failTailCtx);
+    const eForced = refreshCatalog(failTailCtx, { force: true });
+    resolveFirstErr({ folder: "/ind", entries: [sampleEntry] });
+    await e1;
+    await expect(eForced).rejects.toThrow("tail failed");
+    expect(errFetchCount).toBe(2);
   });
 });

@@ -214,6 +214,50 @@ def register_object_actions(ctx, services) -> None:
     # ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages ───────────
 
     async def freeze_research_bars(args: dict[str, Any], call) -> dict[str, Any]:
+        from . import market_precheck
+        from .run_data_plan import resolve_universe_symbols
+
+        cache_only = bool(args.get("cacheOnly", False))
+        req_extras = list(args.get("extras") or [])
+        if not cache_only and ("financials" in req_extras or "shares" in req_extras or args.get("rawFinancials")):
+            index_arg = args.get("index")
+            syms = await resolve_universe_symbols(
+                ctx=ctx,
+                lists=getattr(services, "lists", None),
+                symbols=args.get("symbols"),
+                list_id=args.get("list"),
+                index=index_arg,
+                start=args["start"],
+                end=args.get("end"),
+                cache_only=bool(index_arg),
+            )
+            if syms or index_arg:
+                precheck_data = {
+                    "timeframe": args.get("timeframe", "1d"),
+                    "start": args["start"],
+                    "end": args.get("end"),
+                    "extras": req_extras,
+                    "filingDateMode": args.get("filingDateMode", "strict"),
+                    "rawFinancials": args.get("rawFinancials"),
+                    **({"index": index_arg} if index_arg else {}),
+                }
+                await market_precheck.precheck_market_fetch(
+                    ctx,
+                    symbols=syms,
+                    data_cfg=precheck_data,
+                    run_cfg={},
+                    object_kind="notebook",
+                    start=args["start"],
+                    end=args.get("end"),
+                    interactive=False,
+                    cache_only=False,
+                    auto_fill_financials=False,
+                )
+        fin_kwargs: dict[str, Any] = {}
+        if args.get("filingDateMode") is not None:
+            fin_kwargs["filing_date_mode"] = args["filingDateMode"]
+        if args.get("rawFinancials") is not None:
+            fin_kwargs["raw_financials"] = args["rawFinancials"]
         return await services.freeze.freeze_bars(
             symbols=args.get("symbols"),
             list_id=args.get("list"),
@@ -223,6 +267,8 @@ def register_object_actions(ctx, services) -> None:
             end=args.get("end"),
             extras=args.get("extras"),
             call=call,
+            cache_only=cache_only,
+            **fin_kwargs,
         )
 
     async def write_research_list(args: dict[str, Any], call) -> dict[str, Any]:
@@ -266,6 +312,11 @@ def register_object_actions(ctx, services) -> None:
             call=call,
         )
 
+    async def evaluate_formulas(args: dict[str, Any], call) -> dict[str, Any]:
+        from .formula_screen import handle_evaluate_formulas
+
+        return await handle_evaluate_formulas(args, services, call)
+
     ctx.handlers.update({
         "list_objects": list_objects,
         "read_object": read_object,
@@ -281,4 +332,5 @@ def register_object_actions(ctx, services) -> None:
         "manage_folders": manage_folders,
         "read_resources": read_resources,
         "install_packages": install_packages,
+        "evaluate_formulas": evaluate_formulas,
     })

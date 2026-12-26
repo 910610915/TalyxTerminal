@@ -53,13 +53,11 @@ export function LogList({
 
   const load = async (offset: number, seq: number) => {
     try {
-      const page = kinds.length === 1
-        ? await api.log(runId, {kind: kinds[0], offset, limit: 1000, cell})
-        : await api.log(runId, {offset, limit: 1000, cell});
+      const kind = kinds.length > 1 ? kinds : kinds.length === 1 ? kinds[0] : undefined;
+      const page = await api.log(runId, { ...(kind ? { kind } : {}), offset, limit: 1000, cell });
       if (seq !== seqRef.current) return;
       setError(null);
-      const rowsIn = kinds.length > 1 ? page.rows.filter(row => kinds.includes(row.kind)) : page.rows;
-      setRows(current => (offset ? [...current, ...rowsIn] : rowsIn));
+      setRows(current => (offset ? [...current, ...page.rows] : page.rows));
       setNext(page.nextOffset);
     } catch (reason) {
       if (seq !== seqRef.current) return;

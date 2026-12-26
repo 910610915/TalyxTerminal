@@ -91,7 +91,7 @@ class UsageLedger:
             CREATE TABLE IF NOT EXISTS budget_notifications (month TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS request_context (
               request_id TEXT PRIMARY KEY REFERENCES requests(id), workspace_id TEXT, conversation_id TEXT,
-              group_id TEXT, member_id TEXT, work_run_id TEXT, child_run_id TEXT,
+              group_id TEXT, work_run_id TEXT, child_run_id TEXT,
               unattended INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS group_budgets (
               id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, monthly_limit TEXT NOT NULL,
@@ -366,9 +366,12 @@ class UsageLedger:
                 self.db.execute("INSERT INTO requests VALUES (?,?,?,?,NULL,'started',NULL,?,?,?,NULL,'[]')",
                     (request_id, connection_id, model_id, now, json.dumps(units), json.dumps(asdict(price)) if price else None,
                      price.currency if price else None))
-                self.db.execute("INSERT INTO request_context VALUES (?,?,?,?,?,?,?,?)",
+                self.db.execute(
+                    "INSERT INTO request_context (request_id, workspace_id, conversation_id, group_id, work_run_id, child_run_id, unattended) "
+                    "VALUES (?,?,?,?,?,?,?)",
                     (request_id, context.workspace_id, context.conversation_id, context.group_id,
-                     context.member_id, context.work_run_id, context.child_run_id, context.unattended))
+                     context.work_run_id, context.child_run_id, context.unattended),
+                )
         if failure is not None:
             raise failure
         return True

@@ -128,7 +128,7 @@ export function BotThread({
         extra={reply && <span className="chat-strip-item bot-replying"><TxIcon name="message" />{t("Replying to")} {byId.get(reply.bot)?.name}
           <span className="bot-replying-text">{reply.text}</span>
           <TxIconButton size="sm" icon="close" label={t("Don't reply")} onClick={() => onReply(null)} /></span>}
-        choices={{ model: bot?.model ?? models[0]?.id ?? "", thinking: bot?.thinking ?? "", subagents: true, permission: bot?.permission ?? "auto", plan: false }}
+        choices={{ model: bot?.model ?? models[0]?.id ?? "", thinking: bot?.thinking ?? "", subagents: false, permission: bot?.permission ?? "auto", plan: false }}
         models={models} commands={[]} findFiles={findFiles} view={viewSummary} running={running} queued={[]} allowedCount={0}
         onChoices={() => undefined} onSend={onSend} onQueue={onSend} onQueued={() => undefined} onStop={onStop}
         onManageModels={onManageModels} />

@@ -67,9 +67,15 @@ class Combination(BaseModel):
 
 
 def resolve(settings, mode):
+    from ..native.fundamentals import FILING_DATE_MODES, validate_raw_financials
+
     data = {"timeframe": "1d", "adjustment": "split_dividend", **(settings.get("data") or {})}
     if data["adjustment"] not in ("raw", "split", "split_dividend"):
         raise ContractError("invalid_input", t("Unknown price adjustment."))
+    if data.get("filingDateMode") is not None and data["filingDateMode"] not in FILING_DATE_MODES:
+        raise ContractError("invalid_input", t("Unsupported filingDateMode: {mode}", mode=data["filingDateMode"]))
+    if data.get("rawFinancials") is not None:
+        data["rawFinancials"] = validate_raw_financials(data["rawFinancials"])
     params = settings.get("params") or {}
     try:
         run = Run.model_validate(settings.get("run") or {}).model_dump()

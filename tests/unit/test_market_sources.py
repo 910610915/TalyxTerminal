@@ -412,18 +412,17 @@ def test_databento_reads_equs_mini_and_no_longer_offers_dbeq_basic(tmp_path):
             assert (await source.describe("databento"))["plan"] == "EQUS.MINI"
             aapl = {"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US", "symbol": "AAPL",
                     "calendarId": "XNYS"}
-            from modules.market.backend.routing import BILLING
+            from modules.market.backend.routing import PAID_BILLING
             # Default billing='free' refuses paid Databento historical requests without hitting the network.
             with pytest.raises(MarketError) as unpaid:
                 await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
                                      ny("2024-01-04"))
             assert unpaid.value.code == "payment_required"
-            token = BILLING.set("paid")
-            try:
-                history = await source.history("databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"),
-                                               ny("2024-01-04"))
-            finally:
-                BILLING.reset(token)
+            assert unpaid.value.remedy is not None and unpaid.value.remedy["action"] == "market.fetch"
+            history = await source.history(
+                "databento", Target(aapl, []), "bars", "1d", "last", ny("2024-01-02"), ny("2024-01-04"),
+                billing=PAID_BILLING,
+            )
             sent = egress.requests[-1]["params"]
             assert (sent["dataset"], sent["schema"], sent["symbols"]) == ("EQUS.MINI", "ohlcv-1d", "AAPL")
             columns = history.columns

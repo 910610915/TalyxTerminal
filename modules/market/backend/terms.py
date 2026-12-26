@@ -33,14 +33,17 @@ from .common import MarketError, now_ns
 from .data import READ_REQUEST_LIMIT, _problem_error, _rebase
 from .routing import in_worker
 from .sources.hkex import URL as HKEX_LIST
-from .sources.precious import precious_price_increment
+from .sources.precious import precious_fx_terms
+from .sources.tw_industries import classify_tw_security
 from .store import DocumentStore, SeriesKey
 
 RULES = "https://www.sse.com.cn/lawandrules/sselawsrules2025/fund/trading/c/c_20260424_10817739.shtml"
 TAX = "https://shanxi.chinatax.gov.cn/web/detail/sx-11400-545-1780448"
 COMMISSION = "https://www.interactivebrokers.com/en/pricing/commissions-stocks.php"
 US_TICK_RELIEF = "https://www.sec.gov/files/rules/exorders/2026/34-105656.pdf"
-VERSION = "equity-rules-2026-12-12-v7"
+TW_RULES = "https://twse-regulation.twse.com.tw/TW/int/law01.aspx?FLCODE=FL007036"
+TW_TAX = "https://law.moj.gov.tw/LawClass/LawAll.aspx?pcode=G0340044"
+VERSION = "equity-rules-2026-12-25-v8"
 FIELDS = ("fees", "minQuantity", "quantityIncrement", "quantityUnit", "contractMultiplier", "priceIncrement")
 HK_SPREADS = "https://www.hkex.com.hk/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/2026/20260731_LSD_046_2026"
 # Minimum price steps by price, the one place for them.
@@ -86,6 +89,26 @@ _HK_PART_A_P1_DT = np.datetime64(_HK_PART_A_P1_START, "D")
 _HK_PART_A_P2_DT = np.datetime64(_HK_PART_A_P2_START, "D")
 _HK_PART_D_DT = np.datetime64(_HK_PART_D_START, "D")
 
+# Taiwan (TWSE / TPEx Operating Rules Art. 62): left-closed right-open [lo, hi) (inclusiveUpper=False).
+# Phase 1 (2005-03-01..2027-07-04): <10: 0.01, <50: 0.05, <100: 0.1, <500: 0.5, <1000: 1, >=1000: 5.
+# Phase 2 (from 2027-07-05): >=500: 1 (1000+ lowered from 5 to 1).
+# ETF / REIT / ETN: <50: 0.01, >=50: 0.05.
+_TW_STOCK_P1 = (
+    (Decimal("10"), Decimal("0.01")), (Decimal("50"), Decimal("0.05")), (Decimal("100"), Decimal("0.1")),
+    (Decimal("500"), Decimal("0.5")), (Decimal("1000"), Decimal("1")), (Decimal("999999"), Decimal("5")),
+)
+_TW_STOCK_P2 = (
+    (Decimal("10"), Decimal("0.01")), (Decimal("50"), Decimal("0.05")), (Decimal("100"), Decimal("0.1")),
+    (Decimal("500"), Decimal("0.5")), (Decimal("999999"), Decimal("1")),
+)
+_TW_ETF = (
+    (Decimal("50"), Decimal("0.01")), (Decimal("999999"), Decimal("0.05")),
+)
+_TW_STOCK_NEW_START = "2027-07-05"
+_TW_STOCK_NEW_DT = np.datetime64(_TW_STOCK_NEW_START, "D")
+_TW_10PCT_START = "2015-06-01"
+_TW_10PCT_DT = np.datetime64(_TW_10PCT_START, "D")
+
 
 def _compile_spread_table(table: tuple[tuple[Decimal, Decimal], ...]) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
     bounds = np.asarray([float(bound) for bound, _ in table], dtype=np.float64)
@@ -98,14 +121,149 @@ _HK_PART_A_PRE_VEC = _compile_spread_table(_HK_PART_A_PRE)
 _HK_PART_A_P1_VEC = _compile_spread_table(_HK_PART_A_P1)
 _HK_PART_A_P2_VEC = _compile_spread_table(_HK_PART_A_P2)
 _HK_PART_D_VEC = _compile_spread_table(_HK_PART_D)
+_TW_STOCK_P1_VEC = _compile_spread_table(_TW_STOCK_P1)
+_TW_STOCK_P2_VEC = _compile_spread_table(_TW_STOCK_P2)
+_TW_ETF_VEC = _compile_spread_table(_TW_ETF)
 _IDENTITY_PRICE_MAP = {"scale": "1", "offset": "0", "maxError": "0"}
 
 
+def _tick_bands(table: tuple[tuple[Decimal, Decimal], ...]) -> list[dict[str, str | None]]:
+    return [
+        {"upTo": None if i == len(table) - 1 else str(bound), "increment": str(step)}
+        for i, (bound, step) in enumerate(table)
+    ]
+
+
+def resolve_hk_spread_table(record: dict, board: dict | None = None) -> str:
+    """Resolve HKEX spread table code consistently across ``hk_terms`` and session ticks.
+
+    REITs and closed-end investment companies carry ``assetClass="fund"`` in Market but trade
+    under HKEX Second Schedule Part A (``"01"``), never Part D (``"05"``).
+    """
+    if board and board.get("spreadTable"):
+        return str(board["spreadTable"])
+    sec = record.get("securityType")
+    if sec in ("reit", "closed_end_fund", "common_stock", "depositary_receipt"):
+        return "01"
+    if record.get("assetClass") == "fund":
+        return "05"
+    return "01"
+
+
+def resolve_tw_spread_table(record: dict) -> str:
+    """Resolve Taiwan spread table: ``'etf'`` for funds (ETF/REIT/ETN), ``'stock'`` for equities."""
+    return "etf" if record.get("assetClass") == "fund" else "stock"
+
+
+def tick_schedule(market: str, spread_table: str | None = None, *, fixed_increment: str | None = None) -> list[dict]:
+    """Build dated minimum-price-step schedule phases as Market's single source of truth.
+
+    ``inclusiveUpper`` explicitly distinguishes US Reg NMS Rule 612 and Taiwan Operating Rules Art. 62
+    (``< bound``, left-closed right-open ``inclusiveUpper=False``) from HKEX Second Schedule
+    (``<= bound``, left-open right-closed ``inclusiveUpper=True``).
+    """
+    if market == "CN":
+        return [
+            {
+                "effectiveFrom": None,
+                "effectiveUntil": None,
+                "inclusiveUpper": True,
+                "bands": [{"upTo": None, "increment": fixed_increment or "0.01"}],
+            }
+        ]
+    if market == "US":
+        return [
+            {
+                "effectiveFrom": None,
+                "effectiveUntil": None,
+                "inclusiveUpper": False,
+                "bands": [
+                    {"upTo": "1", "increment": "0.0001"},
+                    {"upTo": None, "increment": "0.01"},
+                ],
+            }
+        ]
+    if market == "TW":
+        if (spread_table or "stock").strip().lower() == "etf":
+            return [
+                {
+                    "effectiveFrom": None,
+                    "effectiveUntil": None,
+                    "inclusiveUpper": False,
+                    "bands": _tick_bands(_TW_ETF),
+                }
+            ]
+        return [
+            {
+                "effectiveFrom": None,
+                "effectiveUntil": "2027-07-04",
+                "inclusiveUpper": False,
+                "bands": _tick_bands(_TW_STOCK_P1),
+            },
+            {
+                "effectiveFrom": _TW_STOCK_NEW_START,
+                "effectiveUntil": None,
+                "inclusiveUpper": False,
+                "bands": _tick_bands(_TW_STOCK_P2),
+            },
+        ]
+    code = (spread_table or "01").strip().upper()
+    if code in ("03", "3", "B", "PART B"):
+        return [
+            {
+                "effectiveFrom": None,
+                "effectiveUntil": None,
+                "inclusiveUpper": True,
+                "bands": [{"upTo": None, "increment": "0.05"}],
+            }
+        ]
+    if code in ("05", "5", "D", "PART D"):
+        return [
+            {
+                "effectiveFrom": None,
+                "effectiveUntil": "2020-05-31",
+                "inclusiveUpper": True,
+                "bands": _tick_bands(_HK_PART_A_PRE),
+            },
+            {
+                "effectiveFrom": _HK_PART_D_START,
+                "effectiveUntil": None,
+                "inclusiveUpper": True,
+                "bands": _tick_bands(_HK_PART_D),
+            },
+        ]
+    return [
+        {
+            "effectiveFrom": None,
+            "effectiveUntil": "2025-08-03",
+            "inclusiveUpper": True,
+            "bands": _tick_bands(_HK_PART_A_PRE),
+        },
+        {
+            "effectiveFrom": _HK_PART_A_P1_START,
+            "effectiveUntil": "2026-08-02",
+            "inclusiveUpper": True,
+            "bands": _tick_bands(_HK_PART_A_P1),
+        },
+        {
+            "effectiveFrom": _HK_PART_A_P2_START,
+            "effectiveUntil": None,
+            "inclusiveUpper": True,
+            "bands": _tick_bands(_HK_PART_A_P2),
+        },
+    ]
+
+
 def tick(market: str, price: float, day: str, spread_table: str | None = None) -> Decimal:
-    """The minimum price step of a US or Hong Kong listing trading at ``price`` on ``day`` (ISO date)."""
+    """The minimum price step of a US, Hong Kong or Taiwan listing trading at ``price`` on ``day`` (ISO date)."""
     value = Decimal(_price(price))
     if market == "US":
         return Decimal("0.01") if value >= 1 else Decimal("0.0001")
+    if market == "TW":
+        if (spread_table or "stock").strip().lower() == "etf":
+            return Decimal("0.01") if value < 50 else Decimal("0.05")
+        table = _TW_STOCK_P2 if day >= _TW_STOCK_NEW_START else _TW_STOCK_P1
+        return next((step for bound, step in table[:-1] if value < bound), table[-1][1])
     code = (spread_table or "01").strip().upper()
     if code in ("03", "3", "B", "PART B"):
         return Decimal("0.05")
@@ -125,9 +283,12 @@ def tick(market: str, price: float, day: str, spread_table: str | None = None) -
 def _lookup_table_vec(
     prices_r: np.ndarray,
     compiled: tuple[np.ndarray, np.ndarray, tuple[str, ...]],
+    *,
+    inclusive_upper: bool = True,
 ) -> tuple[np.ndarray, list[str]]:
     bounds, steps_f, steps_s = compiled
-    idx = np.minimum(np.searchsorted(bounds, prices_r, side="left"), len(bounds) - 1)
+    side = "left" if inclusive_upper else "right"
+    idx = np.minimum(np.searchsorted(bounds[:-1], prices_r, side=side) if not inclusive_upper else np.searchsorted(bounds, prices_r, side=side), len(bounds) - 1)
     return steps_f[idx], [steps_s[i] for i in idx.tolist()]
 
 
@@ -137,7 +298,7 @@ def tick_vec(
     days: np.ndarray,
     spread_table: str | None = None,
 ) -> tuple[np.ndarray, list[str]]:
-    """Vectorized minimum price steps for US or Hong Kong listings, matching ``tick`` exactly."""
+    """Vectorized minimum price steps for US, Hong Kong or Taiwan listings, matching ``tick`` exactly."""
     prices_r = np.round(np.asarray(prices, dtype=np.float64), 9)
     n = len(prices_r)
     if n == 0:
@@ -161,6 +322,24 @@ def tick_vec(
         if not ge1.any():
             return np.full(n, 0.0001, dtype=np.float64), ["0.0001"] * n
         return np.where(ge1, 0.01, 0.0001), ["0.01" if flag else "0.0001" for flag in ge1.tolist()]
+    if market == "TW":
+        if (spread_table or "stock").strip().lower() == "etf":
+            return _lookup_table_vec(prices_r, _TW_ETF_VEC, inclusive_upper=False)
+        days_d = days if isinstance(days, np.ndarray) and days.dtype == np.dtype("datetime64[D]") else np.asarray(days, dtype="datetime64[D]")
+        mask_p2 = days_d >= _TW_STOCK_NEW_DT
+        if mask_p2.all():
+            return _lookup_table_vec(prices_r, _TW_STOCK_P2_VEC, inclusive_upper=False)
+        if not mask_p2.any():
+            return _lookup_table_vec(prices_r, _TW_STOCK_P1_VEC, inclusive_upper=False)
+        out_f = np.empty(n, dtype=np.float64)
+        out_s = [""] * n
+        for mask, compiled in ((~mask_p2, _TW_STOCK_P1_VEC), (mask_p2, _TW_STOCK_P2_VEC)):
+            pos = np.flatnonzero(mask)
+            sf, ss = _lookup_table_vec(prices_r[pos], compiled, inclusive_upper=False)
+            out_f[pos] = sf
+            for p, text in zip(pos.tolist(), ss, strict=True):
+                out_s[p] = text
+        return out_f, out_s
     code = (spread_table or "01").strip().upper()
     if code in ("03", "3", "B", "PART B"):
         return np.full(n, 0.05, dtype=np.float64), ["0.05"] * n
@@ -541,6 +720,187 @@ def cn_price_limits_vec(
     return raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lower_ticks, upper_ticks, ev, evidences
 
 
+_TW_EVIDENCE: tuple[str, ...] = (
+    "No previous close reference for daily price limit",                                       # 0
+    "Taiwan IPO first 5 trading days have no daily price limit",                               # 1
+    "Taiwan 7% daily price limit (pre-2015-06-01)",                                            # 2
+    "Taiwan 10% daily price limit (effective 2015-06-01)",                                     # 3
+    "Traded range exceeded standard daily percentage limit (no-limit session)",                # 4
+)
+
+
+def _tw_tick_cents_vec(p_1e4: np.ndarray, is_new: np.ndarray) -> np.ndarray:
+    """Taiwan stock tick step in cents (0.01 TWD) for prices expressed in 1e-4 TWD units."""
+    return np.where(
+        p_1e4 < 100_000,
+        1,
+        np.where(
+            p_1e4 < 500_000,
+            5,
+            np.where(
+                p_1e4 < 1_000_000,
+                10,
+                np.where(
+                    p_1e4 < 5_000_000,
+                    50,
+                    np.where(is_new | (p_1e4 < 10_000_000), 100, 500),
+                ),
+            ),
+        ),
+    ).astype(np.int64)
+
+
+def _tw_align_tick_cents_vec(ref_1e9: np.ndarray, is_new: np.ndarray) -> np.ndarray:
+    """Align theoretical TW ex-dividend/ex-right reference prices (1e-9 TWD) to nearest valid tick (half-up).
+
+    Implements TWSE Operating Rules Art. 58-3 / 63 / 67 opening auction reference price (開盤競價基準):
+    rounds to the nearest valid tick increment (half-up on exact midpoint) before computing daily limits.
+    """
+    t_cents = np.where(
+        ref_1e9 < 10_000_000_000,
+        1,
+        np.where(
+            ref_1e9 < 50_000_000_000,
+            5,
+            np.where(
+                ref_1e9 < 100_000_000_000,
+                10,
+                np.where(
+                    ref_1e9 < 500_000_000_000,
+                    50,
+                    np.where(is_new | (ref_1e9 < 1_000_000_000_000), 100, 500),
+                ),
+            ),
+        ),
+    ).astype(np.int64)
+    t_1e9 = t_cents * 10_000_000
+    lo_cents = (ref_1e9 // t_1e9) * t_cents
+    hi_cents = lo_cents + t_cents
+    # Defensive band-boundary check if rounding down ever crosses below a tick-band threshold.
+    lo_t_cents = _tw_tick_cents_vec(lo_cents * 100, is_new)
+    crossed = lo_t_cents < t_cents
+    if crossed.any():
+        lo_t_1e9 = lo_t_cents * 10_000_000
+        lo_cents = np.where(crossed, (ref_1e9 // lo_t_1e9) * lo_t_cents, lo_cents)
+    lo_1e9 = lo_cents * 10_000_000
+    hi_1e9 = hi_cents * 10_000_000
+    aligned = np.where((ref_1e9 - lo_1e9) >= (hi_1e9 - ref_1e9), hi_cents, lo_cents)
+    return np.maximum(aligned, 1)
+
+
+def tw_price_limits_vec(
+    days: np.ndarray,
+    raw_close: np.ndarray,
+    raw_high: np.ndarray,
+    raw_low: np.ndarray,
+    steps: np.ndarray,
+    *,
+    days_since_listing: np.ndarray | None = None,
+) -> tuple[list[str | None], list[str | None], list[str | None], np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """Vectorized Taiwan equity daily price limits using exact integer-cent (1e-4 TWD) arithmetic.
+
+    Implements TWSE/TPEx Operating Rules Art. 58-3, 62, 63 & 67:
+    - +-7% prior to 2015-06-01, +-10% from 2015-06-01; first 5 IPO trading days unlimited.
+    - Ex-dividend / ex-right days align the theoretical reference price to the nearest valid tick
+      (開盤競價基準, half-up) before computing +-pct limits.
+    - Cross-band inward rounding: upper floors to tick at upper band, lower ceils to tick at lower band.
+    - Minimum 1-tick rule: upper > ref and lower < ref (clamped >= 0.01).
+    - Safety valve: any session where raw high > upper or raw low < lower becomes unlimited.
+    """
+    n = len(days)
+    if n == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        return [], [], [], empty_i, empty_i, empty_i, np.empty(0, dtype=np.int8), []
+    days_d = days if isinstance(days, np.ndarray) and days.dtype == np.dtype("datetime64[D]") else np.asarray(days, dtype="datetime64[D]")
+    scale_int = 100
+    div_1e9 = 10_000_000
+    is_new = days_d >= _TW_STOCK_NEW_DT
+
+    ref_cents = np.full(n, -1, dtype=np.int64)
+    has_ref = np.zeros(n, dtype=bool)
+    if n > 1:
+        ref_scaled = np.round(raw_close[:-1] * steps[1:], 9)
+        finite = np.isfinite(ref_scaled) & (ref_scaled > 0.0)
+        ref_1e9 = np.rint(np.where(finite, ref_scaled, 0.0) * 1_000_000_000.0).astype(np.int64)
+        computed_ref = np.where(finite, (ref_1e9 + (div_1e9 // 2)) // div_1e9, -1)
+        ex_mask = finite & (steps[1:] != 1.0)
+        if ex_mask.any():
+            aligned_ex = _tw_align_tick_cents_vec(ref_1e9, is_new[1:])
+            computed_ref = np.where(ex_mask, aligned_ex, computed_ref)
+        ref_cents[1:] = np.where(computed_ref > 0, computed_ref, -1)
+        has_ref[1:] = ref_cents[1:] > 0
+
+    ipo5 = (days_since_listing < 5) if days_since_listing is not None else np.zeros(n, dtype=bool)
+    post_10 = days_d >= _TW_10PCT_DT
+    pct = np.where(ipo5, 0, np.where(post_10, 10, 7)).astype(np.int64)
+    ev = np.where(ipo5, 1, np.where(post_10, 3, 2)).astype(np.int8)
+    ev = np.where(has_ref, ev, 0).astype(np.int8)
+    valid = has_ref & (pct > 0)
+
+    safe_ref = np.where(valid, ref_cents, 0)
+    u_num = safe_ref * (100 + pct)
+    t_u = _tw_tick_cents_vec(u_num, is_new)
+    upper = (u_num // (100 * t_u)) * t_u
+    t_ref_up = _tw_tick_cents_vec(safe_ref * 100, is_new)
+    upper = np.where(upper <= safe_ref, safe_ref + t_ref_up, upper)
+
+    l_num = safe_ref * (100 - pct)
+    t_l = _tw_tick_cents_vec(l_num, is_new)
+    lower = ((l_num + 100 * t_l - 1) // (100 * t_l)) * t_l
+    t_ref_dn = _tw_tick_cents_vec(np.maximum(safe_ref * 100 - 1, 0), is_new)
+    lower = np.where(lower >= safe_ref, np.maximum(1, safe_ref - t_ref_dn), lower)
+
+    upper_cents = np.where(valid, upper, -1)
+    lower_cents = np.where(valid, lower, -1)
+
+    if valid.any():
+        hi_r = np.round(raw_high, 9)
+        lo_r = np.round(raw_low, 9)
+        hi_ok = np.isfinite(hi_r)
+        lo_ok = np.isfinite(lo_r)
+        high_1e9 = np.rint(np.where(hi_ok, hi_r, 0.0) * 1_000_000_000.0).astype(np.int64)
+        low_1e9 = np.rint(np.where(lo_ok, lo_r, 0.0) * 1_000_000_000.0).astype(np.int64)
+        exceeded = valid & ((hi_ok & (high_1e9 > upper_cents * div_1e9)) | (lo_ok & (low_1e9 < lower_cents * div_1e9)))
+        if exceeded.any():
+            ev = np.where(exceeded, 4, ev).astype(np.int8)
+            upper_cents = np.where(exceeded, -1, upper_cents)
+            lower_cents = np.where(exceeded, -1, lower_cents)
+
+    raw_ref_s, raw_lo_s, raw_hi_s = _format_ticks_triple(ref_cents, lower_cents, upper_cents, scale_int)
+    ev_table = _TW_EVIDENCE
+    evidences = [ev_table[c] for c in ev.tolist()]
+    return raw_ref_s, raw_lo_s, raw_hi_s, ref_cents, lower_cents, upper_cents, ev, evidences
+
+
+def tw_price_limits(
+    day: str,
+    reference: Decimal | None,
+    *,
+    trading_days_since_listing: int | None = None,
+    raw_high: Decimal | None = None,
+    raw_low: Decimal | None = None,
+) -> tuple[Decimal | None, Decimal | None, str]:
+    """Scalar convenience wrapper over ``tw_price_limits_vec`` for a single Taiwan equity session."""
+    if reference is None or reference <= 0:
+        return None, None, _TW_EVIDENCE[0]
+    days = np.asarray([np.datetime64(day, "D"), np.datetime64(day, "D")], dtype="datetime64[D]")
+    rc = np.asarray([float(reference), float(reference)], dtype=np.float64)
+    rh = np.asarray([np.nan, float(raw_high) if raw_high is not None else np.nan], dtype=np.float64)
+    rl = np.asarray([np.nan, float(raw_low) if raw_low is not None else np.nan], dtype=np.float64)
+    steps = np.ones(2, dtype=np.float64)
+    dsl = (
+        np.asarray([trading_days_since_listing, trading_days_since_listing], dtype=np.int64)
+        if trading_days_since_listing is not None
+        else None
+    )
+    _ref, lo_s, hi_s, _rt, _lt, _ht, _ec, evs = tw_price_limits_vec(days, rc, rh, rl, steps, days_since_listing=dsl)
+    return (
+        Decimal(lo_s[1]) if lo_s[1] is not None else None,
+        Decimal(hi_s[1]) if hi_s[1] is not None else None,
+        evs[1],
+    )
+
+
 def static_terms(record: dict) -> dict:
     """Dated execution rules of a US or A-share (Shanghai, Shenzhen, Beijing) listing."""
     market, code = record["venueId"], record["symbol"]
@@ -555,6 +915,7 @@ def static_terms(record: dict) -> dict:
         "version": VERSION, "currency": currency,
         "timezone": calendars.timezone(record["calendarId"]),
         "dayStart": calendars.day_start(record["calendarId"]) or "00:00",
+        "tickSchedule": tick_schedule("CN", fixed_increment=_cn_tick(record)) if china else tick_schedule("US"),
         "orderSize": {"minimum": 200 if star else 100 if china else 1, "increment": 1 if star or bse or us else 100,
                       "oddLotSellOnly": china, "oddLotSellAll": china,
                       "effectiveFrom": "2021-11-15" if bse else "2019-07-22" if star else "1990-01-01",
@@ -577,14 +938,77 @@ def static_terms(record: dict) -> dict:
     }
 
 
+def tw_terms(record: dict) -> dict:
+    """Dated execution rules for a Taiwan (TWSE / TPEx) equity or fund listing."""
+    currency = str(record.get("currency") or "TWD").strip().upper() or "TWD"
+    spread_table = resolve_tw_spread_table(record)
+    sec_type = str(record.get("securityType") or "").strip().lower()
+    is_tdr = sec_type == "depositary_receipt"
+    if not sec_type and record.get("symbol"):
+        classified = classify_tw_security(str(record["symbol"]), record.get("name"))
+        if classified is not None and classified[1] == "depositary_receipt":
+            is_tdr = True
+    sell_tax = "0.001" if (record.get("assetClass") == "fund" or is_tdr) else "0.003"
+    min_commission = {"TWD": "20", "USD": "1", "CNY": "5"}.get(currency, "0")
+    return {
+        "version": VERSION,
+        "currency": currency,
+        "timezone": calendars.timezone(record["calendarId"]),
+        "dayStart": calendars.day_start(record["calendarId"]) or "00:00",
+        "spreadTable": spread_table,
+        "tickSchedule": tick_schedule("TW", spread_table),
+        "orderSize": {
+            "minimum": 1000,
+            "increment": 1000,
+            "oddLotSellOnly": True,
+            "oddLotSellAll": True,
+            "effectiveFrom": "2005-03-01",
+            "evidence": TW_RULES,
+        },
+        "settlement": {
+            "sellAfterTradingDays": 0,
+            "calendarId": record["calendarId"],
+            "evidence": TW_RULES,
+        },
+        "commission": {
+            "rate": "0.001425",
+            "perShare": "0",
+            "minimum": min_commission,
+            "maximumRate": None,
+            "assumption": "Statutory maximum Taiwan brokerage commission (0.1425%); electronic discounts require an account override",
+            "evidence": TW_RULES,
+        },
+        "taxes": [
+            {
+                "effectiveFrom": "1993-02-01",
+                "effectiveUntil": None,
+                "buyRate": "0",
+                "sellRate": sell_tax,
+                "roundUpTo": None,
+                "taxCurrency": currency,
+                "evidence": TW_TAX,
+            }
+        ],
+        "limitations": [
+            "Intraday day-trading 0.15% STT reduction is not applied automatically; override in account settings if applicable.",
+            "Bond ETF 0% STT exemption (through 2036-12-31) is not detected automatically; bond ETFs default to 0.1% ETF STT.",
+            "Broker electronic-order commission discounts are excluded; statutory 0.1425% ceiling is used by default.",
+            "Intraday odd-lot separate order-book matching is excluded; only residual odd-lot full-close sells are modeled.",
+            "Free Yahoo histories may omit delisted constituents (survivorship bias) and cash capital-increase adjustments.",
+        ],
+        "sessions": [],
+    }
+
+
 def hk_terms(record, board, observed):
     fees = "https://www.hkex.com.hk/Services/Rules-and-Forms-and-Fees/Fees/Securities-(Hong-Kong)/Trading/Transaction"
-    spread_table = board.get("spreadTable") or ("05" if record.get("assetClass") == "fund" else "01")
+    spread_table = resolve_hk_spread_table(record, board)
     return {
         "version": VERSION, "currency": record["currency"],
         "timezone": calendars.timezone(record["calendarId"]),
         "dayStart": calendars.day_start(record["calendarId"]) or "00:00",
         "spreadTable": spread_table,
+        "tickSchedule": tick_schedule("HK", spread_table),
         "orderSize": {"minimum": board["size"], "increment": board["size"], "oddLotSellOnly": True,
                       "oddLotSellAll": True, "effectiveFrom": observed, "evidence": HKEX_LIST},
         "settlement": {"sellAfterTradingDays": 0, "calendarId": record["calendarId"],
@@ -794,8 +1218,8 @@ class _SessionAdj:
         self.priceLimitEvidence = ev
 
 
-class _SessionCnSame:
-    """Key-sharing dict builder for unadjusted CN sessions with daily price limits."""
+class _SessionLimitSame:
+    """Key-sharing dict builder for unadjusted sessions with daily price limits (CN / TW equity)."""
 
     def __init__(self, d, op, cl, pm, o, h, lo, c, rv, rref, rlo, rhi, rinc, ev):
         rohlc = [o, h, lo, c]
@@ -819,8 +1243,8 @@ class _SessionCnSame:
         self.priceLimitEvidence = ev
 
 
-class _SessionCnAdj:
-    """Key-sharing dict builder for adjusted CN sessions with daily price limits."""
+class _SessionLimitAdj:
+    """Key-sharing dict builder for adjusted sessions with daily price limits (CN / TW equity)."""
 
     def __init__(self, d, op, cl, pm, ro, rh, rl, rc, ao, ah, al, ac, rv, av, rref, rlo, rhi, alo, ahi, rinc, ainc, ev):
         rohlc = [ro, rh, rl, rc]
@@ -900,7 +1324,7 @@ class Terms:
                     series = _rebase(series, record)
                 item["stock"] = await self._sessions(record, series, item["stock"], start, end,
                                                      bool(value.get("allowMissingPrices")))
-            if record["identityVersion"] == 2 and record["venueId"] in ("US", "HK") \
+            if record["identityVersion"] == 2 and record["venueId"] in ("US", "HK", "TW") \
                     and record["assetClass"] in ("equity", "fund"):
                 # After the sessions: their window may hold the first stored close.
                 await self._price_increment(record, item)
@@ -946,11 +1370,25 @@ class Terms:
                 return item
             if record["assetClass"] not in ("equity", "fund"):
                 reason = f"Market has no trading terms for {record['assetClass']} listings"
-                if record["venueId"] == "FX" and record["assetClass"] in ("precious_metal", "fx"):
-                    inc = precious_price_increment(record["symbol"])
-                    if inc is not None:
-                        item["priceIncrement"] = inc
-                        item["unavailable"].update({name: reason for name in FIELDS if name != "priceIncrement"})
+                if (
+                    record["venueId"] == "FX"
+                    and record["assetClass"] in ("precious_metal", "fx")
+                    and not str(record["symbol"]).upper().endswith("=X")
+                ):
+                    fx_mat = precious_fx_terms(record["symbol"])
+                    if fx_mat is not None:
+                        item.update(
+                            minQuantity=fx_mat["minQuantity"],
+                            quantityIncrement=fx_mat["quantityIncrement"],
+                            quantityUnit=fx_mat["quantityUnit"],
+                            contractMultiplier=fx_mat["contractMultiplier"],
+                            priceIncrement=fx_mat["priceIncrement"],
+                            fx=fx_mat["fx"],
+                        )
+                        item["unavailable"]["fees"] = (
+                            "Spot FX and precious-metal spread and margin assumptions are in fx; "
+                            "maker/taker does not represent them"
+                        )
                         return item
                 item["unavailable"].update({name: reason for name in FIELDS})
                 return item
@@ -964,6 +1402,8 @@ class Terms:
                     if board is None:
                         raise MarketError("no_data", t("No HKEX board lot for {symbol}", symbol=record["symbol"]))
                     stock = hk_terms(record, board, lots["date"])
+                elif record["venueId"] == "TW" and record["assetClass"] in ("equity", "fund"):
+                    stock = tw_terms(record)
                 else:
                     stock = static_terms(record)
             except MarketError as exc:
@@ -991,24 +1431,22 @@ class Terms:
         if lots is None:
             lots = self.board_lots.read("HK")
         board = (lots or {}).get("listings", {}).get(record["symbol"])
-        if board and board.get("spreadTable"):
-            return board["spreadTable"]
-        sec = record.get("securityType")
-        if sec in ("reit", "closed_end_fund", "common_stock", "depositary_receipt"):
-            return "01"
-        if record.get("assetClass") == "fund":
-            return "05"
-        return "01"
+        return resolve_hk_spread_table(record, board)
 
     async def _price_increment(self, record: dict, item: dict) -> None:
-        """US and Hong Kong steps depend on the price: the step at the latest stored daily close."""
+        """US, Hong Kong and Taiwan steps depend on the price: the step at the latest stored daily close."""
         item["priceIncrement"] = None
         latest = await in_worker(self._latest_close, record)
         if latest is None:
             item["unavailable"]["priceIncrement"] = (f"{record['symbol']}'s step depends on its price and no daily "
                                                      "close is stored yet")
             return
-        spread_table = await in_worker(self._hk_spread_table, record) if record["venueId"] == "HK" else None
+        if record["venueId"] == "HK":
+            spread_table = await in_worker(self._hk_spread_table, record)
+        elif record["venueId"] == "TW":
+            spread_table = resolve_tw_spread_table(record)
+        else:
+            spread_table = None
         try:
             item["priceIncrement"] = str(tick(record["venueId"], latest[0], latest[1], spread_table))
         except MarketError as exc:
@@ -1059,7 +1497,7 @@ class Terms:
             raise MarketError("no_data", t("{symbol}: {expected} closed sessions in the window have no prices", symbol=record['symbol'], expected=expected - bars.length(raw)), details={"missingPriceEvidence": True})
         daily = SeriesKey(instrument_id, "ohlcv", "last", raw_plan.key.session_scope, "1d")
         times, ratios, dividends = await in_worker(self.market.actions.factors, instrument_id,
-                                                  daily if series.adjustment == "split_dividend" or record["venueId"] == "CN" else None,
+                                                  daily if series.adjustment == "split_dividend" or record["venueId"] in ("CN", "TW") else None,
                                                   record["calendarId"],
                                                   start - 1 if series.adjustmentAnchor != "earliest" else None,
                                                   end if series.adjustmentAnchor == "earliest" else None)
@@ -1102,7 +1540,10 @@ class Terms:
         n = len(raw_times)
         price_mult, _volume_mult = bars.multipliers(raw_times, times, ratios, dividends, series.adjustment,
                                                     series.adjustmentAnchor)
-        china = record["venueId"] == "CN"
+        venue = record["venueId"]
+        china = venue == "CN"
+        taiwan = venue == "TW"
+        has_price_limits = china or (taiwan and record["assetClass"] == "equity")
         cal_id = record["calendarId"]
         days, mids, _opens, sched_closes, day_strs_all, open_strs_all, close_strs_all, cal_zone = _schedule_cache(cal_id)
 
@@ -1237,7 +1678,7 @@ class Terms:
                     err_sub_s = _format_small_errors(err_sub)
                     if adj_lo == 0 and adj_hi == n:
                         ao_s, ah_s, al_s, ac_s, av_s, err_s = ao_sub, ah_sub, al_sub, ac_sub, av_sub, err_sub_s
-                    elif china:
+                    elif has_price_limits:
                         ao_s = raw_packed[0:adj_lo] + ao_sub + raw_packed[adj_hi:n]
                         ah_s = raw_packed[n:n + adj_lo] + ah_sub + raw_packed[n + adj_hi:2 * n]
                         al_s = raw_packed[2 * n:2 * n + adj_lo] + al_sub + raw_packed[2 * n + adj_hi:3 * n]
@@ -1251,21 +1692,32 @@ class Terms:
                 ao_s = ah_s = al_s = ac_s = av_s = pm_s = err_s = []
                 ao_sub = ah_sub = al_sub = ac_sub = av_sub = err_sub_s = []
 
+        # Axis 1: price increment (CN fixed; US / HK / TW variable tick schedule).
         if china:
             cn_inc_str = _cn_tick(record)
             inc_f = np.full(n, float(cn_inc_str), dtype=np.float64)
             inc_s = [cn_inc_str] * n
-            adj_inc_s = _format_scaled_increments(inc_s, inc_f, price_mult, pm_s, unadjusted)
+        else:
+            cn_inc_str = ""
+            spread_table = hk_spread if venue == "HK" else (resolve_tw_spread_table(record) if taiwan else None)
+            min_raw = np.minimum(np.minimum(ro_f, rh_f), np.minimum(rl_f, rc_f))
+            inc_f, inc_s = tick_vec(venue, min_raw, dates, spread_table)
+        adj_inc_s = _format_scaled_increments(inc_s, inc_f, price_mult, pm_s, unadjusted)
+
+        # Axis 2: daily price limits (CN all; TW equities; US / HK / TW funds unlimited).
+        if has_price_limits:
             step_arr = np.ones(n, dtype=np.float64)
             if len(times):
                 step_map: dict[int, float] = {}
                 for moment, factor in zip(times.tolist(), (dividends / ratios).tolist(), strict=True):
                     step_map[moment] = step_map.get(moment, 1.0) * factor
                 ev_moments = np.asarray(sorted(step_map), dtype=np.int64)
-                ev_idx = np.searchsorted(raw_times, ev_moments)
+                ev_idx = np.searchsorted(raw_times, ev_moments, side="left")
                 for m_val, idx_val in zip(ev_moments.tolist(), ev_idx.tolist(), strict=True):
                     if idx_val < n and int(raw_times[idx_val]) == m_val:
-                        step_arr[idx_val] = step_map[m_val]
+                        step_arr[idx_val] *= step_map[m_val]
+                    elif 0 < idx_val < n and int(raw_times[idx_val - 1]) < m_val <= int(raw_times[idx_val]):
+                        step_arr[idx_val] *= step_map[m_val]
             listed_date: str | None = None
             days_since_listing: np.ndarray | None = None
             if record.get("listedFrom"):
@@ -1279,26 +1731,37 @@ class Terms:
                 elif len(days):
                     cal_gap = int((days[0] - listed_dt).astype("timedelta64[D]").astype(np.int64))
                     days_since_listing = positions + max(cal_gap, 1)
-            raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lo_ticks, hi_ticks, ev_codes, evidences = cn_price_limits_vec(
-                record["symbol"],
-                record["assetClass"],
-                dates,
-                day_strs,
-                rc_f,
-                rh_f,
-                rl_f,
-                step_arr,
-                cn_inc_str,
-                st_by_day,
-                listed_date=listed_date,
-                days_since_listing=days_since_listing,
-                name=record.get("name"),
-            )
+            if china:
+                raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lo_ticks, hi_ticks, ev_codes, evidences = cn_price_limits_vec(
+                    record["symbol"],
+                    record["assetClass"],
+                    dates,
+                    day_strs,
+                    rc_f,
+                    rh_f,
+                    rl_f,
+                    step_arr,
+                    cn_inc_str,
+                    st_by_day,
+                    listed_date=listed_date,
+                    days_since_listing=days_since_listing,
+                    name=record.get("name"),
+                )
+                scale_int = 1000 if cn_inc_str == "0.001" else 100
+            else:
+                raw_ref_s, raw_lo_s, raw_hi_s, ref_ticks, lo_ticks, hi_ticks, ev_codes, evidences = tw_price_limits_vec(
+                    dates,
+                    rc_f,
+                    rh_f,
+                    rl_f,
+                    step_arr,
+                    days_since_listing=days_since_listing,
+                )
+                scale_int = 100
             if unadjusted:
                 adj_lo_s = raw_lo_s
                 adj_hi_s = raw_hi_s
             else:
-                scale_int = 1000 if cn_inc_str == "0.001" else 100
                 lo_valid = lo_ticks >= 0
                 hi_valid = hi_ticks >= 0
                 if lo_valid.any():
@@ -1318,25 +1781,23 @@ class Terms:
                 else:
                     adj_hi_s = [None] * n
         else:
-            min_raw = np.minimum(np.minimum(ro_f, rh_f), np.minimum(rl_f, rc_f))
-            inc_f, inc_s = tick_vec(record["venueId"], min_raw, dates, hk_spread)
-            adj_inc_s = _format_scaled_increments(inc_s, inc_f, price_mult, pm_s, unadjusted)
-            ev_const = (
-                t("Hong Kong stocks have no daily fixed percentage limit")
-                if record["venueId"] == "HK"
-                else "US listed equities: daily fixed percentage limit not applicable; intraday LULD excluded"
-            )
+            if venue == "HK":
+                ev_const = t("Hong Kong stocks have no daily fixed percentage limit")
+            elif taiwan:
+                ev_const = "Taiwan ETF/fund daily price limits not enforced in Phase 1"
+            else:
+                ev_const = "US listed equities: daily fixed percentage limit not applicable; intraday LULD excluded"
             ref_ticks = lo_ticks = hi_ticks = ev_codes = None
 
         get_dict = _GET_DICT
-        if china:
+        if has_price_limits:
             ro_s = raw_packed[0:n]
             rh_s = raw_packed[n:2 * n]
             rl_s = raw_packed[2 * n:3 * n]
             rc_s = raw_packed[3 * n:4 * n]
             if same_prices:
                 sessions = list(map(get_dict, map(
-                    _SessionCnSame,
+                    _SessionLimitSame,
                     day_strs, open_strs, close_strs, repeat(_IDENTITY_PRICE_MAP),
                     ro_s, rh_s, rl_s, rc_s, rv_s,
                     raw_ref_s, raw_lo_s, raw_hi_s, inc_s, evidences,
@@ -1344,7 +1805,7 @@ class Terms:
             else:
                 pms_all = _build_price_maps(pm_s, err_s)
                 sessions = list(map(get_dict, map(
-                    _SessionCnAdj,
+                    _SessionLimitAdj,
                     day_strs, open_strs, close_strs, pms_all,
                     ro_s, rh_s, rl_s, rc_s, ao_s, ah_s, al_s, ac_s,
                     rv_s, av_s, raw_ref_s, raw_lo_s, raw_hi_s,
@@ -1415,7 +1876,7 @@ class Terms:
             mat_hasher.update(memoryview(np.ascontiguousarray(av_f[adj_lo:adj_hi], dtype=np.float64)))
         mat_hasher.update(memoryview(np.ascontiguousarray(rv_f, dtype=np.float64)))
         mat_hasher.update(memoryview(np.ascontiguousarray(inc_f, dtype=np.float64)))
-        if china and ref_ticks is not None:
+        if has_price_limits and ref_ticks is not None:
             mat_hasher.update(memoryview(ref_ticks))
             mat_hasher.update(memoryview(lo_ticks))
             mat_hasher.update(memoryview(hi_ticks))

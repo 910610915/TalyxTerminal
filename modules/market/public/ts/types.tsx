@@ -116,6 +116,54 @@ instrument: Instrument
 "view:sources_settings": {
 
 }
+"view:fetch_confirm": {
+/**
+ * Single public estimate_fetch / fetch input payload.
+ */
+request?: {
+[k: string]: unknown
+}
+/**
+ * Multiple paid fetch batches when a mixed selection splits into separate requests.
+ */
+requests?: {
+[k: string]: unknown
+}[]
+/**
+ * Optional free fetch batches submitted alongside paid requests under billing='free'.
+ */
+freeRequests?: {
+[k: string]: unknown
+}[]
+/**
+ * Interrupted paid job id to resume with maxCostUsd verification.
+ */
+jobId?: string
+/**
+ * Optional source id hint (from payment_required remedy).
+ */
+sourceId?: string
+/**
+ * Optional paid source names to display before live estimation returns.
+ */
+paidSources?: string[]
+/**
+ * Optional dialog title override.
+ */
+title?: string
+}
+"view:fetch_confirm:completed": {
+jobIds?: string[]
+rows?: number
+bytes?: number
+}
+"view:fetch_confirm:cancelled": {
+
+}
+"view:fetch_confirm:failed": {
+code: string
+message: string
+}
 "calendar.bar_times": {
 input: CalendarBarTimesInput
 output: CalendarBarTimesOutput
@@ -126,10 +174,10 @@ output: Sessions1
 }
 downloads: {
 input: Downloads
-output: (Downloads1 | DownloadState)
+output: (Downloads1 | DownloadState | DownloadResumeInspection)
 }
 estimate_fetch: {
-input: Fetch
+input: EstimateFetch
 output: FetchEstimate
 }
 export: {
@@ -158,7 +206,7 @@ output: LaunchSourceResult
 }
 read_coverage: {
 input: Coverage
-output: MarketTable
+output: CoverageResult
 }
 read_data: {
 input: ReadData
@@ -214,7 +262,7 @@ output: Quotes1
 }
 read_research: {
 input: Research
-output: Research1
+output: (Research1 | ResearchFile)
 }
 read_screen: {
 input: ReadScreen
@@ -436,8 +484,12 @@ cursor?: (string | null)
 op: "list"
 }
 export interface ChangeDownload {
-op: ("cancel" | "resume")
+op: ("cancel" | "resume" | "resume_paid" | "inspect_resume")
 jobId: string
+/**
+ * With op='resume_paid': review/confirm USD ceiling (+10% tolerance) before resuming a paid job.
+ */
+maxCostUsd?: (number | null)
 }
 export interface Downloads1 {
 jobs: Download[]
@@ -462,7 +514,26 @@ interruption: (string | null)
 export interface DownloadState {
 state: string
 }
-export interface Fetch {
+/**
+ * Real remaining workload and live upstream cost estimate for resuming an interrupted download job.
+ */
+export interface DownloadResumeInspection {
+jobId: string
+state: string
+billing: ("free" | "paid")
+done: number
+total: number
+remainingSeries: number
+remainingBytes: number
+remainingDownloadBytes?: (number | null)
+freeBytes: number
+estimatedSeconds?: (number | null)
+estimatedCostUsd?: (number | null)
+paidSources: string[]
+interruption?: (string | null)
+maxCostUsd?: (number | null)
+}
+export interface EstimateFetch {
 /**
  * First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.
  */
@@ -496,7 +567,27 @@ data?: ([DataKindRef]|[DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, Data
  * free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests.
  */
 billing?: ("free" | "paid")
+/**
+ * With billing='paid': hard USD ceiling (+10% tolerance); fails with cost_exceeded before billing if exceeded.
+ */
+maxCostUsd?: (number | null)
+/**
+ * Optional explicit data source ID to use for this download.
+ */
+source?: (string | null)
+/**
+ * Optional PIT routing mode for financials/shares downloads (strict vs statutory_lag).
+ */
+pitMode?: (("strict" | "statutory_lag") | null)
+/**
+ * When true with source (or a new preferred source), atomically replace stored series rows from that source.
+ */
+replaceSource?: boolean
 environment?: ("production" | "testnet" | "demo")
+/**
+ * When false, performs a fast local routing check without querying upstream cost APIs.
+ */
+includeCost?: boolean
 }
 export interface Index {
 symbol: Symbol1
@@ -536,6 +627,7 @@ request?: ({
 }
 export interface FetchEstimate {
 estimatedBytes: number
+estimatedDownloadBytes?: (number | null)
 freeBytes: number
 folder: string
 items: number
@@ -544,6 +636,11 @@ failures: Failure[]
 estimatedSeconds?: (number | null)
 estimatedCostUsd?: (number | null)
 paidRequired?: boolean
+paidSources?: (string[] | null)
+conflicts?: ({
+[k: string]: unknown
+}[] | null)
+remedy?: (Remedy | null)
 }
 export interface Failure {
 target: string
@@ -552,7 +649,7 @@ kind: string
 problem: Problem
 }
 export interface Problem {
-code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required")
+code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required" | "cost_exceeded")
 message: string
 program?: (string | null)
 sourceName?: (string | null)
@@ -570,6 +667,10 @@ action: string
 input?: {
 [k: string]: unknown
 }
+view?: (string | null)
+props?: ({
+[k: string]: unknown
+} | null)
 }
 export interface Export {
 /**
@@ -646,6 +747,22 @@ sources: SourceRef[]
  * Set when the export went to a destination folder.
  */
 path: (string | null)
+/**
+ * canonical_long: standard multi-instrument long table; raw_partition: single-instrument partition file with raw store columns.
+ */
+layout?: ("canonical_long" | "raw_partition")
+/**
+ * Set on raw_partition files to identify the single instrument stored in the partition.
+ */
+instrumentId?: (string | null)
+/**
+ * Set on raw_partition bar files to identify the stored bar timeframe.
+ */
+timeframe?: (string | null)
+/**
+ * Timestamp unit of the ``time`` column on raw_partition files (``ns`` for epoch nanoseconds).
+ */
+timeUnit?: (("ns" | "ms") | null)
 }
 /**
  * A file handed over by reference (``FileRef``): written once, named uniquely, kept 24 hours by Market.
@@ -703,6 +820,58 @@ instrumentId: string
  */
 seriesId: string
 problem: Problem
+}
+export interface Fetch {
+/**
+ * First day included: YYYY-MM-DD (exchange-local trading day for stocks, UTC for crypto) or a zoned ISO time.
+ */
+start?: (string | null)
+/**
+ * Last day included; none means up to the latest.
+ */
+end?: (string | null)
+/**
+ * Market symbols (AAPL, 600519.SH, US:DASH, binance:BTC/USDT, okx:BTC/USDT:USDT) or instrumentIds.
+ */
+symbols?: ([Symbol, ...(Symbol)[]] | null)
+index?: (Index | null)
+/**
+ * For modules: exact Market series instead of symbols.
+ */
+series?: ([ExactSeries, ...(ExactSeries)[]] | null)
+/**
+ * Whole market or venue code (e.g. CN, US, HK, binance) to fetch.
+ */
+market?: (string | null)
+/**
+ * With market: include delisted / inactive instruments.
+ */
+includeInactive?: boolean
+/**
+ * What to download: [{kind:"bars", timeframe:"1d"}, {kind:"funding_rate"}, {kind:"actions"} ...].
+ */
+data?: ([DataKindRef]|[DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef]|[DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef, DataKindRef] | null)
+/**
+ * free: refuse usage-billed sources with payment_required; paid: authorize usage-billed requests.
+ */
+billing?: ("free" | "paid")
+/**
+ * With billing='paid': hard USD ceiling (+10% tolerance); fails with cost_exceeded before billing if exceeded.
+ */
+maxCostUsd?: (number | null)
+/**
+ * Optional explicit data source ID to use for this download.
+ */
+source?: (string | null)
+/**
+ * Optional PIT routing mode for financials/shares downloads (strict vs statutory_lag).
+ */
+pitMode?: (("strict" | "statutory_lag") | null)
+/**
+ * When true with source (or a new preferred source), atomically replace stored series rows from that source.
+ */
+replaceSource?: boolean
+environment?: ("production" | "testnet" | "demo")
 }
 export interface FetchOutput {
 jobId: string
@@ -870,6 +1039,7 @@ unavailable: {
 }
 stock?: (StockExecutionMaterial | null)
 cfd?: (CfdExecutionMaterial | null)
+fx?: (FxExecutionMaterial | null)
 symbol: string
 }
 export interface Fees {
@@ -889,6 +1059,7 @@ currency: string
 timezone?: (string | null)
 dayStart?: (string | null)
 spreadTable?: (string | null)
+tickSchedule?: (TickSchedulePhase[] | null)
 orderSize: OrderSize
 settlement: Settlement
 commission: Commission
@@ -901,6 +1072,19 @@ sourceVersion?: (string | null)
 acquiredAt?: (string | null)
 materialVersion?: (string | null)
 sourcePriceBasis?: (("raw" | "split") | null)
+}
+export interface TickSchedulePhase {
+effectiveFrom?: (string | null)
+effectiveUntil?: (string | null)
+inclusiveUpper: boolean
+/**
+ * @minItems 1
+ */
+bands: [TickBand, ...(TickBand)[]]
+}
+export interface TickBand {
+upTo?: (Decimal | null)
+increment: Decimal
 }
 export interface OrderSize {
 minimum: number
@@ -1002,6 +1186,7 @@ marginRates?: ({
 } | null)
 marginInitial?: (Decimal | null)
 marginMaintenance?: (Decimal | null)
+marginHedged?: (Decimal | null)
 spread?: (number | null)
 spreadFloat?: (boolean | null)
 stopsLevel?: (number | null)
@@ -1010,6 +1195,16 @@ tradeMode?: (number | string | null)
 timezone?: (string | null)
 dayStart?: (string | null)
 observedAt?: (string | null)
+}
+/**
+ * Default execution parameters for public spot FX & precious-metal listings.
+ */
+export interface FxExecutionMaterial {
+defaultHalfSpreadAbs: Decimal
+defaultLeverage: Decimal
+defaultMaintenanceMarginRate: Decimal
+assumption: string
+evidence: string
 }
 export interface LaunchSource {
 /**
@@ -1044,7 +1239,7 @@ venue?: (string | null)
 status?: (string | null)
 query?: (string | null)
 }
-export interface MarketTable {
+export interface CoverageResult {
 columns: TableColumn[]
 rows: unknown[][]
 total: number
@@ -1052,10 +1247,24 @@ nextCursor: (string | null)
 meta: {
 [k: string]: unknown
 }[]
+capabilities?: ({
+[k: string]: InstrumentCoverageSummary
+} | null)
 }
 export interface TableColumn {
 name: string
 unit: (string | null)
+}
+/**
+ * Structured per-instrument capability summary computed once by Market from real source coverage and local data.
+ */
+export interface InstrumentCoverageSummary {
+supportsSubMinute: boolean
+supportsQuotesHistory: boolean
+supportsTradesHistory: boolean
+supportsFootprint: boolean
+barTimeframes: string[]
+subMinuteTimeframes: string[]
 }
 export interface ReadData {
 /**
@@ -1142,6 +1351,7 @@ last: (string | null)
 gaps: {
 [k: string]: unknown
 }[]
+sourceReason?: (string | null)
 }
 export interface MissingListing {
 symbol: string
@@ -1625,7 +1835,7 @@ data: ("actions" | "factors" | "members" | "classification" | "shares" | "financ
 /**
  * Market scope for classification, sectors, breadth, crypto_categories, and crypto_global.
  */
-market?: (("US" | "CN" | "HK" | "crypto") | null)
+market?: (("US" | "CN" | "HK" | "TW" | "crypto") | null)
 /**
  * sectors only: CN industry or concept boards (default industry).
  */
@@ -1643,15 +1853,39 @@ at?: (string | null)
  */
 asOf?: (string | null)
 /**
- * financials only: the source's concept names, e.g. us-gaap:Revenues.
+ * financials only: standard (29 canonical metrics, default), raw (source-native concepts), or all. Auto-widens to all when metrics contains raw:* and scope is omitted.
+ */
+scope?: ("standard" | "raw" | "all")
+/**
+ * financials only: canonical metric names (e.g. revenue_ttm, roe_ttm) or raw source concepts (raw:sec:us-gaap:Revenues).
  */
 metrics?: (string[] | null)
 /**
- * financials only: fiscal years, fiscal quarters or both.
+ * financials only: period types to keep (TTM, FQ, FY, MRQ, YTD).
  */
-periodKinds?: (("FY" | "FQ")[] | null)
+periodKinds?: (("TTM" | "FQ" | "FY" | "MRQ" | "YTD")[] | null)
 /**
- * none: only what is stored locally.
+ * financials only: true returns all restatement revisions uncollapsed; false returns latest knownAt/revision per period.
+ */
+includeRevisions?: boolean
+/**
+ * shares and financials only: when true and start is set, also include the latest baseline row prior to start so day-1 carry-forward works without dropping start.
+ */
+includePrior?: boolean
+/**
+ * financials defaults to strict; shares omitted allows non-PIT fallback (e.g. HK / legacy market cap), while explicit strict or statutory_lag rejects non-PIT sources.
+ */
+pitMode?: (("strict" | "statutory_lag") | null)
+/**
+ * Optional explicit data source ID to read/fetch from.
+ */
+source?: (string | null)
+/**
+ * rows: paged JSON table (default); file: full selection as one Arrow Parquet file with coverage metadata in talyx.research.meta.
+ */
+format?: ("rows" | "file")
+/**
+ * none: only what is stored locally; await: fetch missing data up to the 60-second guard (else fill_too_large).
  */
 fill?: ("none" | "await")
 }
@@ -1666,6 +1900,18 @@ meta: {
 data: string
 unmapped: number
 note: (string | null)
+}
+/**
+ * Full research selection as one Parquet file; per-instrument coverage metadata is stored in
+ * Parquet schema KV metadata under ``talyx.research.meta``.
+ */
+export interface ResearchFile {
+file: FileRef
+columns: TableColumn[]
+total: number
+data: string
+unmapped: number
+note?: (string | null)
 }
 export interface ReadScreen {
 view?: ("list" | "one")
@@ -1693,6 +1939,7 @@ scriptMeta?: ({
 [k: string]: unknown
 } | null)
 draftNote?: (string | null)
+migrationNote?: (string | null)
 updatedAt?: (number | null)
 }
 export interface ScreenDetail {
@@ -1714,6 +1961,7 @@ scriptMeta?: ({
 [k: string]: unknown
 } | null)
 draftNote?: (string | null)
+migrationNote?: (string | null)
 updatedAt?: (number | null)
 conditions?: ({
 [k: string]: unknown
@@ -1729,6 +1977,10 @@ end?: (TimestampNs | null)
 before?: (TimestampNs | null)
 limit?: number
 fill?: ("none" | "await")
+/**
+ * Optional explicit data source ID to use for this read.
+ */
+source?: (string | null)
 environment?: ("production" | "testnet" | "demo")
 }
 export interface DataReadOutput {
@@ -1822,6 +2074,11 @@ problem: (Problem | null)
 keyConfigured: (boolean | null)
 paid: boolean
 enabled: boolean
+role?: (("preferred" | "supplement" | "disabled") | null)
+defaultRole?: (("preferred" | "supplement") | null)
+usageBilled?: boolean
+hasCompetingOverlap?: boolean
+category?: (("equities" | "crypto" | "fx_local" | "paid" | "reference") | null)
 /**
  * objectId for the Market panel: source:<sourceId>.
  */
@@ -1896,6 +2153,14 @@ delisted?: (boolean | null)
  */
 pointInTime?: (boolean | null)
 /**
+ * Research kinds: source lacks reliable historical announcement timestamps and applies statutory filing deadlines.
+ */
+statutoryLag?: (boolean | null)
+/**
+ * Financials: whether the source supplies full 3-statement coverage or a partial subset.
+ */
+completeness?: (("full" | "partial") | null)
+/**
  * Base periods the live stream carries (default: every declared period). Market subscribes the finest one dividing the series period, so one instrument has one upstream whatever periods are open.
  */
 livePeriods?: (Timeframe[] | null)
@@ -1937,6 +2202,22 @@ basisRows?: ({
  * Files the source keeps for this period. Market asks month files, then day files, then the API (depth and requestRows describe the API); history is then asked with archive naming one file.
  */
 archives?: (Archive[] | null)
+/**
+ * Optional: indicates this period is synthesized on-the-fly from a tick stream rather than natively served.
+ */
+synthesizedFrom?: (("trades" | "quotes") | null)
+/**
+ * Optional: estimated upstream download traffic in bytes per day (used to separate traffic from disk size and estimate ETA).
+ */
+downloadBytesPerDay?: (number | null)
+/**
+ * Optional: estimated on-disk Parquet storage size in bytes per day after aggregation/compression.
+ */
+diskBytesPerDay?: (number | null)
+/**
+ * Optional: estimated HTTP requests required per archived day (e.g. 24 hourly files/day for Dukascopy).
+ */
+requestsPerDay?: (number | null)
 }
 export interface Archive {
 /**
@@ -2135,14 +2416,23 @@ columns?: ({
  */
 fileNameCode?: (string | null)
 }
+export interface MarketTable {
+columns: TableColumn[]
+rows: unknown[][]
+total: number
+nextCursor: (string | null)
+meta: {
+[k: string]: unknown
+}[]
+}
 /**
  * Run a screen using conditions, formula, or an isolated Python script.
  * 
  * Supported fields across conditions, formula, columns, and sortBy:
  * - Price & liquidity: open, high, low, close, volume, turnover, pct, turn_pct, vol_ratio.
  * - Order flow (when bar series include trade-side volume): buyVolume, sellVolume, delta (and buy_volume/sell_volume aliases).
- * - Valuation & CN margin: market_cap, float_cap, pe, pb, roe, financing_balance, financing_net_buy.
- * - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), fdv, circulating_supply, total_supply.
+ * - Valuation & financials: 37 canonical equity metrics (market_cap, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, ev_ebitda, fcf_yield, dividend_yield, revenue_ttm, revenue_q, gross_profit_ttm, operating_income_ttm, ebitda_ttm, net_income_ttm, net_income_q, eps_ttm, ocf_ttm, fcf_ttm, rd_expense_ttm, dividends_paid_ttm, revenue_yoy, net_income_yoy, eps_yoy, total_assets_mrq, total_liabilities_mrq, book_value_mrq, cash_mrq, net_debt_mrq, roe_ttm, roa_ttm, gross_margin_ttm, net_margin_ttm, operating_margin_ttm, rd_to_revenue_ttm, debt_to_assets, debt_to_equity, current_ratio), live-quote-only pe/pb/dy, and CN margin (financing_balance, financing_net_buy).
+ * - Crypto derivatives & supply: funding_8h, funding_annual, oi (open_interest), market_cap, fdv, circulating_supply, total_supply.
  */
 export interface RunScreen {
 limit?: number
@@ -2162,13 +2452,13 @@ scope?: (ScreenScopeInput | null)
  */
 timeframe?: string
 /**
- * Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, valuation/margin: market_cap/pe/pb/roe/financing_net_buy, crypto: funding_8h/oi/fdv).
+ * Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, 37 canonical equity metrics, CN margin, crypto: market_cap/funding_8h/oi/fdv).
  */
 conditions?: ({
 [k: string]: unknown
 }[] | null)
 /**
- * Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, fdv, pe, pb, roe, financing_net_buy, funding_8h, oi.
+ * Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, pe_ttm, pb_mrq, roe_ttm, revenue_ttm, fdv, financing_net_buy, funding_8h, oi.
  */
 formula?: (string | null)
 /**
@@ -2176,6 +2466,10 @@ formula?: (string | null)
  */
 script?: (string | null)
 asOf?: (string | null)
+/**
+ * Optional financial PIT mode: historical asOf screens default to strict; live screens default to statutory_lag (fullest source).
+ */
+pitMode?: (("strict" | "statutory_lag") | null)
 fill?: ("none" | "check" | "auto")
 format?: ("rows" | "file")
 /**
@@ -2367,7 +2661,7 @@ migrated?: (number | null)
 skipped?: (number | null)
 }
 export interface WriteSourceInput {
-operation: (Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7)
+operation: (Operation2 | Operation3 | Operation4 | Operation5 | Operation6 | Operation7 | Operation8)
 }
 export interface Operation2 {
 op: "enable"
@@ -2399,6 +2693,11 @@ source: string
 }
 export interface Operation7 {
 op: "test_all"
+}
+export interface Operation8 {
+op: "set_role"
+source: string
+role: ("preferred" | "supplement" | "disabled")
 }
 export interface WriteSourceOutput {
 /**
@@ -2662,6 +2961,14 @@ supports: [("search" | "catalog" | "history" | "bulk" | "live" | "quotes" | "res
  * Connects to a program on this computer (IB Gateway, Futu OpenD) instead of the internet.
  */
 localGateway?: (boolean | null)
+/**
+ * True when requests incur per-usage billing (always requires explicit billing='paid' confirmation; defaults to supplement role).
+ */
+usageBilled?: boolean
+/**
+ * Optional default single-source role for third-party data sources (defaults to supplement for usageBilled or unkeyed optional-paid sources, else preferred).
+ */
+defaultRole?: (("preferred" | "supplement") | null)
 /**
  * Fields shown in the Market panel; secret fields are entered only there. Usage-billed sources declare their scope here (e.g. which Databento datasets may be used).
  */

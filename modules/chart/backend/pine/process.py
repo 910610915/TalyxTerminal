@@ -58,8 +58,8 @@ def extract_log_error_summary(tail: str, max_chars: int = 400) -> str:
         frame_line = next((line.strip() for line in reversed(tb_lines[:-1]) if line.lstrip().startswith('File "')), "")
         summary = f"{err_line} ({frame_line})" if frame_line and err_line else (err_line or frame_line)
         return summary[:max_chars]
-    # No standard Python traceback header: take the last non-empty diagnostic line(s).
-    return lines[-1].strip()[:max_chars]
+    # No standard Python traceback header: never scrape arbitrary stdout/print lines (e.g. "0").
+    return ""
 
 
 class WorkerGone(RuntimeError):
@@ -184,7 +184,18 @@ class PineProcess:
             return
         self._outbox.put_nowait(message)
 
+    def _assert_alive(self) -> None:
+        if (
+            self.closing
+            or self.process is None
+            or self.process.stdin is None
+            or self.process.stdin.is_closing()
+            or (self.reader is not None and self.reader.done())
+        ):
+            raise WorkerGone("The Pine worker stopped")
+
     async def describe(self, path: Path, root: Path | None) -> dict:
+        self._assert_alive()
         request = next(self.requests)
         future = self.replies[request] = asyncio.get_running_loop().create_future()
         self.send({"op": "describe", "request": request, "path": str(path), "root": str(root) if root else None})
@@ -194,6 +205,7 @@ class PineProcess:
             self.replies.pop(request, None)
 
     async def smoke(self, path: Path, root: Path | None) -> dict:
+        self._assert_alive()
         request = next(self.requests)
         future = self.replies[request] = asyncio.get_running_loop().create_future()
         self.send({"op": "smoke", "request": request, "path": str(path), "root": str(root) if root else None})

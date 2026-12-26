@@ -59,9 +59,12 @@ TOKEN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 
 def files(roots: list[str]) -> list[Path]:
     listed = subprocess.run(["git", "ls-files", *roots], cwd=ROOT, capture_output=True, text=True).stdout
-    # Lock files are package hashes, not code.
+    # Lock files and generated ratchet baselines are data snapshots, not platform code.
     return [ROOT / line for line in listed.splitlines()
-            if line.endswith(SUFFIXES) and ".test." not in line and not line.endswith("package-lock.json")]
+            if line.endswith(SUFFIXES)
+            and ".test." not in line
+            and not line.endswith("package-lock.json")
+            and line != "scripts/checks/ratchet_baseline.json"]
 
 
 def tokens(line: str) -> set[str]:

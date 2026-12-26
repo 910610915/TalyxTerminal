@@ -4,7 +4,7 @@
 import type { KeyboardEvent, MutableRefObject } from "react";
 
 export type Area = "markets" | "watchlists" | "screener" | "events" | "data";
-export type MarketTab = "global" | "a-shares" | "us" | "hk" | "crypto";
+export type MarketTab = "global" | "a-shares" | "us" | "hk" | "tw" | "crypto";
 export type CnPage = "overview" | "sectors" | "dragon-tiger";
 export type ScreenList = "mine" | "limit" | "yest" | "margin";
 export type ScreenMode = "conditions" | "formula" | "script";

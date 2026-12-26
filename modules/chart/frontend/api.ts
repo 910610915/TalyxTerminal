@@ -6,6 +6,7 @@ import { ContractError, failure, type ErrorValue, type ModuleContext, type Subsc
 import type { ChartItem, Routes, WorkspaceItem } from "./wire";
 
 export const DEFAULT_POST_TIMEOUT_MS = 15_000;
+export const CATALOG_POST_TIMEOUT_MS = 25_000;
 export const SAVE_POST_TIMEOUT_MS = 10_000;
 export const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 10_000] as const;
 
@@ -27,7 +28,12 @@ export async function post<P extends keyof Routes>(
   body: Routes[P][0],
   options?: { timeoutMs?: number },
 ): Promise<Routes[P][1]> {
-  const timeoutMs = options?.timeoutMs ?? (path === "/charts/save" ? SAVE_POST_TIMEOUT_MS : DEFAULT_POST_TIMEOUT_MS);
+  const defaultTimeout = path === "/charts/save"
+    ? SAVE_POST_TIMEOUT_MS
+    : path === "/indicators/catalog"
+      ? CATALOG_POST_TIMEOUT_MS
+      : DEFAULT_POST_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs ?? defaultTimeout;
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {

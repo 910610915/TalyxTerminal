@@ -58,6 +58,9 @@ class _BinanceLikeSource(Source):
         self.live_connects = live_connects
         self.live_queue: asyncio.Queue[dict] = asyncio.Queue()
 
+    def rate_limit_scope(self, source_id: str, instrument: dict) -> str:
+        return "spot" if instrument.get("marketType") == "spot" else "futures/um"
+
     async def describe(self, source_id: str) -> dict:
         files = [
             archive("month", "2020-01-01", "P3D"),

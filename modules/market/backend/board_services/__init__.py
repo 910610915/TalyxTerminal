@@ -7,6 +7,7 @@ from .crypto_overview import CryptoBoardService
 from .equities_cn import CnEquitiesService
 from .equities_cn_flow import CnFlowService
 from .equities_hk import HkEquitiesService
+from .equities_tw import TwEquitiesService
 from .equities_us import UsEquitiesService
 from .events_view import EventsBoardService
 from .global_overview import GlobalBoardService
@@ -31,6 +32,7 @@ __all__ = [
     "InstrumentDetailService",
     "ScreenerLiveService",
     "SingleflightCache",
+    "TwEquitiesService",
     "UsEquitiesService",
     "WatchlistEnrichmentService",
     "WatchlistMetricsService",

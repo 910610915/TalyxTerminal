@@ -6,7 +6,7 @@ import type { ChartType } from "../engine/mainSeries";
 
 export type ChartGlyphName =
   | "layout" | "replay" | "return-live" | "step-forward" | "templates" | "unlock" | "zoom-in" | "zoom-out"
-  | "brush-tools" | "cursor-cross" | "cursor-dot" | "cursor-arrow" | "remove-drawings" | "keep-drawing" | "object-tree" | "watchlist-rail" | "data-window" | "dom-ladder";
+  | "brush-tools" | "cursor-cross" | "cursor-dot" | "cursor-arrow" | "remove-drawings" | "keep-drawing" | "object-tree" | "watchlist-rail" | "data-window" | "dom-ladder" | "grip";
 
 const GLYPHS: Record<ChartGlyphName, ReactNode> = {
   layout: <><rect x="3" y="3" width="12" height="12" rx="1" /><path d="M9 3v12M3 9h12" /></>,
@@ -27,6 +27,7 @@ const GLYPHS: Record<ChartGlyphName, ReactNode> = {
   "watchlist-rail": <><path d="M3 4h12M3 9h12M3 14h12" /><path d="M13 2.5v3" /></>,
   "data-window": <><rect x="3" y="3" width="12" height="12" rx="1" /><path d="M3 7h12M8 7v8" /></>,
   "dom-ladder": <><path d="M3 4h6M3 7h9M3 10h7M3 13h4" /><path d="M15 4h-2M15 7h-2M15 10h-4M15 13h-6" /></>,
+  grip: <><circle cx="6.5" cy="4.5" r="1.1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="4.5" r="1.1" fill="currentColor" stroke="none" /><circle cx="6.5" cy="9" r="1.1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="9" r="1.1" fill="currentColor" stroke="none" /><circle cx="6.5" cy="13.5" r="1.1" fill="currentColor" stroke="none" /><circle cx="11.5" cy="13.5" r="1.1" fill="currentColor" stroke="none" /></>,
 };
 
 const TYPE_GLYPHS: Record<ChartType, ReactNode> = {
@@ -109,8 +110,8 @@ const TOOL_PATHS = {
   date_price_range: <><rect x="3" y="3" width="12" height="12" /><path d="m3 15 12-12" /></>,
   anchored_vwap: <><path d="M3 13c3-8 6 2 12-8" /><circle cx="3" cy="13" r="1.5" /><path d="M3 16h12" strokeDasharray="1.5 2" /></>,
   forecast: <><path d="M2 14 8 8" /><path d="m7 4 9-2-2 9" strokeDasharray="2 2" /><path d="m12 2 4 0 0 4" /></>,
-  long_position: <><rect x="3" y="3" width="12" height="6" /><rect x="3" y="9" width="12" height="6" /><path d="M3 9h12M9 5v8" /></>,
-  short_position: <><rect x="3" y="3" width="12" height="6" /><rect x="3" y="9" width="12" height="6" /><path d="M3 9h12M9 13V5" /></>,
+  long_position: <><rect x="3" y="2.5" width="12" height="8.5" fill="currentColor" fillOpacity="0.18" /><rect x="3" y="11" width="12" height="4.5" /><path d="M9 9V4.5M6.5 7 9 4.5 11.5 7" /></>,
+  short_position: <><rect x="3" y="2.5" width="12" height="4.5" /><rect x="3" y="7" width="12" height="8.5" fill="currentColor" fillOpacity="0.18" /><path d="M9 9v4.5M6.5 11 9 13.5 11.5 11" /></>,
 
   // Volume Profile is a horizontal histogram: a price axis on the left, its rows running out to the right.
   volume_profile: <><path d="M3 3v12" /><path d="M4 5h9M4 8h5M4 11h7M4 14h3" /></>,

@@ -1,5 +1,6 @@
 import { PropertySelect } from "../shared/PropertyField";
 import { CodeSetting } from "../shared/CodeSetting";
+import { FundamentalsControls, isEquityUniverse } from "../shared/FundamentalsControls";
 /* Tailored left Setup column for Signal Research's 4 modes:
    - Formula: evaluation & preprocessing + universe filters
    - Multi-factor: immutable snapshot library upstream factor picker (refs + one-click version switch),
@@ -12,7 +13,7 @@ import { useEffect, useState } from "react";
 import { TxButton, TxCheckbox, TxIcon, TxIconButton, TxPopover, TxSkeleton } from "@talyx/sdk";
 import { TxParamGroup, TxParamLayer, TxParamRow, TxParams, TxParamValue } from "../ui";
 import { NumberBox } from "../shared/SettingRows";
-import type { ObjectRef, Parameter, ParameterError, ParamValue } from "../objects";
+import type { DataSettings, ObjectRef, Parameter, ParameterError, ParamValue } from "../objects";
 import type {
   MultiFactorInput,
   SignalInputsPreflight,
@@ -80,6 +81,7 @@ export const FEATURE_SETS: { value: string; label: string }[] = [
 
 export interface SignalSetupProps {
   mode: SignalMode;
+  data?: DataSettings;
   options: SignalOptions | null;
   params: Record<string, unknown>;
   runCfg: Record<string, unknown>;
@@ -92,6 +94,7 @@ export interface SignalSetupProps {
   preflight: SignalInputsPreflight | null;
   preflightBusy: boolean;
   checkingLookahead: boolean;
+  onDataChange?(patch: Partial<DataSettings>): void;
   onParamsChange(patch: Record<string, unknown>): void;
   onRunChange(patch: Record<string, unknown>): void;
   onLibraryInputsChange(next: Record<string, string | null>): void;
@@ -108,6 +111,7 @@ export interface SignalSetupProps {
 
 export function SignalSetup({
   mode,
+  data,
   options,
   params,
   runCfg,
@@ -120,6 +124,7 @@ export function SignalSetup({
   preflight,
   preflightBusy,
   checkingLookahead,
+  onDataChange,
   onParamsChange,
   onRunChange,
   onLibraryInputsChange,
@@ -317,6 +322,7 @@ export function SignalSetup({
 
           <div className="sg-inputs-actions">
             <TxPopover
+              flush
               open={pickerOpen}
               onOpenChange={setPickerOpen}
               label={t("Add library signal")}
@@ -331,11 +337,11 @@ export function SignalSetup({
               <div className="sg-picker-pop">
                 <div className="sg-picker-head"><span>{t("Published signal snapshots")}</span></div>
                 {libraryCandidates === null ? (
-                  <TxSkeleton width="70%" />
+                  <div className="sg-picker-empty"><TxSkeleton width="70%" /></div>
                 ) : libraryCandidates.length === 0 ? (
-                  <p className="fx-empty">{t("No published signal snapshots in Library yet.")}</p>
+                  <p className="fx-empty sg-picker-empty">{t("No published signal snapshots in Library yet.")}</p>
                 ) : (
-                  <div className="sg-picker-list">
+                  <div className="tx-popover-scroll sg-picker-list">
                     {libraryCandidates.map(cand => (
                       <TxButton
                         key={cand.itemId}
@@ -664,6 +670,7 @@ export function SignalSetup({
             );
           })}
           <TxPopover
+            flush
             open={pickerOpen}
             onOpenChange={setPickerOpen}
             label={t("Attach library snapshot")}
@@ -678,11 +685,11 @@ export function SignalSetup({
             <div className="sg-picker-pop">
               <div className="sg-picker-head"><span>{t("Published signal snapshots")}</span></div>
               {libraryCandidates === null ? (
-                <TxSkeleton width="70%" />
+                <div className="sg-picker-empty"><TxSkeleton width="70%" /></div>
               ) : libraryCandidates.length === 0 ? (
-                <p className="fx-empty">{t("No published signal snapshots in Library yet.")}</p>
+                <p className="fx-empty sg-picker-empty">{t("No published signal snapshots in Library yet.")}</p>
               ) : (
-                <div className="sg-picker-list">
+                <div className="tx-popover-scroll sg-picker-list">
                   {libraryCandidates.map(cand => (
                     <TxButton
                       key={cand.itemId}
@@ -840,6 +847,9 @@ export function SignalSetup({
       <TxParamRow label={t("Min cross-section")}>
         <TxParamValue>{t("{count} names", { count: options?.minNames ?? 3 })}</TxParamValue>
       </TxParamRow>
+      {data && onDataChange && isEquityUniverse(data) && (
+        <FundamentalsControls data={data} onDataChange={onDataChange} />
+      )}
     </TxParamGroup>
   </TxParams>;
 }

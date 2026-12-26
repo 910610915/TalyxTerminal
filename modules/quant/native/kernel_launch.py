@@ -66,6 +66,13 @@ def start_interrupt_watcher(handle, kernel32=None):
     return thread
 
 
+def configure_sys_path(extra_paths: list[str], *, here: Path | None = None) -> None:
+    """Strip the launcher directory from ``sys.path`` and prepend explicit ``--path`` roots."""
+    launcher_dir = (here or Path(__file__).resolve().parent).resolve()
+    sys.path[:] = [path for path in sys.path if Path(path or os.getcwd()).resolve() != launcher_dir]
+    sys.path[:0] = list(extra_paths)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-f", dest="connection", required=True)
@@ -73,9 +80,7 @@ def main():
     parser.add_argument("--path", action="append", default=[])
     arguments = parser.parse_args()
     # This file's directory holds adapters, never importable names of the user's code.
-    here = Path(__file__).resolve().parent
-    sys.path[:] = [path for path in sys.path if Path(path or os.getcwd()).resolve() != here]
-    sys.path[:0] = arguments.path
+    configure_sys_path(arguments.path)
     kernel32 = _bind_win32_event_api()
     handle = kernel32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, arguments.interrupt_event)
     if not handle:

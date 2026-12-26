@@ -40,40 +40,151 @@ from .run_flow import COMPLETED
 from .signal_settings import resolve
 
 
-def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_dividend", membership_root=None) -> SignalPanel:
-    """Load frozen bars + info + optional industry/shares extras into a ``SignalPanel``."""
+def _align_causal_extra_matrix(
+    extra: dict[str, Any] | None,
+    panel: SignalPanel,
+    value_keys: tuple[str, ...],
+) -> np.ndarray | None:
+    """Align a frozen derivative or derived_value extra into a causal (T, N) float64 array."""
+    if not isinstance(extra, dict):
+        return None
+    by_inst = extra.get("byInstrument")
+    if not isinstance(by_inst, dict) or not by_inst:
+        return None
+    aliases = column_aliases(panel.info.get("instruments") or [], panel.columns)
+    grid = np.full(panel.shape, np.nan, dtype=np.float64)
+    any_val = False
+    for key, rows in by_inst.items():
+        if not isinstance(rows, list) or not rows:
+            continue
+        target_cols = (
+            list(range(panel.shape[1]))
+            if key == "__global__"
+            else ([aliases[str(key)]] if str(key) in aliases else [])
+        )
+        if not target_cols:
+            continue
+        parsed: list[tuple[int, float]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ts = int(row.get("knownAt") or row.get("time") or 0)
+            val = None
+            for vk in value_keys:
+                if vk in row and row[vk] is not None:
+                    fv = float(row[vk])
+                    if np.isfinite(fv):
+                        val = fv
+                        break
+            if val is not None:
+                parsed.append((ts, val))
+        if not parsed:
+            continue
+        parsed.sort(key=lambda item: item[0])
+        times = np.asarray([p[0] for p in parsed], dtype=np.int64)
+        vals = np.asarray([p[1] for p in parsed], dtype=np.float64)
+        pos = released_indices(times, panel.close_times)
+        aligned = np.where(pos >= 0, vals[np.maximum(pos, 0)], np.nan)
+        for c_idx in target_cols:
+            grid[:, c_idx] = aligned
+            any_val = True
+    return grid if any_val else None
+
+
+def _apply_panel_fx(panel: SignalPanel, info: dict, fx: dict | None) -> None:
+    codes = [money(inst.get("currency") or inst.get("quote")) for inst in info["instruments"]]
+    if len(set(codes)) <= 1:
+        return
+    cutoff = np.where(np.isfinite(panel.fields["raw_close"]), panel.bar_closes, -1).max(axis=1)
+    by_inst = (fx or {}).get("byInstrument") or {}
+    for j, code in enumerate(codes):
+        if code == "USD":
+            continue
+        cand_keys = [f"FX:{code}_USD"]
+        if code in ("CNH", "CNY"):
+            cand_keys.append("FX:CNY_USD" if code == "CNH" else "FX:CNH_USD")
+        key = next((k for k in cand_keys if k in by_inst), None)
+        if key is None:
+            raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
+        leg = by_inst[key]
+        rows = leg["rows"]
+        pos = released_indices([r["knownAt"] for r in rows], cutoff)
+        if not rows or ((pos < 0) & np.isfinite(panel.fields["raw_close"][:, j])).any():
+            raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
+        quote = np.asarray([r["close"] for r in rows])[np.maximum(pos, 0)]
+        panel.fx[:, j] = np.where(pos < 0, np.nan, 1 / quote if leg["invert"] else quote)
+
+
+def _attach_panel_extras(
+    panel: SignalPanel,
+    industry_extra,
+    shares_extra,
+    deriv_extras: dict,
+    *,
+    ca_extra: dict[str, Any] | None = None,
+) -> None:
+    if industry_extra is not None:
+        panel.industry = parse_industry_extra(
+            industry_extra, panel.dates, panel.columns, panel.info, close_times=panel.close_times,
+        )
+    if shares_extra is not None:
+        panel.shares = parse_shares_extra(
+            shares_extra, panel.dates, panel.columns, panel.info, close_times=panel.close_times,
+            ca_extra=ca_extra,
+        )
+    from .run_data_plan import DERIVATIVE_SIGNAL_VALUE_KEYS
+
+    for dkind, vkeys in DERIVATIVE_SIGNAL_VALUE_KEYS.items():
+        mat = _align_causal_extra_matrix(deriv_extras.get(dkind), panel, vkeys)
+        if mat is not None:
+            panel.fields[dkind] = mat
+    derived_blob = (deriv_extras.get("derived_value") or {}).get("byInstrument")
+    if isinstance(derived_blob, dict):
+        for alias, spec_payload in derived_blob.items():
+            mat = _align_causal_extra_matrix(spec_payload, panel, ("value",))
+            if mat is not None:
+                panel.fields[f"derived.{alias}"] = mat
+
+
+def _load_freeze_panel(
+    services,
+    freeze_id: str,
+    *,
+    adjustment: str = "split_dividend",
+    membership_root=None,
+    requested_metrics: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> SignalPanel:
+    """Load frozen bars + info + optional industry/shares/financials/derivative/derived extras into a ``SignalPanel``."""
+    from ..native.fundamentals import align_fundamentals_panel, build_fundamentals_dataset
+
+    deriv_kinds = (
+        "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
+        "top_trader_position_ratio", "taker_volume", "derived_value",
+    )
     with services.freeze_store.lease(freeze_id):
         bars, info = services.freeze_store.read_bars(freeze_id)
         require_clocks(info, bars)
         industry_extra = services.freeze_store.read_extra(freeze_id, "industry")
-        shares_extra = services.freeze_store.read_extra(freeze_id, "shares")
+        extras_meta = info.get("extras") or {}
+        if hasattr(services.freeze_store, "read_shares_extra"):
+            shares_extra: Any = services.freeze_store.read_shares_extra(freeze_id, info=info)
+        else:
+            sh_meta = extras_meta.get("shares")
+            if isinstance(sh_meta, dict) and sh_meta.get("format") == "parquet":
+                shares_extra = services.freeze_store.read_extra_table(freeze_id, "shares")
+            else:
+                shares_extra = services.freeze_store.read_extra(freeze_id, "shares")
         fx = services.freeze_store.read_extra(freeze_id, "fx")
+        ca_extra = services.freeze_store.read_extra(freeze_id, "corporate_actions")
+        fin_table = (
+            services.freeze_store.read_extra_table(freeze_id, "financials")
+            if "financials" in extras_meta
+            else None
+        )
+        deriv_extras = {kind: services.freeze_store.read_extra(freeze_id, kind) for kind in deriv_kinds}
 
     panel = SignalPanel.from_bars(bars, info, adjustment=adjustment)
-    # Only comparable monetary attributes need a common unit. Formula OHLC
-    # remains in the user-selected instrument's original price coordinates.
-    codes = [money(inst.get("currency")) for inst in info["instruments"]]
-    if len(set(codes)) > 1:
-        cutoff = np.where(np.isfinite(panel.fields["raw_close"]), panel.bar_closes, -1).max(axis=1)
-        for j, code in enumerate(codes):
-            if code == "USD":
-                continue
-            by_inst = (fx or {}).get("byInstrument") or {}
-            cand_keys = [f"FX:{code}_USD"]
-            if code == "CNH":
-                cand_keys.append("FX:CNY_USD")
-            elif code == "CNY":
-                cand_keys.append("FX:CNH_USD")
-            key = next((k for k in cand_keys if k in by_inst), None)
-            if key is None:
-                raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
-            leg = by_inst[key]
-            rows = leg["rows"]
-            pos = released_indices([r["knownAt"] for r in rows], cutoff)
-            if not rows or ((pos < 0) & np.isfinite(panel.fields["raw_close"][:, j])).any():
-                raise ContractError("no_data", t("No exchange rate is available for {code} and USD.", code=code))
-            quote = np.asarray([r["close"] for r in rows])[np.maximum(pos, 0)]
-            panel.fx[:, j] = np.where(pos < 0, np.nan, 1 / quote if leg["invert"] else quote)
+    _apply_panel_fx(panel, info, fx)
     if (info.get("requested") or {}).get("byCode") and membership_root is not None:
         from .code_universe import membership
 
@@ -81,22 +192,26 @@ def _load_freeze_panel(services, freeze_id: str, *, adjustment: str = "split_div
         mask = membership(membership_root, panel.close_times, [ids[col] for col in panel.columns])
         panel.raw_member &= mask
         panel.member &= mask
-    if industry_extra is not None:
-        panel.industry = parse_industry_extra(
-            industry_extra,
-            panel.dates,
-            panel.columns,
-            panel.info,
-            close_times=panel.close_times,
+    _attach_panel_extras(panel, industry_extra, shares_extra, deriv_extras, ca_extra=ca_extra)
+    if fin_table is not None:
+        fin_dataset = build_fundamentals_dataset(
+            financials_table=fin_table,
+            info=info,
+            shares_extra=shares_extra,
+            ca_extra=ca_extra,
+            fx_extra=fx,
         )
-    if shares_extra is not None:
-        panel.shares = parse_shares_extra(
-            shares_extra,
-            panel.dates,
-            panel.columns,
-            panel.info,
-            close_times=panel.close_times,
+        fin_grids, fin_meta = align_fundamentals_panel(
+            fin_dataset,
+            columns=panel.columns,
+            bar_closes_ms=panel.bar_closes,
+            close_times_ms=panel.close_times,
+            raw_close=panel.fields["raw_close"],
+            requested_metrics=requested_metrics,
         )
+        for key, grid in fin_grids.items():
+            panel.fields[key] = grid
+        panel.fundamentals_meta = fin_meta
     return panel
 
 
@@ -126,6 +241,71 @@ def _upstream(services, settings, panel):
     return factors
 
 
+def _collect_signal_extras(run: dict, settings: dict, data_cfg: dict) -> list[str]:
+    extras = set(data_cfg.get("extras") or [])
+    mode = str(settings.get("mode") or "formula")
+    resolved = resolve(settings, mode)
+    run_cfg, params_cfg = resolved["run"], resolved["params"]
+    code_text = None
+    if mode == "code" and run.get("directory"):
+        base_dir = Path(run["directory"])
+        source_dir = (base_dir / "source") if (base_dir / "source").is_dir() else base_dir
+        code_text = CAP.read_project_python_source(source_dir) or None
+    probe_cfg = {
+        "mode": mode,
+        "formula": settings.get("formula") or "",
+        "labelFormula": params_cfg.get("labelFormula") or "",
+        "neutralize": run_cfg.get("neutralize") or "none",
+        "params": params_cfg,
+        "data": data_cfg,
+    }
+    extras.update(CAP.required_signal_extras(probe_cfg, code_text=code_text))
+    if mode == "tabular_ml" and "styles" in str(params_cfg.get("featureSet") or ""):
+        extras.update(("industry", "shares"))
+    if data_cfg.get("universe") == "code":
+        extras.update(("shares", "st", "fx"))
+    formula_text = str(settings.get("formula") or "")
+    for dkind in (
+        "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
+        "top_trader_position_ratio", "taker_volume",
+    ):
+        if f"${dkind}" in formula_text or (code_text and dkind in code_text):
+            extras.add(dkind)
+    if data_cfg.get("derivedSeries"):
+        extras.add("derived_value")
+    return sorted(extras)
+
+
+def _requested_signal_metrics(settings: dict[str, Any], mode: str) -> list[str] | None:
+    """Extract only the fundamental metrics referenced by formula/tabular_ml runs (None for code mode)."""
+    if mode == "code":
+        return None
+    from ..native.fundamentals import STANDARD_FINANCIAL_SET
+
+    fields: set[str] = set()
+    fields |= CAP.detect_formula_fields(str(settings.get("formula") or ""))
+    params = settings.get("params") or {}
+    if isinstance(params, dict):
+        if isinstance(params.get("labelFormula"), str):
+            fields |= CAP.detect_formula_fields(params["labelFormula"])
+        custom = params.get("customFormulas")
+        if isinstance(custom, dict):
+            for expr in custom.values():
+                if isinstance(expr, str):
+                    fields |= CAP.detect_formula_fields(expr)
+        elif isinstance(custom, list):
+            for item in custom:
+                if isinstance(item, str):
+                    fields |= CAP.detect_formula_fields(item)
+                elif isinstance(item, dict) and isinstance(item.get("formula"), str):
+                    fields |= CAP.detect_formula_fields(item["formula"])
+    used = {f for f in fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
+    for spec in ((settings.get("data") or {}).get("rawFinancials") or ()):
+        if isinstance(spec, dict) and spec.get("alias"):
+            used.add(f"raw_fin.{str(spec['alias']).strip()}")
+    return sorted(used) if used else None
+
+
 async def prepare_signal(run, args, services, call) -> str:
     """Reuse an existing valid ``freezeId`` or materialize a fresh freeze via ``FreezeService``."""
     settings = run["settings"]
@@ -134,40 +314,39 @@ async def prepare_signal(run, args, services, call) -> str:
         if services.freeze_store.get(freeze_id) is None:
             raise ContractError("not_found", t("Freeze {freeze_id} was not found.", freeze_id=freeze_id))
         return str(freeze_id)
-    data_cfg = settings.get("data") or {}
-    raw_end = data_cfg.get("end") or data_cfg.get("until")
-    extras = set(data_cfg.get("extras") or [])
+    from .run_data_plan import build_run_data_plan
 
-    # On-demand industry & shares fetching: only request equity metadata when actually needed
-    mode = str(settings.get("mode") or "formula")
-    resolved = resolve(settings, mode)
-    run_cfg = resolved["run"]
-    params_cfg = resolved["params"]
-    code_text = None
-    if mode == "code" and run.get("directory") and run.get("entry"):
-        entry_path = Path(run["directory"]) / str(run["entry"])
-        if entry_path.is_file():
-            code_text = entry_path.read_text(encoding="utf-8", errors="replace")
-    probe_cfg = {
-        "mode": mode,
-        "formula": settings.get("formula") or "",
-        "labelFormula": params_cfg.get("labelFormula") or "",
-        "neutralize": run_cfg.get("neutralize") or "none",
-    }
-    extras.update(CAP.required_signal_extras(probe_cfg, code_text=code_text))
-    if mode == "tabular_ml" and "styles" in str(params_cfg.get("featureSet") or ""):
-        extras.update(("industry", "shares"))
-    if data_cfg.get("universe") == "code":
-        extras.update(("shares", "st", "fx"))
-
+    args_dict = args if isinstance(args, dict) else {}
+    data_cfg = dict(settings.get("data") or {})
+    if args_dict.get("filingDateMode") is not None:
+        data_cfg["filingDateMode"] = args_dict["filingDateMode"]
+    if args_dict.get("rawFinancials") is not None:
+        data_cfg["rawFinancials"] = args_dict["rawFinancials"]
+    cache_only = bool(args_dict.get("cacheOnly") or data_cfg.get("cacheOnly"))
+    plan = build_run_data_plan(
+        data_cfg=data_cfg,
+        run_cfg=settings.get("run") or {},
+        object_kind="signal",
+        resolved_source=args_dict.get("resolvedSource") or args_dict.get("source"),
+        depth_conflict_resolution=args_dict.get("depthConflictResolution"),
+        cache_only=cache_only,
+    )
+    extras = _collect_signal_extras(run, settings, data_cfg)
     res = await services.freeze.freeze_bars(
         **universe_request(data_cfg),
-        timeframe=data_cfg.get("timeframe", "1d"),
-        start=data_cfg.get("start") or data_cfg.get("since") or "2020-01-01",
-        end=None if raw_end == "latest" else raw_end,
-        signal=settings["run"], extras=sorted(extras),
+        timeframe=plan.timeframe,
+        start=plan.start or "2020-01-01",
+        end=plan.end,
+        signal=settings["run"],
+        extras=extras,
+        derived_series=list(plan.derived_series) or None,
+        filing_date_mode=plan.filing_date_mode,
+        raw_financials=list(plan.raw_financials) or None,
         export=False,
         call=call,
+        source=plan.source,
+        replace_source=plan.replace_source,
+        cache_only=plan.cache_only,
     )
     return str(res["freezeId"])
 
@@ -353,8 +532,15 @@ async def compute_signal(record, args, services):
     freeze_id = record["freezeId"]
     coverage = services.freeze_store.get(freeze_id)["meta"].get("coverage") or {}
     run_dir = services.run_store.run_dir(record["id"])
-    panel = await asyncio.to_thread(_load_freeze_panel, services, freeze_id, membership_root=services.root,
-                                adjustment=settings["data"]["adjustment"])
+    req_metrics = _requested_signal_metrics(settings, mode)
+    panel = await asyncio.to_thread(
+        _load_freeze_panel,
+        services,
+        freeze_id,
+        membership_root=services.root,
+        adjustment=settings["data"]["adjustment"],
+        requested_metrics=req_metrics,
+    )
 
     upstream_factors = await asyncio.to_thread(_upstream, services, settings, panel)
     code_source = services.entry(record) if mode == "code" else None

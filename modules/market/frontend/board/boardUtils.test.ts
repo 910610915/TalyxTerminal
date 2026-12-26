@@ -16,6 +16,7 @@ import { openInstrumentInChart } from "./Detail";
 import { compact } from "./format";
 import { startVisibilityPoll } from "./polling";
 import { ordered, type Column } from "./QuoteTable";
+import { formatSignedCompact, formatTwSnapshotLabel, resolveTwPollConfig } from "./TwPage";
 import type { BoardInstrument } from "./types";
 
 describe("Board utilities, charts, polling, formatting & panelCall regressions", () => {
@@ -291,6 +292,39 @@ describe("Board utilities, charts, polling, formatting & panelCall regressions",
   it("maps Taiwan venue codes to localized label and market key", () => {
     expect(marketLabel("TW")).toBe("Taiwan");
     expect(marketOfVenue("TW")).toBe("tw");
+  });
+
+  it("preserves .TW and .TWO suffixes in formatDisplayCode and formats TwPage snapshot labels & institutional flow", () => {
+    expect(formatDisplayCode("2330.TW", "TW")).toBe("2330.TW");
+    expect(formatDisplayCode("6488.TWO", "TW")).toBe("6488.TWO");
+    expect(formatDisplayCode("2330.tw")).toBe("2330.TW");
+    expect(formatDisplayCode("6488.two")).toBe("6488.TWO");
+    expect(formatDisplayCode("^TWII", "TW")).toBe("TWII");
+    expect(formatDisplayCode("^TPEX", "TW")).toBe("TPEX");
+
+    expect(formatTwSnapshotLabel("live_full", "2026-12-24", ["TWSE", "TPEx"])).toBe("Live · TWSE+TPEx");
+    expect(formatTwSnapshotLabel("live_core", "2026-12-24", [])).toBe("TWSE+TPEx · Core 120 · live");
+    expect(formatTwSnapshotLabel("eod_partial", "2026-12-24", ["TWSE"])).toBe("TWSE settled · TPEx settling");
+    expect(formatTwSnapshotLabel("eod_partial", "2026-12-24", ["TPEx"])).toBe("TPEx settled · TWSE settling");
+    expect(formatTwSnapshotLabel("eod_full", "2026-12-24", ["TWSE", "TPEx"])).toBe("TWSE+TPEx · 2026-12-24");
+
+    expect(formatSignedCompact(12_300_000_000)).toBe("+12.3B");
+    expect(formatSignedCompact(-4_500_000_000)).toBe("−4.50B");
+    expect(formatSignedCompact(0)).toBe("0");
+    expect(formatSignedCompact(null)).toBe("—");
+
+    // Post-close settlement polling stays active at 30s until both full EOD and combined institutional flow settle for tradeDate
+    expect(resolveTwPollConfig(null)).toEqual({ enabled: true, intervalMs: 15000 });
+    expect(resolveTwPollConfig({ marketOpen: true, snapshotMode: "live_core", tradeDate: "2026-12-24", institutionalFlow: null })).toEqual({ enabled: true, intervalMs: 15000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "live_core", tradeDate: "2026-12-24", institutionalFlow: { asOfDate: "2026-12-24", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 } })).toEqual({ enabled: true, intervalMs: 30000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "eod_partial", tradeDate: "2026-12-24", institutionalFlow: { asOfDate: "2026-12-24", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 } })).toEqual({ enabled: true, intervalMs: 30000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "eod_full", tradeDate: "2026-12-24", institutionalFlow: null })).toEqual({ enabled: true, intervalMs: 30000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "eod_full", tradeDate: "2026-12-24", institutionalFlow: { asOfDate: "2026-12-24", scope: "twse_only", foreign: 1, trust: 0, dealer: 0, total: 1 } })).toEqual({ enabled: true, intervalMs: 30000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "eod_full", tradeDate: "2026-12-24", institutionalFlow: { asOfDate: "2026-12-23", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 } })).toEqual({ enabled: true, intervalMs: 30000 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: "eod_full", tradeDate: "2026-12-24", institutionalFlow: { asOfDate: "2026-12-24", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 } })).toEqual({ enabled: false, intervalMs: 30000 });
+    // Cold empty snapshot while background refresh finishes polls fast at 2.5s; stops if snapshot errored
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: null, tradeDate: null, institutionalFlow: { asOfDate: "2026-12-24", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 }, breadth: { total: 0, up: 0, flat: 0, down: 0, buckets: [], edges: [] }, mapGroups: [], errors: {} })).toEqual({ enabled: true, intervalMs: 2500 });
+    expect(resolveTwPollConfig({ marketOpen: false, snapshotMode: null, tradeDate: null, institutionalFlow: { asOfDate: "2026-12-24", scope: "combined", foreign: 1, trust: 0, dealer: 0, total: 1 }, breadth: { total: 0, up: 0, flat: 0, down: 0, buckets: [], edges: [] }, mapGroups: [], errors: { tw_snapshot: "timeout" } })).toEqual({ enabled: false, intervalMs: 30000 });
   });
 
   it("formats global and asset-level derived_value library labels", () => {

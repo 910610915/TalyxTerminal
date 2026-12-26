@@ -128,6 +128,28 @@ class DomainAdapter(ABC):
     async def analyze_run(self, kind: str, args: dict[str, Any], run: dict[str, Any], services: Any, call: Any) -> dict[str, Any]:
         return await services.run_store.jobs.analyze(kind, args, run, services, call)
 
+    async def prepare_analysis(
+        self,
+        kind: str,
+        args: dict[str, Any],
+        run: dict[str, Any],
+        services: Any,
+        call: Any,
+    ) -> dict[str, Any]:
+        """Optional host-side precheck/data-preparation stage run BEFORE spawning ``engine_worker``."""
+        return dict(args)
+
+    async def prepare_evaluation(
+        self,
+        run: dict[str, Any],
+        args: dict[str, Any],
+        services: Any,
+        *,
+        analysis: str | None = None,
+    ) -> dict[str, Any]:
+        """Optional host-side in-memory request enrichment run right before spawning ``engine_worker``."""
+        return dict(args)
+
     async def analyze(self, kind, args, run, services):
         raise ContractError("invalid_input", t("Analysis '{analysis}' is not supported for {kind} runs.", analysis=kind, kind=self.kind))
 

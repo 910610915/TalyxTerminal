@@ -1,12 +1,20 @@
-import { allPages } from "../shared/pages";
-/* Strategy page API adapter over Quant's real 25 public actions + uncompacted UI projection routes. */
+/* Strategy page API adapter over Quant's real 26 public actions + uncompacted UI projection routes. */
 import { t } from "../i18n";
 import { ContractError, type ModuleContext } from "@talyx/sdk";
-import { createClient as createQuantClient, type AnalyzeRun, type Axis } from "../../public/ts/types";
-import { at, route } from "../types";
+import type { AnalyzeRun, Axis } from "../../public/ts/types";
 import { formatSweepCellSummary, normalizeDataSettings, type DataSettings, type ParamValue, type RunState } from "../objects";
 import type { PlotFigure } from "../chart/Plot";
-import { waitQuantTask, cancelQuantTask, type TaskProgress } from "../shared/tasks";
+import { downsamplePairs } from "../chart/downsample";
+import {
+  ACTIVE_RUN_STATES,
+  createRunLifecycleApi,
+  isRunActive,
+  toFiniteNumber,
+  type TablePage,
+} from "../shared/runApi";
+import type { FundamentalsNotice } from "../shared/FundamentalsControls";
+import type { TaskProgress } from "../shared/tasks";
+import type { EventMode, HedgedMarginMode, IntrabarMode, PositionMode, StrategyCapabilities } from "./capabilities";
 
 export type MarketKind = "perpetual" | "spot" | "stock" | "fx" | "cfd";
 
@@ -90,6 +98,16 @@ export interface RunSettings {
   };
   fill: "nextOpen" | "nextClose";
   shorting: "allowed" | "off";
+  eventMode?: EventMode;
+  intrabar?: IntrabarMode;
+  magnifierTimeframe?: string;
+  tickKind?: "quotes" | "trades";
+  positionMode?: PositionMode;
+  hedgedMarginMode?: HedgedMarginMode;
+  latencyMs?: number;
+  throttleMs?: number;
+  minPriceDelta?: number;
+  minTradeSize?: number;
   benchmark: {kind: "hold" | "symbol" | "equal" | "none"; symbol?: string};
   riskFree: {basis: "irx" | "zero" | "fixed"; pct?: number};
 }
@@ -101,12 +119,13 @@ export interface RunSettingsView {
   defaults: RunSettings;
   stored: Partial<RunSettings>;
   commission?: {perShare: number; minimum: number; maximumRate: number} | null;
-  applicable: {exchange: string[]; benchmark: string[]; shorting: boolean; costs?: string[]};
+  applicable: {exchange: string[]; benchmark: string[]; shorting: boolean; costs?: string[]; positionModes?: string[]};
   markets?: string[];
   currencies?: string[];
   isMultiMarket?: boolean;
   isMultiCurrency?: boolean;
   capabilities?: Record<string, unknown>;
+  strategyCapabilities?: StrategyCapabilities | null;
   reportProjection?: ReportProjection;
   notes?: string[];
   alsoBuilt?: string;
@@ -182,6 +201,7 @@ export interface StrategyRun {
   cell?: number | null;
   cellLabel?: string | null;
   reportBuilt?: boolean;
+  engineBuildId?: string | null;
   projectDigest?: string | null;
 }
 
@@ -220,6 +240,8 @@ export interface StrategyRunRow {
 
 export interface Trade {
   id: number;
+  positionId?: string | null;
+  entryTag?: string | null;
   instrument: string;
   instrumentId?: string;
   nativeInstrument: string;
@@ -241,6 +263,35 @@ export interface Trade {
   mfe: number | null;
   bars: number | null;
   days: number | null;
+}
+
+export interface FillRow {
+  fillId: string;
+  orderId: string;
+  instrument: string;
+  instrumentId?: string | null;
+  barIdx?: number | null;
+  time: number | null;
+  side: string;
+  price: number | null;
+  quantity: number | null;
+  fee: number | null;
+  tax?: number | null;
+  spread: number | null;
+  impact: number | null;
+  tag: string | null;
+  positionId?: string | null;
+}
+
+export interface LedgerRow {
+  time: number | null;
+  barIdx?: number | null;
+  instrument: string | null;
+  kind: string;
+  amount: number | null;
+  currency: string | null;
+  rate: number | null;
+  detail: string | null;
 }
 
 export interface LogLine {
@@ -306,10 +357,14 @@ export interface StrategyWork {
   instruments?: {symbol: string; instrumentId: string; market?: string; assetClass?: string; currency?: string}[];
   instrumentCount: number;
   warnings: string[];
+  assumptions?: Record<string, unknown> | null;
+  engineBuildId?: string | null;
   reportProjection?: ReportProjection | null;
   intradayMetrics?: IntradayMetrics | null;
+  barCount?: number | null;
   shortSample?: boolean;
   shortSampleNotice?: string | null;
+  fundamentalsNotice?: FundamentalsNotice | null;
   equity?: [number, number][];
   drawdown?: [number, number][];
   benchmark?: [number, number][];
@@ -357,16 +412,33 @@ export interface CostSensitivityResult {
   capitals?: {capital: number; label?: string; totalReturn?: number | null; cagr?: number | null; sharpe?: number | null; maxDrawdown?: number | null; stats?: Stats}[];
 }
 
-export interface Page<T> {
-  rows: T[];
-  total: number;
-  offset: number;
-  nextOffset: number | null;
-  nextCursor?: string | null;
+export interface RunLaunchOverrides {
+  autoFillTicks?: boolean;
+  autoFillFinancials?: boolean;
+  cacheOnly?: boolean;
+  source?: string;
+  depthConflictResolution?: "shrink_start_keep_preferred" | "use_deeper_free_source";
 }
 
-export const ACTIVE = ["queued", "preparing", "running", "cancel_requested"];
-export const isActive = (run: {state: string}) => ACTIVE.includes(run.state);
+export interface VerifyOnTicksResult {
+  computed?: boolean;
+  verifyFreezeId?: string;
+  tickKind: "quotes" | "trades";
+  ticksProcessed: number;
+  engineBuildId?: string | null;
+  verifiedRange?: { start?: string | null; end?: string | null } | null;
+  baselineMetrics: Record<string, number | null>;
+  verifiedMetrics: Record<string, number | null>;
+  deltas: Record<string, number>;
+  costs?: Partial<Costs>;
+  warnings?: (string | { message?: string })[];
+  cell?: number | null;
+}
+
+export type Page<T> = TablePage<T>;
+
+export const ACTIVE: readonly string[] = ACTIVE_RUN_STATES;
+export const isActive = isRunActive;
 export const usable = (run: StrategyRunRow | StrategyRun | null | undefined): boolean =>
   Boolean(
     run && run.state === "completed" && (
@@ -376,11 +448,25 @@ export const usable = (run: StrategyRunRow | StrategyRun | null | undefined): bo
     ),
   );
 
+function isMidnightUtc(ms: number): boolean {
+  return ((ms % 86_400_000) + 86_400_000) % 86_400_000 === 0;
+}
+
+function formatEquityTimestamp(ms: number, intraday: boolean): string {
+  const iso = new Date(ms).toISOString();
+  return intraday ? iso : iso.slice(0, 10);
+}
+
 /** Build a solid-surface Plotly dual-subplot (equity + benchmark + underwater drawdown) figure from work arrays. */
 export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
-  const eq = work.equity ?? [];
+  const eq = downsamplePairs(work.equity ?? [], 2000);
   if (eq.length < 2) return undefined;
-  const xs = eq.map(([ms]) => new Date(ms).toISOString().slice(0, 10));
+  const bench = downsamplePairs(work.benchmark ?? [], 2000);
+  const dd = downsamplePairs(work.drawdown ?? [], 2000);
+  const hasIntraday = eq.some(([ms]) => !isMidnightUtc(ms))
+    || bench.some(([ms]) => !isMidnightUtc(ms))
+    || dd.some(([ms]) => !isMidnightUtc(ms));
+  const xs = eq.map(([ms]) => formatEquityTimestamp(ms, hasIntraday));
   const ys = eq.map(([, val]) => val);
   const traces: Record<string, unknown>[] = [
     {
@@ -395,13 +481,15 @@ export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
       line: {width: 1.8},
     },
   ];
-  const bench = work.benchmark ?? [];
   if (bench.length >= 2) {
+    const rawBench = work.benchmarkLabel || t("Benchmark");
+    const heldBench = /^(.+?) hold$/.exec(rawBench);
+    const benchName = heldBench ? t("{name} hold", { name: heldBench[1] }) : rawBench;
     traces.push({
       type: "scatter",
       mode: "lines",
-      name: work.benchmarkLabel || t("Benchmark"),
-      x: bench.map(([ms]) => new Date(ms).toISOString().slice(0, 10)),
+      name: benchName,
+      x: bench.map(([ms]) => formatEquityTimestamp(ms, hasIntraday)),
       y: bench.map(([, val]) => val),
       xaxis: "x",
       yaxis: "y",
@@ -409,7 +497,6 @@ export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
       line: {width: 1.2, dash: "dash"},
     });
   }
-  const dd = work.drawdown ?? [];
   const hasDd = dd.length >= 2;
   if (hasDd) {
     traces.push({
@@ -417,7 +504,7 @@ export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
       mode: "lines",
       fill: "tozeroy",
       name: t("Drawdown"),
-      x: dd.map(([ms]) => new Date(ms).toISOString().slice(0, 10)),
+      x: dd.map(([ms]) => formatEquityTimestamp(ms, hasIntraday)),
       y: dd.map(([, val]) => val * 100),
       xaxis: "x",
       yaxis: "y2",
@@ -438,9 +525,7 @@ export function buildEquityFigure(work: StrategyWork): PlotFigure | undefined {
   };
 }
 
-function toNum(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
+const toNum = toFiniteNumber;
 
 function normalizeStats(raw: Record<string, unknown> | null | undefined): Stats | null {
   if (!raw || typeof raw !== "object") return null;
@@ -562,6 +647,7 @@ export function normalizeRunSummary(raw: Record<string, unknown>): StrategyRun {
     cell: typeof raw.cell === "number" ? raw.cell : null,
     cellLabel: typeof raw.cell === "number" ? formatSweepCellSummary(raw) : null,
     reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
+    engineBuildId: typeof raw.engineBuildId === "string" ? raw.engineBuildId : null,
     projectDigest: typeof raw.projectDigest === "string" ? raw.projectDigest : typeof raw.codeDigest === "string" ? raw.codeDigest : null,
   };
 }
@@ -636,8 +722,11 @@ export function normalizeWork(raw: Record<string, unknown>, sections?: Record<st
     instruments,
     instrumentCount: instruments?.length ?? (kind === "single" ? 1 : 0),
     warnings,
+    assumptions: (raw.assumptions && typeof raw.assumptions === "object" ? raw.assumptions : null) as Record<string, unknown> | null,
+    engineBuildId: typeof raw.engineBuildId === "string" ? raw.engineBuildId : null,
     reportProjection: (raw.reportProjection && typeof raw.reportProjection === "object" ? raw.reportProjection : null) as ReportProjection | null,
     intradayMetrics: normalizeIntradayMetrics(raw.intradayMetrics),
+    barCount: toNum(raw.barCount),
     shortSample: raw.shortSample === true,
     shortSampleNotice: typeof raw.shortSampleNotice === "string" ? raw.shortSampleNotice : null,
     equity: eq,
@@ -657,70 +746,28 @@ export function normalizeWork(raw: Record<string, unknown>, sections?: Record<st
   return work;
 }
 
-/** Map a backend TablePage ({ columns: [{name}], rows: unknown[][] }) into typed row objects. */
-function mapTableRows<T>(page: {columns?: {name: string}[]; rows?: unknown[][]; total?: number; nextCursor?: string | null}): Page<T> {
-  const cols = (page.columns ?? []).map(c => c.name);
-  const rows = (page.rows ?? []).map(arr => {
-    const rec: Record<string, unknown> = {};
-    for (let i = 0; i < cols.length; i += 1) rec[cols[i]] = arr[i];
-    return rec as T;
-  });
-  const nextOffset = page.nextCursor ? Number(page.nextCursor) : null;
-  return {
-    rows,
-    total: typeof page.total === "number" ? page.total : rows.length,
-    offset: 0,
-    nextOffset: Number.isFinite(nextOffset) ? nextOffset : null,
-    nextCursor: page.nextCursor ?? null,
-  };
-}
-
 export const strategyApi = (ctx: ModuleContext) => {
-  const quant = createQuantClient(ctx);
-
-  async function readTableRaw<T>(
-    runId: string,
-    table: string,
-    opts: {cell?: number | null; start?: string; end?: string; filter?: Record<string, unknown>; cursor?: string | null; limit?: number} = {},
-  ): Promise<Page<T>> {
-    const res = await route<{columns?: {name: string}[]; rows?: unknown[][]; total?: number; nextCursor?: string | null}>(
-      ctx,
-      "POST",
-      at`/runs/${runId}/table`,
-      {
-        table,
-        format: "rows",
-        ...(opts.cell != null ? {cell: opts.cell} : {}),
-        ...(opts.start ? {start: opts.start} : {}),
-        ...(opts.end ? {end: opts.end} : {}),
-        ...(opts.filter && Object.keys(opts.filter).length ? {filter: opts.filter} : {}),
-        ...(opts.cursor ? {cursor: opts.cursor} : {}),
-        limit: opts.limit ?? 200,
-      },
-    );
-    return mapTableRows<T>(res);
-  };
+  const lifecycle = createRunLifecycleApi(ctx);
+  const { quant, readRunTableRaw: readTableRaw } = lifecycle;
 
   return {
     runs: async (objectId: string): Promise<{items: StrategyRunRow[]; total: number}> => {
-      const items = await allPages(cursor => quant.list_runs({objectId, limit: 100, cursor, scope: "all"}));
+      const items = await lifecycle.listRunsRaw(objectId);
       return {
-        items: items.map(item => normalizeRunRow(item as Record<string, unknown>)),
+        items: items.map(item => normalizeRunRow(item)),
         total: items.length,
       };
     },
 
     runSummary: async (runId: string, cell?: number | null): Promise<StrategyRun> => {
-      const raw = await route<Record<string, unknown>>(ctx, "GET", at`/runs/${runId}`, {part: "summary", ...(cell != null ? {cell} : {})});
+      const raw = await lifecycle.readRunPart<Record<string, unknown>>(runId, {part: "summary", ...(cell != null ? {cell} : {})});
       return normalizeRunSummary(raw);
     },
 
     work: async (runId: string, cell?: number | null): Promise<{work: StrategyWork; reportBuilt: boolean}> => {
       try {
-        const raw = await route<{data?: Record<string, unknown> | null; reportBuilt?: boolean}>(
-          ctx,
-          "GET",
-          at`/runs/${runId}`,
+        const raw = await lifecycle.readRunPart<{data?: Record<string, unknown> | null; reportBuilt?: boolean}>(
+          runId,
           {part: "work", ...(cell != null ? {cell} : {})},
         );
         if (raw.reportBuilt === false || !raw.data) {
@@ -736,7 +783,7 @@ export const strategyApi = (ctx: ModuleContext) => {
     },
 
     results: async (runId: string, compareTo?: string[], cell?: number | null, signal?: AbortSignal): Promise<ResultsViewData> => {
-      const raw = await route<{
+      const raw = await lifecycle.readRunPart<{
         data?: {
           toc?: {id: string; title: string}[];
           sections?: Record<string, any>;
@@ -746,11 +793,11 @@ export const strategyApi = (ctx: ModuleContext) => {
           compared?: ResultsViewData["compared"];
         };
         reportBuilt?: boolean;
-      }>(ctx, "GET", at`/runs/${runId}`, {
+      }>(runId, {
         part: "results",
         ...(compareTo && compareTo.length ? {compareTo: compareTo.slice(0, 3).join(",")} : {}),
         ...(cell != null ? {cell} : {}),
-      }, signal ? {signal} : undefined);
+      }, signal);
       const payload = raw.data ?? {};
       const sections = payload.sections ?? {};
       const toc = Array.isArray(payload.toc) ? payload.toc : [];
@@ -769,67 +816,75 @@ export const strategyApi = (ctx: ModuleContext) => {
     },
 
     monteCarlo: async (runId: string, simulations = 500, seed = 42, cell?: number | null): Promise<MonteCarloResult | null> => {
-      const raw = await route<{data?: MonteCarloResult | null; reportBuilt?: boolean}>(
-        ctx,
-        "GET",
-        at`/runs/${runId}`,
+      const raw = await lifecycle.readRunPart<{data?: MonteCarloResult | null; reportBuilt?: boolean}>(
+        runId,
         {part: "monte_carlo", simulations, seed, ...(cell != null ? {cell} : {})},
       );
       return raw.data ?? null;
     },
 
-    readAnalysis: async <T>(runId: string, part: "lookahead" | "by_year" | "strategy_cost_sensitivity", cell?: number | null): Promise<T | null> => {
-      const raw = await route<{data?: T & {computed?: boolean}}>(ctx, "GET", at`/runs/${runId}`, {part, cell: cell ?? undefined});
+    readAnalysis: async <T>(runId: string, part: "lookahead" | "by_year" | "strategy_cost_sensitivity" | "verify_on_ticks", cell?: number | null): Promise<T | null> => {
+      const raw = await lifecycle.readRunPart<{data?: T & {computed?: boolean}}>(runId, {part, cell: cell ?? undefined});
       if (!raw.data || raw.data.computed === false) return null;
       return raw.data;
     },
 
-    analyze: async (input: AnalyzeRun, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.analyze_run(input);
-      return waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress});
-    },
+    analyze: (input: AnalyzeRun, onProgress?: (progress: TaskProgress) => void) =>
+      lifecycle.analyzeRunTask(input, onProgress),
 
-    startSingle: async (objectId: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.start_run({mode: "single", objectId});
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
-      };
-    },
+    startSingle: (objectId: string, onProgress?: (progress: TaskProgress) => void, overrides?: RunLaunchOverrides) =>
+      lifecycle.startRunTask({
+        mode: "single",
+        objectId,
+        ...(overrides?.autoFillTicks ? {autoFillTicks: true} : {}),
+        ...(overrides?.autoFillFinancials ? {autoFillFinancials: true} : {}),
+        ...(overrides?.cacheOnly ? {cacheOnly: true} : {}),
+        ...(overrides?.source ? {source: overrides.source} : {}),
+        ...(overrides?.depthConflictResolution ? {depthConflictResolution: overrides.depthConflictResolution} : {}),
+      }, onProgress),
 
-    startSweep: async (objectId: string, axes: [Axis, ...Axis[]], metric?: string, ofRunId?: string, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.start_run({
+    startSweep: (
+      objectId: string,
+      axes: [Axis, ...Axis[]],
+      metric?: string,
+      ofRunId?: string,
+      onProgress?: (progress: TaskProgress) => void,
+      overrides?: RunLaunchOverrides,
+    ) =>
+      lifecycle.startRunTask({
         mode: "sweep",
         objectId,
         axes,
         ...(metric ? {metric} : {}),
         ...(ofRunId ? {ofRunId} : {}),
-      });
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
-      };
-    },
+        ...(overrides?.autoFillTicks ? {autoFillTicks: true} : {}),
+        ...(overrides?.autoFillFinancials ? {autoFillFinancials: true} : {}),
+        ...(overrides?.cacheOnly ? {cacheOnly: true} : {}),
+        ...(overrides?.source ? {source: overrides.source} : {}),
+        ...(overrides?.depthConflictResolution ? {depthConflictResolution: overrides.depthConflictResolution} : {}),
+      }, onProgress),
 
-    startWalkForward: async (
+    startWalkForward: (
       objectId: string,
       axes: [Axis, ...Axis[]],
       config: {
         windowType: "anchored" | "rolling";
-        unit?: "day" | "week" | "month";
+        unit?: "hour" | "day" | "week" | "month";
         trainLength?: number;
         testLength?: number;
         trainMonths?: number;
         testMonths?: number;
         warmupBars?: number | null;
+        warmupDuration?: string | null;
         pickBy: "sharpe" | "cagr" | "calmar";
       },
       onProgress?: (progress: TaskProgress) => void,
+      overrides?: RunLaunchOverrides,
     ) => {
       const unit = config.unit ?? "month";
       const trainLength = config.trainLength ?? config.trainMonths ?? 12;
       const testLength = config.testLength ?? config.testMonths ?? 3;
-      const ref = await quant.start_run({
+      return lifecycle.startRunTask({
         mode: "walk_forward",
         objectId,
         axes,
@@ -839,31 +894,22 @@ export const strategyApi = (ctx: ModuleContext) => {
         testLength,
         ...(unit === "month" ? {trainMonths: trainLength, testMonths: testLength} : {}),
         ...(config.warmupBars != null ? {warmupBars: config.warmupBars} : {}),
+        ...(config.warmupDuration?.trim() ? {warmupDuration: config.warmupDuration.trim()} : {}),
         pickBy: config.pickBy,
-      });
-      return {
-        taskId: ref.taskId,
-        done: waitQuantTask<Record<string, unknown>>(ctx, ref, {onProgress}),
-      };
+        ...(overrides?.autoFillTicks ? {autoFillTicks: true} : {}),
+        ...(overrides?.autoFillFinancials ? {autoFillFinancials: true} : {}),
+        ...(overrides?.cacheOnly ? {cacheOnly: true} : {}),
+        ...(overrides?.source ? {source: overrides.source} : {}),
+        ...(overrides?.depthConflictResolution ? {depthConflictResolution: overrides.depthConflictResolution} : {}),
+      }, onProgress);
     },
 
-    cancelRun: (runId: string) => quant.manage_run({op: "cancel", runId}),
-    cancelTask: (taskId: string) => cancelQuantTask(ctx, taskId),
-    annotate: (runId: string, input: {starred?: boolean; note?: string}) => quant.manage_run({op: "annotate", runId, ...input}),
-    deleteRun: (runId: string) => quant.manage_run({op: "delete", runId}),
-
-    publishSnapshot: async (runId: string, name?: string, note?: string, cell?: number | null, onProgress?: (progress: TaskProgress) => void) => {
-      const ref = await quant.publish_snapshot({
-        source: "from_run",
-        runId, ...(cell != null ? {cell} : {}),
-        ...(name?.trim() ? {name: name.trim()} : {}),
-        ...(note?.trim() ? {note: note.trim()} : {}),
-      });
-      return waitQuantTask<{itemId: string; versionId: string; name: string; version: number; rowCount: number}>(ctx, ref, {onProgress});
-    },
-
-    switchRef: (fromVersionId: string, toVersionId: string, objectId: string) =>
-      quant.manage_library({op: "switch_refs", fromVersionId, toVersionId, objectIds: [objectId]}),
+    cancelRun: lifecycle.cancelRun,
+    cancelTask: lifecycle.cancelTask,
+    annotate: lifecycle.annotateRun,
+    deleteRun: lifecycle.deleteRun,
+    publishSnapshot: lifecycle.publishRunSnapshot,
+    switchRef: lifecycle.switchLibraryRef,
 
     createNotebookFromRun: (runId: string, cell: number | null, name: string) =>
       quant.create_object({kind: "notebook", name, fromRun: {runId, ...(cell != null ? {cell} : {})}}),
@@ -888,30 +934,38 @@ export const strategyApi = (ctx: ModuleContext) => {
         cursor: input.offset ? String(input.offset) : null,
         limit: input.limit ?? 200,
       });
-      const rows: Trade[] = page.rows.map((r, idx) => ({
-        id: Number(r.id ?? idx + 1),
-        instrument: String(r.instrument ?? ""),
-        instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
-        nativeInstrument: String(r.instrumentId ?? r.nativeInstrument ?? r.instrument ?? ""),
-        side: String(r.side ?? "Long").toLowerCase().startsWith("s") ? "Short" : "Long",
-        entry: Number(r.entry ?? 0),
-        exit: toNum(r.exit),
-        entryPrice: Number(r.entryPrice ?? 0),
-        exitPrice: toNum(r.exitPrice),
-        exitBy: String(r.exitBy ?? r.exitReason ?? "signal"),
-        qty: Number(r.qty ?? 0),
-        pnl: toNum(r.pnl),
-        ret: toNum(r.ret ?? r.returnPct),
-        fees: toNum(r.fees),
-        spread: toNum(r.spread),
-        impact: toNum(r.impact),
-        funding: toNum(r.funding),
-        swap: toNum(r.swap),
-        mae: toNum(r.mae),
-        mfe: toNum(r.mfe),
-        bars: toNum(r.bars),
-        days: toNum(r.days),
-      }));
+      const rows: Trade[] = page.rows.map((r, idx) => {
+        const rawPosId = r.positionId ?? r.position_id;
+        const positionId = rawPosId != null && String(rawPosId) !== "" && String(rawPosId) !== "0" ? String(rawPosId) : null;
+        const rawEntryTag = r.entryTag ?? r.entry_tag;
+        const entryTag = typeof rawEntryTag === "string" && rawEntryTag.trim() ? rawEntryTag.trim() : null;
+        return {
+          id: Number(r.id ?? idx + 1),
+          positionId,
+          entryTag,
+          instrument: String(r.instrument ?? ""),
+          instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : undefined,
+          nativeInstrument: String(r.instrumentId ?? r.nativeInstrument ?? r.instrument ?? ""),
+          side: String(r.side ?? "Long").toLowerCase().startsWith("s") ? "Short" : "Long",
+          entry: Number(r.entry ?? 0),
+          exit: toNum(r.exit),
+          entryPrice: Number(r.entryPrice ?? 0),
+          exitPrice: toNum(r.exitPrice),
+          exitBy: String(r.exitBy ?? r.exitReason ?? "signal"),
+          qty: Number(r.qty ?? 0),
+          pnl: toNum(r.pnl),
+          ret: toNum(r.ret ?? r.returnPct),
+          fees: toNum(r.fees),
+          spread: toNum(r.spread),
+          impact: toNum(r.impact),
+          funding: toNum(r.funding),
+          swap: toNum(r.swap),
+          mae: toNum(r.mae),
+          mfe: toNum(r.mfe),
+          bars: toNum(r.bars),
+          days: toNum(r.days),
+        };
+      });
       return {...page, rows};
     },
 
@@ -926,9 +980,62 @@ export const strategyApi = (ctx: ModuleContext) => {
       });
     },
 
-    log: async (runId: string, input: {offset?: number; limit?: number; kind?: string; since?: number; cell?: number | null} = {}): Promise<Page<LogLine>> => {
+    fills: async (runId: string, input: {offset?: number; limit?: number; cell?: number | null} = {}): Promise<Page<FillRow>> => {
+      const page = await readTableRaw<Record<string, unknown>>(runId, "fills", {
+        cell: input.cell,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 500,
+      });
+      return {
+        ...page,
+        rows: page.rows.map((r, idx) => ({
+          fillId: String(r.fillId ?? r.fill_id ?? idx + 1),
+          orderId: String(r.orderId ?? r.order_id ?? ""),
+          instrument: String(r.instrument ?? r.symbol ?? ""),
+          instrumentId: typeof r.instrumentId === "string" ? r.instrumentId : null,
+          barIdx: toNum(r.barIdx ?? r.bar_idx),
+          time: toNum(r.time ?? r.barOpenTime),
+          side: String(r.side ?? ""),
+          price: toNum(r.price),
+          quantity: toNum(r.quantity ?? r.qty),
+          fee: toNum(r.fee ?? r.fees),
+          tax: toNum(r.tax),
+          spread: toNum(r.spread),
+          impact: toNum(r.impact),
+          tag: typeof r.tag === "string" && r.tag ? r.tag : null,
+          positionId: r.positionId != null && String(r.positionId) !== "" ? String(r.positionId) : null,
+        })),
+      };
+    },
+
+    ledger: async (runId: string, input: {offset?: number; limit?: number; cell?: number | null} = {}): Promise<Page<LedgerRow>> => {
+      const page = await readTableRaw<Record<string, unknown>>(runId, "ledger", {
+        cell: input.cell,
+        cursor: input.offset ? String(input.offset) : null,
+        limit: input.limit ?? 500,
+      });
+      return {
+        ...page,
+        rows: page.rows.map(r => ({
+          time: toNum(r.time),
+          barIdx: toNum(r.barIdx ?? r.bar_idx),
+          instrument: typeof r.instrument === "string" && r.instrument ? r.instrument : null,
+          kind: String(r.kind ?? ""),
+          amount: toNum(r.amount),
+          currency: typeof r.currency === "string" && r.currency ? r.currency : null,
+          rate: toNum(r.rate),
+          detail: typeof r.detail === "string" && r.detail ? r.detail : null,
+        })),
+      };
+    },
+
+    log: async (runId: string, input: {offset?: number; limit?: number; kind?: string | string[]; since?: number; cell?: number | null} = {}): Promise<Page<LogLine>> => {
       const filter: Record<string, unknown> = {};
-      if (input.kind) filter.kind = input.kind;
+      if (Array.isArray(input.kind)) {
+        if (input.kind.length > 0) filter.kind = input.kind;
+      } else if (input.kind) {
+        filter.kind = input.kind;
+      }
       const start = input.since ? new Date(input.since).toISOString() : undefined;
       const page = await readTableRaw<Record<string, unknown>>(runId, "log", {
         cell: input.cell,

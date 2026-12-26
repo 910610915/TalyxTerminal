@@ -269,6 +269,11 @@ async def footprint_session(ms, params: dict[str, Any]):
     """Public ``market.footprint_session`` live stream: sends initial snapshot then live bar updates."""
     tf = normalize_timeframe(params.get("timeframe") or "1m")
     step_ns = timeframe_nanoseconds(tf) or 60 * NS
+    if step_ns < 60 * NS:
+        raise MarketError(
+            "unsupported",
+            t("Footprint charts require 1m or higher timeframes"),
+        )
     environment = params.get("environment", "production")
     record = ms.market.instrument_record(params["instrument"])
     cal_id = record["calendarId"]

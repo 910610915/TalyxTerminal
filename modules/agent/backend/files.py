@@ -20,6 +20,8 @@ from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn_detached
 from wcmatch import glob as wcglob
 
+from .changes import MAX_SNAPSHOT_BYTES, oversized_token
+
 ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
 INLINE_TEXT_ATTACHMENT_BYTES = 30 * 1024
 BINARY_ATTACHMENT_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "application/pdf"})
@@ -90,6 +92,41 @@ def normalize_attachment_mime(name: str, mime: str | None) -> str:
     return mime or ""
 
 
+def _normalize_virtual(virtual: str) -> str:
+    """Normalize a virtual POSIX path: convert backslashes and collapse redundant '/' and '.' without collapsing '..'."""
+    raw = virtual.replace("\\", "/")
+    if not raw:
+        return ""
+    parts = [part for part in raw.split("/") if part not in ("", ".")]
+    if not parts:
+        return "/"
+    return ("/" if raw.startswith("/") else "") + "/".join(parts)
+
+
+def _match_mount(mounts: dict, virtual: str) -> tuple[str, str] | None:
+    """Return ``(prefix, relative_path)`` for the longest matching mount prefix of ``virtual``."""
+    norm = _normalize_virtual(virtual)
+    if not norm:
+        return None
+    best: tuple[tuple[int, int], str, str] | None = None
+    for prefix in mounts:
+        base = _normalize_virtual(prefix)
+        if not base:
+            continue
+        if norm == base:
+            rel = ""
+        elif base == "/":
+            rel = norm.lstrip("/")
+        elif norm.startswith(base + "/"):
+            rel = norm[len(base) + 1:]
+        else:
+            continue
+        score = (len(PurePosixPath(base).parts), len(base))
+        if best is None or score > best[0]:
+            best = (score, prefix, rel)
+    return (best[1], best[2]) if best is not None else None
+
+
 class Files:
     def __init__(self, service):
         self.service = service
@@ -121,11 +158,14 @@ class Files:
                 **{"/knowledge/" + item["id"] + "/": Path(item["path"]) for item in self.folders(workspace)}}
 
     async def resolve(self, workspace, virtual):
-        for prefix, root in (await self.roots(workspace)).items():
-            if virtual.startswith(prefix):
-                path = (root / virtual[len(prefix):]).resolve()
-                if path.is_relative_to(root.resolve()) and path.is_file():
-                    return path
+        roots = await self.roots(workspace)
+        matched = _match_mount(roots, virtual)
+        if matched is not None:
+            prefix, rel = matched
+            root = roots[prefix]
+            path = (root / rel).resolve()
+            if path.is_relative_to(root.resolve()) and path.is_file():
+                return path
         raise ContractError("not_found", t("Choose a file in this workspace or a connected knowledge folder"))
 
     async def choices(self, workspace, query=""):
@@ -188,8 +228,13 @@ class Files:
         folders = self.folders(workspace)
         exp_deny, exp_readonly = self.service.bots.experience.mount_permissions(bot, folders)
         permissions.extend(exp_deny)
-        def permit_selected(prefix, selected, *, writable=True):
+        def permit_selected(prefix, root, selected, *, writable=True):
+            resolved_root = root.resolve()
             for virtual in selected:
+                matched = _match_mount({prefix: root}, virtual)
+                if matched is None:
+                    continue
+                _, rel = matched
                 # The mounted directory and every ancestor of a selected entry must be listable.
                 path = PurePosixPath(virtual)
                 for parent in (path, *path.parents):
@@ -199,20 +244,19 @@ class Files:
                 literal = wcglob.escape(virtual.rstrip("/"), unix=True)
                 if writable:
                     permissions.append(FilesystemPermission(operations=["write"], paths=[literal], mode="allow"))
-                rel = virtual.removeprefix(prefix).removeprefix(prefix.rstrip("/")).lstrip("/")
-                physical = mounts[prefix] / rel if rel else mounts[prefix]
-                if physical.is_dir():
+                physical = (root / rel).resolve() if rel else resolved_root
+                if physical.is_relative_to(resolved_root) and physical.is_dir():
                     permissions.append(FilesystemPermission(operations=["read", "write"] if writable else ["read"],
                                                             paths=[literal + "/**"], mode="allow"))
             permissions.append(FilesystemPermission(operations=["read", "write"], paths=[prefix.rstrip("/"), prefix + "**"], mode="deny"))
         if bot:
-            mounts["/workspace/skills/"] = folder / "skills"
-            permit_selected("/workspace/skills/", ["/workspace/skills/" + name for name in bot["skills"]
-                                                    if "/" not in name and name not in (".", "..")])
-            permit_selected("/skills/global/", ["/skills/global/" + name for name in bot["skills"]
-                                                if "/" not in name and name not in (".", "..")], writable=False)
-            permit_selected("/skills/workspace/", ["/skills/workspace/" + name for name in bot["skills"]
-                                                   if "/" not in name and name not in (".", "..")])
+            bot_skills = [name for name in bot["skills"] if "/" not in name and name not in (".", "..")]
+            permit_selected("/workspace/skills/", folder / "skills",
+                            ["/workspace/skills/" + name for name in bot_skills])
+            permit_selected("/skills/global/", mounts["/skills/global/"],
+                            ["/skills/global/" + name for name in bot_skills], writable=False)
+            permit_selected("/skills/workspace/", mounts["/skills/workspace/"],
+                            ["/skills/workspace/" + name for name in bot_skills])
         for item in folders:
             prefix = "/knowledge/" + item["id"] + "/"
             mounts[prefix] = Path(item["path"])
@@ -222,7 +266,7 @@ class Files:
                 selected = [path for path in bot["knowledge"] if (path.rstrip("/") + "/").startswith(prefix)]
                 if prefix in exp_readonly:
                     permissions.extend(exp_readonly[prefix])
-                permit_selected(prefix, selected)
+                permit_selected(prefix, Path(item["path"]), selected)
         routes = {prefix: Folder(root_dir=path, virtual_mode=True) for prefix, path in mounts.items()}
         backend = CompositeBackend(default=Folder(root_dir=private, virtual_mode=True), routes=routes,
                                    artifacts_root="/.agent")
@@ -272,14 +316,16 @@ class RecordedFiles(FilesystemMiddleware):
         self.service, self.turn, self.mounts = service, turn, mounts
 
     def skill_path(self, virtual):
-        for prefix, folder in self.mounts.items():
-            if prefix.startswith("/skills/") and virtual.startswith(prefix):
-                if error := _permission_error(self._permissions, "read", self.backend, virtual):
-                    raise ContractError("invalid_input", error)
-                try:
-                    return folder._resolve_path(virtual[len(prefix):])
-                except ValueError as error:
-                    raise ContractError("invalid_input", str(error)) from error
+        skill_mounts = {prefix: folder for prefix, folder in self.mounts.items() if prefix.startswith("/skills/")}
+        matched = _match_mount(skill_mounts, virtual)
+        if matched is not None:
+            prefix, rel = matched
+            if error := _permission_error(self._permissions, "read", self.backend, virtual):
+                raise ContractError("invalid_input", error)
+            try:
+                return skill_mounts[prefix]._resolve_path(rel)
+            except ValueError as error:
+                raise ContractError("invalid_input", str(error)) from error
         raise ContractError("invalid_input", t("Choose a workspace or global skill script"))
 
     async def awrap_tool_call(self, request, handler):
@@ -287,15 +333,19 @@ class RecordedFiles(FilesystemMiddleware):
         if call["name"] not in {"write_file", "edit_file", "delete", "delete_file"}:
             return await super().awrap_tool_call(request, handler)
         virtual = call["args"].get("file_path") or call["args"].get("path") or ""
-        mount = next((prefix for prefix in self.mounts if virtual.startswith(prefix)), None)
-        if mount is None:
+        matched = _match_mount(self.mounts, virtual)
+        if matched is None:
             return ToolMessage(content="Choose a workspace, skill or knowledge file.", tool_call_id=call["id"], status="error")
+        mount, rel = matched
         try:
-            path = self.mounts[mount]._resolve_path("/" + virtual[len(mount):])
+            path = self.mounts[mount]._resolve_path("/" + rel)
         except ValueError as error:  # the model's path leaves the folder
             return ToolMessage(content=str(error), tool_call_id=call["id"], status="error")
         def contents():
             try:
+                stat = path.stat()
+                if stat.st_size > MAX_SNAPSHOT_BYTES:
+                    return oversized_token(stat.st_size, stat.st_mtime_ns)
                 return path.read_bytes()
             except FileNotFoundError:
                 return None
@@ -307,9 +357,11 @@ class RecordedFiles(FilesystemMiddleware):
             after = await asyncio.to_thread(contents)
             if before != after:
                 self.service.changes.record_file(self.turn, call["id"], virtual, path, before, after)
-                if after is not None and path.name == "SKILL.md" and path.parent.parent in {
-                    self.mounts["/skills/global/"].cwd, self.mounts["/skills/workspace/"].cwd,
-                }:
+                skill_roots = {
+                    folder.cwd for key in ("/skills/global/", "/skills/workspace/")
+                    if (folder := self.mounts.get(key)) is not None
+                }
+                if isinstance(after, bytes) and path.name == "SKILL.md" and path.parent.parent in skill_roots:
                     import yaml
                     from deepagents.middleware.skills import (
                         _FRONTMATTER_PATTERN,

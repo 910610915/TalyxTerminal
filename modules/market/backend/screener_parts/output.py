@@ -15,7 +15,8 @@ from ..common import MarketError
 from ..public_identity import fits
 from ..routing import in_worker
 from ..screener_formula import (
-    FINANCIAL_ALIASES,
+    LIVE_QUOTE_ONLY_FIELDS,
+    STANDARD_FINANCIAL_SET,
     _eval_formula_ast,
     _EvalContext,
     _FormulaRequirements,
@@ -44,6 +45,7 @@ class CompiledScreen:
     needs_orderflow: bool
     needs_poc: bool
     fin_metrics: set[str]
+    live_quote_cols: set[str]
     needed_bar_cols: frozenset[str]
     script: str | None
     tree: ast.Expression | None
@@ -67,7 +69,7 @@ def _compile_script_request(request: dict[str, Any], loaded_spec: dict[str, Any]
     meta = parse_script_header(script)
     lookback_days = int(meta.get("lookback_days", 260))
     req_fields = set(meta.get("fields") or [])
-    fin_metrics = {f for f in req_fields if f in FINANCIAL_ALIASES or f.startswith("fin_") or ":" in f}
+    fin_metrics = {f for f in req_fields if f in STANDARD_FINANCIAL_SET or f.startswith(("raw:", "fin_")) or ":" in f}
     needed_bar_cols = (
         frozenset(({"close"} | {f.removeprefix("raw_").removeprefix("adj_") for f in req_fields}) & _BASE_BAR_COLS)
         if req_fields
@@ -79,6 +81,7 @@ def _compile_script_request(request: dict[str, Any], loaded_spec: dict[str, Any]
         needs_orderflow=bool(req_fields & {"buyVolume", "sellVolume", "buy_volume", "sell_volume", "delta", "poc"}),
         needs_poc="poc" in req_fields,
         fin_metrics=fin_metrics,
+        live_quote_cols=req_fields & LIVE_QUOTE_ONLY_FIELDS,
         needed_bar_cols=needed_bar_cols,
         script=script,
         tree=None,
@@ -118,7 +121,7 @@ def _compile_formula_request(
             req_info.lookback_bars = max(req_info.lookback_bars, 2)
         if ec == "poc":
             req_info.needs_poc = True
-        if ec in FINANCIAL_ALIASES:
+        if ec in STANDARD_FINANCIAL_SET or ec.startswith(("raw:", "fin_")) or ":" in ec:
             req_info.financial_metrics.add(ec)
         if "(" in ec or any(ch in ec for ch in "+-*/"):
             et, er = analyze_formula(ec)
@@ -139,6 +142,7 @@ def _compile_formula_request(
         needs_orderflow=req_info.needs_orderflow,
         needs_poc=req_info.needs_poc,
         fin_metrics=set(req_info.financial_metrics),
+        live_quote_cols=(req_info.referenced_names | set(extra_columns)) & LIVE_QUOTE_ONLY_FIELDS,
         needed_bar_cols=frozenset(bar_set),
         script=None,
         tree=tree,
@@ -161,8 +165,10 @@ def compile_screen_request(
         else _compile_formula_request(request, loaded_spec, mode, extra_columns)
     )
     if sort_by:
-        if sort_by in FINANCIAL_ALIASES or sort_by.startswith("fin_") or ":" in sort_by:
+        if sort_by in STANDARD_FINANCIAL_SET or sort_by.startswith(("raw:", "fin_")) or ":" in sort_by:
             compiled.fin_metrics.add(sort_by)
+        if sort_by in LIVE_QUOTE_ONLY_FIELDS:
+            compiled.live_quote_cols.add(sort_by)
         if sort_by in _ORDERFLOW_COLS:
             compiled.needs_orderflow = True
             compiled.needs_history = True
@@ -199,6 +205,7 @@ def select_output_columns(
     needs_orderflow: bool,
     needs_poc: bool,
     fin_metrics: set[str],
+    live_quote_cols: set[str] | None = None,
     pool_name: str | None,
     scope: dict[str, Any],
     extra_columns: list[str],
@@ -211,6 +218,8 @@ def select_output_columns(
     if needs_poc:
         _append_unique(out_cols, ("poc",))
     _append_unique(out_cols, sorted(fin_metrics))
+    if live_quote_cols:
+        _append_unique(out_cols, sorted(live_quote_cols))
     if pool_name in ("limit_up", "broken", "limit_down", "yesterday_limit_up"):
         _append_unique(out_cols, ("boards", "yboards", "sealed_amount", "breaks", "industry"))
     if pool_name == "margin":

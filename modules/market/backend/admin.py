@@ -35,10 +35,9 @@ from . import research as research_mod
 from .common import DAY_NS, MarketError, now_ns
 from .identity import ADJUSTMENT_MARKETS
 from .network import localize_problem
-from .routing import JOBS, PRIORITY, _in_scope, depth_start, in_worker, period_start
+from .routing import FREE_BILLING, JOBS, PRIORITY, _in_scope, depth_start, in_worker, period_start
 from .sources.base import MeteredSource, Target
 from .sources.extension import ExtensionSource
-from .store import Spans
 
 PAGE = 40
 TEST_SECONDS = 10.0
@@ -473,13 +472,114 @@ class SourceAdmin:
             return "untested", None
         return "working", None
 
+    @staticmethod
+    def _scope_signatures(entry) -> list[tuple[str, frozenset[str], frozenset[str], frozenset[str]]]:
+        cov = entry.coverage or entry.descriptor.get("withKey") or {}
+        out: list[tuple[str, frozenset[str], frozenset[str], frozenset[str]]] = []
+        for cov_row in (cov.get("rows") or ()):
+            kind = str(cov_row.get("kind") or "")
+            if not kind or kind == "listings":
+                continue
+            scope = cov_row.get("scope") or {}
+            places = frozenset(
+                str(p).lower()
+                for p in (*(scope.get("markets") or ()), *(scope.get("venues") or ()))
+                if p
+            )
+            assets = frozenset(str(a).lower() for a in (scope.get("assetClasses") or ()) if a)
+            mtypes = frozenset(str(m).lower() for m in (scope.get("marketTypes") or ()) if m)
+            out.append((kind, places, assets, mtypes))
+        return out
+
+    @staticmethod
+    def _sigs_overlap(
+        a: tuple[str, frozenset[str], frozenset[str], frozenset[str]],
+        b: tuple[str, frozenset[str], frozenset[str], frozenset[str]],
+    ) -> bool:
+        if a[0] != b[0]:
+            return False
+        if a[1] and b[1] and not (a[1] & b[1]):
+            return False
+        if a[2] and b[2] and not (a[2] & b[2]):
+            return False
+        if a[3] and b[3] and not (a[3] & b[3]):
+            return False
+        return True
+
+    def source_category(self, source_id: str) -> str:
+        """Declaratively group a source into one of 5 UX categories from its declared metadata."""
+        entry = self.registry.entry(source_id)
+        desc = entry.descriptor
+        kinds = set(desc.get("kinds") or ())
+        assets = set(desc.get("assetClasses") or ())
+        cov_rows = (entry.coverage or desc.get("withKey") or {}).get("rows") or ()
+        if desc.get("paid") or self.registry.is_usage_billed(entry):
+            return "paid"
+        if desc.get("localGateway") or (assets and assets <= {"fx", "precious_metal"}):
+            return "fx_local"
+        has_venue_bars = any(
+            r.get("kind") == "bars" and bool((r.get("scope") or {}).get("venues"))
+            for r in cov_rows
+        )
+        if has_venue_bars or ("bars" in kinds and "crypto" in assets):
+            return "crypto"
+        if not (kinds & {"bars", "quotes", "trades"}):
+            return "reference"
+        return "equities"
+
+    def has_competing_overlap(self, source_id: str) -> bool:
+        """True iff another registered source meaningfully competes for this source's (place, kind) coverage."""
+        entry = self.registry.entry(source_id)
+        my_sigs = self._scope_signatures(entry)
+        if not my_sigs:
+            return False
+        my_kinds = set(entry.descriptor.get("kinds") or ())
+        my_is_supplement_default = (
+            self.registry.is_usage_billed(entry)
+            or self.registry.is_unkeyed_paid(entry)
+            or self.registry.default_role(entry) == "supplement"
+        )
+        for other_id, other in self.registry.entries.items():
+            if other_id == source_id:
+                continue
+            other_kinds = set(other.descriptor.get("kinds") or ())
+            other_is_supplement_default = (
+                self.registry.is_usage_billed(other)
+                or self.registry.is_unkeyed_paid(other)
+                or self.registry.default_role(other) == "supplement"
+            )
+            # A venue's sole bars source is not made "competing" merely because an optional/supplement
+            # microstructure-only archive overlaps its trades/order_book.
+            if (
+                not my_is_supplement_default
+                and other_is_supplement_default
+                and "bars" in my_kinds
+                and "bars" not in other_kinds
+            ):
+                continue
+            other_sigs = self._scope_signatures(other)
+            if any(self._sigs_overlap(a, b) for a in my_sigs for b in other_sigs):
+                return True
+        return False
+
     def row(self, source_id: str) -> dict:
         entry = self.registry.entry(source_id)
         state, problem = self.state(source_id)
         key = entry.source.key_configured if entry.descriptor["credentials"] != "none" else None
-        return {"source": self.market.source_ref(source_id), "state": state, "problem": problem,
-                "keyConfigured": key, "paid": bool(entry.descriptor.get("paid")),
-                "enabled": self.registry.enabled(source_id), "openTarget": f"source:{source_id}"}
+        return {
+            "source": self.market.source_ref(source_id),
+            "state": state,
+            "problem": problem,
+            "keyConfigured": key,
+            "paid": bool(entry.descriptor.get("paid")),
+            "enabled": self.registry.enabled(source_id),
+            "role": self.registry.role(source_id),
+            "defaultRole": self.registry.default_role(entry),
+            "usageBilled": self.registry.is_usage_billed(entry),
+            "hasCompetingOverlap": self.has_competing_overlap(source_id),
+            "category": self.source_category(source_id),
+            "openTarget": f"source:{source_id}",
+        }
 
     def selection(self, market: str | None = None) -> list[dict]:
         markets = [market] if market else ["US", "CN", "HK", "TW"]
@@ -611,16 +711,22 @@ class SourceAdmin:
     async def write(self, value: dict, call_ctx=None) -> dict:
         operation = value["operation"]
         op = operation["op"]
-        if op in ("enable", "disable"):
+        if op in ("enable", "disable", "set_role"):
             source_id = operation["source"]
             entry = self.registry.entry(source_id)
-            self.registry.set_enabled(source_id, op == "enable", call_ctx)
-            if op == "disable":
+            if op == "set_role":
+                target_role = operation["role"]
+                self.registry.set_role(source_id, target_role, call_ctx)
+                turning_off = target_role == "disabled"
+            else:
+                self.registry.set_enabled(source_id, op == "enable", call_ctx)
+                turning_off = op == "disable"
+            if turning_off:
                 entry.problem = None
                 entry.failed = None
                 self.market.board.clear_source_errors(source_id)
                 if self.market.sessions is not None:
-                    self.market.sessions.fail_aux_source(
+                    self.market.sessions.fail_source(
                         source_id,
                         "source_unavailable",
                         t("Data source {source} was disabled", source=source_id),
@@ -629,7 +735,7 @@ class SourceAdmin:
                 await self.registry.refresh(source_id)
                 if entry.source.supports("catalog"):
                     self.market.instruments.start_loading()
-            self.start_switch()
+                self.start_switch()
             return {"tests": [], "changed": True}
         if op == "configure":
             await self.configure(operation["source"], operation["settings"], allow_secrets=False, call=call_ctx)
@@ -858,11 +964,14 @@ class SourceAdmin:
                 rows[0] if rows else None,
             )
             if row is not None:
+                from .financials_norm import ResearchPayload
+
                 target = _research_sample_target(source_id, row, entry, None, self.market.identity)
                 returned = await source.research(source_id, target, row["kind"])
+                raw_rows = returned.rows if isinstance(returned, ResearchPayload) else returned
                 return research_mod.validate_research_rows(
                     row["kind"],
-                    returned,
+                    raw_rows,
                     source_id=source_id,
                     strict_columns=isinstance(source, ExtensionSource),
                 )
@@ -1054,11 +1163,27 @@ class SourceAdmin:
                 return result
 
         if not usage_billed and "research" in supports and research_rows and (not ran_any or isinstance(source, ExtensionSource)):
-            abort, ran_any = await self._probe_research(
-                source_id, entry, research_rows[0], sample, check, latencies, fail_probe, ran_any,
-            )
-            if abort:
-                return result
+            custom_probe = getattr(source, "probe", None)
+            if not isinstance(source, ExtensionSource) and custom_probe is not None:
+                try:
+                    started = time.perf_counter()
+                    await asyncio.wait_for(custom_probe(source_id), TEST_SECONDS)
+                    latencies.append(time.perf_counter() - started)
+                except (TimeoutError, MarketError) as exc:
+                    if fail_probe("research", "sample research failed", exc):
+                        return result
+                else:
+                    entry.rejected = None
+                    entry.problem = None
+                    self.registry.reached(source_id)
+                    check("research", True)
+                    ran_any = True
+            else:
+                abort, ran_any = await self._probe_research(
+                    source_id, entry, research_rows[0], sample, check, latencies, fail_probe, ran_any,
+                )
+                if abort:
+                    return result
 
         if not ran_any:
             try:
@@ -1182,9 +1307,12 @@ class SourceAdmin:
     ) -> tuple[bool, bool]:
         r_target = _research_sample_target(source_id, r_row, entry, sample, self.market.identity)
         try:
+            from .financials_norm import ResearchPayload
+
             started = time.perf_counter()
-            r_rows = await asyncio.wait_for(entry.source.research(source_id, r_target, r_row["kind"]), TEST_SECONDS)
+            r_ans = await asyncio.wait_for(entry.source.research(source_id, r_target, r_row["kind"]), TEST_SECONDS)
             latencies.append(time.perf_counter() - started)
+            r_rows = r_ans.rows if isinstance(r_ans, ResearchPayload) else r_ans
             research_mod.validate_research_rows(
                 r_row["kind"],
                 r_rows,
@@ -1214,43 +1342,22 @@ class SourceAdmin:
         return self.switching
 
     def moves(self) -> list[tuple]:
-        moves = []
-        store, identity = self.market.store, self.market.identity
-        for key in store.keys(environment=None):
-            if key.import_id or key.capability != "ohlcv":
-                continue
-            pointer = store.pointer(key)
-            if not pointer or not pointer.get("source") or not pointer["parts"]:
-                continue
-            record = identity.record(key.instrument_id)
-            if record is None:
-                continue
-            ranked = self.registry.rank(record, "bars", key.timeframe)
-            best = next(((sid, period) for sid, row in ranked for period in (row.get("periods") or ())
-                         if period["timeframe"] == key.timeframe), None)
-            if best is None:
-                continue
-            source, period = best
-            if source != pointer["source"] and period_start(period, key.price_basis, now_ns()) <= pointer["first"]:
-                moves.append((key, record, pointer["source"], source))
-        return moves
+        """Compute safe background source upgrades via the shared ``Planner``."""
+        return self.market.data.planner.plan_background_moves()
 
     async def switch(self) -> list[dict]:
         from vocabulary.instruments import MarketInstrument, ohlcv_series
 
-        from .data import Plan, resolve_history_step
-        from .planner import Unit
+        from .data import FetchPlan
 
         done = []
         token = PRIORITY.set(JOBS)
         try:
             for key, record, old, new in await in_worker(self.moves):
                 pointer = self.market.store.pointer(key)
-                spans = [list(s) for s in pointer["spans"] if s[2] == "have"]
+                spans = [list(s) for s in pointer["spans"] if s[2] == "have"] if pointer else []
                 if not spans:
                     continue
-                target = self.market.data.target(record, key.environment, new)
-                collected, fetched, actions_collected = [], [], []
                 cutoff = now_ns()
                 clipped_spans = [(s, min(e, cutoff)) for s, e, _st in spans if min(e, cutoff) > s]
                 if not clipped_spans:
@@ -1258,91 +1365,26 @@ class SourceAdmin:
                 series = ohlcv_series(
                     MarketInstrument.from_wire(record),
                     key.timeframe or "1d",
-                    priceBasis=key.price_basis,
-                    sessionScope=key.session_scope,
+                    price_basis=key.price_basis,
+                    session_scope=key.session_scope,
                 )
-                period = self.market.data._period(new, record, key.timeframe)
-                plan = Plan(record, series, "bars", key, key.timeframe, new, period)
-                layers = self.market.data.layers(plan, cutoff)
-                units = layers.units(clipped_spans) if layers is not None else [Unit(a, b) for a, b in clipped_spans]
-
-                async def _fetch_unit(unit: Unit, _layers=layers, _target=target, _new=new, _key=key,
-                                      _cutoff=cutoff, _collected=collected, _actions=actions_collected) -> None:
-                    if unit.retry_at is not None or unit.none:
-                        return
-                    cursor, end_cursor = unit.start, unit.end
-                    while cursor is not None and cursor < end_cursor:
-                        try:
-                            history, lost = (
-                                await self.registry.call(
-                                    _new, "history", _target, "bars", _key.timeframe,
-                                    _key.price_basis, cursor, end_cursor, unit.archive,
-                                ),
-                                None,
-                            )
-                        except MarketError as exc:
-                            if exc.status in (403, 451) or unit.archive is None or _layers is None:
-                                raise
-                            history, lost = None, exc
-                        if lost is not None or history.missing:
-                            if _layers is None:
-                                if lost is not None:
-                                    raise lost
-                                break
-                            for child in _layers.below(Unit(cursor, end_cursor, unit.archive)):
-                                await _fetch_unit(child)
-                            return
-                        action, commit_start, commit_end, next_cursor = resolve_history_step(history, cursor, end_cursor)
-                        if action == "stop_unfetched":
-                            break
-                        piece_lo, piece_hi = (commit_start, commit_end) if action == "backward" else (cursor, commit_end)
-                        if bars.length(history.columns):
-                            piece = bars.window(history.columns, piece_lo, piece_hi)
-                            piece = bars.take(piece, piece["close_time"] <= _cutoff)
-                            if bars.length(piece):
-                                if bars.inconsistent(piece).any():
-                                    piece = bars.contain(piece)
-                                _collected.append(piece)
-                        extra_actions = history.extra.get("actions")
-                        if extra_actions:
-                            _actions.extend(
-                                row for row in extra_actions if piece_lo <= int(row["exDate"]) < piece_hi
-                            )
-                        if action == "backward":
-                            end_cursor = commit_start
-                            continue
-                        if unit.archive is not None and history.empty_reason is None and _layers is not None:
-                            for child in _layers.unanswered(
-                                Unit(cursor, min(commit_end, end_cursor), unit.archive),
-                                history.columns["time"] if bars.length(history.columns) else [],
-                                history.none,
-                            ):
-                                await _fetch_unit(child)
-                        cursor = next_cursor
-
+                period = self.market.data.planner.period_of(new, record, key.timeframe)
+                plan = FetchPlan(
+                    record, series, "bars", key, key.timeframe, new, period,
+                    paid_tier=self.market.data.planner.is_paid_tier(new),
+                )
                 try:
-                    for unit in units:
-                        await _fetch_unit(unit)
-                    for span_start, span_end in clipped_spans:
-                        fetched.append([span_start, span_end, "have"])
+                    fill, changed = await self.market.data.fetcher.replace_series(
+                        plan, clipped_spans, billing=FREE_BILLING, min_overlap=0.98, cutoff_ns=cutoff
+                    )
                 except MarketError as exc:
                     done.append({"instrumentId": key.instrument_id, "from": old, "to": new, "problem": exc.problem()})
                     continue
-                columns = bars.empty()
-                for part in collected:
-                    columns = bars.merge(columns, part) if bars.length(columns) else part
-                merged: list = []
-                for span in fetched:
-                    merged = Spans.add(merged, span[0], span[1], "have")
-                async with self.market.data.lock(key):
-                    changed = await in_worker(self.market.store.switch_source, key, columns, merged, new)
+                if fill.problem is not None:
+                    done.append({"instrumentId": key.instrument_id, "from": old, "to": new, "problem": fill.problem})
+                    continue
                 if not changed:
                     continue
-                if actions_collected and merged:
-                    revision = await in_worker(self.market.next_revision, key.instrument_id)
-                    await in_worker(self.market.actions.write, key.instrument_id, actions_collected,
-                                    start=merged[0][0], end=merged[-1][1], source=new, revision=revision)
-                self.market.sessions.series_replaced(key)
                 done.append({"instrumentId": key.instrument_id, "from": old, "to": new, "problem": None})
         finally:
             PRIORITY.reset(token)

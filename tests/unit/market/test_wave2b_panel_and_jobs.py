@@ -968,8 +968,7 @@ def test_review_fixes_capabilities_exports_crypto_scope_and_jobs_summary(tmp_pat
             mt5_entry.source._state["server"] = "OfflineSrv"
             mt5_entry.source._specs.clear()
             mt5_entry.source.cache.write("specs-OfflineSrv", {"server": "OfflineSrv", "symbols": {"SBER": {"chartMode": 1}}})
-            from modules.market.backend.capabilities import _mt5_allows_real_trades
-            assert _mt5_allows_real_trades(market, {"venueId": "mt5:OfflineSrv"}) is True
+            assert mt5_entry.source.supports_historical_download("mt5", {"venueId": "mt5:OfflineSrv"}, "trades") is True
 
             # 5. "crypto:swap" & "crypto:spot" market scope works cleanly in jobs._estimate_initial_total, jobs.expand, and recordings.
             assert market.jobs._estimate_initial_total({"targets": [{"market": "crypto:swap"}], "kinds": [{"kind": "bars"}]}) >= 1

@@ -8,7 +8,7 @@ export interface ResearchResult { evaluationConditions?: Record<string, unknown>
   dataLimitations?: {statement: string; exclusions: {assetId: string; symbol?: string; instrumentId: string | null; since: number; until: number; kind: string; reason: string}[]} }
 /** A finished result as the reports read it: a run's, or a library version's frozen copy; `base` is where its table and file routes are. */
 export interface Run { id: string; base: string; name: string; state: string; createdAt: number; updatedAt: number; message?: string; result?: ResearchResult }
-export interface PanelState { section?: string; resultOnly?: boolean; resultPages?: Record<string, number>; modelTab?: string; modelView?: string; modelSegment?: string; modelFeature?: string; [key: string]: unknown }
+export interface PanelState { section?: string; resultOnly?: boolean; resultPages?: Record<string, number>; [key: string]: unknown }
 export interface WorkbenchProps { ctx: ModuleContext; run: Run | null; compare: Run | null; state: PanelState; onState(state: Partial<PanelState>): void }
 /** What the result reports read: one result, an optional comparison and their own view state. */
 export type ReportProps = WorkbenchProps;

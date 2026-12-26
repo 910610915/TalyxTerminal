@@ -67,8 +67,18 @@ class _FakePlatform:
 
 class _FakeContext:
     def __init__(self, data_dir: Path, user_dir: Path, secrets: dict[str, str] | None = None):
+        from types import SimpleNamespace
+
+        from talyx_sdk.process import Codec
+
         self.module_id = "agent"
         self.platform = _FakePlatform(data_dir, user_dir, secrets)
+        self.events: list[tuple[dict, bytes]] = []
+        self.process = SimpleNamespace(
+            send=lambda header, payload: self.events.append((header, payload)),
+            codec=lambda schema: Codec(schema),
+            module=entry.module,
+        )
 
 
 class _MiniService:
@@ -381,7 +391,7 @@ def test_agent_inspect_and_pruned_export_keeps_bots_memories_settings_and_omits_
     handlers = make_migration_handlers(format_version=entry.module.format_version, get_service=lambda: seeded["svc"])
     try:
         inspected = asyncio.run(handlers["inspect_export"](seeded["ctx"]))
-        assert inspected.formatVersion == 1
+        assert inspected.formatVersion == 2
         assert inspected.estimatedBytes > 0
         assert "2 models" in inspected.summary
         assert "2 bots" in inspected.summary
@@ -394,7 +404,7 @@ def test_agent_inspect_and_pruned_export_keeps_bots_memories_settings_and_omits_
         dest = tmp_path / "bundle_base"
         meta = asyncio.run(handlers["export_bundle"](seeded["ctx"], dest, []))
         assert meta.includedExtras == []
-        assert meta.formatVersion == 1
+        assert meta.formatVersion == 2
 
         # Required exported files exist; excluded files do NOT exist.
         assert (dest / "data" / "models.sqlite").is_file()
@@ -500,10 +510,17 @@ def test_agent_inspect_import_enforces_format_version(tmp_path):
         dest = tmp_path / "bundle"
         asyncio.run(handlers["export_bundle"](seeded["ctx"], dest, []))
 
-        ok = asyncio.run(handlers["inspect_import"](seeded["ctx"], dest, {"formatVersion": 1}))
-        assert ok.compatible is True
-        assert ok.willUpgrade is False
-        assert "2 models" in ok.summary
+        ok_v1 = asyncio.run(handlers["inspect_import"](seeded["ctx"], dest, {"formatVersion": 1}))
+        assert ok_v1.compatible is True
+        assert ok_v1.willUpgrade is True
+        assert ok_v1.currentFormatVersion == 2
+        assert "2 models" in ok_v1.summary
+
+        ok_v2 = asyncio.run(handlers["inspect_import"](seeded["ctx"], dest, {"formatVersion": 2}))
+        assert ok_v2.compatible is True
+        assert ok_v2.willUpgrade is False
+        assert ok_v2.currentFormatVersion == 2
+        assert "2 models" in ok_v2.summary
 
         with pytest.raises(ContractError) as exc_info:
             asyncio.run(handlers["inspect_import"](seeded["ctx"], dest, {"formatVersion": 99}))

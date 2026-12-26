@@ -1,6 +1,6 @@
 [project]
 name = "talyx"
-version = "0.3.90"
+version = "0.4.0"
 description = "TALYX — local-first modular workspace (new-era repository)"
 requires-python = ">=3.11"
 dependencies = [
@@ -12,6 +12,7 @@ dependencies = [
     "exchange-calendars>=4.5",
     "ccxt>=4.5.93",
     "aiohttp>=3.14.5",
+    "truststore>=0.10,<1",
     "anyio>=4.4",
     "duckdb>=1.0",
     "websockets>=17.1",
@@ -137,3 +138,11 @@ ignore = ["B905", "B008", "B023"]
 [tool.ruff.lint.per-file-ignores]
 # Copied byte for byte into the PyneCore wheel; any edit changes the approved wheel identity.
 "scripts/chart_engine/runner_context.py" = ["I001"]
+
+[tool.pyright]
+pythonVersion = "3.13"
+venvPath = "."
+venv = ".venv"
+extraPaths = [".", "sdk"]
+typeCheckingMode = "basic"
+exclude = ["**/__pycache__", "**/node_modules", "output", "data", "user", "tools", "web", "installer"]

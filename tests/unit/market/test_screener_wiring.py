@@ -102,14 +102,15 @@ def test_screener_no_swallowed_errors_stitch_shape_duckdb_cache_and_presets(tmp_
             market.store.write(SeriesKey(iid_a, "ohlcv", "last", "regular", "1d"), _make_daily(start_day, [180.0, 185.0, 190.0]), source="test")
             market.store.write(SeriesKey(iid_b, "ohlcv", "last", "regular", "1d"), _make_daily(start_day, [400.0, 405.0, 410.0]), source="test")
             k_ns = int(datetime(2025, 1, 1, tzinfo=UTC).timestamp()) * NS
+            k_ns = now_ns() - 10 * DAY_NS
             market.research.write_financials(iid_a, {
-                "source": "test", "fetchedAt": now_ns(), "revision": 1,
-                "rows": [{"metric": "pe", "periodEnd": str(k_ns), "periodKind": "FQ", "value": 25.0, "knownAt": str(k_ns)}],
-            })
+                "source": "sec", "pointInTime": True, "filingDateMode": "strict", "fetchedAt": now_ns(), "revision": 1,
+                "rows": [{"metric": "roe_ttm", "periodEnd": str(k_ns), "periodKind": "TTM", "value": 0.25, "knownAt": str(k_ns), "currency": "USD", "scope": "standard"}],
+            }, source="sec")
             market.research.write_financials(iid_b, {
-                "source": "test", "fetchedAt": now_ns(), "revision": 1,
-                "rows": [{"metric": "pe", "periodEnd": str(k_ns), "periodKind": "FQ", "value": 30.0, "knownAt": str(k_ns)}],
-            })
+                "source": "sec", "pointInTime": True, "filingDateMode": "strict", "fetchedAt": now_ns(), "revision": 1,
+                "rows": [{"metric": "roe_ttm", "periodEnd": str(k_ns), "periodKind": "TTM", "value": 0.10, "knownAt": str(k_ns), "currency": "USD", "scope": "standard"}],
+            }, source="sec")
             market.merged.ensure_synced()
 
             # Consecutive default-asOf queries MUST hit _bar_cache and _fin_cache!
@@ -140,8 +141,8 @@ def test_screener_no_swallowed_errors_stitch_shape_duckdb_cache_and_presets(tmp_
             req_cache = {
                 "mode": "formula",
                 "scope": {"kind": "market", "market": "US"},
-                "formula": "close > sma(close, 2) and pe < 28",
-                "columns": ["pe"],
+                "formula": "close > sma(close, 2) and roe_ttm > 0.20",
+                "columns": ["roe_ttm"],
             }
             r1 = await market.screener.run(req_cache)
             r2 = await market.screener.run(req_cache)
@@ -311,21 +312,21 @@ def test_screener_cache_intraday_projection_sortby_stitch_and_validation(tmp_pat
             id_d = _seed_equity(market, "US", "DDD", "Delta", closes=[5.0, 4.0, 3.0], volumes=[1000.0, 1000.0, 1000.0])
 
             # Write financials for PIT + cache collision + sortBy omitted-from-columns tests
-            k_ns = int(datetime(2025, 1, 1, tzinfo=UTC).timestamp()) * NS
-            for iid, pe_val in ((id_a, 30.0), (id_b, 10.0), (id_c, 20.0), (id_d, 50.0)):
+            k_ns = now_ns() - 10 * DAY_NS
+            for iid, roe_val in ((id_a, 0.30), (id_b, 0.10), (id_c, 0.20), (id_d, 0.50)):
                 market.research.write_financials(iid, {
-                    "source": "test", "fetchedAt": now_ns(), "revision": 1,
-                    "rows": [{"metric": "pe", "periodEnd": str(k_ns), "periodKind": "FQ", "value": pe_val, "knownAt": str(k_ns)}],
-                })
+                    "source": "sec", "pointInTime": True, "filingDateMode": "strict", "fetchedAt": now_ns(), "revision": 1,
+                    "rows": [{"metric": "roe_ttm", "periodEnd": str(k_ns), "periodKind": "TTM", "value": roe_val, "knownAt": str(k_ns), "currency": "USD", "scope": "standard"}],
+                }, source="sec")
 
             # #5: Two 3-symbol scopes sharing first (AAA) and last (CCC) must NOT collide in _bar_cache or _fin_cache
             r1 = await market.screener.run({
                 "mode": "formula", "scope": {"kind": "instruments", "symbols": [id_a, id_b, id_c]},
-                "formula": "close > 40 and pe < 15",
+                "formula": "close > 40 and roe_ttm < 0.15",
             })
             r2 = await market.screener.run({
                 "mode": "formula", "scope": {"kind": "instruments", "symbols": [id_a, id_d, id_c]},
-                "formula": "close > 40 and pe < 15",
+                "formula": "close > 40 and roe_ttm < 0.15",
             })
             assert r1["total"] == 1
             assert r2["total"] == 0
@@ -356,10 +357,10 @@ def test_screener_cache_intraday_projection_sortby_stitch_and_validation(tmp_pat
             to_idx = [c["name"] for c in r_halt["columns"]].index("turnover")
             assert all(row[vol_idx] is not None and row[to_idx] is not None for row in r_halt["rows"])
 
-            # #7b: sortBy="pe" works even when "pe" is NOT in columns
+            # #7b: sortBy="roe_ttm" works even when "roe_ttm" is NOT in columns
             r_sorted = await market.screener.run({
                 "mode": "formula", "scope": {"kind": "market", "market": "US"},
-                "formula": "close > 0", "sortBy": "pe", "sortDir": "asc",
+                "formula": "close > 0", "sortBy": "roe_ttm", "sortDir": "asc",
             })
             assert [row[0] for row in r_sorted["rows"]] == ["BBB", "CCC", "AAA", "DDD"]
 

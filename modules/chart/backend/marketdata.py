@@ -8,15 +8,17 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from modules.market.public.python.client import MarketClient
+from vocabulary.identity import normalize_timeframe
 from vocabulary.instruments import MarketInstrument, ohlcv_series
 
 PINE_PERIODS = {"s": "S", "m": "", "h": "", "d": "D", "w": "W", "mo": "M"}
 
 
 def pine_period(timeframe: str) -> str:
-    """Market timeframe as Pine's ``timeframe.period`` (1m → "1", 4h → "240", 1d → "1D")."""
-    count = int("".join(ch for ch in timeframe if ch.isdigit()))
-    unit = timeframe[len(str(count)):]
+    """Market timeframe as Pine's ``timeframe.period`` (1m → "1", 4h → "240", 1d → "1D", 1mo/1M → "1M")."""
+    canonical = normalize_timeframe(timeframe)
+    count = int("".join(ch for ch in canonical if ch.isdigit()))
+    unit = canonical[len(str(count)):]
     if unit == "m":
         return str(count)
     if unit == "h":
@@ -32,7 +34,7 @@ def market_timeframe(period: str) -> str:
     count, unit = int(digits or 1), period[len(digits):].upper()
     if unit == "":
         return f"{count // 60}h" if count % 60 == 0 else f"{count}m"
-    units = {"S": "s", "D": "d", "W": "w", "M": "mo"}
+    units = {"S": "s", "D": "d", "W": "w", "M": "mo", "MO": "mo"}
     if unit not in units:
         raise ValueError(f"Unknown timeframe {period!r}")
     return f"{count}{units[unit]}"
@@ -94,8 +96,14 @@ class Market:
     async def bar_times(self, instrument: dict, series: dict, start_ms: int, end_ms: int) -> tuple[list, list, int | None]:
         """Open and close times of the series' bars in [start, end) by Market's calendar, and
         when its coverage ends (ms, None when unknown)."""
+        from vocabulary.identity import timeframe_nanoseconds
+
         opens, closes, after, covered = [], [], None, None
-        end_ms = min(end_ms, start_ms + 366 * 86_400_000)
+        tf_ns = timeframe_nanoseconds(series["timeframe"])
+        tf_ms = max(1_000, tf_ns // 1_000_000) if tf_ns else 86_400_000
+        # Narrow sub-minute windows so calendar.bar_times never exceeds Market's 100k-row single-query cap.
+        max_span_ms = min(366 * 86_400_000, tf_ms * 86_400) if tf_ms < 60_000 else 366 * 86_400_000
+        end_ms = min(end_ms, start_ms + max_span_ms)
         while True:
             query = {"calendarId": instrument["calendarId"], "timeframe": series["timeframe"],
                      "sessionScope": series["sessionScope"], "start": str(start_ms * 1_000_000),

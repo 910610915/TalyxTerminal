@@ -9,7 +9,6 @@ import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-import exchange_calendars as xcals
 import numpy as np
 import pytest
 
@@ -211,7 +210,7 @@ def test_fugle_declaration_wiring_and_admin_selection(tmp_path):
                 "2330.TW",
                 "XTAI",
             )
-            assert sample.instrument["adjustmentEligible"] is False
+            assert sample.instrument["adjustmentEligible"] is True
 
             before_sel = market.admin.selection()
             tw_before = [item for item in before_sel if item["market"] == "TW"]
@@ -233,34 +232,24 @@ def test_the_official_source_list_registers_fugle(tmp_path):
     market = Market(None, tmp_path, egress=ReplayEgress(), sources=[])
     try:
         sources = _official(market)
-        assert "fugle" in [s.id for s in sources]
-        assert "fugle" in [sid for s in sources for sid in s.source_ids]
+        ids = [s.id for s in sources]
+        sids = [sid for s in sources for sid in s.source_ids]
+        assert "fugle" in ids and "twse" in ids
+        assert "fugle" in sids and "twse" in sids
     finally:
         run(market.egress.close())
 
 
-# ── lazy XTAI calendar (no startup regression) ─────────────────────────────
+# ── XTAI calendar preloaded in prepare ─────────────────────────────────────
 
 
-def test_xtai_calendar_is_lazy_loaded_and_not_eager_in_prepare(monkeypatch):
-    assert "XTAI" not in calendars.EXCHANGES
+def test_xtai_calendar_is_preloaded_in_prepare(monkeypatch):
+    assert "XTAI" in calendars.EXCHANGES
     calendars._exchange.cache_clear()
     calendars._schedule.cache_clear()
     calendars._session_midnights.cache_clear()
 
-    loaded: list[str] = []
-    real_get_calendar = xcals.get_calendar
-
-    def spy_get_calendar(name, *args, **kwargs):
-        loaded.append(name)
-        return real_get_calendar(name, *args, **kwargs)
-
-    monkeypatch.setattr(xcals, "get_calendar", spy_get_calendar)
-    calendars.prepare()
-    assert "XTAI" not in loaded
-
     xtai = calendars.exchange("XTAI")
-    assert "XTAI" in loaded
     assert calendars.exchange("ROCO") is xtai
     assert calendars.timezone("XTAI") == "Asia/Taipei"
     assert calendars.timezone("ROCO") == "Asia/Taipei"
@@ -269,7 +258,7 @@ def test_xtai_calendar_is_lazy_loaded_and_not_eager_in_prepare(monkeypatch):
 # ── catalog, 6-digit ETF/ETN parsing, cold-start resolve, search guard ─────
 
 
-def test_fugle_catalog_lists_twse_tpex_funds_indices_and_refuses_adjustments(tmp_path):
+def test_fugle_catalog_lists_twse_tpex_funds_indices_and_supports_adjustments(tmp_path):
     async def scenario():
         market, _source, egress = await opened(tmp_path)
         add_tickers(egress)
@@ -297,9 +286,9 @@ def test_fugle_catalog_lists_twse_tpex_funds_indices_and_refuses_adjustments(tmp
                 "8069.TWO",
                 "6488.TWO",
                 "006201.TWO",
-                "IX0001.TW",
+                "^TWII",
                 "TWMC.TW",
-                "IX0043.TWO",
+                "^TPEX",
             }
             tsmc = listed["2330.TW"]
             assert (tsmc["venueId"], tsmc["mic"], tsmc["calendarId"], tsmc["currency"]) == (
@@ -311,16 +300,18 @@ def test_fugle_catalog_lists_twse_tpex_funds_indices_and_refuses_adjustments(tmp
             assert (tsmc["assetClass"], tsmc["securityType"]) == ("equity", "common_stock")
             assert (listed["0050.TW"]["assetClass"], listed["0050.TW"]["securityType"]) == ("fund", "etf")
             assert (listed["006208.TW"]["assetClass"], listed["006208.TW"]["securityType"]) == ("fund", "etf")
-            assert listed["00632R.TW"]["assetClass"] == "fund"
+            assert (listed["00632R.TW"]["assetClass"], listed["00632R.TW"]["securityType"]) == ("fund", "leveraged_etf")
             assert listed["8069.TWO"]["mic"] == "ROCO" and listed["006201.TWO"]["mic"] == "ROCO"
-            assert listed["IX0001.TW"]["assetClass"] == "index"
+            assert listed["^TWII"]["assetClass"] == "index" and listed["^TWII"]["mic"] == "XTAI"
+            assert listed["^TPEX"]["assetClass"] == "index" and listed["^TPEX"]["mic"] == "ROCO"
             assert listed["2330.TW"]["name"] == "台積電"
 
-            # Adjustment eligibility is False for all Taiwan listings; split/dividend requests are refused.
-            assert all(item["adjustmentEligible"] is False for item in listed.values())
-            assert make_series(tsmc, {}).adjustment == "not_applicable"
-            with pytest.raises(MarketError, match="does not support adjustment"):
-                make_series(tsmc, {"adjustment": "split"})
+            # Adjustment eligibility is True for Taiwan equities/funds and False for indices.
+            for item in listed.values():
+                expected_adj = item["assetClass"] in ("equity", "fund")
+                assert item["adjustmentEligible"] is expected_adj
+            assert make_series(tsmc, {}).adjustment == "split"
+            assert make_series(tsmc, {"adjustment": "split_dividend"}).adjustment == "split_dividend"
 
             # OTC query explicitly names exchange=TPEx; warrants/ESB/TIB/odd lots are never queried.
             ticker_params = [req["params"] for req in egress.requests if req["url"].endswith("/intraday/tickers")]
@@ -747,7 +738,7 @@ def test_index_intraday_preserves_traded_amount_and_folds_auction_without_1325_b
         )
         try:
             await market.instruments.load("fugle", "TW", "listings")
-            index = (await market.instruments.resolve({"text": "IX0001.TW"}))["instrument"]
+            index = (await market.instruments.resolve({"text": "^TWII"}))["instrument"]
             start = local("2024-06-28") + 9 * 3600 * NS
             close = local("2024-06-28") + (13 * 3600 + 30 * 60) * NS
             page = await market.data.read(
@@ -829,7 +820,7 @@ def test_quotes_convert_microsecond_last_updated_to_nanoseconds_and_handle_fallb
         )
         try:
             t_tsmc = target("2330.TW", "equity")
-            t_idx = Target({**record("IX0001.TW", "index"), "instrumentId": "vi2_" + "4" * 32}, [])
+            t_idx = Target({**record("^TWII", "index"), "instrumentId": "vi2_" + "4" * 32}, [])
             t_otc = Target({**record("8069.TWO", "equity"), "instrumentId": "vi2_" + "5" * 32}, [])
             answers = await source.quotes("fugle", [t_tsmc, t_idx, t_otc], "rolling_24h")
 

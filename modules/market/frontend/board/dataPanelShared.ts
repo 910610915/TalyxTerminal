@@ -1,7 +1,15 @@
 /* Shared types and pure formatting/capability helpers for Market's Data panel tabs. */
-import type { Instrument } from "@talyx/vocab";
+import { type ModuleContext } from "@talyx/sdk";
+import { timeframeDivides, type Instrument } from "@talyx/vocab";
+import { createClient } from "../../public/ts/types";
 import { t } from "../i18n";
-import { listOf, type CoverageRow, type FetchInput, type FetchKind, type SourceRow } from "../panel/data";
+import {
+  listOf, panelCall,
+  type CoverageRow, type DatasetRow, type EligibleSourceRow, type FetchInput, type FetchKind, type JobRow,
+  type SourceCategoryId, type SourceRole, type SourceRow, type StartupLaunchFailure,
+} from "../panel/data";
+
+export type { SourceCategoryId, StartupLaunchFailure };
 
 export interface Mt5TerminalInfo {
   path: string;
@@ -42,6 +50,8 @@ export type LiveCoverageRow = CoverageRow & { priceBases?: string[] };
 
 export type LiveSourceRow = SourceRow & {
   usageBilled?: boolean;
+  hasCompetingOverlap?: boolean;
+  category?: SourceCategoryId | null;
   held?: number;
   coverage: LiveCoverageRow[];
   problem: (NonNullable<SourceRow["problem"]> & {
@@ -89,6 +99,36 @@ export interface DownloadCapability {
   applicableCount?: number;
   totalCount?: number;
   scopeLabel?: string | null;
+  synthesizedFrom?: string | null;
+  downloadBytesPerDay?: number | null;
+  diskBytesPerDay?: number | null;
+}
+
+export interface DepthConflictOption {
+  id: "keep_preferred_trim_start" | "use_deeper_free" | string;
+  sourceId: string;
+  start: string;
+  label: string;
+}
+
+export interface DepthConflictSource {
+  sourceId: string;
+  name: string;
+  earliest: string;
+  paid: boolean;
+  usageBilled: boolean;
+}
+
+export interface DepthConflict {
+  code: string;
+  instrumentId: string;
+  symbol: string;
+  kind: string;
+  timeframe: string | null;
+  requestedStart: string;
+  preferredSource: DepthConflictSource;
+  deeperSource: DepthConflictSource;
+  options: DepthConflictOption[];
 }
 
 export interface RecordCapability {
@@ -188,6 +228,7 @@ export interface PickedList {
   kind: "watchlist" | "screen" | "index" | "market" | "symbol";
   id: string;
   symbols?: string[];
+  items?: WatchlistMemberItem[];
   indexSymbol?: string;
   targetMarket?: string | null;
   supportsDelisted?: boolean;
@@ -251,14 +292,20 @@ export function basisLabel(priceBasis?: string): string {
   return "";
 }
 
+function importedDatasetKindLabel(capability: string | null | undefined, timeframe: string | null): string {
+  if (capability && capability !== "ohlcv") return `${t("Imported")} · ${datasetKindLabel(capability, timeframe)}`;
+  if (timeframe) return `${t("Imported")} · ${datasetKindLabel("ohlcv", timeframe)}`;
+  return t("Imported");
+}
+
 export function datasetKindLabel(
   kind: string,
   timeframe: string | null = null,
   priceBasis?: string,
-  derivedMeta?: { provider?: string | null; key?: string | null; metricLabel?: string | null },
+  derivedMeta?: { provider?: string | null; key?: string | null; metricLabel?: string | null; capability?: string | null },
 ): string {
   let base: string;
-  if (kind.startsWith("import:")) base = t("Imported");
+  if (kind.startsWith("import:")) base = importedDatasetKindLabel(derivedMeta?.capability, timeframe);
   else if (kind === "derived_value") {
     const label = derivedMeta?.metricLabel
       || (derivedMeta?.provider && derivedMeta?.key ? `${derivedMeta.provider}:${derivedMeta.key}` : derivedMeta?.key)
@@ -272,6 +319,10 @@ export function datasetKindLabel(
     else if (timeframe === "15m") base = t("15-minute bars");
     else if (timeframe === "5m") base = t("5-minute bars");
     else if (timeframe === "1m") base = t("1-minute bars");
+    else if (timeframe === "30s") base = t("30-second bars");
+    else if (timeframe === "15s") base = t("15-second bars");
+    else if (timeframe === "5s") base = t("5-second bars");
+    else if (timeframe === "1s") base = t("1-second bars");
     else base = timeframe ?? t("Bars");
   } else {
     switch (kind) {
@@ -282,7 +333,7 @@ export function datasetKindLabel(
       case "open_interest": base = t("Open interest"); break;
       case "actions": base = t("Corporate actions"); break;
       case "factors": base = t("Adjustment factors"); break;
-      case "financials": base = t("Financials"); break;
+      case "financials": base = t.c("download", "Financials"); break;
       case "dragon_tiger": base = t("Dragon-Tiger list"); break;
       case "margin": base = t("Margin trading"); break;
       case "listings": base = t("Symbol directory"); break;
@@ -296,6 +347,7 @@ export function datasetKindLabel(
       case "earnings_dates": base = t("Earnings dates"); break;
       case "option_chain": base = t("Option chain"); break;
       case "option_metrics": base = t("Option metrics"); break;
+      case "weights":
       case "index_weights": base = t("Index weights"); break;
       case "long_short_account_ratio": base = t("Long/short account ratio"); break;
       case "top_trader_account_ratio": base = t("Top trader account ratio"); break;
@@ -567,11 +619,18 @@ export function applyPriceBasisToKinds(kinds: ReadonlyArray<FetchKind>, basis: P
   });
 }
 
-/** Compute dynamic year axis [startYear, endYear] and tick marks from local library entries (no hardcoded 1990..2027). */
+export interface LibraryYearTick {
+  year: number;
+  pct: number;
+  edge?: "start" | "end";
+}
+
+/** Compute dynamic year axis [startYear, endYear] and non-overlapping tick marks from local library entries. */
 export function computeLibraryYearAxis(
   entries: ReadonlyArray<{ first?: string | null; last?: string | null; recording?: unknown }>,
   currentYear: number = new Date().getUTCFullYear(),
-): { startYear: number; endYear: number; ticks: number[]; pctOf: (iso: string) => number } {
+  availablePx = 188,
+): { startYear: number; endYear: number; ticks: number[]; tickItems: LibraryYearTick[]; pctOf: (iso: string) => number } {
   let minY = currentYear;
   let maxY = currentYear;
   for (const e of entries) {
@@ -584,19 +643,46 @@ export function computeLibraryYearAxis(
   const endYear = Math.max(maxY + 1, currentYear + 1);
   const startYear = Math.min(minY, endYear - 2);
   const span = Math.max(1, endYear - startYear);
-  const step = span > 25 ? 10 : span > 10 ? 5 : span > 5 ? 2 : 1;
-  const firstTick = Math.ceil(startYear / step) * step;
-  const ticks: number[] = [];
-  for (let y = firstTick; y < endYear; y += step) {
-    ticks.push(y);
+  const widthPx = Math.max(60, Number.isFinite(availablePx) && availablePx > 0 ? availablePx : 188);
+  const labelPx = 30;
+  const minGapPx = 14;
+  const minStepPx = labelPx + minGapPx;
+  const candidates = [1, 2, 3, 5, 10, 20, 50];
+  let step = candidates[candidates.length - 1]!;
+  for (const s of candidates) {
+    if ((s / span) * widthPx >= minStepPx) {
+      step = s;
+      break;
+    }
   }
-  if (ticks.length === 0) ticks.push(startYear);
+  const firstTick = Math.ceil(startYear / step) * step;
+  const tickItems: LibraryYearTick[] = [];
+  let prevRightPx = -Infinity;
+  for (let y = firstTick; y < endYear; y += step) {
+    const pct = ((y - startYear) / span) * 100;
+    const xPx = (pct / 100) * widthPx;
+    const edge: "start" | "end" | undefined = xPx < labelPx * 0.55
+      ? "start"
+      : xPx > widthPx - labelPx * 0.55
+        ? "end"
+        : undefined;
+    const leftPx = edge === "start" ? xPx : edge === "end" ? xPx - labelPx : xPx - labelPx / 2;
+    const rightPx = leftPx + labelPx;
+    if (leftPx < prevRightPx + minGapPx) continue;
+    if (rightPx > widthPx + 1) continue;
+    tickItems.push({ year: y, pct, edge });
+    prevRightPx = rightPx;
+  }
+  if (tickItems.length === 0) {
+    tickItems.push({ year: startYear, pct: 0, edge: "start" });
+  }
+  const ticks = tickItems.map(item => item.year);
   const pctOf = (iso: string) => {
     const y = Number(iso.slice(0, 4)) + (Number(iso.slice(5, 7) || 1) - 1) / 12;
     if (!Number.isFinite(y)) return 0;
     return Math.max(0, Math.min(100, ((y - startYear) / span) * 100));
   };
-  return { startYear, endYear, ticks, pctOf };
+  return { startYear, endYear, ticks, tickItems, pctOf };
 }
 
 /** Extract canonical capability ID matching backend ``DownloadCapability.id`` from a ``FetchKind``. */
@@ -644,4 +730,164 @@ export function buildChartObjectId(instrumentId: string, priceBasis?: string | n
   const basis = priceBasis?.trim();
   const suffix = basis ? `;basis=${basis}` : "";
   return `instrument:${instrumentId}${suffix}`;
+}
+
+export function effectiveSourceRole(source: Pick<LiveSourceRow, "role" | "enabled" | "defaultRole">): SourceRole {
+  if (source.role === "preferred" || source.role === "supplement" || source.role === "disabled") {
+    return source.role;
+  }
+  if (!source.enabled) return "disabled";
+  return source.defaultRole ?? "preferred";
+}
+
+export function sourceRoleLabel(role: SourceRole): string {
+  if (role === "preferred") return t("Preferred");
+  if (role === "supplement") return t("Supplement");
+  return t("Disabled");
+}
+
+export function coverageMatchesMarketOrVenue(cov: CoverageRow, target: string): boolean {
+  const markets = cov.scope.markets ?? [];
+  const venues = cov.scope.venues ?? [];
+  if (markets.length === 0 && venues.length === 0) return true;
+  const low = target.toLowerCase();
+  for (const m of markets) {
+    const ml = m.toLowerCase();
+    if (ml === low) return true;
+    if (ml === "mt5:*" && low.startsWith("mt5:")) return true;
+    if (ml === "coin" && low.startsWith("crypto:")) return true;
+  }
+  for (const v of venues) {
+    const vl = v.toLowerCase();
+    if (vl === low) return true;
+    if (low.startsWith(`crypto:${vl}`)) return true;
+  }
+  return false;
+}
+
+/** Backend-computed eligible replacement sources for a stored library dataset (single source of truth). */
+export function datasetEligibleSources(
+  dataset: Pick<DatasetRow, "eligibleSources" | "importId" | "kind"> | null | undefined,
+): EligibleSourceRow[] {
+  if (!dataset || dataset.importId || dataset.kind === "derived_value") return [];
+  return (dataset.eligibleSources ?? []).filter(src => src.role !== "disabled");
+}
+
+/** Enabled sources whose declared coverage matches at least one chosen kind for the active target scope. */
+export function eligibleSourcesForTarget(
+  sources: ReadonlyArray<LiveSourceRow>,
+  scopeHints: ReadonlyArray<string>,
+  chosenKinds: ReadonlyArray<FetchKind>,
+): LiveSourceRow[] {
+  if (chosenKinds.length === 0) return [];
+  const normalizedScopes = scopeHints.map(s => s.trim()).filter(Boolean);
+  return sources.filter(s => {
+    if (effectiveSourceRole(s) === "disabled") return false;
+    return chosenKinds.some(fk => {
+      const kind = typeof fk === "string" ? fk : fk.kind;
+      const lookupKind = kind === "ohlcv" ? "bars" : kind;
+      const tf = typeof fk === "string" ? null : (fk.timeframe ?? null);
+      return s.coverage.some(cov => {
+        if ((cov.kind === "ohlcv" ? "bars" : cov.kind) !== lookupKind) return false;
+        if (tf && cov.periods && cov.periods.length > 0) {
+          const ok = cov.periods.some(p => p.timeframe === tf || (lookupKind === "bars" && timeframeDivides(p.timeframe, tf)));
+          if (!ok) return false;
+        }
+        if (normalizedScopes.length === 0) return true;
+        return normalizedScopes.some(sc => coverageMatchesMarketOrVenue(cov, sc));
+      });
+    });
+  });
+}
+
+/** Execute download job controls; interrupted/failed paid jobs always route through `market.fetch_confirm` (`resume_paid`), free jobs run directly. */
+export async function controlDownloadJob(
+  ctx: ModuleContext,
+  op: "cancel" | "resume" | "retry_failed",
+  jobId: string,
+  job: Pick<JobRow, "request"> | undefined,
+  billingHint: "free" | "paid" | undefined,
+  onOpenFetchConfirm: (props: Record<string, unknown>) => void,
+): Promise<boolean> {
+  const isPaid = billingHint === "paid" || job?.request?.billing === "paid";
+  if ((op === "resume" || op === "retry_failed") && isPaid) {
+    onOpenFetchConfirm({ jobId });
+    return false;
+  }
+  if (op === "resume" || op === "cancel") {
+    try {
+      await createClient(ctx).downloads({ operation: { op, jobId } });
+      return true;
+    } catch (err) {
+      if (op === "resume" && err && typeof err === "object" && (err as { code?: unknown }).code === "payment_required") {
+        onOpenFetchConfirm({ jobId });
+        return false;
+      }
+      throw err;
+    }
+  }
+  try {
+    await panelCall(ctx, op, { jobId });
+    return true;
+  } catch (err) {
+    if (op === "retry_failed" && err && typeof err === "object" && (err as { code?: unknown }).code === "payment_required") {
+      onOpenFetchConfirm({ jobId });
+      return false;
+    }
+    throw err;
+  }
+}
+
+/** True when a capability represents high-bandwidth tick quote history that benefits from a 3-month initial window. */
+export function isHeavyTickQuotesCapability(cap: DownloadCapability): boolean {
+  const kind = typeof cap.fetchKind === "string" ? cap.fetchKind : cap.fetchKind.kind;
+  if (kind !== "quotes") return false;
+  if ((cap.downloadBytesPerDay ?? 0) >= 1_000_000) return true;
+  return Boolean(cap.synthesizedFrom);
+}
+
+/** Recommended safe initial lookback window in days when selecting high-frequency or tick data kinds. */
+export function recommendedShortDaysForCapability(cap: DownloadCapability): number | null {
+  const kind = typeof cap.fetchKind === "string" ? cap.fetchKind : cap.fetchKind.kind;
+  const tf = typeof cap.fetchKind === "string" ? null : (cap.fetchKind.timeframe ?? null);
+  if (kind === "bars" && tf && /^\d+s$/.test(tf)) {
+    return tf === "1s" ? 7 : 30;
+  }
+  if (kind === "trades" || kind === "order_book") {
+    return 7;
+  }
+  if (isHeavyTickQuotesCapability(cap)) {
+    return 90;
+  }
+  return null;
+}
+
+/** True only when at least 2 eligible sources exist, or another eligible source differs from the dataset's current source(s). */
+export function canSwitchDatasetSource(
+  dataset: Pick<DatasetRow, "kind" | "importId" | "eligibleSources" | "sources"> | null | undefined,
+): boolean {
+  if (!dataset) return false;
+  const eligible = datasetEligibleSources(dataset);
+  if (eligible.length >= 2) return true;
+  if (eligible.length === 1) {
+    const current = new Set(dataset.sources ?? []);
+    return !current.has(eligible[0]!.sourceId);
+  }
+  return false;
+}
+
+/** Parse valid depth conflicts from estimate_fetch response. */
+export function parseDepthConflicts(raw: unknown): DepthConflict[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DepthConflict[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.code !== "source_depth_conflict" || !Array.isArray(rec.options)) continue;
+    const pref = rec.preferredSource as DepthConflictSource | undefined;
+    const deeper = rec.deeperSource as DepthConflictSource | undefined;
+    if (!pref?.sourceId || !deeper?.sourceId) continue;
+    out.push(rec as unknown as DepthConflict);
+  }
+  return out;
 }

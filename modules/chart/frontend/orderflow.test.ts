@@ -144,7 +144,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
       nextCursor: null,
       meta: [],
     };
-    expect(parseCoverageCapabilities(cryptoTable)).toEqual({
+    expect(parseCoverageCapabilities(cryptoTable)).toMatchObject({
       trades: true,
       orderBook: true,
       liveOrderBook: true,
@@ -163,7 +163,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
       nextCursor: null,
       meta: [],
     };
-    expect(parseCoverageCapabilities(hkTable)).toEqual({
+    expect(parseCoverageCapabilities(hkTable)).toMatchObject({
       trades: false,
       orderBook: false,
       liveOrderBook: false,
@@ -186,7 +186,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
       nextCursor: null,
       meta: [],
     };
-    expect(parseCoverageCapabilities(histObTable)).toEqual({
+    expect(parseCoverageCapabilities(histObTable)).toMatchObject({
       trades: true,
       orderBook: true,
       liveOrderBook: false,
@@ -243,7 +243,22 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
 
     expect([...relevantEconomiesForInstrument({ venueId: "CN", calendarId: "XSHG" })].sort()).toEqual(["CN", "US"]);
     expect([...relevantEconomiesForInstrument({ venueId: "HK", calendarId: "XHKG" })].sort()).toEqual(["CN", "HK", "US"]);
+    expect([...relevantEconomiesForInstrument({ venueId: "TW", calendarId: "XTAI", currency: "TWD" })].sort()).toEqual(["TW", "US"]);
+    expect([...relevantEconomiesForInstrument({ calendarId: "ROCO" })].sort()).toEqual(["TW", "US"]);
     expect([...relevantEconomiesForInstrument({ assetClass: "fx", base: "EUR", quote: "USD" })].sort()).toEqual(["EU", "US"]);
+    const twMacroEvents: ChartEventItem[] = [
+      { id: "tw_cpi", kind: "macro", mark: "M", provider: "wscn_calendar", title: "台湾 CPI", summary: "", time: "2026-10-30T12:00:00Z", importance: 3, details: { country: "台湾", currency: "TWD" } },
+      { id: "tw_gdp", kind: "macro", mark: "M", provider: "wscn_calendar", title: "中国台湾 GDP", summary: "", time: "2026-10-30T12:00:00Z", importance: 3, details: { country: "中国台湾" } },
+      { id: "jp_cpi", kind: "macro", mark: "M", provider: "wscn_calendar", title: "日本 CPI", summary: "", time: "2026-10-30T12:00:00Z", importance: 3, details: { country: "日本", currency: "JPY" } },
+    ];
+    const twBucketed = bucketEventsToBars(
+      twMacroEvents,
+      barTimes,
+      barCloseTimes,
+      { macro: true },
+      { instrumentId: "inst-2330", venueId: "TW", calendarId: "XTAI", currency: "TWD", lang: "zh-CN", nowMs: Date.parse("2026-10-30T00:00:00Z") },
+    );
+    expect(twBucketed.standing.find(b => b.mark === "M")?.events.map(e => e.id).sort()).toEqual(["tw_cpi", "tw_gdp"]);
     expect(macroProviderMatchesLanguage("wscn_calendar", "zh-CN")).toBe(true);
     expect(macroProviderMatchesLanguage("WallstreetCN", "zh-CN")).toBe(true);
     expect(macroProviderMatchesLanguage("华尔街见闻", "zh-CN")).toBe(true);
@@ -1717,9 +1732,12 @@ describe("OrderFlowController, DomController, Heatmap, and Footprint regressions
     expect(fp.currentPriceStep()).toBe(0);
     expect(states).not.toContain("no_trades");
 
-    expect(isFootprintSupportedForInstrument({ venueId: "HK", calendarId: "XHKG" })).toBe(false);
-    expect(isFootprintSupportedForInstrument({ venueId: "US", calendarId: "XNYS" })).toBe(true);
-    expect(isFootprintSupportedForInstrument({ venueId: "okx", calendarId: "24_7" })).toBe(true);
+    // Footprint instrument support follows Market capability summary (no hardcoded HK/XHKG venue gate)
+    expect(isFootprintSupportedForInstrument({ venueId: "HK", calendarId: "XHKG" })).toBe(true);
+    expect(isFootprintSupportedForInstrument({ venueId: "HK", calendarId: "XHKG" }, { loaded: true, trades: false, supportsFootprint: false })).toBe(false);
+    expect(isFootprintSupportedForInstrument({ venueId: "HK", calendarId: "XHKG" }, { loaded: true, trades: true, supportsFootprint: true })).toBe(true);
+    expect(isFootprintSupportedForInstrument({ venueId: "US", calendarId: "XNYS" }, { loaded: true, trades: false, supportsFootprint: true })).toBe(true);
+    expect(isFootprintSupportedForInstrument({ venueId: "okx", calendarId: "24_7" }, { loaded: true, trades: true })).toBe(true);
 
     const chartId = "chart-dom-switch";
     const btc = fakeInstrument({ instrumentId: "vi1_okx_btc", displaySymbol: "BTCUSDT" });

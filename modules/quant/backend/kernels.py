@@ -11,127 +11,106 @@ Design invariants (design.md 一.4, 六.3; contracts.md #19/#20):
 """
 from __future__ import annotations
 
-import ast
 import asyncio
 import contextlib
-import ctypes
-import inspect
-import json
 import shutil
 import time
 from pathlib import Path
 from queue import Empty
+from typing import Any
 from uuid import uuid4
 
 from jupyter_client import write_connection_file
-from jupyter_client.asynchronous import AsyncKernelClient
+from jupyter_client.asynchronous.client import AsyncKernelClient
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import research_process
 from .materials import plain
+from .notebook_kernel_protocol import (
+    PANEL_QUEUE,
+    PREVIEW,
+    PROCESS_FREE,
+    READY_SECONDS,
+    STATES,
+    InterruptEvent,
+    Panel,
+    data_output,
+    display_id,
+    error_output,
+    parse_table_reply,
+    parse_variables_reply,
+    start_accepts_activity_kwargs,
+    stream_output,
+)
 from .project_paths import MODULE
 from .runtime import current_task_activity
 
 LAUNCH = MODULE / "native" / "kernel_launch.py"
-READY_SECONDS = 180
-PANEL_QUEUE = 20000
-PREVIEW = 120
-STATES = ("preparing", "starting", "idle", "busy", "restarting", "dead")
-PROCESS_FREE = ("MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
-
-class InterruptEvent:
-    """Named Windows event opened by ``kernel_launch.py`` to interrupt the running cell immediately."""
-
-    def __init__(self):
-        self.name = "Local\\talyx-kernel-" + uuid4().hex
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateEventW.restype = ctypes.c_void_p
-        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
-        kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        self.handle = kernel32.CreateEventW(None, True, False, self.name)
-        if not self.handle:
-            raise ctypes.WinError()
-
-    def set(self):
-        if not ctypes.windll.kernel32.SetEvent(self.handle):
-            raise ctypes.WinError()
-
-    def close(self):
-        ctypes.windll.kernel32.CloseHandle(self.handle)
-
-
-def stream_output(content):
-    return {"output_type": "stream", "name": content["name"], "text": content["text"]}
-
-
-def data_output(kind, content):
-    output = {"output_type": kind, "data": content["data"], "metadata": content["metadata"]}
-    if kind == "execute_result":
-        output["execution_count"] = content["execution_count"]
-    return output
-
-
-def display_id(content):
-    """Display id referenced by a later ``update_display_data`` message, if present."""
-    return content.get("transient", {}).get("display_id")
-
-
-def error_output(content):
-    return {"output_type": "error", "ename": content["ename"], "evalue": content["evalue"], "traceback": content["traceback"]}
-
-
-class Panel:
-    """One panel's connection: messages wait in its queue until its socket sends them."""
-
-    def __init__(self, panel_id):
-        self.id = panel_id
-        self.queue = asyncio.Queue(PANEL_QUEUE)
-        self.dropped = False
-
-
-def _start_accepts_activity_kwargs(start_fn) -> bool:
-    try:
-        params = inspect.signature(start_fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        return True
-    return "workspace" in params and "report_activity" in params
+__all__ = [
+    "InterruptEvent",
+    "KernelSession",
+    "Kernels",
+    "LAUNCH",
+    "PANEL_QUEUE",
+    "PREVIEW",
+    "PROCESS_FREE",
+    "Panel",
+    "READY_SECONDS",
+    "STATES",
+    "data_output",
+    "display_id",
+    "error_output",
+    "stream_output",
+]
 
 
 class KernelSession:
     workspace_id: str | None = None
-    _work_activity = None
+    _work_activity: Any = None
     _work_done: asyncio.Event | None = None
 
-    def __init__(self, manager, workspace_id, record):
-        self.manager, self.workspace_id = manager, workspace_id
-        self.object_id, self.name, self.directory = record["id"], record["name"], Path(record["directory"])
+    def __init__(self, manager: Any, workspace_id: str, record: dict[str, Any]) -> None:
+        self.manager = manager
+        self.workspace_id = workspace_id
+        self.object_id = record["id"]
+        self.name = record["name"]
+        self.directory = Path(record["directory"])
         self.record = record
-        self.panels = {}
-        self.cells = {}
+        self.panels: dict[str, Panel] = {}
+        self.cells: dict[str, dict[str, Any]] = {}
         self.execution = asyncio.Lock()
-        self.children = set()
-        self.token_id = None
-        self.requests = {}
-        self.inputs = {}
-        self.variables, self.loaded = [], []
-        self.variable_queries, self.table_queries = set(), {}
-        self.memory, self.started_at = None, None
-        self.state, self.message = "preparing", None
+        self.children: set[asyncio.Task[Any]] = set()
+        self.state = "preparing"
+        self.message: str | None = None
         self.since = int(time.time() * 1000)
-        self.epoch = None
-        self.environment = None
-        self.client = self.lease = self.event = self.preparation = None
-        self.staging_dir: Path | None = None
+        self.epoch: str | None = None
+        self.environment: dict[str, Any] | None = None
+        self.client: AsyncKernelClient | None = None
+        self.event: InterruptEvent | None = None
         self.ready = asyncio.Event()
-        self.failed = None
-        self.task = None
-        self.stopping = self.restarting = False
+        self.failed: ContractError | None = None
+        self.task: asyncio.Task[Any] | None = None
+        self._init_channel_state()
+
+    def _init_channel_state(self) -> None:
+        self.token_id: str | None = None
+        self.requests: dict[str, tuple[str, Any]] = {}
+        self.inputs: dict[str, dict[str, Any]] = {}
+        self.variables: list[dict[str, Any]] = []
+        self.loaded: list[dict[str, Any]] = []
+        self.variable_queries: set[str] = set()
+        self.table_queries: dict[str, tuple[Any, str]] = {}
+        self.memory: int | None = None
+        self.started_at: int | None = None
+        self.lease: Any = None
+        self.preparation: str | None = None
+        self.staging_dir: Path | None = None
+        self.stopping = False
+        self.restarting = False
         self._work_activity = None
-        self._work_done: asyncio.Event | None = None
+        self._work_done = None
 
     # ── views ─────────────────────────────────────────────────────────────────
 
@@ -248,7 +227,7 @@ class KernelSession:
         ctx = self.manager.ctx
         coro = self.run()
         try:
-            if _start_accepts_activity_kwargs(ctx.start):
+            if start_accepts_activity_kwargs(ctx.start):
                 self.task = ctx.start(coro, workspace=self.workspace_id, report_activity=False)
             else:
                 self.task = ctx.start(coro)
@@ -296,14 +275,16 @@ class KernelSession:
             "interpreterPath": environment["interpreterPath"],
             "environmentPath": environment.get("environmentPath"),
         }
+        epoch = self.epoch or uuid4().hex
+        self.epoch = epoch
         if prep_id is not None:
-            ctx.environments.hold(prep_id, "qkernel:" + self.epoch)
+            ctx.environments.hold(prep_id, "qkernel:" + epoch)
             self.preparation = prep_id
         else:
             self.preparation = None
 
         self.set_state("starting")
-        directory = self.manager.root / self.epoch
+        directory = self.manager.root / epoch
         directory.mkdir(parents=True, exist_ok=True)
         connection, _ = write_connection_file(
             str(directory / "kernel.json"),
@@ -317,7 +298,7 @@ class KernelSession:
             env.pop(name, None)
         env.update(IPYTHONDIR=str(self.manager.root / "ipython"), MATPLOTLIBRC=str(MODULE / "native" / "notebook.matplotlibrc"))
         launch = {
-            "submission_key": "qkernel-" + self.epoch,
+            "submission_key": "qkernel-" + epoch,
             "argv": [
                 environment["interpreterPath"],
                 "-B",
@@ -376,19 +357,22 @@ class KernelSession:
         self.ready.set()
         self.set_state("idle")
 
-    async def wait_ready(self):
+    async def wait_ready(self) -> None:
         """Ask until the kernel answers, then drain startup iopub chatter."""
+        client = self.client
+        if client is None:
+            raise ContractError("kernel_dead", t("The kernel is not running. Restart it to continue."))
         while True:
-            self.client.kernel_info()
+            client.kernel_info()
             try:
-                message = await self.client.get_shell_msg(timeout=1)
+                message = await client.get_shell_msg(timeout=1)
             except Empty:
                 continue
             if message["msg_type"] == "kernel_info_reply":
                 break
         with contextlib.suppress(Empty):
             while True:
-                await self.client.get_iopub_msg(timeout=0.3)
+                await client.get_iopub_msg(timeout=0.3)
 
     @staticmethod
     def stderr_tail(directory):
@@ -428,9 +412,10 @@ class KernelSession:
                 raise ContractError("unavailable", t("The connection to the kernel closed."))
             exited.result()
         finally:
-            for task in (*pumps, exited):
+            all_tasks: list[asyncio.Task[Any]] = [*pumps, exited]
+            for task in all_tasks:
                 task.cancel()
-            await asyncio.gather(*pumps, exited, return_exceptions=True)
+            await asyncio.gather(*all_tasks, return_exceptions=True)
             await self.close_process()
             await self.release_environment()
             for msg_id in list(self.cells):
@@ -469,15 +454,15 @@ class KernelSession:
             if staging.exists():
                 shutil.rmtree(staging)
 
-    async def release_environment(self):
+    async def release_environment(self) -> None:
         if self.preparation is not None:
-            self.manager.ctx.environments.release(self.preparation, "qkernel:" + self.epoch)
+            self.manager.ctx.environments.release(self.preparation, "qkernel:" + (self.epoch or ""))
             self.preparation = None
 
     # ── messages from the kernel ──────────────────────────────────────────────
 
-    async def iopub(self):
-        while True:
+    async def iopub(self) -> None:
+        while self.client is not None:
             try:
                 message = await self.client.get_iopub_msg(timeout=0.5)
             except Empty:
@@ -491,6 +476,8 @@ class KernelSession:
         content = message["content"]
         if kind in {"comm_open", "comm_msg", "comm_close"}:
             return
+        if not isinstance(parent, str):
+            return
         cell = self.cells.get(parent)
         if cell is None:
             return
@@ -501,7 +488,7 @@ class KernelSession:
                 self.settle(parent)
         elif kind == "execute_input":
             cell["started"] = True
-            if cell["interruptRequested"]:
+            if cell["interruptRequested"] and self.event is not None:
                 self.event.set()
             self.broadcast({"type": "input", "cell": number, "msgId": parent, "executionCount": content["execution_count"]})
         elif kind == "stream":
@@ -523,19 +510,22 @@ class KernelSession:
                 cell.pop("displayIds", None)
             self.broadcast({"type": "clear_output", "cell": number, "msgId": parent, "wait": content["wait"]})
 
-    async def stdin(self):
+    async def stdin(self) -> None:
         """Relay ``input()`` prompts to panels; first panel reply wins."""
-        while True:
+        while self.client is not None:
+            client = self.client
             try:
-                if getattr(self.client, "stdin_channel", None) is not None:
-                    message = await self.client.get_stdin_msg(timeout=0.5)
+                if getattr(client, "stdin_channel", None) is not None:
+                    message = await client.get_stdin_msg(timeout=0.5)
                 else:
-                    message = await self.client.get_stdin_msg()
+                    message = await client.get_stdin_msg()
             except Empty:
                 continue
             if message["msg_type"] != "input_request":
                 continue
             parent = message["parent_header"]["msg_id"] if message.get("parent_header") else None
+            if not isinstance(parent, str):
+                continue
             cell = self.cells.get(parent)
             if cell is None:
                 continue
@@ -572,8 +562,8 @@ class KernelSession:
         cell["outputs"].append(output)
         self.broadcast({"type": "output", "cell": cell["cell"], "msgId": msg_id, "output": output, **({"displayId": display_id} if display_id else {})})
 
-    async def shell(self):
-        while True:
+    async def shell(self) -> None:
+        while self.client is not None:
             try:
                 # Bounded poll recovers from Windows Proactor/Tornado edge-triggered ZMQ_FD lost wakeups
                 # when a concurrent send on the shell DEALER socket drains the mailbox while POLLIN is set.
@@ -600,13 +590,9 @@ class KernelSession:
             self.client.execute("", silent=True, store_history=False, allow_stdin=False, user_expressions={"v": "__talyx_vars__()"})
         )
 
-    def read_variables(self, content):
-        try:
-            shown = content["user_expressions"]["v"]
-            if shown["status"] != "ok":
-                return
-            found = json.loads(ast.literal_eval(shown["data"]["text/plain"]))
-        except (KeyError, ValueError, SyntaxError, TypeError):
+    def read_variables(self, content: dict[str, Any]) -> None:
+        found = parse_variables_reply(content)
+        if found is None:
             return
         self.variables, self.loaded = found["variables"], found["loaded"]
         self.memory, self.started_at = found.get("memory"), found.get("startedAt")
@@ -641,14 +627,12 @@ class KernelSession:
         try:
             return await result
         finally:
-            self.table_queries.pop(msg_id, None)
+            if msg_id is not None:
+                self.table_queries.pop(msg_id, None)
 
-    def read_table(self, msg_id, content):
+    def read_table(self, msg_id: str, content: dict[str, Any]) -> None:
         panel, name = self.table_queries.pop(msg_id)
-        try:
-            table = json.loads(ast.literal_eval(content["user_expressions"]["v"]["data"]["text/plain"]))
-        except (KeyError, ValueError, SyntaxError, TypeError):
-            table = None
+        table = parse_table_reply(content)
         if isinstance(panel, asyncio.Future):
             if not panel.done():
                 panel.set_result(table)
@@ -694,13 +678,23 @@ class KernelSession:
             raise ContractError("kernel_dead", t("The kernel is not running. Restart it to continue."), {"state": self.state})
         return self.client
 
-    async def execute(self, cell_id, code, *, wait=False, allow_stdin=False, task_id=None, panel_id=None, version=None):
+    async def execute_managed(
+        self,
+        cell_id: str,
+        code: str,
+        *,
+        allow_stdin: bool = False,
+        task_id: str | None = None,
+        panel_id: str | None = None,
+        version: int,
+    ) -> tuple[str, asyncio.Future[dict[str, Any]]]:
+        """Execute a cell under managed baseline/save tracking and return ``(msg_id, waiter_future)``."""
         client = await self.running_client()
         msg_id = client.execute(code, allow_stdin=allow_stdin, stop_on_error=True)
-        waiter = asyncio.get_running_loop().create_future() if wait else None
+        waiter: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.cells[msg_id] = {
             "cell": cell_id,
-            "managed": version is not None,
+            "managed": True,
             "started": False,
             "interruptRequested": False,
             "taskId": task_id,
@@ -717,7 +711,36 @@ class KernelSession:
         }
         self.broadcast({"type": "accepted", "cell": cell_id, "msgId": msg_id, "source": code})
         self.set_state("busy")
-        return (msg_id, waiter) if version is not None else waiter if wait else msg_id
+        return msg_id, waiter
+
+    async def execute(self, cell_id, code, *, wait=False, allow_stdin=False, task_id=None, panel_id=None, version=None):
+        if version is not None:
+            return await self.execute_managed(
+                cell_id, code, allow_stdin=allow_stdin, task_id=task_id, panel_id=panel_id, version=version
+            )
+        client = await self.running_client()
+        msg_id = client.execute(code, allow_stdin=allow_stdin, stop_on_error=True)
+        waiter = asyncio.get_running_loop().create_future() if wait else None
+        self.cells[msg_id] = {
+            "cell": cell_id,
+            "managed": False,
+            "started": False,
+            "interruptRequested": False,
+            "taskId": task_id,
+            "version": None,
+            "panelId": panel_id,
+            "startedAt": int(time.time() * 1000),
+            "preview": code[:PREVIEW],
+            "replied": False,
+            "idle": False,
+            "outputs": [],
+            "waiter": waiter,
+            "status": None,
+            "executionCount": None,
+        }
+        self.broadcast({"type": "accepted", "cell": cell_id, "msgId": msg_id, "source": code})
+        self.set_state("busy")
+        return waiter if wait else msg_id
 
     async def ask(self, panel, kind, request, code, cursor):
         client = await self.running_client()
@@ -792,6 +815,9 @@ class Kernels:
             yield
             return
         task = asyncio.current_task()
+        if task is None:
+            yield
+            return
         session.children.add(task)
         try:
             yield

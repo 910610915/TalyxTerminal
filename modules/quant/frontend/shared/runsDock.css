@@ -1,0 +1,85 @@
+/* Shared docked collapsible & drag-resizable Runs bottom bar for Strategy, Signal, and Allocation.
+   100% --tx-* tokens, zero color literals, zero custom scrollbars, zero non-layout overrides on .tx-* classes. */
+
+.qx-runs-dock-wrap {
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  background: var(--tx-panel);
+  border-top: var(--tx-hairline) solid var(--tx-line-2);
+}
+
+.qx-runsdock {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.qx-runsdock-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-2);
+  min-height: 34px;
+  padding: 0 var(--tx-space-2) 0 var(--tx-space-3);
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+}
+
+.qx-runsdock-head h3 {
+  margin: 0;
+  font-size: var(--tx-size-sm);
+  font-weight: var(--tx-weight-medium);
+  color: var(--tx-text);
+}
+
+.qx-runsdock-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.qx-runsdock-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.qx-runsdock-table {
+  width: 100%;
+}
+
+.qx-col-tight {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.qx-run-id > span {
+  margin-inline-start: 2px;
+  vertical-align: middle;
+  font-family: var(--tx-font-mono);
+}
+
+.qx-star-btn {
+  vertical-align: middle;
+  padding-inline: 4px;
+}
+
+.qx-run-note-cell {
+  max-width: 220px;
+}
+
+.qx-run-note-trigger {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  justify-content: flex-start;
+}
+
+.qx-run-actions {
+  width: 32px;
+  text-align: right;
+}

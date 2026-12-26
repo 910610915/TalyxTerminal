@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ModuleContext } from "@talyx/sdk";
 import { panelCall } from "../panel/data";
 import { intradaySparkPointsOf, intradayXFractions } from "./charts";
-import { BoardDetailModeContext, resolveDetailQuote, scheduleBoardDetailFetch } from "./Detail";
+import { BoardDetailModeContext, buildDownloadTarget, resolveDetailQuote, scheduleBoardDetailFetch } from "./Detail";
 
 describe("board Detail rapid-switch debounce, AbortSignal cancellation, and quote coherence", () => {
   it("panelCall forwards AbortSignal and rejects immediately when aborted mid-flight", async () => {
@@ -143,5 +143,19 @@ describe("board Detail rapid-switch debounce, AbortSignal cancellation, and quot
     expect(mapped.fracs).toHaveLength(0);
     // BoardDetailModeContext defaults to null (panel-scoped, no shared module-global lastMode).
     expect(BoardDetailModeContext).toBeDefined();
+  });
+
+  it("routes TW instruments to market='tw' in buildDownloadTarget with or without explicit venue", () => {
+    const byMarketOnly = buildDownloadTarget(
+      { symbol: "2330.TW", code: "2330.TW", name: "台積電", market: "TW", dp: 2, last: 1080, pct: 1.5 },
+      "equity",
+    );
+    expect(byMarketOnly).toMatchObject({ market: "tw", venue: "TW", symbol: "2330.TW", label: "2330.TW · 台積電" });
+
+    const byVenue = buildDownloadTarget(
+      { instrumentId: "vi2_tw_6488", symbol: "6488.TWO", code: "6488.TWO", name: "環球晶", market: "TW", venue: "TW", dp: 2, last: 516, pct: 3.2 },
+      "equity",
+    );
+    expect(byVenue).toMatchObject({ instrumentId: "vi2_tw_6488", market: "tw", venue: "TW", symbol: "6488.TWO" });
   });
 });

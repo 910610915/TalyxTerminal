@@ -143,7 +143,10 @@ def handlers(source) -> dict:
         }
 
     async def research(value, _ctx):
-        rows = await source.research(value["sourceId"], _target_from_wire(value["target"]), value["kind"])
+        from ..financials_norm import ResearchPayload
+
+        returned = await source.research(value["sourceId"], _target_from_wire(value["target"]), value["kind"])
+        rows = returned.rows if isinstance(returned, ResearchPayload) else returned
         return {"rows": rows}
 
     async def configure(value, _ctx):

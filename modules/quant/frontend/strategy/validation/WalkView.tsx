@@ -1,9 +1,11 @@
 /* Walk-Forward view: Anchored/Rolling OOS stitched equity + neutral efficiency & handoff close costs + windows table. */
 import { t } from "../../i18n";
-import { TxKeyNumbers } from "@talyx/sdk";
+import { TxButton, TxKeyNumbers } from "@talyx/sdk";
 import { TxRegionHead } from "../../ui";
+import type { VerifyOnTicksResult } from "../api";
 import { Fig } from "./Fig";
 import { METRIC_LABEL, axisLabel, cls, monthYear, nf, sgnPc, valueText } from "./format";
+import { VerifyTicksComparison } from "./SweepView";
 import type { SweepDetail, Walk, WalkWindow } from "./types";
 
 export const pickedText = (window: WalkWindow) => window.kept ? t("none traded") : nf(window.sharpePicked, 2);
@@ -28,12 +30,29 @@ export function walkNumbers(walk: Walk) {
 }
 
 export function walkUnitShort(unit?: Walk["unit"]): string {
+  if (unit === "hour") return t.c("unit", "h");
   if (unit === "day") return t.c("unit", "d");
   if (unit === "week") return t.c("unit", "wk");
   return t.c("unit", "mo");
 }
 
-export function WalkView({detail}: {detail: SweepDetail}) {
+export interface WalkViewProps {
+  detail: SweepDetail;
+  verifying?: boolean;
+  tickVerification?: VerifyOnTicksResult | null;
+  canVerifyTicks?: boolean;
+  verifyTicksDisabledReason?: string | null;
+  onVerifyTicks?(): void;
+}
+
+export function WalkView({
+  detail,
+  verifying = false,
+  tickVerification = null,
+  canVerifyTicks = true,
+  verifyTicksDisabledReason,
+  onVerifyTicks,
+}: WalkViewProps) {
   const walk = detail.walk;
   if (!walk || walk.windows.length === 0) {
     return <p className="sv-why" role="status">{t("This walk-forward has no windows yet")}</p>;
@@ -66,7 +85,22 @@ export function WalkView({detail}: {detail: SweepDetail}) {
         trade: walk.testLength ?? walk.trade,
         unit: unitShort,
       })}
-    />
+    >
+      {onVerifyTicks && (
+        <TxButton
+          size="sm"
+          variant="quiet"
+          loading={verifying}
+          disabled={!canVerifyTicks || verifying}
+          title={!canVerifyTicks ? (verifyTicksDisabledReason ?? undefined) : t("Re-run out-of-sample walk-forward on real ticks without overwriting the bar report")}
+          onClick={onVerifyTicks}
+        >
+          {t("Verify on real ticks")}
+        </TxButton>
+      )}
+    </TxRegionHead>
+    {verifying && <p className="sv-dsr-note" role="status">{t("Verifying on real ticks…")}</p>}
+    {tickVerification && <VerifyTicksComparison result={tickVerification} />}
     <Fig fig={detail.figures.walk} label={t("Walk-forward equity")} />
     <TxRegionHead title={t("Windows")} sub={String(walk.windows.length)} />
     <div className="sv-tablebox">

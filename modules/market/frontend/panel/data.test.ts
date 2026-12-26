@@ -154,4 +154,27 @@ describe("the panel's calls to Market's public actions", () => {
     const { ctx } = context([{ state: "failed", sequence: 1, error: { code: "invalid_input", message: "No folder" } }]);
     await expect(marketCall(ctx, "export", {} as never)).rejects.toEqual({ code: "invalid_input", message: "No folder" });
   });
+
+  it("cancels the active backend task via platform.tasks.cancel when AbortSignal aborts (M-01)", async () => {
+    const cancelledIds: string[] = [];
+    const call = vi.fn(async (name: string, input: Record<string, unknown>) => {
+      if (name === "market.fetch") return { taskId: "paid-task-42" };
+      if (name === "platform.tasks.get") return { state: "running" };
+      if (name === "platform.tasks.cancel") {
+        cancelledIds.push(String(input.taskId));
+        return { cancelled: true };
+      }
+      return {};
+    });
+    const ctx = { actions: { call } } as unknown as ModuleContext;
+    const ac = new AbortController();
+    const promise = marketCall(ctx, "fetch", { symbols: ["US:AAPL"], billing: "paid" } as never, ac.signal);
+    // Let market.fetch + initial tasks.get resolve so we enter the abortable sleep
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    ac.abort();
+    await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelledIds).toEqual(["paid-task-42"]);
+  });
 });

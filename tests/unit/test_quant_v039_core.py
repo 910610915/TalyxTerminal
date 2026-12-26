@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 from talyx_sdk import ContractError
 
+from modules.market.backend.sources.precious import precious_fx_terms
 from modules.quant.backend import (
     allocation_runs,
     code_universe,
@@ -47,7 +48,7 @@ from modules.quant.native.strategy_engine.market_data import build_market_data
 from modules.quant.native.strategy_engine.report import build_report
 from modules.quant.native.strategy_engine.rules import (
     cfd_spec_from_terms,
-    fx_default_spec,
+    fx_spec_from_terms,
 )
 from modules.quant.native.strategy_engine.sweep import _compute_walk_windows, run_walk_forward
 from modules.quant.native.strategy_engine.types import (
@@ -75,12 +76,19 @@ def _daily_ns(start: date, n: int, *, hour_open: int = 14, hour_close: int = 21)
 
 
 def test_c1_stratified_capabilities_admission_pruning_and_prechecks(tmp_path: Path):
-    # Taiwan equity: blocked in Strategy (missing corporate actions), allowed in Signal/Allocation/Notebook/Freeze.
+    # Taiwan equity & ETF: allowed in Strategy and all research workbenches; TW indices still blocked in Strategy.
     tw_rec = {"instrumentId": "tw_2330", "symbol": "2330.TW", "venueId": "TWSE", "assetClass": "equity", "currency": "TWD"}
-    assert CAP.workbench_admission(tw_rec, "strategy").allowed is False
-    assert "Taiwan" in CAP.workbench_admission(tw_rec, "strategy").reason
-    for wb in ("freeze", "signal", "allocation", "notebook"):
-        assert CAP.workbench_admission(tw_rec, wb).allowed is True
+    tw_etf = {"instrumentId": "tw_0050", "symbol": "0050.TW", "venueId": "TWSE", "assetClass": "fund", "currency": "TWD"}
+    for rec in (tw_rec, tw_etf):
+        for wb in ("freeze", "signal", "allocation", "notebook", "strategy"):
+            assert CAP.workbench_admission(rec, wb).allowed is True
+    for idx_rec in (
+        {"instrumentId": "tw_twii", "symbol": "^TWII", "venueId": "TW", "assetClass": "index", "currency": "TWD"},
+        {"instrumentId": "tw_tpex", "symbol": "^TPEX", "venueId": "TW", "assetClass": "index", "currency": "TWD"},
+    ):
+        assert CAP.workbench_admission(idx_rec, "strategy").allowed is False
+        assert CAP.workbench_admission(idx_rec, "strategy").code == "index_not_tradable"
+        assert CAP.workbench_admission(idx_rec, "signal").allowed is True
 
     # Indices, Yahoo =F, Yahoo =X, crypto inverse/delivery/options blocked in Strategy.
     blocked_strategy = [
@@ -114,7 +122,7 @@ def test_c1_stratified_capabilities_admission_pruning_and_prechecks(tmp_path: Pa
 
     # On-demand Signal extras: pure price formula does NOT request industry or shares.
     assert set(CAP.required_signal_extras({"mode": "formula", "formula": "CSRank($close / Ref($close, 10) - 1)"})) == set()
-    assert set(CAP.required_signal_extras({"mode": "formula", "formula": "Neutralize($close, $industry, $size)"})) == {"industry", "shares"}
+    assert set(CAP.required_signal_extras({"mode": "formula", "formula": "Neutralize($close, $industry, $size)"})) == {"industry", "shares", "fx"}
 
     # Formula pre-checks warn on missing shares/volume for FX instruments.
     fx_cap_recs = [{"symbol": "FX:EURUSD", "venueId": "FX", "assetClass": "fx", "source": "precious", "currency": "USD"}]
@@ -317,8 +325,8 @@ def test_c2_multi_market_spot_plus_perp_and_multicurrency_fx_parity():
     usdjpy_px = np.linspace(150.0, 155.0, n_fx)
     # FX rate to USD: EURUSD quoted in USD -> 1.0; USDJPY quoted in JPY -> 1 / usdjpy_px USD per JPY.
     fx_rates = np.column_stack([np.ones(n_fx), 1.0 / usdjpy_px])
-    sp_eur = fx_default_spec("FX:EURUSD", currency="USD")
-    sp_jpy = fx_default_spec("FX:USDJPY", currency="JPY")
+    sp_eur = fx_spec_from_terms("FX:EURUSD", precious_fx_terms("EURUSD"), currency="USD")
+    sp_jpy = fx_spec_from_terms("FX:USDJPY", precious_fx_terms("USDJPY"), currency="JPY")
     sp_eur.half_spread_abs = 0.0
     sp_jpy.half_spread_abs = 0.0
     md_pair = build_market_data(
@@ -928,7 +936,7 @@ def test_code_universe_3arg_lookahead_free_and_notebook_inprocess_apis(tmp_path:
 
     persisted_handle = q_nb.RunHandle({"runId": "r_saved", "name": "Saved", "state": "completed"}, {})
     q_nb.show_in_chart(persisted_handle, symbol="US:SPY")
-    assert captured_calls[-2] == ("quant.read_run", {"runId": "r_saved", "part": "chartLayer", "symbol": "US:SPY"})
+    assert captured_calls[-2] == ("quant.read_run", {"runId": "r_saved", "part": "chartLayer", "instrumentId": "US:SPY"})
     assert captured_calls[-1][1]["operation"]["layers"][0]["id"] == "l_persisted"
 
     # notebook_extract resolves constant variables & q.library.read bindings cleanly!
@@ -1198,6 +1206,7 @@ def test_review_mt5_cfd_tick_value_currency_and_margin_currency_conversion():
         symbol="CN:600519.SH", instrument_id="cn_600519", market="CN", currency="CNY",
         timezone="Asia/Shanghai", min_qty=100.0, qty_step=100.0,
         commission_rate=0.0003, commission_min=5.0, stamp_duty_enabled=True,
+        tax_schedule=(("2023-08-28", None, 0.0, 0.0005, None),),
     )
     cn_o, cn_c = _daily_ns(date(2025, 1, 6), 5, hour_open=1, hour_close=7)
     cn_px = np.full((5, 1), 100.0)

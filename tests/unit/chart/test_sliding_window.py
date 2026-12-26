@@ -713,7 +713,7 @@ def test_projected_feed_trims_cleanly_on_base_left_trim_and_reattach_rejects_gap
         assert r_events == ["replaced"]
 
         # Smooth re-attach gap guard: live replace starting AFTER self.columns closeTime[-1] must NOT concatenate across gap.
-        raw._reattaching = True
+        raw.enter_reattaching()
         gap_rows = make_rows(3, start_ms=rows[-1]["time"] + 100 * MINUTE)
         page = {
             "columns": {
@@ -781,7 +781,7 @@ def test_backfill_failed_jump_restores_live_feed_and_in_window_noop(tmp_path):
         # 3. slide_forward returning loaded=0, reattached=True MUST still fire on_replaced.
         raw = flow.feed.raw
         raw.has_more_after = True
-        raw._historical = True
+        raw.enter_historical()
         notified = 0
         raw.listeners.append(SimpleNamespace(on_replaced=lambda _f: nonlocal_inc()))
 
