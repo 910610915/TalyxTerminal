@@ -238,8 +238,8 @@ def test_kernel_launch_path_imports_rust_engine_in_host_and_derived_overlay_env(
 
     # 1) Host .venv subprocess
     host_out = subprocess.check_output(
-        [sys.executable, "-I", "-B", "-c", probe, launch_file, str(QUANT_MODULE)],
-        text=True,
+        [sys.executable, "-I", "-B", "-X", "utf8", "-c", probe, launch_file, str(QUANT_MODULE)],
+        encoding="utf-8",
     ).strip()
     abi_s, hash_s, file_s = host_out.split(" ", 2)
     assert int(abi_s) == build_quant_engine.EXPECTED_ABI_VERSION
@@ -252,8 +252,8 @@ def test_kernel_launch_path_imports_rust_engine_in_host_and_derived_overlay_env(
     overlay_python = overlay_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     assert overlay_python.is_file()
     overlay_out = subprocess.check_output(
-        [str(overlay_python), "-I", "-B", "-c", probe, launch_file, str(QUANT_MODULE)],
-        text=True,
+        [str(overlay_python), "-I", "-B", "-X", "utf8", "-c", probe, launch_file, str(QUANT_MODULE)],
+        encoding="utf-8",
     ).strip()
     abi_o, hash_o, file_o = overlay_out.split(" ", 2)
     assert int(abi_o) == build_quant_engine.EXPECTED_ABI_VERSION
