@@ -33,6 +33,9 @@ def _is_slow_dir(folder: Path, cache: dict[Path, bool]) -> bool:
 
 
 def pytest_configure(config):
+    # On Windows load the compiled _zmq.pyd before Pine installs its Python source import hook.
+    if sys.platform == "win32":
+        import zmq  # noqa: F401
     # Anything that builds the app from defaults lands in a disposable root, never in data/store or user/.
     base = Path(config.option.basetemp) if config.option.basetemp else Path(tempfile.gettempdir()) / "talyx-tests"
     os.environ["TALYX_DATA_DIR"] = str(base.parent / f"{base.name}-default-root")

@@ -295,27 +295,6 @@ class CryptoSource(Source):
             raise MarketError("no_data", t("No quote returned for {symbol}", symbol="BTC/USDT"), source_id=source_id)
         return value
 
-    async def describe(self, source_id: str) -> dict:
-        venue = VENUES[source_id]
-        scope = {"venues": [source_id]}
-        periods = []
-        # Only periods the venue gives (CCXT's list) and cuts on the UTC grid; Market aggregates the others.
-        # Built-in venues use the verified static table so startup never blocks on importing CCXT.
-        offered = _STATIC_TIMEFRAMES.get(source_id) or _TIMEFRAMES.get(source_id)
-        if offered is None:
-            offered = await asyncio.to_thread(_venue_timeframes, source_id)
-        for timeframe in INTRADAY + ("1d",):
-            if timeframe not in offered or timeframe in venue.get("off_grid", ()):
-                continue
-            step = timeframe_nanoseconds(timeframe)
-            if "bars_back" in venue:
-                depth = f"PT{venue['bars_back'] * step // 60_000_000_000}M"
-            else:
-                depth = venue["depth"]
-            periods.append((timeframe, depth, venue["rows"],
-                            {"basisRows": venue["basis_rows"]} if "basis_rows" in venue else {}))
-        files = self.files.get(source_id)
-        rows = files.declare(scope, periods) if files is not None else []
     def rate_limit_scope(self, source_id: str, instrument: dict[str, Any]) -> str:
         if source_id != "binance":
             return "default"

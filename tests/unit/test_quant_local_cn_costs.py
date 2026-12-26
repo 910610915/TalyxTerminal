@@ -39,7 +39,7 @@ def test_cn_cash_only_full_target_respects_lots_fees_and_gap(cash, open_price, e
     eng = ClockEngine(md, Full(), EngineConfig(initial_capital=cash, currency="CNY", shorting="off", fill_mode="nextOpen"))
     result = eng.run()
     assert eng.cash >= 0
-    assert eng.total_borrow == eng.total_margin_interest == 0
+    assert result.costs["borrow"] == result.costs["marginInterest"] == 0
     assert sum(f.qty for f in result.fills) == expected
     if expected:
         fill = result.fills[0]
@@ -48,3 +48,31 @@ def test_cn_cash_only_full_target_respects_lots_fees_and_gap(cash, open_price, e
         assert eng.cash == pytest.approx(cash - expected*fill.price - 5)
     else:
         assert eng.cash == cash
+
+
+def test_rust_strategy_uses_only_intelligence_visible_during_each_callback():
+    from modules.quant import talyx_quant as q
+    from modules.quant.native.strategy_engine.context import StrategyContext
+
+    starts = np.array([1704159000, 1704245400], dtype=np.int64) * 10**9
+    closes = starts + 19800 * 10**9
+    px = np.array([[10.0], [10.1]])
+    symbol = "000425.SZ"
+    spec = InstrumentSpec(symbol=symbol, market="CN", currency="CNY", timezone="Asia/Shanghai", calendar_id="XSHG")
+    md = build_market_data(specs=[spec], open_times_ns=starts, close_times_ns=closes,
+                           raw_open=px, raw_high=px, raw_low=px, raw_close=px, raw_volume=np.full_like(px, 1000000.))
+    md.intelligence = {symbol: [
+        {"kind": "filings", "key": "v", "availableAt": int(instant) // 10**6, "row": {"title": name}}
+        for instant, name in zip(closes, ["initial", "corrected"], strict=True)
+    ]}
+    seen = []
+
+    class Check(Strategy):
+        def on_bars(self, ctx, bars):
+            assert q.intelligence(symbol) == ctx.intelligence(symbol)
+            seen.append(q.intelligence(symbol)[0]["title"])
+
+    previous = StrategyContext._active.get()
+    ClockEngine(md, Check(), EngineConfig(initial_capital=100000, currency="CNY", shorting="off")).run()
+    assert seen == ["initial", "corrected"]
+    assert StrategyContext._active.get() is previous

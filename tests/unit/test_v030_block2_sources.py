@@ -523,6 +523,18 @@ def test_tardis_never_sends_head_and_gate_ob_and_funding_intervals(tmp_path):
                                    b"binance,BTCUSDT,1793491200000000,1793491200000000,1,buy,70000.0,2.5\n")
             return 200, csv_gz, {}
 
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def fake_stream(source_id, url, **kwargs):
+            status, payload, headers = await fake_request(source_id, url, **kwargs)
+
+            async def chunks():
+                yield payload
+
+            yield status, headers, chunks()
+
+        market.egress.stream = fake_stream
         market.egress.request = fake_request
         from vocabulary.instruments import MarketInstrument
         rec = MarketInstrument(

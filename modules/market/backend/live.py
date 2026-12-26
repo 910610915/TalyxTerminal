@@ -41,7 +41,7 @@ from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bar_gaps, bars, calendars
-from .common import DAY_NS, MarketError, now_ns
+from .common import DAY_NS, NS, MarketError, now_ns
 from .data import WINDOW_FILL_LIMIT, Fill, Plan
 from .live_parts import (
     APPEND_BYTES as APPEND_BYTES,
@@ -1230,12 +1230,6 @@ class TencentUpstream(Upstream):
                 if await self._handle_run_error(exc, attempt):
                     return
                 attempt += 1
-
-
-def _same_rows(a: bars.Columns, b: bars.Columns) -> bool:
-    if not b or bars.length(a) != bars.length(b) or not np.array_equal(a["time"], b["time"]):
-        return False
-    return all(np.array_equal(a[name], b[name], equal_nan=True) for name in bars.BAR_COLUMNS[2:])
 
 
 # ── the manager ────────────────────────────────────────────────────────────

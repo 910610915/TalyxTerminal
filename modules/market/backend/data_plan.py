@@ -381,14 +381,19 @@ class Planner:
             return sid, cand_period
         return None
 
-    def source_for(self, instrument: dict, kind: str, timeframe: str | None, key: SeriesKey | None) -> str | None:
-        """The series keeps the source holding its rows (unless disabled: offline read-only); else best ranked."""
+    def _history_sources(self, instrument: dict, kind: str, timeframe: str | None) -> list[tuple[str, dict]]:
+        """Prefer Baostock for fresh mainland daily bars, without overriding pinned or cached sources."""
         ranked = self.registry.rank(instrument, kind, timeframe)
-        best = ranked[0][0] if ranked else None
         if (kind == "bars" and timeframe == "1d" and instrument.get("venueId") == "CN"
                 and instrument.get("assetClass") == "equity" and instrument["symbol"].endswith((".SH", ".SZ"))
-                and best in ("sina", "yfinance") and any(source == "baostock" for source, _ in ranked)):
-            best = "baostock"
+                and ranked and ranked[0][0] in ("sina", "yfinance")):
+            return sorted(ranked, key=lambda item: item[0] != "baostock")
+        return ranked
+
+    def source_for(self, instrument: dict, kind: str, timeframe: str | None, key: SeriesKey | None) -> str | None:
+        """The series keeps the source holding its rows (unless disabled: offline read-only); else best ranked."""
+        ranked = self._history_sources(instrument, kind, timeframe)
+        best = ranked[0][0] if ranked else None
         if key is not None:
             pointer = self.store.pointer(key)
             if pointer and pointer.get("source") and pointer["parts"]:
@@ -578,7 +583,7 @@ class Planner:
             target_tf = None
         key = self._key(instrument, series, target_tf, environment)
         pointer = self.store.pointer(key)
-        ranked = self.registry.rank(instrument, kind, target_tf)
+        ranked = self._history_sources(instrument, kind, target_tf)
         if pointer and pointer.get("source") and pointer["parts"] and not replace_source:
             ptr_src = pointer["source"]
             if self.is_disabled_source(ptr_src):
@@ -622,7 +627,7 @@ class Planner:
     ) -> FetchPlan | None:
         key = self._key(instrument, series, "1d", environment)
         pointer = self.store.pointer(key)
-        ranked = self.registry.rank(instrument, kind, "1d")
+        ranked = self._history_sources(instrument, kind, "1d")
         if pointer and pointer.get("source") and pointer["parts"] and not replace_source:
             ptr_src = pointer["source"]
             if self.is_disabled_source(ptr_src):
