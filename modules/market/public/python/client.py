@@ -78,6 +78,10 @@ class MarketClient:
         """Build footprint cluster bars (price levels, buy/sell volume, POC, Delta, diagonal imbalances and continuous Returns the result."""
         return await self.ctx.call("market.read_footprint", input, workspace=workspace)
 
+    async def read_fundamental_view(self, input: dict, *, workspace: str | None = None) -> Any:
+        """A-share financials for one period (latest by default). Stored only unless fill=await. Returns the result."""
+        return await self.ctx.call("market.read_fundamental_view", input, workspace=workspace)
+
     async def read_fundamentals(self, input: dict, *, workspace: str | None = None) -> Any:
         """A-share fundamentals, latest eight periods. For replay supply timezone-aware asOf (offline only). Returns the result."""
         return await self.ctx.call("market.read_fundamentals", input, workspace=workspace)

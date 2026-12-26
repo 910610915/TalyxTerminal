@@ -130,6 +130,8 @@ class Ledger:
         ]:
             if self.facts.keys() & set(topics):
                 selected[key] = b[key]
+        if "finance" in selected and b.get("财报拆解"):
+            selected["财报拆解"] = b["财报拆解"]
         if "flow" in self.facts:
             selected["flow"] = b["intelligence"]["basis"]
         if "news" in self.facts:

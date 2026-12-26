@@ -878,6 +878,19 @@ async def read_fundamentals(input: inputs.FundamentalsQuery, call: Call) -> outp
     return await market.fundamentals.read(input.symbol, input.asOf)
 
 
+@module.action("read_fundamental_view", effects=["read"], examples=[{"symbol": "000425.SZ"}])
+async def read_fundamental_view(input: inputs.FundamentalViewQuery, call: Call) -> outputs.FundamentalView:
+    """A-share financials for one period (latest by default). Stored only unless fill=await.
+    Standard rows keep native units. cn.* extensions use CNY, CNY/shares and decimal ratios.
+    YTD means cumulative, FQ single quarter, TTM trailing year, MRQ period end.
+    asOf is offline and strict unless statutory_lag is explicitly allowed. knownAt is ns;
+    firstSeenMs gates the locally observed statement. Check issues before comparing.
+    Optional valuation uses the last completed daily close at asOf, independent of periodEnd."""
+    from .fundamental_view import read_view
+
+    return await read_view(market, input)
+
+
 @module.action("read_fundamentals_archive", effects=["read"], examples=[{"symbols": ["000425.SZ"]}])
 async def read_fundamentals_archive(input: inputs.IntelligenceArchive, call: Call) -> outputs.FundamentalsArchivePage:
     """Freeze local statement revisions without network access. Pin through across pages."""

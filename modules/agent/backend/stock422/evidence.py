@@ -23,6 +23,7 @@ class Evidence:
         self.call = call
         self.symbol = symbol
         self.run_id = run_id
+        self.report = None
         self.extra = {}
         self.done = set()
         self.sections = {}
@@ -95,6 +96,10 @@ class Evidence:
                         if rows:self.b["intelligence"][key]=rows
                     except Exception:
                         self.context[key] = "市场背景数据暂不可用，本次分析未引用该栏目"
+                elif key == "reports":
+                    from .verified import load_report
+
+                    await load_report(self)
                 elif key == "intel":
                     await self.intel(topics)
                 else:

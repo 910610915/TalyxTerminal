@@ -228,6 +228,10 @@ read_footprint: {
 input: ReadFootprint
 output: FootprintResult
 }
+read_fundamental_view: {
+input: FundamentalViewQuery
+output: FundamentalView
+}
 read_fundamentals: {
 input: FundamentalsQuery
 output: FundamentalsResult
@@ -1557,6 +1561,60 @@ totalVolume: number
 delta: number
 buyImbalance: boolean
 sellImbalance: boolean
+}
+export interface FundamentalViewQuery {
+symbol: string
+asOf?: (string | null)
+periodEnd?: (string | null)
+pitMode?: (("strict" | "statutory_lag") | null)
+fill?: ("none" | "await")
+includeValuation?: boolean
+}
+export interface FundamentalView {
+symbol: string
+asOfNs: string
+pitMode: ("strict" | "statutory_lag")
+periodEnd: (string | null)
+recentPeriods: string[]
+standardSource: (string | null)
+filingDateMode: (string | null)
+summaryStatus: string
+summarySource: (string | null)
+reportedDate: (string | null)
+updatedDate: (string | null)
+firstSeenMs: (number | null)
+standard: ViewMetric[]
+extensions: ViewMetric[]
+checks: FieldComparison[]
+valuation: (ViewValuation | null)
+issues: string[]
+}
+export interface ViewMetric {
+metric: string
+periodEnd: string
+periodKind: string
+value: string
+knownAt: string
+currency: (string | null)
+unit: string
+revision: number
+scope: ("standard" | "extension")
+}
+export interface FieldComparison {
+metric: string
+extension: string
+delta: string
+result: ("equal" | "native_precision" | "within_tolerance" | "conflict")
+tolerance: string
+match: boolean
+}
+export interface ViewValuation {
+close: number
+closeTime: string
+asOf: string
+values: {
+[k: string]: (number | null)
+}
 }
 export interface FundamentalsQuery {
 symbol: string
@@ -2994,7 +3052,7 @@ default?: (string | number | boolean | null)
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_fundamentals", "read_fundamentals_archive", "read_intelligence", "read_intelligence_archive", "read_intelligence_page", "read_monitor_snapshot", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_fundamental_view", "read_fundamentals", "read_fundamentals_archive", "read_intelligence", "read_intelligence_archive", "read_intelligence_page", "read_monitor_snapshot", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

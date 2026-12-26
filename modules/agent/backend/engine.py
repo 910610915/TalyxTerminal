@@ -73,7 +73,7 @@ class ConversationEngine:
         self.service.output_reserves[turn["childRunId"] if "childRunId" in turn else turn["id"]] = reserve
         return reserve
 
-    async def assemble(self, turn, conversation, lease, reserve):
+    async def assemble(self, turn, conversation, lease, reserve, *, stock_reviews=None):
         service = self.service
         thread = turn["childRunId"] if "childRunId" in turn else service.history.thread(conversation["id"])
         window = lease.resolved["contextWindow"]
@@ -115,7 +115,7 @@ class ConversationEngine:
         if not bot and "market.read_monitor_snapshot" in executor.tools:
             try:
                 from .stock422.integration import register
-                stock_tools, guide = register(service, turn, conversation, executor, lease)
+                stock_tools, guide = register(service, turn, conversation, executor, lease, capture=stock_reviews)
                 if stock_tools:
                     from .stock422.direct import SingleStock
                     middleware.append(SingleStock(turn, executor, stock_tools[0]))
@@ -145,7 +145,8 @@ class ConversationEngine:
                     turn = {**service.store.turn(turn["id"]), "preCheckpointId": pre_checkpoint}
                     with service.store.transaction():
                         service.store.save_turn(turn)
-            graph, config, projection, review = await self.assemble(turn, conversation, lease, reserve)
+            stock_reviews = []
+            graph, config, projection, review = await self.assemble(turn, conversation, lease, reserve, stock_reviews=stock_reviews)
             if resume:
                 decisions = Reviews.decisions(service.store, service.store.turn(turn["id"]))
                 if not decisions:
@@ -201,7 +202,14 @@ class ConversationEngine:
                 projected = projection.completed.get(final.id)
                 if projected is None:
                     projected = project_message(final)
-                references = await service.references.answer(turn, projected["text"], [
+                answer_text = projected["text"]
+                # If the native Agent rewrote a single stock tool answer, check its final text too.
+                if (len(stock_reviews) == 1 and len(result["messages"]) >= 2
+                        and getattr(result["messages"][-2], "name", None) == "talyx_stock_research"):
+                    from .stock422.verified import review_answer
+                    question, evidence = stock_reviews[0]
+                    answer_text, _ = review_answer(question, evidence, answer_text)
+                references = await service.references.answer(turn, answer_text, [
                     source for item in [*projection.completed.values(), projected] for source in item["sources"]])
                 if conversation.get("planMode"):
                     service.runtime_card(turn, {"id": "plan_" + turn["id"], "type": "plan",

@@ -590,6 +590,24 @@
     "not_found"
    ]
   },
+  "read_fundamental_view": {
+   "description": "A-share financials for one period (latest by default). Stored only unless fill=await.\nStandard rows keep native units. cn.* extensions use CNY, CNY/shares and decimal ratios.\nYTD means cumulative, FQ single quarter, TTM trailing year, MRQ period end.\nasOf is offline and strict unless statutory_lag is explicitly allowed. knownAt is ns;\nfirstSeenMs gates the locally observed statement. Check issues before comparing.\nOptional valuation uses the last completed daily close at asOf, independent of periodEnd.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/FundamentalViewQuery"
+   },
+   "output": {
+    "$ref": "#/$defs/FundamentalView"
+   },
+   "examples": [
+    {
+     "symbol": "000425.SZ"
+    }
+   ]
+  },
   "read_fundamentals": {
    "description": "A-share fundamentals, latest eight periods. For replay supply timezone-aware asOf (offline only).\nCNY year-to-date total operating revenue, parent profit, parent profit excluding nonrecurring items\nand operating cash flow. Assets, liabilities and equity are period-end balances. EPS, book value\nand cash flow per share in CNY/share. YoY, weighted ROE, margin and debt ratio in percent,\ncurrentRatio in multiples. YoY uses change divided by absolute prior-year value from the same\nsnapshot. vendor*YoY preserves provider percentages. availableAt is first local observation in Unix ms.\nCheck status and gaps.",
    "effects": [
@@ -5367,6 +5385,51 @@
    "title": "FetchResult",
    "type": "object"
   },
+  "FieldComparison": {
+   "additionalProperties": false,
+   "properties": {
+    "metric": {
+     "title": "Metric",
+     "type": "string"
+    },
+    "extension": {
+     "title": "Extension",
+     "type": "string"
+    },
+    "delta": {
+     "title": "Delta",
+     "type": "string"
+    },
+    "result": {
+     "enum": [
+      "equal",
+      "native_precision",
+      "within_tolerance",
+      "conflict"
+     ],
+     "title": "Result",
+     "type": "string"
+    },
+    "tolerance": {
+     "title": "Tolerance",
+     "type": "string"
+    },
+    "match": {
+     "title": "Match",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "metric",
+    "extension",
+    "delta",
+    "result",
+    "tolerance",
+    "match"
+   ],
+   "title": "FieldComparison",
+   "type": "object"
+  },
   "File": {
    "additionalProperties": false,
    "properties": {
@@ -6402,6 +6465,245 @@
     "row"
    ],
    "title": "FundamentalVersion",
+   "type": "object"
+  },
+  "FundamentalView": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "title": "Symbol",
+     "type": "string"
+    },
+    "asOfNs": {
+     "title": "Asofns",
+     "type": "string"
+    },
+    "pitMode": {
+     "enum": [
+      "strict",
+      "statutory_lag"
+     ],
+     "title": "Pitmode",
+     "type": "string"
+    },
+    "periodEnd": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Periodend"
+    },
+    "recentPeriods": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Recentperiods",
+     "type": "array"
+    },
+    "standardSource": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Standardsource"
+    },
+    "filingDateMode": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Filingdatemode"
+    },
+    "summaryStatus": {
+     "title": "Summarystatus",
+     "type": "string"
+    },
+    "summarySource": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Summarysource"
+    },
+    "reportedDate": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Reporteddate"
+    },
+    "updatedDate": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Updateddate"
+    },
+    "firstSeenMs": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Firstseenms"
+    },
+    "standard": {
+     "items": {
+      "$ref": "#/$defs/ViewMetric"
+     },
+     "title": "Standard",
+     "type": "array"
+    },
+    "extensions": {
+     "items": {
+      "$ref": "#/$defs/ViewMetric"
+     },
+     "title": "Extensions",
+     "type": "array"
+    },
+    "checks": {
+     "items": {
+      "$ref": "#/$defs/FieldComparison"
+     },
+     "title": "Checks",
+     "type": "array"
+    },
+    "valuation": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/ViewValuation"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "issues": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Issues",
+     "type": "array"
+    }
+   },
+   "required": [
+    "symbol",
+    "asOfNs",
+    "pitMode",
+    "periodEnd",
+    "recentPeriods",
+    "standardSource",
+    "filingDateMode",
+    "summaryStatus",
+    "summarySource",
+    "reportedDate",
+    "updatedDate",
+    "firstSeenMs",
+    "standard",
+    "extensions",
+    "checks",
+    "valuation",
+    "issues"
+   ],
+   "title": "FundamentalView",
+   "type": "object"
+  },
+  "FundamentalViewQuery": {
+   "additionalProperties": false,
+   "properties": {
+    "symbol": {
+     "pattern": "^[0-9]{6}\\.(SZ|SH|BJ)$",
+     "title": "Symbol",
+     "type": "string"
+    },
+    "asOf": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(Z|[+-]\\d{2}:\\d{2})$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Asof"
+    },
+    "periodEnd": {
+     "anyOf": [
+      {
+       "pattern": "^\\d{4}-(03-31|06-30|09-30|12-31)$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Periodend"
+    },
+    "pitMode": {
+     "anyOf": [
+      {
+       "enum": [
+        "strict",
+        "statutory_lag"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Pitmode"
+    },
+    "fill": {
+     "default": "none",
+     "enum": [
+      "none",
+      "await"
+     ],
+     "title": "Fill",
+     "type": "string"
+    },
+    "includeValuation": {
+     "default": false,
+     "title": "Includevaluation",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "symbol"
+   ],
+   "title": "FundamentalViewQuery",
    "type": "object"
   },
   "FundamentalsArchivePage": {
@@ -16324,6 +16626,110 @@
    "maxLength": 64,
    "minLength": 1,
    "type": "string"
+  },
+  "ViewMetric": {
+   "additionalProperties": false,
+   "properties": {
+    "metric": {
+     "title": "Metric",
+     "type": "string"
+    },
+    "periodEnd": {
+     "title": "Periodend",
+     "type": "string"
+    },
+    "periodKind": {
+     "title": "Periodkind",
+     "type": "string"
+    },
+    "value": {
+     "title": "Value",
+     "type": "string"
+    },
+    "knownAt": {
+     "title": "Knownat",
+     "type": "string"
+    },
+    "currency": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Currency"
+    },
+    "unit": {
+     "title": "Unit",
+     "type": "string"
+    },
+    "revision": {
+     "title": "Revision",
+     "type": "integer"
+    },
+    "scope": {
+     "enum": [
+      "standard",
+      "extension"
+     ],
+     "title": "Scope",
+     "type": "string"
+    }
+   },
+   "required": [
+    "metric",
+    "periodEnd",
+    "periodKind",
+    "value",
+    "knownAt",
+    "currency",
+    "unit",
+    "revision",
+    "scope"
+   ],
+   "title": "ViewMetric",
+   "type": "object"
+  },
+  "ViewValuation": {
+   "additionalProperties": false,
+   "properties": {
+    "close": {
+     "title": "Close",
+     "type": "number"
+    },
+    "closeTime": {
+     "title": "Closetime",
+     "type": "string"
+    },
+    "asOf": {
+     "title": "Asof",
+     "type": "string"
+    },
+    "values": {
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "type": "number"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "title": "Values",
+     "type": "object"
+    }
+   },
+   "required": [
+    "close",
+    "closeTime",
+    "asOf",
+    "values"
+   ],
+   "title": "ViewValuation",
+   "type": "object"
   },
   "WatchWindow": {
    "additionalProperties": false,

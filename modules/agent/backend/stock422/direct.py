@@ -8,17 +8,19 @@ from langchain.agents.middleware import AgentMiddleware, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 
 from ..tools import TOOL_CALL
+from .verified import report_question
 
 
 def direct(q):
+    route = re.sub(r"20\d\d年", "", q) if report_question(q) else q
     if len(q) > 500 or re.search(
         r"不要|不用|技能|skill|禁止|原版|联网|搜网页|生成|编程|代码实现|画图|打开|创建|编写|下单|执行|运行回测|买入|卖出|设置|添加|修改|持仓建议|历史|昨天|昨日|上周|去年|季度报表|20\d\d[-年/]|截至|截止到|发给|行业对比|美股|港股|基金|指数|ETF|[A-Za-z]+:|/[\w-]+",
-        q,
+        route,
         re.I,
     ):
         return
     if not re.search(
-        "热榜|人气榜|飙升榜|炸板|涨停|开板|所属概念|异动|波动|盯盘|资金|新闻|公告|财报|现金|利润|扣非|营收|量价|五分钟|行情|涨跌|涨幅|跌幅|流入|流出|差多少股|差几股|平仓|胜率|因子排名|放量|主力|股价|动量排名",
+        "热榜|人气榜|飙升榜|炸板|涨停|开板|所属概念|异动|波动|盯盘|资金|新闻|公告|财报|半年报|三季报|收盘价|昨收价|现金|利润|扣非|营收|量价|五分钟|行情|涨跌|涨幅|跌幅|流入|流出|差多少股|差几股|平仓|胜率|因子排名|放量|主力|股价|动量排名",
         q,
     ):
         return
@@ -102,6 +104,8 @@ class SingleStock(AgentMiddleware):
                         step.update(state="completed")
                         step["details"]["result"] = raw[:2000]
                         notes = " · ".join(str(v) for v in data.get("basis", {}).values())
+                        if data.get("mode") == "单项核对":
+                            notes = ""
                         text = data["answer"] + ("\n\n" + notes if notes else "")
                         return ModelResponse(result=[AIMessage(content=text)])
                     step.update(state="failed")

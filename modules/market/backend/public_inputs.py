@@ -33,6 +33,19 @@ class FundamentalsQuery(Model):
     asOf: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$")] | None = None
 
 
+class FundamentalViewQuery(FundamentalsQuery):
+    periodEnd: Annotated[str, Field(pattern=r"^\d{4}-(03-31|06-30|09-30|12-31)$")] | None = None
+    pitMode: Literal["strict", "statutory_lag"] | None = None
+    fill: Literal["none", "await"] = "none"
+    includeValuation: bool = False
+
+    @model_validator(mode="after")
+    def historical_is_offline(self) -> Self:
+        if self.asOf and self.fill != "none":
+            raise ValueError("Historical reads cannot request a refresh")
+        return self
+
+
 class IntelligenceQuery(Model):
     marketFunds: bool = False
     symbol: Annotated[str, Field(pattern=r"^[0-9]{6}\.(SZ|SH|BJ)$")] | None = None

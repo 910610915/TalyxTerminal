@@ -1,3 +1,4 @@
+import {StatementBrief} from "./StatementBrief";
 import { TxInput } from "@talyx/sdk";
 import {useEffect,useId,useRef,useState} from "react";
 import {TxButton,TxIcon,type Json,type ModuleContext} from "@talyx/sdk";
@@ -215,6 +216,7 @@ export function FundTracker(props:Props){
       <small>主力净额按各股所示交易时间统计，新浪盘中数据为估算。每日净额图按单股独立缩放。缺失值显示为 —。</small>
       <div className="mi" key={active.symbol}>
         <header className="mi-stock-head"><b>{active.name?active.name+" · ":""}{active.symbol}</b></header>
+        <StatementBrief ctx={ctx} symbol={active.symbol}/>
         {snap?.sections?<FlowBoard sections={snap.sections}/>:<p role="status">{snap?.error??"正在读取资金…"}</p>}
         <Increases ctx={ctx} symbol={active.symbol}/>
       </div>

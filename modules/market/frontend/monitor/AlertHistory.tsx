@@ -1,3 +1,4 @@
+import {StatementBrief} from "../StatementBrief";
 import { useState } from "react";
 import { AlertEvidence } from "./AlertEvidence";
 import { type ModuleContext, TxButton, TxInspector, TxSegmented } from "@talyx/sdk";
@@ -42,6 +43,7 @@ export function AlertHistory({ctx, events, stocks, visible, close, focus}: {
         </TxButton>
         {open && <div className="mn-detail">
           {e.level != null && <AlertEvidence ctx={ctx} event={e}/>}
+          {e.level != null && Number.isFinite(e.time) && e.time>0 && e.time<=Date.now() && <StatementBrief ctx={ctx} symbol={e.symbol} asOf={new Date(e.time).toISOString()}/>}
           {info ? <>
             <small className="mn-context">同期市场与消息</small>
             <b>{info.verdict}</b>

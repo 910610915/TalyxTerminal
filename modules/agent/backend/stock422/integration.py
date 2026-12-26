@@ -15,6 +15,7 @@ from .direct import direct as direct_request
 from .evidence import Evidence
 from .planner import DESCRIPTIONS, TOOLS
 from .release422 import research
+from .verified import report_question, review_answer, short_answer, short_field
 
 log = logging.getLogger(__name__)
 PROMPT = """
@@ -68,24 +69,43 @@ def decode(answer):
     return obj
 
 
-async def analyze(question, symbol, run_id, call, ask):
+async def analyze(question, symbol, run_id, call, ask, *, capture=None):
     d = Evidence(symbol, run_id, call, market_context=True)
-    result = await research(
-        question, symbol, d.today, d.b, list(TOOLS), d.extra.__getitem__, ask, HEADER, d.load
-    )
+    field = short_field(question) if not run_id else None
+    if field:
+        result = await short_answer(question, d, field, ask)
+        if not result:
+            return {"fallback": "缺少指定时点或字段，请按原版工具核实，不能用最新数据替代。"}
+    else:
+        result = await research(
+            question, symbol, d.today, d.b, list(TOOLS), d.extra.__getitem__, ask, HEADER, d.load
+        )
+    if result.get("source_issue"):
+        answer = result["text"]
+        audit = dict(status="needs_review", reason=result["source_issue"])
+    else:
+        answer, audit = review_answer(question, d, result["text"])
+    if capture is not None and not result.get("source_issue"):
+        capture.append((question, d))
+    log.info("Stock review v1.2.1 %s status=%s report=%s", symbol, audit["status"],
+             "integrated" if d.b.get("财报拆解") else "summary" if d.report else "none")
     skills = result["plan"].get("skills", [])
     response = dict(
         version="4.2.2",
         symbol=symbol,
         name=d.b["name"],
         mode=result["mode"],
-        answer=result["text"],
+        answer=answer,
+        verification={"version":"1.2.1","status":audit["status"],"period":audit.get("binding",{}).get("period"),
+                      "reason":audit.get("reason"),"verified":audit.get("verified",False)},
         skills=[{"id": k, "title": DESCRIPTIONS[k]} for k in skills],
         basis=d.context,
         facts=result.get("facts", {}),
         missing=result.get("failed", {}),
         evidence=result.get("links", {}),
     )
+    if d.b.get("财报拆解"):
+        response["financialDetails"] = d.b["财报拆解"]
     for key in ("quant", "backtest"):
         if d.b[key].get("state") == "completed":
             response[key] = d.b[key]
@@ -100,7 +120,7 @@ async def analyze(question, symbol, run_id, call, ask):
     return response
 
 
-def register(service, turn, conversation, executor, lease):
+def register(service, turn, conversation, executor, lease, *, capture=None):
     if not enabled(turn, conversation) or "market.read_monitor_snapshot" not in executor.tools:
         return [], ""
 
@@ -116,7 +136,7 @@ def register(service, turn, conversation, executor, lease):
             question = str(context)[:450] + "\n用户补充，以这句为准：" + question
         if re.search(
             r"截至|截止到|去年|前年|上个月|前天|昨天|昨日|上周|上季度|20\d\d[-年/]", question
-        ):
+        ) and not report_question(question):
             return "指定历史时段需要原版按指定时点读取，请回退原版，不能用最新快照。"
         token = TOOL_CALL.get()
 
@@ -163,7 +183,7 @@ def register(service, turn, conversation, executor, lease):
         try:
             async with asyncio.timeout(120):
                 return json.dumps(
-                    await analyze(question, symbol, runId, invoke, ask),
+                    await analyze(question, symbol, runId, invoke, ask, capture=capture),
                     ensure_ascii=False,
                     allow_nan=False,
                 )

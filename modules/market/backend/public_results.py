@@ -54,6 +54,54 @@ class FundamentalsResult(Model):
     rows: list[FundamentalStatement]
 
 
+class ViewMetric(Model):
+    metric: str
+    periodEnd: str
+    periodKind: str
+    value: str
+    knownAt: str
+    currency: str | None
+    unit: str
+    revision: int
+    scope: Literal["standard", "extension"]
+
+
+class FieldComparison(Model):
+    metric: str
+    extension: str
+    delta: str
+    result: Literal["equal", "native_precision", "within_tolerance", "conflict"]
+    tolerance: str
+    match: bool
+
+
+class ViewValuation(Model):
+    close: float
+    closeTime: str
+    asOf: str
+    values: dict[str, float | None]
+
+
+class FundamentalView(Model):
+    symbol: str
+    asOfNs: str
+    pitMode: Literal["strict", "statutory_lag"]
+    periodEnd: str | None
+    recentPeriods: list[str]
+    standardSource: str | None
+    filingDateMode: str | None
+    summaryStatus: str
+    summarySource: str | None
+    reportedDate: str | None
+    updatedDate: str | None
+    firstSeenMs: int | None
+    standard: list[ViewMetric]
+    extensions: list[ViewMetric]
+    checks: list[FieldComparison]
+    valuation: ViewValuation | None
+    issues: list[str]
+
+
 class FundamentalVersion(Model):
     symbol: str
     kind: Literal["fundamentals"]

@@ -1,3 +1,4 @@
+import {StatementBrief} from "./StatementBrief";
 import {usePageBack} from "./usePageBack";
 import {EventList} from "./Events22";
 import {useEffect, useState} from "react";
@@ -141,6 +142,7 @@ export function StockIntelligence({ctx,symbol,asOf,view="all",stockName}: {ctx:M
   });
   return <div key={[symbol,asOf,view].join("|")} className={view==="news" ? "mi mi-news-detail" : "mi"}>{view==="all" && <style>{css+fundingStyles}</style>}<header className="mi-stock-head"><b>{stockName ? stockName+" · " : ""}{symbol}{view==="all" ? " · 信息差" : ""}</b>
     {asOf && <div><small>仅显示截至 {moment(Date.parse(asOf))} 已知的信息</small></div>}</header>
+    <StatementBrief ctx={ctx} symbol={symbol} asOf={asOf}/>
     {error && <div role="alert">{error}</div>}{!error && !data && <div className="mi-hint">正在读取{view==="flows"?"资金数据":view==="news"?"新闻和公告":"公告、新闻和资金"}…</div>}
     {sections && (view==="flows" ? <FlowBoard key={"flows-"+symbol} sections={sections}/> : sections.filter(s=>s.kind!=="holder_purchases" && s.kind!=="insider_purchases").map(s=><Section key={symbol+s.kind} section={s} compact/>))}
     {sections && view!=="news" && <details className="mi-ledger" key={"purchases-"+symbol}>
