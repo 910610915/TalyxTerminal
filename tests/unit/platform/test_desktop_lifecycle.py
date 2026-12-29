@@ -227,7 +227,7 @@ def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monke
     with pytest.raises(SystemExit) as exc1:
         launch.run_launcher(["--data-root", str(tmp_path / "d1")])
     assert exc1.value.code == 1
-    assert len(boxes) == 1 and "TALYX could not start" in boxes[0][1]
+    assert len(boxes) == 1 and "TALYX-Fork could not start" in boxes[0][1]
 
     boxes.clear()
     monkeypatch.setattr(
@@ -249,7 +249,7 @@ def test_launcher_distinguishes_startup_failure_from_normal_and_quit_exits(monke
     with pytest.raises(SystemExit) as exc3:
         launch.run_launcher(["--data-root", str(tmp_path / "d3")])
     assert exc3.value.code == 1
-    assert len(boxes) == 1 and "TALYX exited unexpectedly" in boxes[0][1]
+    assert len(boxes) == 1 and "TALYX-Fork exited unexpectedly" in boxes[0][1]
 
 
 @pytest.mark.slow
@@ -600,7 +600,7 @@ def test_auto_update_runs_after_nonzero_backend_exit_and_records_install_errors(
     monkeypatch.setattr(desktop, "read_language", lambda: None)
     monkeypatch.setattr(desktop, "open_window", lambda *_a, **_kw: None)
 
-    installer_path = tmp_path / "platform" / "updates" / "TALYX-Setup-9.9.9.exe"
+    installer_path = tmp_path / "platform" / "updates" / "TALYX-Fork-Setup-9.9.9.exe"
     installer_path.parent.mkdir(parents=True, exist_ok=True)
     installer_path.write_bytes(b"MZ")
 
@@ -629,12 +629,12 @@ def test_auto_update_runs_after_nonzero_backend_exit_and_records_install_errors(
     assert f'/LOG="{installer_path.parent / "install.log"}"' in ps
     assert "ConvertTo-Json -Compress" in ps
 
-    major, minor, patch = release(current_version())
-    next_ver = f"{major}.{minor}.{patch + 1}"
+    major, minor, patch = map(int, current_version().split("."))
+    next_ver = f"{major}.{minor}.{patch + 1}-Fork.1"
     updates_dir = tmp_path / "updates-settle"
     updates_dir.mkdir(parents=True)
     (updates_dir / "install.json").write_text(
-        json.dumps({"version": next_ver, "installer": f"TALYX-Setup-{next_ver}.exe", "code": -1, "error": "Access is denied"}),
+        json.dumps({"version": next_ver, "installer": f"TALYX-Fork-Setup-{next_ver}.exe", "code": -1, "error": "Access is denied"}),
         encoding="utf-8",
     )
     upd = Updates(lambda: False, updates_dir, fresh=True)

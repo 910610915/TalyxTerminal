@@ -1,15 +1,15 @@
-# Run both launches through the installed shortcuts. Exit TALYX from Settings after each check.
+# Run both launches through the installed shortcuts. Exit TALYX-Fork from Settings after each check.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $trial = Join-Path $root 'output\trial\installer-package'
-$program = Join-Path $trial 'Program Files\TALYX'
+$program = Join-Path $env:LOCALAPPDATA 'Programs\TALYX-Fork'
 $data = Join-Path $trial 'Data'
-$setup = Join-Path $root 'output\installer\TALYX-Setup-x64.exe'
-$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'TALYX.lnk'
-$desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'TALYX.lnk'
-$registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TALYX.Desktop_is1'
+$setup = Join-Path $root 'output\installer\TALYX-Fork-Setup-x64.exe'
+$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'TALYX-Fork.lnk'
+$desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'TALYX-Fork.lnk'
+$registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\TALYX-Fork.Desktop_is1'
 
-foreach ($path in @($trial, $menu, $desktop, $registration)) {
+foreach ($path in @($trial, $program, $menu, $desktop, $registration)) {
     if (Test-Path -LiteralPath $path) { throw "Acceptance needs a clean target. Already exists: $path" }
 }
 if (!(Test-Path -LiteralPath $setup)) { throw "Missing installer: $setup" }
@@ -18,7 +18,7 @@ $env:TEMP = Join-Path $root 'output\tmp'
 $env:TMP = $env:TEMP
 $env:UV_CACHE_DIR = Join-Path $trial 'uv-cache'
 $env:npm_config_cache = Join-Path $trial 'npm-cache'
-$env:TALYX_DATA_DIR = $data
+$env:TALYX_FORK_DATA_DIR = $data
 $env:PYTHONNOUSERSITE = '1'
 $env:PYTHONPATH = ''
 $env:PYTHONHOME = ''
@@ -43,7 +43,7 @@ try {
     $env:APPDATA = Join-Path $trial 'profile\Roaming'
     [void](New-Item -ItemType Directory -Path $env:LOCALAPPDATA,$env:APPDATA)
     foreach ($shortcut in @($menu, $desktop)) {
-        Write-Host "Opening $shortcut. Verify the chart, then use Settings > Exit TALYX."
+        Write-Host "Opening $shortcut. Verify the chart, then use Settings > Exit TALYX-Fork."
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
         if ($link.TargetPath -ne "$program\.venv\Scripts\pythonw.exe") { throw "Unexpected target: $($link.TargetPath)" }
         $process = Start-Process -FilePath $shortcut -PassThru

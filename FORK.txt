@@ -1,0 +1,10 @@
+﻿TALYX-Fork
+Unofficial derivative of TalyxTerminal. Not affiliated with or endorsed by the upstream project.
+Original project: https://github.com/TalyxTerminal/TalyxTerminal
+Copyright 2026 the TalyxTerminal authors
+License: Apache License 2.0. See LICENSE and NOTICE in this folder.
+Fork project: https://github.com/910610915/TalyxTerminal
+
+TALYX-Fork 是基于 TalyxTerminal 的非官方衍生版。感谢原作者与贡献者。
+本地修改包括个股盯盘、信息差、基本面整合、Agent 研究与校验，以及独立安装和更新通道。
+原项目及第三方许可与署名详见 LICENSE、NOTICE 和各组件的许可文件。

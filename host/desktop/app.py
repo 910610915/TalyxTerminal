@@ -636,8 +636,8 @@ class Desktop:
         target = urlunsplit(parsed._replace(query=urlencode(query, doseq=True), fragment=""))
         state = WindowState()
         state.window = webview.create_window(
-            "TALYX",
-            html="<!doctype html><title>TALYX</title>",
+            "TALYX-Fork",
+            html="<!doctype html><title>TALYX-Fork</title>",
             js_api=WindowAPI(self, state),
             width=1280,
             height=800,
@@ -890,7 +890,7 @@ class Desktop:
         # Hold AppMutex only for installed builds or the default data directory so isolated trial runs
         # do not block Inno Setup upgrades on the same machine.
         if os.environ.get("TALYX_RELEASE_LAUNCHER") or self.data_root.resolve() == (ROOT / "data/store").resolve():
-            self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX.Desktop")
+            self.running_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "TALYX-Fork.Desktop")
         # Default native menus to dark until global theme preferences are read from the backend.
         _apply_native_menu_theme(self.theme_polarity)
         tray_thread = None
@@ -904,11 +904,11 @@ class Desktop:
                 self.open_interface()
             _patch_pystray_message_filter()
             self.tray = pystray.Icon(
-                "TALYX",
+                "TALYX-Fork",
                 Image.open(ICON),
-                "TALYX",
+                "TALYX-Fork",
                 menu=pystray.Menu(
-                    pystray.MenuItem(i18n.t("Open TALYX"), self.open_interface, default=True),
+                    pystray.MenuItem(i18n.t("Open TALYX") + "-Fork", self.open_interface, default=True),
                     pystray.MenuItem(i18n.t("Quit"), self.request_exit),
                 ),
             )

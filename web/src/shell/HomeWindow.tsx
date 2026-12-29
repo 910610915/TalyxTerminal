@@ -227,7 +227,7 @@ export function HomeWindow() {
   const openCommunity = useCallback((id: string | null) => { setCommunityFocus(id); setScreen("community"); }, []);
   const goCommunity = () => openCommunity(null);
   useEffect(() => {
-    document.title = "TALYX";
+    document.title = "TALYX-Fork";
     // Leaving the last workspace lands on Workspaces; a workspace's TALYX menu leads to Home or Community.
     window.addEventListener("talyx:workspace-manager", goManager);
     const community = (event: Event) => openCommunity((event as CustomEvent<string | null>).detail);

@@ -27,7 +27,7 @@ function ShellLogo({ attention, places, onHome, onCommunity, onFault }: {
 }) {
   const failing = attention.length > 0;
   const mark = <span className="talyx-logo" data-fault={failing || undefined}
-    aria-label={failing ? t("TALYX, a module couldn't start") : "TALYX"} role={places || failing ? undefined : "img"}>
+    aria-label={failing ? t("TALYX, a module couldn't start") : "TALYX-Fork"} role={places || failing ? undefined : "img"}>
     <img src={logoMark} alt="" draggable={false} />
     {failing && <span className="talyx-logo-dot" aria-hidden="true" />}
   </span>;
@@ -40,8 +40,8 @@ function ShellLogo({ attention, places, onHome, onCommunity, onFault }: {
     ...faults,
   ];
   if (!items.length) return mark;
-  return <TxMenu label="TALYX" openOnHover items={items}
-    trigger={<button type="button" className="talyx-logo-trigger" aria-label={failing ? t("TALYX, a module couldn't start") : "TALYX"}>{mark}</button>} />;
+  return <TxMenu label="TALYX-Fork" openOnHover items={items}
+    trigger={<button type="button" className="talyx-logo-trigger" aria-label={failing ? t("TALYX, a module couldn't start") : "TALYX-Fork"}>{mark}</button>} />;
 }
 
 
@@ -539,7 +539,7 @@ export function ShellHomeBar({ onNavigateBack, active, attention, settingsAlert,
       {desktop && !maximized && <WindowEdges desktop={desktop} />}
       <div className="talyx-brand">
         <ShellLogo attention={attention} places={false} onHome={() => onNavigate("home")} onCommunity={() => onNavigate("community")} onFault={onFault} />
-        <span className="talyx-wordmark">TALYX</span>
+        <span className="talyx-wordmark" title="TALYX-Fork · TalyxTerminal 非官方衍生版">TALYX-Fork</span>
         <BackButton go={onNavigateBack} />
       </div>
       <nav className="tx-seg talyx-capsule talyx-places" aria-label={t("Primary navigation")} data-size="md" data-variant="pill">

@@ -1,16 +1,16 @@
-name: Release Installers
+name: Release TALYX-Fork
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach installers to (e.g. v0.3.2)"
+        description: "Release tag to build and attach installers to (e.g. v0.4.0-Fork.1)"
         required: true
         type: string
       publish:
         description: "Publish the draft release once all assets are verified"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -33,6 +33,15 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
+      - name: Verify fork channel and version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne '910610915/TalyxTerminal') { throw 'Wrong repository' }
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+-Fork\.[1-9][0-9]*$') { throw 'Expected a Fork tag' }
+          if ((git tag --points-at HEAD) -cnotcontains $env:RELEASE_TAG) { throw 'Tag must already exist' }
+          python -c "import tomllib, os; t=tomllib.load(open('pyproject.toml','rb')); assert os.environ['RELEASE_TAG']=='v'+t['project']['version']+'-Fork.'+str(t['tool']['talyx-fork']['revision'])"
       - name: Setup uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -111,8 +120,8 @@ jobs:
           out = Path("output/installer")
           deps = json.loads((out / "dependencies.json").read_text(encoding="utf-8"))
           expected_names = [
-              "TALYX-Setup-x64.exe",
-              f"TALYX-Update-x64-{deps['fingerprint'][:16]}.exe",
+              "TALYX-Fork-Setup-x64.exe",
+              f"TALYX-Fork-Update-x64-{deps['fingerprint'][:16]}.exe",
           ]
           local_assets = []
           for name in expected_names:
@@ -127,7 +136,7 @@ jobs:
               version = tag.removeprefix("v")
               release = request_json("POST", f"{api}/releases", body={
                   "tag_name": tag,
-                  "name": f"TalyxTerminal {version}",
+                  "name": f"TALYX-Fork {version}",
                   "draft": True,
                   "prerelease": False,
               })

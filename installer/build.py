@@ -2,8 +2,8 @@
 
 Two installers come from one build (output/installer):
 
-- ``TALYX-Setup-x64.exe``, the full installer: the program and its dependencies.
-- ``TALYX-Update-x64-<fingerprint>.exe``, the update package: TALYX's own program alone. It installs only over the
+- ``TALYX-Fork-Setup-x64.exe``, the full installer: the program and its dependencies.
+- ``TALYX-Fork-Update-x64-<fingerprint>.exe``, the update package: TALYX's own program alone. It installs only over the
   dependencies it was built for, whose fingerprint (``dependencies``) it is named by, and replaces the program there.
 
 The dependencies are what the program runs on and does not change from version to version (``DEPENDENCIES``): the
@@ -38,8 +38,8 @@ UV_WHEEL = (
     "https://files.pythonhosted.org/packages/2a/06/bda383b338dd21bcd74c9b4ba47301315573fdb5aba46fe40835f8299482/"
     "uv-0.12.21-py3-none-win_amd64.whl#sha256=8c7c3eb32d84c711906dedd09df7379cf4d9f5bb84b8e58a1244ca0a8a1209d4"
 )
-FULL = "TALYX-Setup-x64.exe"
-UPDATE = "TALYX-Update-x64-{}.exe"   # the first 16 digits of the dependencies' fingerprint (host/updates.py)
+FULL = "TALYX-Fork-Setup-x64.exe"
+UPDATE = "TALYX-Fork-Update-x64-{}.exe"   # the first 16 digits of the dependencies' fingerprint (host/updates.py)
 # Tracked paths included in the installed program payload (Rust crate sources stay build-only).
 ARCHIVE_PATHS = (
     "host",
@@ -53,6 +53,8 @@ ARCHIVE_PATHS = (
     "web",
     "examples",
     "LICENSE",
+    "NOTICE",
+    "FORK.txt",
     "README.md",
     "pyproject.toml",
     "uv.lock",
@@ -242,13 +244,15 @@ def tools(work: Path) -> Path:
         "$s=Get-AuthenticodeSignature -LiteralPath $env:TALYX_WEBVIEW_SETUP; "
         "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) "
         "-ne 'Microsoft Corporation') { throw 'Invalid Microsoft WebView2 signature' }",
-        env={**os.environ, "TALYX_WEBVIEW_SETUP": str(bootstrap)})
+        env={**os.environ, "TALYX_WEBVIEW_SETUP": str(bootstrap),
+             "PSModulePath": str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/Modules")})
     return work / "inno/tools/ISCC.exe"
 
 
 def compile_installer(iscc: Path, work: Path, payload: Path, script: Path, fingerprint: str | None = None) -> Path:
     """The full installer of `payload`, or with `fingerprint` the update package that installs it over those dependencies."""
-    version = tomllib.loads((payload / "pyproject.toml").read_text(encoding="utf8"))["project"]["version"]
+    project = tomllib.loads((payload / "pyproject.toml").read_text(encoding="utf8"))
+    version = f'{project["project"]["version"]}-Fork.{project["tool"]["talyx-fork"]["revision"]}'
     update = [f"/DDependencies={fingerprint}", "/DKept=" + ";".join(part.replace("/", "\\") for part in DEPENDENCIES),
               "/DProject=" + ";".join(f"{SITE}/{entry}".replace("/", "\\") for entry in PROJECT)]
     run(iscc, "/Qp", f"/DPayload={payload}", f"/DBuild={work}", f"/DVersion={version}", *(update if fingerprint else []), script)

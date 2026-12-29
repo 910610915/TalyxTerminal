@@ -49,7 +49,7 @@ class HostAlreadyRunning(RuntimeError):
 class HostInstance:
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.name = "Local\\TALYX.Host." + identity(root)
+        self.name = "Local\\TALYX-Fork.Host." + identity(root)
         self.path = self.root / "host" / "instance.json"
         self.kernel = api()
         self.handle = None
@@ -92,7 +92,7 @@ class HostInstance:
     @staticmethod
     def running(root):
         kernel = api()
-        name = "Local\\TALYX.Host." + identity(root)
+        name = "Local\\TALYX-Fork.Host." + identity(root)
         handle = kernel.OpenMutexW(0x00100001, False, name)
         if not handle:
             if ctypes.get_last_error() == 2:
@@ -120,7 +120,7 @@ class DesktopInstance:
 
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.name = "Local\\TALYX.Desktop.Lock." + identity(root)
+        self.name = "Local\\TALYX-Fork.Desktop.Lock." + identity(root)
         self.kernel = api()
         self.handle = None
 
@@ -155,7 +155,7 @@ class DesktopInstance:
 class DesktopActivation:
     def __init__(self, root, callback):
         self.kernel = api()
-        self.handle = self.kernel.CreateEventW(None, False, False, "Local\\TALYX.Desktop." + identity(root))
+        self.handle = self.kernel.CreateEventW(None, False, False, "Local\\TALYX-Fork.Desktop." + identity(root))
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
         self.callback = callback
@@ -183,7 +183,7 @@ class DesktopActivation:
     @staticmethod
     def exists(root):
         kernel = api()
-        handle = kernel.OpenEventW(0x0002, False, "Local\\TALYX.Desktop." + identity(root))
+        handle = kernel.OpenEventW(0x0002, False, "Local\\TALYX-Fork.Desktop." + identity(root))
         if not handle:
             if ctypes.get_last_error() == 2:
                 return False
@@ -194,7 +194,7 @@ class DesktopActivation:
     @staticmethod
     def activate(root):
         kernel = api()
-        handle = kernel.OpenEventW(0x0002, False, "Local\\TALYX.Desktop." + identity(root))
+        handle = kernel.OpenEventW(0x0002, False, "Local\\TALYX-Fork.Desktop." + identity(root))
         if not handle:
             if ctypes.get_last_error() == 2:
                 return False

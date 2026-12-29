@@ -41,21 +41,22 @@ from talyx_sdk.i18n import t
 from talyx_sdk.network import system_route
 
 log = logging.getLogger("talyx.updates")
-# TALYX_UPDATE_FEED: another place that answers as GitHub's releases API does (a trial with a local fake version).
-FEED = os.environ.get("TALYX_UPDATE_FEED") or "https://api.github.com/repos/TalyxTerminal/TalyxTerminal/releases"
-INSTALLER = "TALYX-Setup-x64.exe"
+REPO = "910610915/TalyxTerminal"
+FEED = f"https://api.github.com/repos/{REPO}/releases"
+RELEASES = f"https://github.com/{REPO}/releases"
+INSTALLER = "TALYX-Fork-Setup-x64.exe"
 # The program alone, for an installation whose dependencies' fingerprint begins with these digits (installer/build.py).
-UPDATE_PACKAGE = re.compile(r"^TALYX-Update-x64-([0-9a-f]{16})\.exe$")
+UPDATE_PACKAGE = re.compile(r"^TALYX-Fork-Update-x64-([0-9a-f]{16})\.exe$")
 # A download that stopped: named by its version and its file's SHA-256, so it goes on only with the same file.
-PART = re.compile(r"^TALYX-(?:Setup|Update)-(.+)\.exe\.[0-9a-f]{16}\.part$")
+PART = re.compile(r"^TALYX-Fork-(?:Setup|Update)-(.+)\.exe\.[0-9a-f]{16}\.part$")
 # The exit code of an update package that found other dependencies than its own here (installer/setup.iss: Inno
 # Setup's code when PrepareToInstall stops it); it changed nothing.
 REFUSED = 7
 DAY_SECONDS = 24 * 3600
 NOTES_LIMIT = 20_000
 PROGRESS_SECONDS = 0.25
-RELEASE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
-HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "TALYX"}
+RELEASE = re.compile(r"v?([0-9]{1,8})\.([0-9]{1,8})\.([0-9]{1,8})-Fork\.([1-9][0-9]{0,7})")
+HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "TALYX-Fork"}
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,9 +76,18 @@ def installed_dependencies() -> str | None:
         return None
 
 
-def release(version: str) -> tuple[int, int, int] | None:
-    match = RELEASE.match(version)
-    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+def fork_version() -> str:
+    # Keep the original platform version for module compatibility and data migration.
+    revision = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["talyx-fork"]["revision"]
+    version = f"{current_version()}-Fork.{revision}"
+    if not release(version):
+        raise ValueError("Invalid TALYX-Fork version")
+    return version
+
+
+def release(version: str) -> tuple[int, int, int, int] | None:
+    match = RELEASE.fullmatch(version)
+    return (int(match[1]), int(match[2]), int(match[3]), int(match[4])) if match else None
 
 
 def update_folder(data_dir: Path) -> Path:
@@ -88,8 +98,21 @@ def update_folder(data_dir: Path) -> Path:
 def package_of(found: dict, dependencies: str | None) -> dict | None:
     """What updating downloads, with the SHA-256 GitHub publishes for it: the release's update package when it was built
     for `dependencies` (the fingerprint installed here), otherwise its full installer; None when it has neither."""
-    published = {str(asset.get("name")): asset for asset in found.get("assets") or []
-                 if str(asset.get("digest") or "").startswith("sha256:")}
+    tag = found.get("tag_name")
+    if not isinstance(tag, str) or not release(tag) or not tag.startswith("v"):
+        return None
+    published = {}
+    for asset in found.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name"))
+        if (name == INSTALLER or UPDATE_PACKAGE.fullmatch(name)) and (
+            asset.get("browser_download_url") == f"{RELEASES}/download/{tag}/{name}"
+            and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(asset.get("digest")))
+            and asset.get("state", "uploaded") == "uploaded"
+            and type(asset.get("size")) is int and asset["size"] > 0
+        ):
+            published[name] = asset
     update = next((name for name in published if (match := UPDATE_PACKAGE.match(name))
                    and dependencies is not None and dependencies.startswith(match[1])), None)
     name = update or (INSTALLER if INSTALLER in published else None)
@@ -132,7 +155,7 @@ class Updates:
         """`folder`: see `update_folder`. `fresh`: this start made the data folder, so no earlier version ran here.
         `dependencies`: the fingerprint installed here (`installed_dependencies`)."""
         self.enabled, self.folder, self.transport, self.dependencies = enabled, folder, transport, dependencies
-        self.state = {"current": current_version(), "latest": None, "checkedAt": None, "problem": None, "download": None, "notes": None}
+        self.state = {"current": fork_version(), "latest": None, "checkedAt": None, "problem": None, "download": None, "notes": None}
         self.asset: dict | None = None
         self.listeners: set[asyncio.Queue] = set()
         self.checking: asyncio.Task | None = None
@@ -149,9 +172,9 @@ class Updates:
         still to be shown (taking them from the download when TALYX updated itself)."""
         current = self.state["current"]
         self.folder.mkdir(parents=True, exist_ok=True)
-        for item in self.folder.glob("TALYX-*"):   # installers run before, and stopped downloads of what is now installed
+        for item in self.folder.glob("TALYX-Fork-*"):   # installers run before, and stopped downloads of what is now installed
             part = PART.match(item.name)
-            if part is None or (release(part[1]) or (0, 0, 0)) <= release(current):
+            if part is None or (release(part[1]) or (0, 0, 0, 0)) <= release(current):
                 item.unlink()
         refused = self.folder / "refused.json"
         if refused.exists():
@@ -162,7 +185,7 @@ class Updates:
                 self.refused = None
                 refused.unlink(missing_ok=True)
             else:
-                if (release(self.refused) or (0, 0, 0)) <= release(current):
+                if (release(self.refused) or (0, 0, 0, 0)) <= release(current):
                     self.refused = None
                     refused.unlink(missing_ok=True)
         result = self.folder / "install.json"
@@ -171,7 +194,7 @@ class Updates:
                 found = json.loads(result.read_text(encoding="utf-8-sig"))
                 wanted = release(str(found["version"]))
                 # A result written by an earlier version's helper names no installer.
-                if found["code"] == REFUSED and str(found.get("installer", "")).startswith("TALYX-Update-"):
+                if found["code"] == REFUSED and str(found.get("installer", "")).startswith("TALYX-Fork-Update-"):
                     log.warning("The update package of %s found other dependencies here; getting the full installer", found["version"])
                     self.refused, self.get_full = str(found["version"]), True
                     write_json_atomic(refused, {"version": self.refused})
@@ -221,7 +244,7 @@ class Updates:
                 item.unlink(missing_ok=True)
         if seen == current:
             return False
-        if (seen is None and fresh) or (seen is not None and (release(seen) or (0, 0, 0)) > release(current)):
+        if (seen is None and fresh) or (seen is not None and (release(seen) or (0, 0, 0, 0)) > release(current)):
             self._seen()
             return False
         kept = self.folder / f"notes-{current}.md"
@@ -257,8 +280,11 @@ class Updates:
                 response = await client.get(f"{FEED}/tags/v{self.state['current']}")
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
+            data = response.json()
+            if data.get("tag_name") != "v" + self.state["current"]:
+                raise ValueError("Unexpected release notes")
             self.notes_due = False
-            self._show_notes(str(response.json().get("body") or ""))
+            self._show_notes(str(data.get("body") or ""))
             self._publish()
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             log.info("Could not read the notes of this version: %s", exc)   # asked again at the next start
@@ -303,11 +329,22 @@ class Updates:
         try:
             async with self._client() as client:
                 response = await client.get(f"{FEED}/latest")
+                # /latest returns 404 until the first stable public release. Distinguish
+                # an empty public repository from an unreachable/private channel.
+                if response.status_code == 404:
+                    listing = await client.get(FEED + "?per_page=1")
+                    if listing.status_code == 200 and isinstance(listing.json(), list):
+                        self.asset = None
+                        self._set(latest=None, problem=self.install_problem, checkedAt=int(time.time() * 1000))
+                        return
             if response.status_code != 200:
                 raise ValueError(f"HTTP {response.status_code}")
             found = response.json()
-            version = str(found["tag_name"]).removeprefix("v")
-            newer = release(version) is not None and release(version) > release(self.state["current"])
+            tag = str(found["tag_name"])
+            version = tag.removeprefix("v")
+            newer = (tag.startswith("v") and not found.get("draft") and not found.get("prerelease")
+                     and found.get("html_url") == f"{RELEASES}/tag/{tag}"
+                     and release(tag) is not None and release(tag) > release(self.state["current"]))
             self.asset = package_of(found, None if version == self.refused else self.dependencies) if newer else None
             latest = {"version": version, "url": found["html_url"], "notes": (found.get("body") or "")[:NOTES_LIMIT],
                       "publishedAt": found.get("published_at"), "installer": self.asset is not None,
@@ -341,7 +378,7 @@ class Updates:
 
     async def _fetch(self, latest: dict, asset: dict) -> None:
         version = latest["version"]
-        target = self.folder / f"TALYX-{asset['kind']}-{version}.exe"
+        target = self.folder / f"TALYX-Fork-{asset['kind']}-{version}.exe"
         part = self.folder / f"{target.name}.{asset['sha256'][:16]}.part"
         for item in self.folder.glob("*.part"):   # one stopped download at most: another file's is of no use now
             if item != part:

@@ -29,7 +29,7 @@ SYSTEM_REQUIRED = 0x00000001
 class LoginStartup:
     def __init__(self, data_root):
         self.data_root = Path(data_root).resolve()
-        self.name = "TALYX-" + identity(data_root)[:16]
+        self.name = "TALYX-Fork-" + identity(data_root)[:16]
 
     def command(self):
         interpreter = Path(sys.executable).with_name("pythonw.exe")   # this environment's, without a console

@@ -104,7 +104,7 @@ def test_aumid_register_and_unregister_isolated(monkeypatch, tmp_path):
     assert aumid_mod.ensure_aumid_registered(icon) is True
     subkey = aumid_mod.aumid_registry_subkey(APP_USER_MODEL_ID)
     assert fake_reg.keys[subkey] == {
-        "DisplayName": "TALYX",
+        "DisplayName": "TALYX-Fork",
         "IconBackgroundColor": "FF050506",
         "IconUri": str(icon.resolve()),
     }
@@ -144,7 +144,7 @@ def test_toasts_defaults_no_registry_touch_and_uses_interactable_toaster(monkeyp
     # Default register_aumid=False must never touch HKCU
     t_default = Toasts()
     assert registered == []
-    assert created == [("TALYX", APP_USER_MODEL_ID)]
+    assert created == [("TALYX-Fork", APP_USER_MODEL_ID)]
     assert t_default.aumid == APP_USER_MODEL_ID
 
     # Explicit register_aumid=True registers AUMID

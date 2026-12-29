@@ -64,7 +64,7 @@ function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open
     catch (failure) { asked.current = false; setError(reason(failure)); }
   };
   const busy = download?.state === "downloading";
-  return <TxDialog open={open} onOpenChange={onOpenChange} title={t("TALYX {version} is out", { version: latest.version })}
+  return <TxDialog open={open} onOpenChange={onOpenChange} title={t("TALYX {version} is out", { version: latest.version }).replace("TALYX", "TALYX-Fork")}
     footer={<>
       <TxButton size="sm" variant="quiet" onClick={() => onOpenChange(false)}>{t("Later")}</TxButton>
       {inApp && download?.state === "failed" && <TxButton size="sm" onClick={() => void page()}>{t("Release page")}</TxButton>}
@@ -89,7 +89,7 @@ function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open
 function WhatsNew({ notes }: { notes: NonNullable<UpdateState["notes"]> }) {
   const [open, setOpen] = useState(true);
   const seen = () => { setOpen(false); void platformRuntime().platform["updates.notes_seen"]({}).catch(() => undefined); };
-  return <TxDialog open={open} onOpenChange={next => { if (!next) seen(); }} title={t("What's new in TALYX {version}", { version: notes.version })}
+  return <TxDialog open={open} onOpenChange={next => { if (!next) seen(); }} title={t("What's new in TALYX {version}", { version: notes.version }).replace("TALYX", "TALYX-Fork")}
     footer={<TxButton size="sm" variant="primary" onClick={seen}>{t("OK")}</TxButton>}>
     <Notes text={notes.notes} />
   </TxDialog>;
@@ -173,12 +173,14 @@ export function VersionGroup() {
     ?? (state.latest ? t("{version} is out", { version: state.latest.version })
       : state.checkedAt ? t("Up to date") : t("Not checked yet"));
   return <TxSettingsGroup title={t("Version")}>
-    <TxRow title={t("TALYX {version}", { version: state.current })} tone={error ?? state.problem ? "failed" : "default"} detail={detail}>
+    <TxRow title={"TALYX-Fork " + state.current} tone={error ?? state.problem ? "failed" : "default"} detail={detail}>
       <div className="tx-row tx-nowrap">
         {state.latest && <TxButton size="sm" variant="primary" onClick={() => setOpen(true)}>{t("See what's new")}</TxButton>}
         <TxButton size="sm" disabled={checking} aria-busy={checking || undefined} onClick={() => void check()}>{checking ? t("Checking…") : t("Check now")}</TxButton>
       </div>
     </TxRow>
     {state.latest && <ReleaseDialog state={state} open={open} onOpenChange={setOpen} />}
+    <TxRow title="TALYX-Fork · 非官方衍生版" detail="基于 TalyxTerminal · Copyright 2026 the TalyxTerminal authors · Apache 2.0" />
+    <TxRow title="GitHub Releases" detail="910610915/TalyxTerminal · 仅接收 Fork 版本" />
   </TxSettingsGroup>;
 }

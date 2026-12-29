@@ -1,21 +1,29 @@
 ; Two installers from this script (installer/build.py): the full installer, and with Dependencies (their fingerprint)
 ; the update package, which holds the program alone and installs it only over the dependencies it was built for.
 [Setup]
-AppId=TALYX.Desktop
-AppName=TALYX
+AppId=TALYX-Fork.Desktop
+AppName=TALYX-Fork
 AppVersion={#Version}
-; The desktop holds this mutex while it runs (host/desktop/app.py): Setup asks to quit TALYX before replacing its files.
-AppMutex=TALYX.Desktop
-DefaultDirName={localappdata}\Programs\TALYX
+AppPublisher=TALYX-Fork (unofficial derivative of TalyxTerminal)
+AppPublisherURL=https://github.com/910610915/TalyxTerminal
+AppUpdatesURL=https://github.com/910610915/TalyxTerminal/releases
+DisableDirPage=yes
+UsePreviousAppDir=no
+CloseApplications=no
+RestartApplications=no
+InfoBeforeFile={#Payload}\FORK.txt
+; The desktop holds this mutex while it runs (host/desktop/app.py): Setup asks to quit TALYX-Fork before replacing its files.
+AppMutex=TALYX-Fork.Desktop
+DefaultDirName={localappdata}\Programs\TALYX-Fork
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 OutputDir={#Build}
 #ifdef Dependencies
-OutputBaseFilename=TALYX-Update-x64-{#Copy(Dependencies, 1, 16)}
+OutputBaseFilename=TALYX-Fork-Update-x64-{#Copy(Dependencies, 1, 16)}
 #else
-OutputBaseFilename=TALYX-Setup-x64
+OutputBaseFilename=TALYX-Fork-Setup-x64
 #endif
 SetupIconFile={#Payload}\host\desktop\talyx.ico
 UninstallDisplayIcon={app}\host\desktop\talyx.ico
@@ -29,7 +37,7 @@ SetupLogging=no
 [InstallDelete]
 ; An upgrade replaces the program, not adds to it: a file the new version no longer has (a removed module, an old
 ; package's files in the environment) would otherwise stay and still be loaded. The user's data and files are not here
-; (they are under %LOCALAPPDATA%\TALYX\Data), so these folders are the program alone.
+; (they are under %LOCALAPPDATA%\TALYX-Fork\Data), so these folders are the program alone.
 Type: filesandordirs; Name: "{app}\host"
 Type: filesandordirs; Name: "{app}\kernel"
 Type: filesandordirs; Name: "{app}\modules"
@@ -51,16 +59,42 @@ Source: "{#Build}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
 #endif
 
 [Icons]
-Name: "{userprograms}\TALYX"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX.Desktop"
-Name: "{userdesktop}\TALYX"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX.Desktop"
+Name: "{userprograms}\TALYX-Fork"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
+Name: "{userdesktop}\TALYX-Fork"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
 
 [Run]
-Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; Description: "Open TALYX"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; Description: "Open TALYX-Fork"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\.venv\Scripts\python.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"" --uninstall"; Flags: runhidden waituntilterminated
 
 [Code]
+function ForkAttributes(Name: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+// Never clear another installation's directories, even when /DIR is supplied silently.
+function CheckForkTarget(): String;
+var
+  Target: String;
+  Find: TFindRec;
+begin
+  Result := 'Choose the dedicated TALYX-Fork folder. Existing unrelated files cannot be replaced.';
+  Target := ExpandFileName(ExpandConstant('{app}'));
+  if CompareText(Target, ExpandFileName(ExpandConstant('{localappdata}\Programs\TALYX-Fork'))) <> 0 then Exit;
+  if DirExists(Target) and ((ForkAttributes(Target) and $400) <> 0) then Exit;
+  if DirExists(Target) and not FileExists(Target + '\FORK.txt') then begin
+    if FindFirst(Target + '\*', Find) then begin
+      try
+        repeat
+          if (Find.Name <> '.') and (Find.Name <> '..') then Exit;
+        until not FindNext(Find);
+      finally
+        FindClose(Find);
+      end;
+    end;
+  end;
+  Result := '';
+end;
+
 #ifdef Dependencies
 const
   // The program's folders, the dependencies inside them (left as they are) and the project's own entries in the
@@ -143,15 +177,20 @@ begin
 end;
 
 // Only over the dependencies this package was built for (the full installer wrote their fingerprint): before anything
-// changes. Setup then ends with code 7, which TALYX follows with the full installer (host/updates.py).
+// changes. Setup then ends with code 7, which TALYX-Fork follows with the full installer (host/updates.py).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Installed: AnsiString;
 begin
-  Result := '';
+  Result := CheckForkTarget();
+  if Result <> '' then Exit;
+  if not FileExists(ExpandConstant('{app}\FORK.txt')) then begin
+    Result := 'Install TALYX-Fork before applying this update.';
+    Exit;
+  end;
   if not LoadStringFromFile(ExpandConstant('{app}\dependencies.json'), Installed) or
       (Pos('"fingerprint": "{#Dependencies}"', String(Installed)) = 0) then
-    Result := 'This update package only updates a TALYX installed with the same components. Run the full installer (TALYX-Setup-x64.exe) instead.';
+    Result := 'This update package only updates a TALYX-Fork installed with the same components. Run the full installer (TALYX-Fork-Setup-x64.exe) instead.';
 end;
 
 // An update replaces the program, not adds to it (see the full installer's [InstallDelete]), and leaves the
@@ -186,7 +225,8 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
-  Result := '';
+  Result := CheckForkTarget();
+  if Result <> '' then Exit;
   if HasWebView(HKLM32) or HasWebView(HKCU) then Exit;
   ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
   if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',

@@ -509,7 +509,7 @@ function SettingsDialog({
             setExitError(null);
             // Exit takes the tray's path, so running work is listed before anything stops.
             desktop.requestExit().catch(reason => setExitError(t("TALYX could not exit: {reason}", { reason: reason instanceof Error ? reason.message : String(reason) })));
-          }}><span>{t("Exit TALYX")}</span></TxButton>
+          }}><span>{t("Exit TALYX")}-Fork</span></TxButton>
         </div>}
       </nav>
       <div className="talyx-settings-main">

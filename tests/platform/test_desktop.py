@@ -66,7 +66,7 @@ def test_login_command_uses_the_declared_release_launcher_without_system_node(tm
     monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
     monkeypatch.setenv("PATH", "")
     monkeypatch.setenv("TALYX_RELEASE_LAUNCHER", str(launcher))
-    monkeypatch.setenv("TALYX_DATA_DIR", str(tmp_path / "other"))
+    monkeypatch.setenv("TALYX_FORK_DATA_DIR", str(tmp_path / "other"))
 
     args = ["--start-in-tray", "--data-root", str(data)]
     assert LoginStartup(data).command() == subprocess.list2cmdline([pythonw, "-B", "-X", "utf8", launcher, *args])

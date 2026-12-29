@@ -11,15 +11,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
-DEFAULT_BACKEND_PORT = 8751
+DEFAULT_BACKEND_PORT = 8752
 
 
 def launch_arguments(argv):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--data-root", type=Path)
     args, desktop_args = parser.parse_known_args(argv)
-    data = args.data_root or os.environ.get("TALYX_DATA_DIR") or Path(os.environ["LOCALAPPDATA"]) / "TALYX" / "Data"
-    return Path(data).resolve(), desktop_args
+    data = args.data_root or os.environ.get("TALYX_FORK_DATA_DIR") or Path(os.environ["LOCALAPPDATA"]) / "TALYX-Fork" / "Data"
+    target = Path(data).resolve()
+    if "LOCALAPPDATA" in os.environ:
+        original = (Path(os.environ["LOCALAPPDATA"]) / "TALYX").resolve()
+        if target.is_relative_to(original) or original.is_relative_to(target):
+            raise ValueError("TALYX-Fork requires its own data folder")
+    return target, desktop_args
 
 
 def pick_backend_port(preferred: int = DEFAULT_BACKEND_PORT) -> int:
@@ -54,9 +59,9 @@ def _notify_exit_failure(log: Path, *, is_pythonw: bool, started: bool, quitting
     if not is_pythonw:
         return
     if not started:
-        ctypes.windll.user32.MessageBoxW(None, f"TALYX could not start. See {log}", "TALYX", 16)
+        ctypes.windll.user32.MessageBoxW(None, f"TALYX-Fork could not start. See {log}", "TALYX-Fork", 16)
     elif not quitting:
-        ctypes.windll.user32.MessageBoxW(None, f"TALYX exited unexpectedly. See {log}", "TALYX", 16)
+        ctypes.windll.user32.MessageBoxW(None, f"TALYX-Fork exited unexpectedly. See {log}", "TALYX-Fork", 16)
 
 
 def main(data, *, on_ready=None):
