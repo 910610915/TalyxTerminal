@@ -304,15 +304,173 @@ class ResearchData:
         return self._wide["spread"]
 
     def extra(self, name: str):
-        """Return a frozen auxiliary payload (e.g. open_interest, long_short_account_ratio, derived_value)."""
+        """Return a frozen auxiliary payload (e.g. open_interest, long_short_account_ratio, derived_value, margin)."""
         return self._extras.get(name)
+
+    def _aligned_extras(self) -> dict[str, np.ndarray]:
+        if "__aligned_extras__" in self._wide:
+            return self._wide["__aligned_extras__"]
+        ref = self.raw_close
+        close_ms = self._close_times_ms(ref.index)
+        if close_ms is None:
+            close_ms = ref.index.as_unit("ns").asi8 // 1_000_000
+        open_ms: np.ndarray | None = None
+        bar_opens_ms: np.ndarray | None = None
+        bar_closes_ms: np.ndarray | None = None
+        if self.bars is not None:
+            open_col = "openAt" if "openAt" in self.bars.columns else ("time" if "time" in self.bars.columns else None)
+            if open_col is not None:
+                bo_df = self._pivot_raw(open_col).reindex_like(ref)
+                labels_ms = ref.index.as_unit("ns").asi8 // 1_000_000
+                bo_arr = np.where(
+                    bo_df.notna().to_numpy(),
+                    np.nan_to_num(bo_df.to_numpy(dtype=np.float64), nan=0.0).astype(np.int64),
+                    labels_ms[:, None],
+                )
+                bar_opens_ms = bo_arr
+                open_ms = bo_arr.min(axis=1)
+            if "closeAt" in self.bars.columns:
+                bc_df = self._pivot_raw("closeAt").reindex_like(ref)
+                bar_closes_ms = np.where(
+                    bc_df.notna().to_numpy(),
+                    np.nan_to_num(bc_df.to_numpy(dtype=np.float64), nan=0.0).astype(np.int64),
+                    close_ms[:, None],
+                )
+        col_map = ref.attrs.get("column_map") if isinstance(getattr(ref, "attrs", None), dict) else None
+        raw_cols = [col_map.get(c, c) if isinstance(col_map, dict) else c for c in ref.columns]
+        eff_extras = dict(self._extras)
+        if "__table__:liquidations" in self._extras:
+            eff_extras["liquidations"] = self._extras["__table__:liquidations"]
+        aligned = _signal_engine().align_extras_to_grid(
+            eff_extras,
+            close_times=close_ms,
+            columns=raw_cols,
+            info=self.info,
+            open_times=open_ms,
+            bar_opens=bar_opens_ms,
+            bar_closes=bar_closes_ms,
+            valid_mask=np.isfinite(ref.to_numpy(dtype=np.float64)),
+        )
+        self._wide["__aligned_extras__"] = aligned["fields"]
+        return aligned["fields"]
+
+    def _aligned_field_frame(self, key: str):
+        import pandas as pd
+
+        cache_key = f"extra_df:{key}"
+        if cache_key in self._wide:
+            return self._wide[cache_key]
+        ref = self.raw_close
+        fields = self._aligned_extras()
+        arr = fields.get(key)
+        if arr is None:
+            arr = np.full(ref.shape, np.nan, dtype=np.float64)
+        frame = pd.DataFrame(arr, index=ref.index, columns=ref.columns)
+        frame.index.name, frame.columns.name = "date", "asset"
+        self._wide[cache_key] = frame
+        return frame
+
+    def derived(self, provider: str, key: str):
+        """Return causally aligned wide DataFrame for a frozen ``derived.<provider>.<key>`` series."""
+        fields = self._aligned_extras()
+        direct = f"derived.{provider}.{key}"
+        if direct in fields:
+            return self._aligned_field_frame(direct)
+        alt = f"derived.{provider}:{key}"
+        if alt in fields:
+            return self._aligned_field_frame(alt)
+        raw_derived = self._extras.get("derived_value")
+        by_alias = raw_derived.get("byInstrument") if isinstance(raw_derived, dict) else None
+        if isinstance(by_alias, dict):
+            for alias, spec in by_alias.items():
+                if isinstance(spec, dict) and spec.get("provider") == provider and spec.get("key") == key:
+                    fk = f"derived.{alias}"
+                    if fk in fields:
+                        return self._aligned_field_frame(fk)
+        return self._aligned_field_frame(direct)
+
+    @property
+    def funding_rate(self): return self._aligned_field_frame("funding_rate")
+    @property
+    def mark_open(self): return self._aligned_field_frame("mark_open")
+    @property
+    def mark_high(self): return self._aligned_field_frame("mark_high")
+    @property
+    def mark_low(self): return self._aligned_field_frame("mark_low")
+    @property
+    def mark_close(self): return self._aligned_field_frame("mark_close")
+    @property
+    def index_open(self): return self._aligned_field_frame("index_open")
+    @property
+    def index_high(self): return self._aligned_field_frame("index_high")
+    @property
+    def index_low(self): return self._aligned_field_frame("index_low")
+    @property
+    def index_close(self): return self._aligned_field_frame("index_close")
+    @property
+    def premium(self): return self._aligned_field_frame("premium")
+    @property
+    def premium_open(self): return self._aligned_field_frame("premium_open")
+    @property
+    def premium_high(self): return self._aligned_field_frame("premium_high")
+    @property
+    def premium_low(self): return self._aligned_field_frame("premium_low")
+    @property
+    def premium_close(self): return self._aligned_field_frame("premium_close")
+    @property
+    def open_interest(self): return self._aligned_field_frame("open_interest")
+    @property
+    def open_interest_value(self): return self._aligned_field_frame("open_interest_value")
+    @property
+    def taker_volume(self): return self._aligned_field_frame("taker_volume")
+    @property
+    def long_short_account_ratio(self): return self._aligned_field_frame("long_short_account_ratio")
+    @property
+    def long_account_ratio(self): return self._aligned_field_frame("long_account_ratio")
+    @property
+    def short_account_ratio(self): return self._aligned_field_frame("short_account_ratio")
+    @property
+    def top_trader_account_ratio(self): return self._aligned_field_frame("top_trader_account_ratio")
+    @property
+    def top_trader_long_account(self): return self._aligned_field_frame("top_trader_long_account")
+    @property
+    def top_trader_short_account(self): return self._aligned_field_frame("top_trader_short_account")
+    @property
+    def top_trader_position_ratio(self): return self._aligned_field_frame("top_trader_position_ratio")
+    @property
+    def top_trader_long_position(self): return self._aligned_field_frame("top_trader_long_position")
+    @property
+    def top_trader_short_position(self): return self._aligned_field_frame("top_trader_short_position")
+    @property
+    def liq_long(self): return self._aligned_field_frame("liq_long")
+    @property
+    def liq_short(self): return self._aligned_field_frame("liq_short")
+    @property
+    def liq_total(self): return self._aligned_field_frame("liq_total")
+    @property
+    def liq_net(self): return self._aligned_field_frame("liq_net")
+    @property
+    def liq_count(self): return self._aligned_field_frame("liq_count")
+    @property
+    def is_st(self): return self._aligned_field_frame("is_st")
+    @property
+    def margin_balance(self): return self._aligned_field_frame("margin_balance")
+    @property
+    def margin_buy(self): return self._aligned_field_frame("margin_buy")
+    @property
+    def margin_net_buy(self): return self._aligned_field_frame("margin_net_buy")
+    @property
+    def short_balance(self): return self._aligned_field_frame("short_balance")
+    @property
+    def margin_total(self): return self._aligned_field_frame("margin_total")
 
     @property
     def amount(self):
         if "amount" not in self._wide:
             t_val = self.turnover
             fallback = self.raw_close * self.raw_volume
-            self._wide["amount"] = t_val.where(t_val.notna() & (t_val > 0), fallback)
+            local_amount = t_val.where(t_val.notna() & (t_val > 0), fallback)
+            self._wide["amount"] = local_amount * self._fx_frame()
         return self._wide["amount"]
 
     @property
@@ -358,15 +516,18 @@ class ResearchData:
         if found is None:
             raise RuntimeError("These data settings have no industry extra loaded.")
         ref = self.raw_close
+        col_map = ref.attrs.get("column_map") if isinstance(getattr(ref, "attrs", None), dict) else None
+        raw_cols = [col_map.get(c, c) if isinstance(col_map, dict) else c for c in ref.columns]
         parsed = _signal_engine().parse_industry_extra(
             found,
             ref.index,
-            list(ref.columns),
+            raw_cols,
             self.info,
             close_times=self._close_times_ms(ref.index),
         )
         if parsed is None:
             raise RuntimeError("These data settings have no industry extra loaded.")
+        parsed.columns = ref.columns
         parsed.index.name, parsed.columns.name = "date", "asset"
         self._wide["industry"] = parsed
         return parsed
@@ -387,10 +548,12 @@ class ResearchData:
 
             found = pa.Table.from_pandas(found, preserve_index=False)
         ref = self.raw_close
+        col_map = ref.attrs.get("column_map") if isinstance(getattr(ref, "attrs", None), dict) else None
+        raw_cols = [col_map.get(c, c) if isinstance(col_map, dict) else c for c in ref.columns]
         arr = _signal_engine().parse_shares_extra(
             found,
             ref.index,
-            list(ref.columns),
+            raw_cols,
             self.info,
             close_times=self._close_times_ms(ref.index),
             ca_extra=self._extras.get("corporate_actions"),
@@ -479,7 +642,7 @@ class ResearchData:
         return out
 
     def _fx_frame(self):
-        """Causal per-column FX multiplier converting instrument currency -> USD when fx extra is present."""
+        """Causal per-column FX multiplier converting instrument currency -> USD on multi-currency pools."""
         if "fx_mult" in self._wide:
             return self._wide["fx_mult"]
         import pandas as pd
@@ -488,13 +651,17 @@ class ResearchData:
         fx_df = pd.DataFrame(1.0, index=ref.index, columns=ref.columns, dtype=float)
         if isinstance(getattr(ref, "attrs", None), dict) and "column_map" in ref.attrs:
             fx_df.attrs["column_map"] = dict(ref.attrs["column_map"])
+        inst_by_col = self._instruments_by_column(ref)
+        distinct_ccys = {
+            str((inst_by_col.get(col) or {}).get("currency") or (inst_by_col.get(col) or {}).get("quote") or "").strip().upper()
+            for col in ref.columns
+        } - {""}
         fx_extra = self._extras.get("fx")
-        if fx_extra and isinstance(fx_extra, dict):
+        if len(distinct_ccys) > 1 and fx_extra and isinstance(fx_extra, dict):
             by_inst = fx_extra.get("byInstrument") or fx_extra
             close_ms = self._close_times_ms(ref.index)
             if close_ms is None:
                 close_ms = ref.index.as_unit("ns").asi8 // 1_000_000
-            inst_by_col = self._instruments_by_column(ref)
             if __package__ and "." in __package__:
                 from ..native.market_facts import released_indices
             else:
@@ -508,6 +675,7 @@ class ResearchData:
                 if leg is None and code in ("CNH", "CNY"):
                     leg = by_inst.get("FX:CNY_USD" if code == "CNH" else "FX:CNH_USD")
                 if not leg or not leg.get("rows"):
+                    fx_df[col] = np.nan
                     continue
                 rows = leg["rows"]
                 pos = released_indices([r["knownAt"] for r in rows], close_ms)
@@ -521,7 +689,7 @@ class ResearchData:
     def size(self):
         if "size" not in self._wide:
             fx = self._fx_frame()
-            fallback = (self.amount * fx).rolling(30, min_periods=10).mean()
+            fallback = self.amount.rolling(30, min_periods=10).mean()
             if self._extras.get("shares") is not None:
                 try:
                     shares_df = self.shares
@@ -583,7 +751,7 @@ def allocate(settings: dict, returns=None, *, weights_fn=None, estimator=None, b
     if weights_fn is not None:
         fitter = lambda window, previous, ctx=None: W.fit_free_function(window, weights_fn, previous=previous, ctx=ctx, settings=settings)  # noqa: E731
     elif estimator is not None:
-        fitter = lambda window, previous, ctx=None: W.fit_custom(window, estimator, previous=previous, settings=settings, benchmark=ctx.benchmark_window)  # noqa: E731
+        fitter = lambda window, previous, ctx=None: W.fit_custom(window, estimator, previous=previous, settings=settings, benchmark=ctx.benchmark_window if ctx is not None else None)  # noqa: E731
     align = settings.get("align")
     freq = align if align in ("weekly", "monthly") else "daily"
     return W.backtest(returns, settings, benchmark=benchmark, fitter=fitter, risk_free=risk_free, cov_freq=freq)

@@ -32,7 +32,7 @@ export function ScreenerEditor({
   onToggleMenu, onMenuQueryChange, onNewScreen, onScopeChange, onModeChange,
   onFormulaChange, onScriptChange, onUpdateCondition, onRemoveCondition, onAppendCondition,
   onRun, onCancelRun, onSave, onSaveAs, onStartMissingFetch,
-  onRetryFailedCrypto, onOpenNetworkSettings,
+  onRetryFailedCrypto, onOpenNetworkSettings, onOpenCommunityScreeners,
   onSaveDialogNameChange, onSaveDialogClose, onSaveDialogConfirm,
 }: {
   sideRef: RefObject<HTMLDivElement>;
@@ -78,6 +78,7 @@ export function ScreenerEditor({
   onStartMissingFetch: (mh: MissingHistory) => void;
   onRetryFailedCrypto: () => void;
   onOpenNetworkSettings: () => void;
+  onOpenCommunityScreeners: () => void;
   onSaveDialogNameChange: (name: string) => void;
   onSaveDialogClose: () => void;
   onSaveDialogConfirm: () => void;
@@ -93,6 +94,7 @@ export function ScreenerEditor({
   const cryptoAllScopes = dynamicScopes.filter(s => s.group === "crypto_all");
   const spotScopes = dynamicScopes.filter(s => s.group === "spot");
   const perpScopes = dynamicScopes.filter(s => s.group === "perp");
+  const futureScopes = dynamicScopes.filter(s => s.group === "future");
   const watchlistScopes = dynamicScopes.filter(s => s.group === "watchlist");
   const hasScopeMatch = dynamicScopes.some(s => s.value === marketScope);
   const customScopeLabel = marketScope.startsWith("watchlist:")
@@ -112,6 +114,11 @@ export function ScreenerEditor({
             <TxIcon name="check" /><span>{savedFeedback}</span>
           </span>
         )}
+        <span className="tx-spacer" />
+        <TxButton size="sm" variant="quiet" className="mkb-sc-community" onClick={onOpenCommunityScreeners}>
+          <span>{t("Community")}</span>
+          <TxIcon name="arrow-up-right" />
+        </TxButton>
       </div>
 
       <div className="mkb-sc-scope">
@@ -143,6 +150,11 @@ export function ScreenerEditor({
           {perpScopes.length > 0 && (
             <optgroup label={t("Crypto · Perpetual")}>
               {perpScopes.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+            </optgroup>
+          )}
+          {futureScopes.length > 0 && (
+            <optgroup label={t("Crypto · Futures")}>
+              {futureScopes.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
             </optgroup>
           )}
         </TxSelect>
@@ -330,6 +342,9 @@ export function ScreenerEditor({
         <div className="tx-menu-sep" />
         <div className="tx-menu-item" role="menuitem" onClick={onNewScreen}>
           <TxIcon name="plus" /><span className="tx-menu-text">{t("New screen")}</span>
+        </div>
+        <div className="tx-menu-item" role="menuitem" onClick={onOpenCommunityScreeners}>
+          <TxIcon name="arrow-up-right" /><span className="tx-menu-text">{t("Discover screeners")}</span>
         </div>
       </div>}
     </div>

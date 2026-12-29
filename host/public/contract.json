@@ -253,6 +253,74 @@
     "unavailable"
    ]
   },
+  "community.catalog": {
+   "description": "Fetch the Community Discover catalog index and installed content categories (with ETag and offline cache).",
+   "effects": [
+    "read",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityCatalogInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityCatalogOutput"
+   }
+  },
+  "community.check_conflict": {
+   "description": "Check whether importing a community item would conflict with an existing local item or unsaved editor buffer.",
+   "effects": [
+    "read",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityCheckConflictInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityCheckConflictOutput"
+   }
+  },
+  "community.detail": {
+   "description": "Read and SHA-256-verify a community item's metadata, README, and source files (supports offline cached reads).",
+   "effects": [
+    "read",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityDetailInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityDetailOutput"
+   }
+  },
+  "community.import": {
+   "description": "Import a verified community item into the declaring module (globally or into an open workspace).",
+   "effects": [
+    "write",
+    "external"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityImportOutput"
+   }
+  },
   "migration.acknowledge_report": {
    "description": "Mark the latest post-import checklist report as acknowledged so it does not auto-open again.",
    "effects": [
@@ -741,7 +809,7 @@
    ]
   },
   "network.proxy_configure": {
-   "description": "Save the platform's global outbound proxy settings, store optional password in Credential Manager,\nand immediately apply the new route across the Host and all running modules.",
+   "description": "Save the platform's global outbound proxy settings, store optional password in the system credential store,\nand immediately apply the new route across the Host and all running modules.",
    "effects": [
     "write"
    ],
@@ -897,7 +965,7 @@
    ]
   },
   "notifications.toast": {
-   "description": "Show a Windows toast and, when enabled, an in-app notification banner.",
+   "description": "Show a desktop notification and, when enabled, an in-app notification banner.",
    "effects": [
     "write"
    ],
@@ -1616,7 +1684,7 @@
    ]
   },
   "workspace.delete": {
-   "description": "Delete a saved workspace (with the revision read, so a newer save is not lost).\nWhat the modules keep for it is deleted; the folder TALYX made for it goes to the Recycle Bin, one the user bound\nstays.",
+   "description": "Delete a saved workspace (with the revision read, so a newer save is not lost).\nWhat the modules keep for it is deleted; the folder TALYX made for it goes to the system trash, one the user bound\nstays.",
    "effects": [
     "delete"
    ],
@@ -2067,6 +2135,14 @@
   }
  },
  "extensionPoints": {
+  "community_content": {
+   "description": "A discoverable content category that a module can import from the TALYX Community catalog.",
+   "descriptor": {
+    "$ref": "#/$defs/CommunityContentDescriptor"
+   },
+   "actions": {},
+   "streams": {}
+  },
   "notification_section": {
    "description": "A module's section of the notification settings.",
    "descriptor": {
@@ -2349,6 +2425,27 @@
     "minimum": 1024
    },
    "default": 8752
+  },
+  "pinnedModules": {
+   "title": "Pinned modules",
+   "description": "Modules shown first in empty workspaces and the Add module menu (up to 10).",
+   "globalOnly": true,
+   "group": "Community",
+   "schema": {
+    "anyOf": [
+     {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 10
+     },
+     {
+      "type": "null"
+     }
+    ]
+   },
+   "default": null
   }
  },
  "$defs": {
@@ -3123,7 +3220,7 @@
       }
      ],
      "default": null,
-     "description": "Custom webhook only: optional HTTP request headers stored in Windows Credential Manager.",
+     "description": "Custom webhook only: optional HTTP request headers stored in the system credential store.",
      "title": "Headers"
     }
    },
@@ -3430,6 +3527,888 @@
     "updates"
    ],
    "title": "CheckUpdatesOutput",
+   "type": "object"
+  },
+  "CommunityAuthor": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "github": {
+     "title": "Github",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "github"
+   ],
+   "title": "CommunityAuthor",
+   "type": "object"
+  },
+  "CommunityCatalogInput": {
+   "additionalProperties": false,
+   "properties": {
+    "refresh": {
+     "default": false,
+     "title": "Refresh",
+     "type": "boolean"
+    }
+   },
+   "title": "CommunityCatalogInput",
+   "type": "object"
+  },
+  "CommunityCatalogItem": {
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "category": {
+     "title": "Category",
+     "type": "string"
+    },
+    "official": {
+     "title": "Official",
+     "type": "boolean"
+    },
+    "featured": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Featured"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "license": {
+     "title": "License",
+     "type": "string"
+    },
+    "minPlatformVersion": {
+     "title": "Minplatformversion",
+     "type": "string"
+    },
+    "author": {
+     "$ref": "#/$defs/CommunityAuthor"
+    },
+    "domains": {
+     "items": {
+      "enum": [
+       "universal",
+       "us",
+       "cn",
+       "hktw",
+       "crypto",
+       "fx"
+      ],
+      "type": "string"
+     },
+     "title": "Domains",
+     "type": "array"
+    },
+    "tags": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Tags",
+     "type": "array"
+    },
+    "updatedAt": {
+     "title": "Updatedat",
+     "type": "string"
+    },
+    "defaultLocale": {
+     "title": "Defaultlocale",
+     "type": "string"
+    },
+    "locales": {
+     "additionalProperties": {
+      "$ref": "#/$defs/CommunityLocaleText"
+     },
+     "title": "Locales",
+     "type": "object"
+    },
+    "itemCommit": {
+     "title": "Itemcommit",
+     "type": "string"
+    },
+    "ruleSnippet": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rulesnippet"
+    },
+    "compatible": {
+     "title": "Compatible",
+     "type": "boolean"
+    },
+    "previewUrl": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Previewurl"
+    },
+    "previewLightUrl": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Previewlighturl"
+    },
+    "detailCached": {
+     "title": "Detailcached",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "id",
+    "module",
+    "category",
+    "official",
+    "version",
+    "license",
+    "minPlatformVersion",
+    "author",
+    "domains",
+    "tags",
+    "updatedAt",
+    "defaultLocale",
+    "locales",
+    "itemCommit",
+    "compatible",
+    "detailCached"
+   ],
+   "title": "CommunityCatalogItem",
+   "type": "object"
+  },
+  "CommunityCatalogOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "online",
+      "cached",
+      "offline_empty"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "platformVersion": {
+     "title": "Platformversion",
+     "type": "string"
+    },
+    "fetchedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Fetchedat"
+    },
+    "staleReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Stalereason"
+    },
+    "categories": {
+     "items": {
+      "$ref": "#/$defs/CommunityCategory"
+     },
+     "title": "Categories",
+     "type": "array"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/$defs/CommunityCatalogItem"
+     },
+     "title": "Items",
+     "type": "array"
+    }
+   },
+   "required": [
+    "status",
+    "platformVersion",
+    "categories",
+    "items"
+   ],
+   "title": "CommunityCatalogOutput",
+   "type": "object"
+  },
+  "CommunityCategory": {
+   "additionalProperties": false,
+   "properties": {
+    "category": {
+     "title": "Category",
+     "type": "string"
+    },
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "label": {
+     "title": "Label",
+     "type": "string"
+    },
+    "scope": {
+     "enum": [
+      "global",
+      "workspace"
+     ],
+     "title": "Scope",
+     "type": "string"
+    },
+    "hasImage": {
+     "title": "Hasimage",
+     "type": "boolean"
+    },
+    "importAction": {
+     "title": "Importaction",
+     "type": "string"
+    },
+    "checkConflictAction": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Checkconflictaction"
+    },
+    "primaryLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Primarylabel"
+    },
+    "openInWorkspaceLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Openinworkspacelabel"
+    },
+    "order": {
+     "default": 100,
+     "title": "Order",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "category",
+    "module",
+    "label",
+    "scope",
+    "hasImage",
+    "importAction"
+   ],
+   "title": "CommunityCategory",
+   "type": "object"
+  },
+  "CommunityCheckConflictInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 2,
+     "title": "Itemid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "itemId"
+   ],
+   "title": "CommunityCheckConflictInput",
+   "type": "object"
+  },
+  "CommunityCheckConflictOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "hasConflict": {
+     "title": "Hasconflict",
+     "type": "boolean"
+    },
+    "existingName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Existingname"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Message"
+    }
+   },
+   "required": [
+    "hasConflict"
+   ],
+   "title": "CommunityCheckConflictOutput",
+   "type": "object"
+  },
+  "CommunityConflict": {
+   "additionalProperties": false,
+   "properties": {
+    "existingName": {
+     "title": "Existingname",
+     "type": "string"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "existingName",
+    "message"
+   ],
+   "title": "CommunityConflict",
+   "type": "object"
+  },
+  "CommunityContentDescriptor": {
+   "additionalProperties": false,
+   "properties": {
+    "category": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Category",
+     "type": "string"
+    },
+    "label": {
+     "maxLength": 120,
+     "minLength": 1,
+     "title": "Label",
+     "type": "string"
+    },
+    "scope": {
+     "enum": [
+      "global",
+      "workspace"
+     ],
+     "title": "Scope",
+     "type": "string"
+    },
+    "hasImage": {
+     "default": true,
+     "title": "Hasimage",
+     "type": "boolean"
+    },
+    "importAction": {
+     "maxLength": 120,
+     "minLength": 3,
+     "title": "Importaction",
+     "type": "string"
+    },
+    "checkConflictAction": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 3,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Checkconflictaction"
+    },
+    "primaryLabel": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Primarylabel"
+    },
+    "openInWorkspaceLabel": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Openinworkspacelabel"
+    },
+    "order": {
+     "default": 100,
+     "title": "Order",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "category",
+    "label",
+    "scope",
+    "importAction"
+   ],
+   "title": "CommunityContentDescriptor",
+   "type": "object"
+  },
+  "CommunityDetailInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 2,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "locale": {
+     "anyOf": [
+      {
+       "maxLength": 32,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Locale"
+    },
+    "refresh": {
+     "default": false,
+     "title": "Refresh",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "itemId"
+   ],
+   "title": "CommunityDetailInput",
+   "type": "object"
+  },
+  "CommunityDetailOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "title": "Itemid",
+     "type": "string"
+    },
+    "itemCommit": {
+     "title": "Itemcommit",
+     "type": "string"
+    },
+    "cached": {
+     "title": "Cached",
+     "type": "boolean"
+    },
+    "staleReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Stalereason"
+    },
+    "dataRequirements": {
+     "title": "Datarequirements",
+     "type": "string"
+    },
+    "extraPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Extrapackages",
+     "type": "array"
+    },
+    "methodology": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityMethodology"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "params": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/CommunityParam"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Params"
+    },
+    "readmeMarkdown": {
+     "title": "Readmemarkdown",
+     "type": "string"
+    },
+    "files": {
+     "items": {
+      "$ref": "#/$defs/CommunitySourceFile"
+     },
+     "title": "Files",
+     "type": "array"
+    }
+   },
+   "required": [
+    "itemId",
+    "itemCommit",
+    "cached",
+    "dataRequirements",
+    "extraPackages",
+    "readmeMarkdown",
+    "files"
+   ],
+   "title": "CommunityDetailOutput",
+   "type": "object"
+  },
+  "CommunityImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 2,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "workspaceId": {
+     "anyOf": [
+      {
+       "maxLength": 120,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspaceid"
+    },
+    "conflictResolution": {
+     "default": "ask",
+     "enum": [
+      "ask",
+      "overwrite",
+      "copy"
+     ],
+     "title": "Conflictresolution",
+     "type": "string"
+    },
+    "openInWorkspace": {
+     "default": false,
+     "title": "Openinworkspace",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "itemId"
+   ],
+   "title": "CommunityImportInput",
+   "type": "object"
+  },
+  "CommunityImportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "imported",
+      "conflict"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "conflict": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityConflict"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "importedName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Importedname"
+    },
+    "openTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "missingPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Missingpackages",
+     "type": "array"
+    },
+    "notice": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityNotice"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "status"
+   ],
+   "title": "CommunityImportOutput",
+   "type": "object"
+  },
+  "CommunityLocaleText": {
+   "additionalProperties": false,
+   "properties": {
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "summary": {
+     "title": "Summary",
+     "type": "string"
+    }
+   },
+   "required": [
+    "title",
+    "summary"
+   ],
+   "title": "CommunityLocaleText",
+   "type": "object"
+  },
+  "CommunityMethodology": {
+   "additionalProperties": false,
+   "properties": {
+    "universe": {
+     "title": "Universe",
+     "type": "string"
+    },
+    "period": {
+     "title": "Period",
+     "type": "string"
+    },
+    "timeframe": {
+     "title": "Timeframe",
+     "type": "string"
+    },
+    "costs": {
+     "title": "Costs",
+     "type": "string"
+    },
+    "source": {
+     "title": "Source",
+     "type": "string"
+    }
+   },
+   "required": [
+    "universe",
+    "period",
+    "timeframe",
+    "costs",
+    "source"
+   ],
+   "title": "CommunityMethodology",
+   "type": "object"
+  },
+  "CommunityNotice": {
+   "additionalProperties": false,
+   "properties": {
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "actionLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Actionlabel"
+    },
+    "actionTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/PanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "title": "CommunityNotice",
+   "type": "object"
+  },
+  "CommunityParam": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "default": {
+     "type": "string",
+     "title": "Default"
+    },
+    "description": {
+     "title": "Description",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "default",
+    "description"
+   ],
+   "title": "CommunityParam",
+   "type": "object"
+  },
+  "CommunitySourceFile": {
+   "additionalProperties": false,
+   "properties": {
+    "path": {
+     "title": "Path",
+     "type": "string"
+    },
+    "content": {
+     "title": "Content",
+     "type": "string"
+    },
+    "size": {
+     "title": "Size",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "path",
+    "content",
+    "size"
+   ],
+   "title": "CommunitySourceFile",
    "type": "object"
   },
   "Configured": {
@@ -6870,7 +7849,7 @@
      "title": "Publishedat"
     },
     "installer": {
-     "description": "Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself",
+     "description": "Whether the release has an installer for this platform with a published SHA-256, so TALYX can download and install it itself",
      "title": "Installer",
      "type": "boolean"
     },
@@ -6885,6 +7864,29 @@
      ],
      "description": "How many bytes updating downloads: the update package (the program alone) when the dependencies installed here are the ones it was built for, else the full installer; null without one",
      "title": "Size"
+    },
+    "installMode": {
+     "description": "How this release is installed on this platform: in_app (download and install inside TALYX), command (verified terminal command), or manual (open the release page)",
+     "enum": [
+      "in_app",
+      "command",
+      "manual"
+     ],
+     "title": "Installmode",
+     "type": "string"
+    },
+    "installCommand": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Verified terminal command to install or update this release when installMode is command, or null",
+     "title": "Installcommand"
     }
    },
    "required": [
@@ -6893,7 +7895,8 @@
     "notes",
     "publishedAt",
     "installer",
-    "size"
+    "size",
+    "installMode"
    ],
    "title": "Release",
    "type": "object"
@@ -9466,7 +10469,7 @@
     },
     "silent": {
      "default": false,
-     "description": "Suppress Windows' default notification sound.",
+     "description": "Suppress the system's default notification sound.",
      "title": "Silent",
      "type": "boolean"
     }

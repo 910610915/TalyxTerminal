@@ -180,6 +180,21 @@ class ResearchData:
     @property
     def spread(self) -> pd.DataFrame:
         """Bar bid-ask spread (`NaN` when not provided by Market)."""
+    @property
+    def liq_long(self) -> pd.DataFrame:
+        """Causal bar-aligned long liquidations in USD (`0.0` when covered and quiet, `NaN` when uncovered)."""
+    @property
+    def liq_short(self) -> pd.DataFrame:
+        """Causal bar-aligned short liquidations in USD (`0.0` when covered and quiet, `NaN` when uncovered)."""
+    @property
+    def liq_total(self) -> pd.DataFrame:
+        """Causal bar-aligned total liquidations in USD (`liq_long + liq_short`)."""
+    @property
+    def liq_net(self) -> pd.DataFrame:
+        """Causal bar-aligned net liquidation flow in USD (`liq_short - liq_long`)."""
+    @property
+    def liq_count(self) -> pd.DataFrame:
+        """Causal bar-aligned liquidation event count (tick-covered bars only; `NaN` for periodic aggregators)."""
     def extra(self, name: str) -> Any:
         """Return a frozen auxiliary payload (e.g. `open_interest`, `long_short_account_ratio`, `derived_value`)."""
     @property
@@ -854,6 +869,9 @@ class StrategyContext:
     def open_interest(self, symbol: str | None = None) -> float | None: ...
     def long_short_ratio(self, symbol: str | None = None, *, kind: str = "long_short_account_ratio") -> dict[str, float] | None: ...
     def taker_volume(self, symbol: str | None = None) -> dict[str, float] | None: ...
+    def liquidations(self, symbol: str | None = None, window: int = 1) -> dict[str, float | int] | None: ...
+    def liq_long(self, symbol: str | None = None, window: int = 1) -> float: ...
+    def liq_short(self, symbol: str | None = None, window: int = 1) -> float: ...
     def derived(self, provider: str, key: str, symbol: str | None = None) -> float | None: ...
     def schedule_timer(self, timer_id: int, interval_ns: int, first_fire_ns: int | None = None) -> None: ...
     def subscribe_bars(self, timeframe_rank: int, interval_ns: int, *, price_basis: str = "mid") -> None: ...

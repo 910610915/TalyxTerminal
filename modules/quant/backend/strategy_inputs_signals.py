@@ -15,6 +15,7 @@ from ..native.market_facts import column_aliases, released_indices
 from ..native.signal_values import align_signal_values
 from ..native.strategy_engine.market_data import compute_session_ids
 from ..native.strategy_engine.types import InstrumentSpec
+from .strategy_inputs_market import align_symbol_benchmark_series
 
 
 class SessionTimeBounds(dict[str, tuple[int, int]]):
@@ -293,7 +294,7 @@ async def resolve_risk_free_for_run(
     if np.any(pos < 0):
         raise ContractError("no_data", t("No Treasury bill rate was known at the first close."))
     values = np.array([r["close"] for r in rows])[pos] / 100.0 / annualization
-    return values, {"basis": "irx", "label": t("13-week T-bill (^IRX)"), "observations": len(rows)}
+    return values, {"basis": "irx", "label": t("USD 13-week T-bill (^IRX)"), "observations": len(rows)}
 
 
 async def resolve_benchmark_for_run(
@@ -301,6 +302,8 @@ async def resolve_benchmark_for_run(
     bench_spec: dict[str, Any],
     md: Any,
     freeze_id: str,
+    *,
+    account_currency: str | None = None,
 ) -> tuple[pd.Series | None, str | None, str]:
     """No Market reads during replay. Absence only suppresses the selected comparison."""
     mode = bench_spec["kind"]
@@ -309,16 +312,25 @@ async def resolve_benchmark_for_run(
     if mode != "symbol":
         return None, None, mode
     symbol = bench_spec["symbol"]
-    material = await asyncio.to_thread(store.read_extra, freeze_id, "benchmark")
-    data = material["byInstrument"].get(symbol) if material else None
-    if not data or not data["rows"]:
-        return None, symbol, "symbol"
-    rows = data["rows"]
     sessions = md.daily_day_ids
     ends = md.session_ends
-    pos = released_indices([r["knownAt"] for r in rows], md.close_times_ns[ends] // 1_000_000)
-    if np.any(pos < 0):
+    end_indices = np.flatnonzero(ends)
+    if len(end_indices) == 0:
         return None, symbol, mode
-    prices = np.array([r["close"] for r in rows], dtype=float)[pos]
-    days = [date.fromordinal(int(o)) for o in sessions[ends]]
-    return pd.Series(prices, index=pd.to_datetime(days, utc=True)), symbol, mode
+    close_ms = md.close_times_ns[end_indices] // 1_000_000
+    days = [date.fromordinal(int(o)) for o in sessions[end_indices]]
+    first_sid = int(sessions[int(end_indices[0])])
+    day0_bars = np.flatnonzero(sessions == first_sid)
+    first_open_ms = int(md.open_times_ns[int(day0_bars[0])]) // 1_000_000 if len(day0_bars) else None
+    eff_acct_ccy = account_currency or (md.specs[0].currency if getattr(md, "specs", None) else None)
+    series = await asyncio.to_thread(
+        align_symbol_benchmark_series,
+        store,
+        freeze_id,
+        symbol,
+        close_ms,
+        days,
+        account_currency=eff_acct_ccy,
+        first_open_ms=first_open_ms,
+    )
+    return series, symbol, mode

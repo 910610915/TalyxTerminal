@@ -29,6 +29,70 @@ log = logging.getLogger("talyx.catalog")
 MANIFEST = "talyx.module.json"
 MANIFEST_VERSION = 5
 MANIFEST_SCHEMA = Path(__file__).resolve().parents[1] / "contracts" / "manifest_v5.schema.json"
+PREVIEW_FIELDS = ("preview", "previewLight")
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _is_supported_bitmap_header(header: bytes) -> bool:
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if header.startswith(b"\xff\xd8\xff"):
+        return True
+    return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+
+
+def validate_preview_file(
+    directory: Path,
+    declared: str,
+    field: str,
+    module_id: str,
+    *,
+    warn: bool = True,
+) -> Path | None:
+    """Validate an optional module preview bitmap; warn and return ``None`` on any problem without blocking load."""
+    def _reject(msg: str, *args: object) -> None:
+        if warn:
+            log.warning(msg, *args)
+
+    rel = Path(declared)
+    if not declared or "\\" in declared or rel.is_absolute() or ".." in rel.parts:
+        _reject("%s: ignoring invalid %s (%s): path must stay inside the module", module_id, field, declared)
+        return None
+    cur = directory
+    for part in rel.parts:
+        cur = cur / part
+        if _is_link_or_junction(cur):
+            _reject("%s: ignoring %s (%s): symbolic links are not allowed", module_id, field, declared)
+            return None
+    root = directory.resolve()
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root):
+        _reject("%s: ignoring %s (%s): resolved path escapes module directory", module_id, field, declared)
+        return None
+    if not resolved.is_file():
+        _reject("%s: ignoring missing %s (%s)", module_id, field, declared)
+        return None
+    try:
+        size = resolved.stat().st_size
+        if size > MAX_PREVIEW_BYTES:
+            _reject("%s: ignoring %s (%s): file exceeds %d bytes", module_id, field, declared, MAX_PREVIEW_BYTES)
+            return None
+        with resolved.open("rb") as stream:
+            header = stream.read(16)
+    except OSError as exc:
+        _reject("%s: ignoring unreadable %s (%s): %s", module_id, field, declared, exc)
+        return None
+    if not _is_supported_bitmap_header(header):
+        _reject("%s: ignoring %s (%s): unsupported or invalid bitmap header", module_id, field, declared)
+        return None
+    return resolved
 
 
 @dataclass
@@ -146,6 +210,12 @@ def _digest(directory: Path, manifest: dict, contract: dict) -> str:
         value.update(frontend.read_bytes())
     for language in sorted(manifest.get("locales", {})):
         value.update((directory / manifest["locales"][language]).read_bytes())
+    for preview_field in PREVIEW_FIELDS:
+        declared = manifest.get(preview_field)
+        if isinstance(declared, str) and declared:
+            preview = directory / declared
+            if preview.is_file():
+                value.update(preview.read_bytes())
     return value.hexdigest()[:32]
 
 
@@ -255,6 +325,12 @@ class Catalog:
     def load(self, directory: Path, source: str, *, manifest: dict | None = None) -> Installed:
         if manifest is None:
             manifest = read_manifest(directory)
+        manifest = dict(manifest)
+        for preview_field in PREVIEW_FIELDS:
+            declared_preview = manifest.get(preview_field)
+            if isinstance(declared_preview, str):
+                if validate_preview_file(directory, declared_preview, preview_field, manifest["id"]) is None:
+                    manifest[preview_field] = None
         if source == "installed" and not manifest.get("entries", {}).get("backend"):
             raise ContractError(
                 "invalid_module",

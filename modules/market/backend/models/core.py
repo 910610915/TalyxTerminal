@@ -315,6 +315,23 @@ class Fill(Model):
     problem: Problem | None
 
 
+class SourceSegment(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    start: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
+    """
+    Unix epoch nanoseconds as a decimal string
+    """
+    end: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
+    """
+    Unix epoch nanoseconds as a decimal string
+    """
+    sourceId: str
+    granularity: Literal["tick", "periodic"]
+    sourceTimeframe: Timeframe | None = None
+
+
 class SeriesPage(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -342,6 +359,10 @@ class SeriesPage(Model):
     """
     Changes whenever stored rows or adjustment factors of this series change.
     """
+    coveredSpans: list[TimeRange] | None = None
+    tickCoveredSpans: list[TimeRange] | None = None
+    mixedSources: bool | None = None
+    sourceSegments: list[SourceSegment] | None = None
 
 
 class SessionItem1(Model):

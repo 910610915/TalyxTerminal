@@ -484,9 +484,9 @@ def defaults_for_market(market: str, *, currency: str | None = None) -> dict[str
             "exchange": {"leverage": 1.0, "liquidation": False, "maintenancePct": 25.0, "shortMaintenancePct": 30.0, "stopTrigger": "last"},
             "costs": {
                 "commissionBps": 3.0,
-                "halfSpreadBps": 0.0,
+                "halfSpreadBps": 2.0,
                 "slippageBps": 0.0,
-                "impact": 0.0,
+                "impact": M.IMPACT_COEFFICIENT,
                 "volumeCapPct": None,
                 "borrowPct": M.DEFAULT_BORROW_PCT,
                 "marginInterestPct": 8.0,

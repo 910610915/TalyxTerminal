@@ -276,7 +276,7 @@ async def network_proxy_read(input: Empty, call) -> ProxySettingsView:
 
 @module.action("network.proxy_configure", effects=["write"], callers=["user"])
 async def network_proxy_configure(input: ProxyConfigureInput, call) -> ProxySettingsView:
-    """Save the platform's global outbound proxy settings, store optional password in Credential Manager,
+    """Save the platform's global outbound proxy settings, store optional password in the system credential store,
     and immediately apply the new route across the Host and all running modules."""
     return await s.HOST.configure_proxy(input.model_dump(exclude_unset=True))
 

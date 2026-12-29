@@ -141,23 +141,20 @@ def _no_recycle_bin(workspaces):
     workspaces.recycle_directory = shutil.rmtree
 
 
-def _offline_toasts(toast_mod):
-    """Tests never pop real Windows toasts or load WinRT (`windows_toasts`), whose C++/WinRT runtime
-    conflicts with native C++ extensions (`qdldl`, `lightgbm`) if loaded in the same worker process."""
-    from types import SimpleNamespace
+def _memory_secrets_on_darwin(secrets_mod):
+    """Headless macOS CI has no unlocked login keychain: default Secrets() to MemorySecrets on darwin.
 
-    real_import = toast_mod.importlib.import_module
-
-    def guarded_import(name, package=None):
-        if name == "windows_toasts":
-            raise ImportError("windows_toasts is disabled in tests")
-        return real_import(name, package)
-
-    toast_mod.importlib = SimpleNamespace(import_module=guarded_import)
+    Unit tests that construct ``KeychainVaultSecrets(...)`` directly with a stubbed security runner still
+    exercise the real vault implementation untouched.
+    """
+    if sys.platform != "darwin":
+        return
+    secrets_mod._real_default_secret_store = secrets_mod._default_secret_store
+    secrets_mod._default_secret_store = lambda _data_root: secrets_mod.MemorySecrets()
 
 
 _GUARDS = {
-    "host.notifications.toast": _offline_toasts,
+    "host.secrets": _memory_secrets_on_darwin,
     "host.workspaces": _no_recycle_bin,
     "modules.market.backend.network": _offline_market,
     "modules.agent.backend.providers.service": _offline_model_info,

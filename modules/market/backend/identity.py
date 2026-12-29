@@ -280,8 +280,13 @@ class IdentityStore:
     def code_holders(self, market: str, code: str) -> list[tuple[int, int | None, str]]:
         """All holders and the half-open intervals for matching a file of dated prices."""
         db = self.db()
-        rows = db.execute("select c.start, c.end, c.id, i.created from codes c join instruments i on c.id=i.id "
-                          "where c.market=? and c.code=? collate nocase order by c.start", (market, code)).fetchall()
+        if market.lower().startswith("mt5:"):
+            rows = db.execute("select c.start, c.end, c.id, i.created from codes c join instruments i on c.id=i.id "
+                              "where c.market=? collate nocase and c.code=? collate nocase order by c.start",
+                              (market, code)).fetchall()
+        else:
+            rows = db.execute("select c.start, c.end, c.id, i.created from codes c join instruments i on c.id=i.id "
+                              "where c.market=? and c.code=? collate nocase order by c.start", (market, code)).fetchall()
         if len(rows) == 1:
             start, end, id_, first_seen = rows[0]
             rec = self.record(id_)
@@ -1019,19 +1024,29 @@ class IdentityStore:
                 raise
         self._bump_revision()
 
-    def observe_first_bar(self, instrument_id: str, first_time: int) -> bool:
+    def observe_first_bar(
+        self,
+        instrument_id: str,
+        first_time: int,
+        *,
+        listed_from: int | None = None,
+    ) -> bool:
         """A source returned a bar at ``first_time``: listedFrom and the first code period
-        start no later than it. Returns True when anything moved."""
+        start no later than it. When the source also supplies an authoritative ``listed_from``
+        (e.g. Yahoo ``meta.firstTradeDate``), use ``min(first_time, listed_from)`` (clamped
+        >= 0) for ``listedFrom`` while keeping ``codes.start`` anchored to observed bars.
+        Returns True when anything moved."""
         record = self.record(instrument_id)
         if record is None or record["identityVersion"] != 2:
             return False
+        listed_target = max(0, min(first_time, int(listed_from))) if listed_from is not None else first_time
         changed = False
         with self._write:
             db = self.db()
             db.execute("begin")
             try:
-                if record.get("listedFrom") is None or int(record["listedFrom"]) > first_time:
-                    record["listedFrom"] = str(first_time)
+                if record.get("listedFrom") is None or int(record["listedFrom"]) > listed_target:
+                    record["listedFrom"] = str(listed_target)
                     self._put(db, record, kind="listing", market=record["venueId"], code=record["symbol"])
                     changed = True
                 row = db.execute("select rowid, start from codes where id=? order by start limit 1",

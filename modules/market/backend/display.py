@@ -46,6 +46,8 @@ SOURCE_NAMES = {
     "yfinance": "Yahoo Finance",
     "yahoo_news": "Yahoo Finance",
     "coingecko": "CoinGecko",
+    "coinalyze": "Coinalyze",
+    "coinglass": "CoinGlass",
     "dukascopy": "Dukascopy",
     "tardis": "Tardis.dev",
     "baostock": "Baostock",

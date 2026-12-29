@@ -1,11 +1,11 @@
 """Private settings reads and edits from the global and workspace sections."""
 import asyncio
-import os
 import time
 from pathlib import Path
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_open import open_folder
 
 
 async def page_request(service, operation, args, workspace):
@@ -55,7 +55,7 @@ async def page_request(service, operation, args, workspace):
         if not workspace:
             raise ContractError("invalid_target", t("Open a workspace first"))
         folder = await service.ctx.platform.workspace_folder(workspace)
-        await asyncio.to_thread(os.startfile, folder)
+        await asyncio.to_thread(open_folder, folder)
     if operation == "unbind_folder":
         service.files.unbind(workspace, args["id"])
     if operation == "folder_access":

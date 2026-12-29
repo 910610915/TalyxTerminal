@@ -33,12 +33,26 @@ SERIES_FIELDS = frozenset({
     "raw_open", "raw_high", "raw_low", "raw_close",
     "adj_open", "adj_high", "adj_low", "adj_close",
 })
+CRYPTO_RATIO_FIELDS = frozenset({
+    "long_short_account_ratio",
+    "top_trader_account_ratio",
+    "top_trader_position_ratio",
+    "taker_volume",
+})
+CRYPTO_LIQ_24H_FIELDS = frozenset({
+    "liq_long_24h_usd",
+    "liq_short_24h_usd",
+    "liq_total_24h_usd",
+})
 SNAPSHOT_ONLY_FIELDS = frozenset({
     "last", "price", "pct", "changePct", "change_pct", "change", "prev_close",
     "turnPct", "turn_pct", "volRatio", "vol_ratio", "market_cap", "cap", "float_cap",
     "fdv", "circulating_supply", "total_supply",
     "pe", "pb", "dy", "div_yield", "funding", "funding_8h", "funding_annual", "oi", "open_interest",
-    "mark", "index_price", "basis", "limit_up", "limit_down", "is_limit_up", "is_limit_down",
+    "mark", "index_price", "basis",
+    "long_short_account_ratio", "top_trader_account_ratio", "top_trader_position_ratio", "taker_volume",
+    "liq_long_24h_usd", "liq_short_24h_usd", "liq_total_24h_usd",
+    "limit_up", "limit_down", "is_limit_up", "is_limit_down",
     "is_broken_limit", "was_limit_up", "boards", "yboards", "sealed_amount", "breaks",
     "financing_net_buy", "financing_buy", "financing_balance", "financing_net_5d",
     "st", "halted", "industry", "sector", "symbol", "name", "venue", "market", "assetClass", "asset_class",
@@ -220,6 +234,8 @@ class _EvalContext:
         text_cols: dict[str, np.ndarray],
         *,
         is_historical: bool = False,
+        screener: Any = None,
+        records: list[dict[str, Any]] | None = None,
     ):
         self.instrument_ids = instrument_ids
         self.symbols = symbols
@@ -234,6 +250,8 @@ class _EvalContext:
         self.snapshots = snapshots
         self.text = text_cols
         self.is_historical = is_historical
+        self._screener = screener
+        self._records = records
         self._merged_metrics: dict[str, np.ndarray] = {}
         self._cache: dict[str, Any] = {}
 
@@ -278,6 +296,8 @@ class _EvalContext:
 
 
 __all__ = [
+    "CRYPTO_LIQ_24H_FIELDS",
+    "CRYPTO_RATIO_FIELDS",
     "INDICATOR_FUNCS",
     "LIVE_QUOTE_ONLY_FIELDS",
     "OFFICIAL_PRESETS",

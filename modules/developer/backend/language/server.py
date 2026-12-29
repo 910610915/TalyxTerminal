@@ -170,7 +170,8 @@ class LanguageServer:
             temporary.mkdir(parents=True, exist_ok=True)
             with open(self.directory / "stderr.log", "ab") as errors:
                 self.process, self.job = await spawn(
-                    self.command, cwd=str(self.directory), env={**self.environment, "TEMP": str(temporary), "TMP": str(temporary)},
+                    self.command, cwd=str(self.directory),
+                    env={**self.environment, "TEMP": str(temporary), "TMP": str(temporary), "TMPDIR": str(temporary)},
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=errors, limit=2 ** 26)
             self.reader = asyncio.create_task(self._read())
             folders = [{"uri": uri, "name": folder_name(uri)} for uri in self.roots]

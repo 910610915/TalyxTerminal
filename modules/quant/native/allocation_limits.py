@@ -43,13 +43,19 @@ def _to_float(val: Any, field_name: str) -> float:
     return out
 
 
-DEFAULTS = O.SPEC["defaults"]
+DEFAULTS = {
+    **O.SPEC["defaults"],
+    "borrow_pct": 0.3,
+    "margin_interest_pct": 6.0,
+    "include_funding": True,
+}
 SHARED = {"currency", "pool", "costs", "lookback", "frequency", "align", "benchmark",
-          "risk_free", "risk_free_pct", "capital", "net"}
-LIMITS = {"long_cap", "short_cap", "net", "max_weight", "min_weight", "max_turnover", "group_limits"}
+          "risk_free", "risk_free_pct", "capital", "net", "include_funding"}
+LIMITS = {"long_cap", "short_cap", "borrow_pct", "margin_interest_pct", "net", "max_weight", "min_weight", "max_turnover", "group_limits"}
 METHOD_FIELDS = {
     "assetBounds": ("min_weight", "max_weight"), "groupBounds": ("group_limits",),
-    "maxTurnover": ("max_turnover",), "net": ("net",), "short": ("short_cap", "long_cap"),
+    "maxTurnover": ("max_turnover",), "net": ("net", "margin_interest_pct"),
+    "short": ("short_cap", "long_cap", "borrow_pct", "margin_interest_pct"),
     "riskCaps": ("risk_cap", "risk_cap_measure"), "confidence": ("confidence",),
     "returns": ("expected_returns",), "minReturn": ("min_return",), "regularization": ("l1", "l2"),
     "tree": ("distance", "linkage"), "budget": ("budget",), "riskAversion": ("risk_aversion",),
@@ -76,6 +82,20 @@ def resolve(settings, *, code=False):
     fields = SHARED | LIMITS if code else method_fields(out["objective"])
     defaults = {k: DEFAULTS[k] for k in DEFAULTS if k in fields and k != "costs"}
     out = {**defaults, **out}
+    if "borrow_pct" in fields:
+        short_cap_val = float(out["short_cap"]) if _is_set(out.get("short_cap")) else 0.0
+        if not _is_set(settings.get("borrow_pct")):
+            out["borrow_pct"] = 0.3 if short_cap_val > 0.0 else 0.0
+        elif short_cap_val <= 0.0:
+            out["borrow_pct"] = 0.0
+    if "margin_interest_pct" in fields and not code:
+        long_cap_val = float(out["long_cap"]) if _is_set(out.get("long_cap")) else 100.0
+        net_val = float(out["net"]) if _is_set(out.get("net")) else 100.0
+        leveraged = long_cap_val > 100.0 or net_val > 100.0
+        if not _is_set(settings.get("margin_interest_pct")):
+            out["margin_interest_pct"] = 6.0 if leveraged else 0.0
+        elif not leveraged:
+            out["margin_interest_pct"] = 0.0
     if code:
         out.pop("objective")
     pool = out["pool"]
@@ -106,6 +126,8 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise SettingsError(t("Trading fees must be between 0 and 500 bps."), ["costs"])
     if "cost_aware" in out and type(out["cost_aware"]) is not bool:
         raise SettingsError(t("Cost-aware must be enabled or disabled."), ["cost_aware"])
+    if "include_funding" in out and type(out["include_funding"]) is not bool:
+        raise SettingsError(t("Include perpetual funding must be enabled or disabled."), ["include_funding"])
     if out.get("risk_free", "zero") not in ("tbill", "zero", "fixed"):
         raise SettingsError(t("Choose a valid risk-free rate."), ["risk_free"])
     if out.get("align", "auto") not in ("auto", "weekly", "monthly", "common"):
@@ -185,6 +207,18 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         raise SettingsError("short_cap must be non-negative.", ["short_cap"])
     if short > 0.0 and not caps["short"]:
         raise SettingsError(f"Objective '{objective}' does not support short_cap.", ["short_cap"])
+
+    if _is_set(out.get("borrow_pct")):
+        bp = _to_float(out["borrow_pct"], "borrow_pct")
+        if not (0.0 <= bp <= 100.0):
+            raise SettingsError(t("Short borrow rate must be between 0 and 100%."), ["borrow_pct"])
+        out["borrow_pct"] = bp
+
+    if _is_set(out.get("margin_interest_pct")):
+        mi = _to_float(out["margin_interest_pct"], "margin_interest_pct")
+        if not (0.0 <= mi <= 100.0):
+            raise SettingsError(t("Margin interest rate must be between 0 and 100%."), ["margin_interest_pct"])
+        out["margin_interest_pct"] = mi
 
     if _is_set(out.get("long_cap")):
         long_cap_val = _to_float(out["long_cap"], "long_cap")
@@ -427,6 +461,7 @@ def residual_limits(settings, locked: pd.Series):
     if custom:
         out.update(net=net, long_cap=max(0.0, long), short_cap=max(0.0, short))
     else:
+        out["net"] = 100.0
         if O.SPEC["methods"][out["objective"]]["short"]:
             out.update(long_cap=max(0.0, long) / scale, short_cap=max(0.0, short) / scale)
         for field in ("min_weight", "max_weight", "max_turnover", "maxTurnover"):

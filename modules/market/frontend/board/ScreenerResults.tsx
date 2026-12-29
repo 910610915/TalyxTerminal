@@ -11,13 +11,58 @@ import {
   type MetricFormatKind, type MissingHistory, type ScreenOutput, type ScreenRowObj,
 } from "./screenerModel";
 
-function formatMetricCell(raw: unknown, fmt?: MetricFormatKind): string {
+export function formatMetricCell(raw: unknown, fmt?: MetricFormatKind): string {
   if (raw == null || typeof raw !== "number" || !Number.isFinite(raw)) return "—";
   if (fmt === "ratio") return `${(raw * 100).toFixed(2)}%`;
   if (fmt === "percent") return `${raw.toFixed(2)}%`;
   if (fmt === "multiple") return `${raw.toFixed(2)}x`;
+  if (fmt === "decimal") return num(raw, 2);
+  if (fmt === "usd") return `$${compact(raw)}`;
   if (fmt === "price") return fmtPrice(raw, 2);
   return compact(raw);
+}
+
+/** Group screener rows by `groupBy`: consecutive board counts for `"boards"`/`"yboards"`, string/scalar buckets otherwise. */
+export function buildScreenerGroups(
+  rows: readonly ScreenRowObj[],
+  groupBy: string | null,
+): Group<ScreenRowObj>[] | undefined {
+  if (!groupBy || !rows.length) return undefined;
+  if (groupBy === "boards" || groupBy === "yboards") {
+    const by = new Map<number, ScreenRowObj[]>();
+    for (const r of rows) {
+      const raw = r[groupBy];
+      const n = typeof raw === "number" && Number.isFinite(raw) ? raw : Number(raw ?? 1);
+      const key = Number.isFinite(n) ? n : 1;
+      by.set(key, [...(by.get(key) ?? []), r]);
+    }
+    return [...by.keys()].sort((a, b) => b - a).map(n => ({
+      name: n === 1 ? t("First board") : t("{n} boards in a row", { n }),
+      rows: by.get(n)!,
+    }));
+  }
+  const by = new Map<string, ScreenRowObj[]>();
+  const missing: ScreenRowObj[] = [];
+  for (const r of rows) {
+    const raw = r[groupBy];
+    const label = raw == null
+      ? ""
+      : typeof raw === "number"
+        ? (Number.isFinite(raw) ? String(raw) : "")
+        : String(raw).trim();
+    if (!label) {
+      missing.push(r);
+      continue;
+    }
+    by.set(label, [...(by.get(label) ?? []), r]);
+  }
+  const groups: Group<ScreenRowObj>[] = [...by.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .map(([name, groupRows]) => ({ name, rows: groupRows }));
+  if (missing.length > 0) {
+    groups.push({ name: t("Other"), rows: missing });
+  }
+  return groups;
 }
 
 export function ScreenerResults({
@@ -42,6 +87,10 @@ export function ScreenerResults({
   onExportParquet: () => void;
 }) {
   const mh: MissingHistory | null = result?.missingHistory ?? null;
+  const warnings = useMemo(
+    () => (result?.warnings ?? []).map(w => w.trim()).filter(Boolean),
+    [result?.warnings],
+  );
 
   const tableCols: Column<ScreenRowObj>[] = useMemo(() => {
     const base: Column<ScreenRowObj>[] = [
@@ -87,18 +136,10 @@ export function ScreenerResults({
     return base;
   }, [result]);
 
-  const groupedRows: Group<ScreenRowObj>[] | undefined = useMemo(() => {
-    if (!groupBy || !rows.length) return undefined;
-    const by = new Map<number, ScreenRowObj[]>();
-    for (const r of rows) {
-      const n = Number(r[groupBy] ?? 1);
-      by.set(n, [...(by.get(n) ?? []), r]);
-    }
-    return [...by.keys()].sort((a, b) => b - a).map(n => ({
-      name: n === 1 ? t("First board") : t("{n} boards in a row", { n }),
-      rows: by.get(n)!,
-    }));
-  }, [groupBy, rows]);
+  const groupedRows: Group<ScreenRowObj>[] | undefined = useMemo(
+    () => buildScreenerGroups(rows, groupBy),
+    [groupBy, rows],
+  );
 
   const emptyKind = resolveScreenerEmptyKind({ running, pendingRun, hasRun, mode, problem });
   const emptyTitle = emptyKind === "scanning"
@@ -124,6 +165,12 @@ export function ScreenerResults({
         </TxButton>
       </div>
     </div>
+    {warnings.length > 0 && (
+      <div className="mkb-sc-warnings" role="status" title={warnings.join("\n")}>
+        <span>{warnings[0]}</span>
+        {warnings.length > 1 && <span className="mkb-num">+{warnings.length - 1}</span>}
+      </div>
+    )}
     <div className="mkb-scroll">
       {rows.length === 0 ? (
         <div className="mkb-sc-empty">

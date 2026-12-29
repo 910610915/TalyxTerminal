@@ -91,7 +91,9 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 ```powershell
 uv sync --python 3.13 --locked
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
 현재 Windows x64를 지원합니다. 전체 소스 설치 방법은 [docs/development.md](../development.md)(영문), 외부 모듈 개발은 [docs/developer-guide.md](../developer-guide.md)(영문)에 있습니다.

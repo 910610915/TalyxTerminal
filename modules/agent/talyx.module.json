@@ -6,6 +6,8 @@
   "version": "2.0.0",
   "ai": {"guide": "GUIDE.md", "docs": [{"topic": "skills", "title": "Write an Agent skill (SKILL.md) or workspace instructions (AGENTS.md)", "file": "docs/skills.md"}]},
   "description": "Workspace conversations and tool-capable AI assistance.",
+  "preview": "frontend/preview.webp",
+  "previewLight": "frontend/preview-light.webp",
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.ts"

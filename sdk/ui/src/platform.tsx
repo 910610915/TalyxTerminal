@@ -47,6 +47,22 @@ output: Change[]
 input: RevertChange
 output: Empty
 }
+"community.catalog": {
+input: CommunityCatalogInput
+output: CommunityCatalogOutput
+}
+"community.check_conflict": {
+input: CommunityCheckConflictInput
+output: CommunityCheckConflictOutput
+}
+"community.detail": {
+input: CommunityDetailInput
+output: CommunityDetailOutput
+}
+"community.import": {
+input: CommunityImportInput
+output: CommunityImportOutput
+}
 "migration.acknowledge_report": {
 input: Empty
 output: MigrationLastReportOutput
@@ -416,6 +432,7 @@ params: Empty
 item: Windows
 }
 "event:activity.ended": ActivityEnded
+"point:community_content": CommunityContentDescriptor
 "point:notification_section": NotificationSection
 "point:settings_section": SettingsSection
 "point:status_item": StatusItem
@@ -673,6 +690,128 @@ kind: ("created" | "updated" | "deleted")
 export interface RevertChange {
 callId: string
 direction: ("undo" | "redo")
+}
+export interface CommunityCatalogInput {
+refresh?: boolean
+}
+export interface CommunityCatalogOutput {
+status: ("online" | "cached" | "offline_empty")
+platformVersion: string
+fetchedAt?: (string | null)
+staleReason?: (string | null)
+categories: CommunityCategory[]
+items: CommunityCatalogItem[]
+}
+export interface CommunityCategory {
+category: string
+module: string
+label: string
+scope: ("global" | "workspace")
+hasImage: boolean
+importAction: string
+checkConflictAction?: (string | null)
+primaryLabel?: (string | null)
+openInWorkspaceLabel?: (string | null)
+order?: number
+}
+export interface CommunityCatalogItem {
+id: string
+module: string
+category: string
+official: boolean
+featured?: (number | null)
+version: string
+license: string
+minPlatformVersion: string
+author: CommunityAuthor
+domains: ("universal" | "us" | "cn" | "hktw" | "crypto" | "fx")[]
+tags: string[]
+updatedAt: string
+defaultLocale: string
+locales: {
+[k: string]: CommunityLocaleText
+}
+itemCommit: string
+ruleSnippet?: (string | null)
+compatible: boolean
+previewUrl?: (string | null)
+previewLightUrl?: (string | null)
+detailCached: boolean
+}
+export interface CommunityAuthor {
+name: string
+github: string
+}
+export interface CommunityLocaleText {
+title: string
+summary: string
+}
+export interface CommunityCheckConflictInput {
+itemId: string
+}
+export interface CommunityCheckConflictOutput {
+hasConflict: boolean
+existingName?: (string | null)
+hasUnsavedEdits?: boolean
+message?: (string | null)
+}
+export interface CommunityDetailInput {
+itemId: string
+locale?: (string | null)
+refresh?: boolean
+}
+export interface CommunityDetailOutput {
+itemId: string
+itemCommit: string
+cached: boolean
+staleReason?: (string | null)
+dataRequirements: string
+extraPackages: string[]
+methodology?: (CommunityMethodology | null)
+params?: (CommunityParam[] | null)
+readmeMarkdown: string
+files: CommunitySourceFile[]
+}
+export interface CommunityMethodology {
+universe: string
+period: string
+timeframe: string
+costs: string
+source: string
+}
+export interface CommunityParam {
+name: string
+default: string
+description: string
+}
+export interface CommunitySourceFile {
+path: string
+content: string
+size: number
+}
+export interface CommunityImportInput {
+itemId: string
+workspaceId?: (string | null)
+conflictResolution?: ("ask" | "overwrite" | "copy")
+openInWorkspace?: boolean
+}
+export interface CommunityImportOutput {
+status: ("imported" | "conflict")
+conflict?: (CommunityConflict | null)
+importedName?: (string | null)
+openTarget?: (PanelTarget | null)
+missingPackages?: string[]
+notice?: (CommunityNotice | null)
+}
+export interface CommunityConflict {
+existingName: string
+hasUnsavedEdits?: boolean
+message: string
+}
+export interface CommunityNotice {
+message: string
+actionLabel?: (string | null)
+actionTarget?: (PanelTarget | null)
 }
 export interface MigrationLastReportOutput {
 report?: (MigrationReport | null)
@@ -1111,7 +1250,7 @@ token?: (string | null)
 webhook?: (string | null)
 secret?: (string | null)
 /**
- * Custom webhook only: optional HTTP request headers stored in Windows Credential Manager.
+ * Custom webhook only: optional HTTP request headers stored in the system credential store.
  */
 headers?: ({
 [k: string]: string
@@ -1173,7 +1312,7 @@ message: string
  */
 navigation?: (Navigation | null)
 /**
- * Suppress Windows' default notification sound.
+ * Suppress the system's default notification sound.
  */
 silent?: boolean
 }
@@ -1586,13 +1725,21 @@ url: string
 notes: string
 publishedAt: (string | null)
 /**
- * Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself
+ * Whether the release has an installer for this platform with a published SHA-256, so TALYX can download and install it itself
  */
 installer: boolean
 /**
  * How many bytes updating downloads: the update package (the program alone) when the dependencies installed here are the ones it was built for, else the full installer; null without one
  */
 size: (number | null)
+/**
+ * How this release is installed on this platform: in_app (download and install inside TALYX), command (verified terminal command), or manual (open the release page)
+ */
+installMode: ("in_app" | "command" | "manual")
+/**
+ * Verified terminal command to install or update this release when installMode is command, or null
+ */
+installCommand?: (string | null)
 }
 export interface UpdateDownload {
 version: string
@@ -1910,6 +2057,17 @@ openTarget: (PanelTarget | null)
 result: ("completed" | "failed" | "stopped")
 summary?: unknown
 }
+export interface CommunityContentDescriptor {
+category: string
+label: string
+scope: ("global" | "workspace")
+hasImage?: boolean
+importAction: string
+checkConflictAction?: (string | null)
+primaryLabel?: (string | null)
+openInWorkspaceLabel?: (string | null)
+order?: number
+}
 export interface NotificationSection {
 title: string
 /**
@@ -1938,7 +2096,7 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "migration.acknowledge_report", "migration.apply_import", "migration.export", "migration.import_readiness", "migration.inspect_export", "migration.inspect_import", "migration.last_report", "modules.accept_third_party_warning", "modules.check_updates", "modules.definitions", "modules.disable", "modules.enable", "modules.generate_contract", "modules.inspect_source", "modules.install", "modules.list", "modules.logs", "modules.reload", "modules.sources", "modules.trust_state", "modules.uninstall", "modules.upgrade", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "signals.channels", "signals.configure", "signals.log", "signals.read", "signals.simulate", "signals.status", "signals.test", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.reorder", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "community.catalog", "community.check_conflict", "community.detail", "community.import", "migration.acknowledge_report", "migration.apply_import", "migration.export", "migration.import_readiness", "migration.inspect_export", "migration.inspect_import", "migration.last_report", "modules.accept_third_party_warning", "modules.check_updates", "modules.definitions", "modules.disable", "modules.enable", "modules.generate_contract", "modules.inspect_source", "modules.install", "modules.list", "modules.logs", "modules.reload", "modules.sources", "modules.trust_state", "modules.uninstall", "modules.upgrade", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "signals.channels", "signals.configure", "signals.log", "signals.read", "signals.simulate", "signals.status", "signals.test", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.reorder", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["migration.apply_import", "migration.export"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

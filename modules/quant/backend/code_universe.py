@@ -28,7 +28,7 @@ def validate(code):
     return {"valid": True, "errors": []}
 
 
-def compute(inputs, run):
+def compute(inputs, run, *, extra_overrides=None):
     """Evaluate in chronological order in a dedicated process. Never import the selector into the engine."""
     import numpy as np
 
@@ -44,7 +44,7 @@ def compute(inputs, run):
 
     bars, info = inputs.freeze_store.read_bars(run["freezeId"])
     extras = {}
-    for extra_kind in ("shares", "st", "fx"):
+    for extra_kind in ("shares", "st", "fx", "corporate_actions"):
         if extra_kind == "shares" and hasattr(inputs.freeze_store, "read_shares_extra"):
             raw_sh = inputs.freeze_store.read_shares_extra(run["freezeId"], info=info)
             payload = DataFreezeStore.shares_extra_to_dict(raw_sh)
@@ -56,6 +56,10 @@ def compute(inputs, run):
                 )
         if payload:
             extras[extra_kind] = payload
+    if isinstance(extra_overrides, dict):
+        for extra_kind, payload in extra_overrides.items():
+            if payload:
+                extras[extra_kind] = payload
     base_ccy = (
         ((run.get("settings") or {}).get("run") or {}).get("currency")
         or ((run.get("settings") or {}).get("params") or {}).get("currency")

@@ -606,7 +606,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": mark("USDT-margined crypto perpetual strategy reading real 8-hour funding rates."),
         "source": STRATEGY_FUNDING_CARRY,
         "shortParameter": "shorts",
-        "data": {"symbols": ["OKX:BTC-USDT-SWAP"], "timeframe": "1h"},
+        "data": {"symbols": ["okx:BTC/USDT:USDT"], "timeframe": "1h"},
     },
     "strategy_quote_spread_scalper": {
         "id": "strategy_quote_spread_scalper",
@@ -629,7 +629,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "source": STRATEGY_TRADE_FLOW_MOMENTUM,
         "shortParameter": "shorts",
         "defaultLookbackDays": 3,
-        "data": {"symbols": ["OKX:BTC-USDT-SWAP"], "timeframe": "1m"},
+        "data": {"symbols": ["okx:BTC/USDT:USDT"], "timeframe": "1m"},
         "run": {"eventMode": "trades"},
     },
 }

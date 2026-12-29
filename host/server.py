@@ -31,13 +31,15 @@ from kernel.router import Endpoint
 
 from .ai import _is_local_host_header
 from .app import Host
+from .catalog import PREVIEW_FIELDS, validate_preview_file
 from .files import PLATFORM_DIRECTORY, PLATFORM_LOCALES
 
-# Ensure standard ES module / stylesheet MIME types on Windows regardless of registry overrides.
+# Ensure standard ES module / stylesheet / bitmap MIME types on Windows regardless of registry overrides.
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/wasm", ".wasm")
 
 _MODULE_ASSET_SUFFIXES = {
@@ -265,10 +267,15 @@ def create_app(host: Host) -> FastAPI:
     async def bridge(socket: WebSocket):
         origins = socket.headers.getlist("origin")
         desktop = host.config.desktop_token
-        if (len(origins) != 1 or origins[0] not in allowed_origins) and not (
-            not origins and desktop and secrets.compare_digest(
-                socket.headers.get("authorization", "").encode(), f"Bearer {desktop}".encode())
-        ):
+        token_matched_desktop_token = bool(
+            desktop and secrets.compare_digest(
+                socket.headers.get("authorization", "").encode(),
+                f"Bearer {desktop}".encode(),
+            )
+        )
+        is_desktop_host = bool(token_matched_desktop_token and not origins)
+        origin_allowed = len(origins) == 1 and origins[0] in allowed_origins
+        if not origin_allowed and not is_desktop_host:
             await socket.close(code=4403)
             return
         await socket.accept()
@@ -302,6 +309,12 @@ def create_app(host: Host) -> FastAPI:
                     envelope = orjson.loads(head)
                 except ValueError:
                     continue
+                if not isinstance(envelope, dict):
+                    continue
+                frame_type = envelope.get("t")
+                if isinstance(frame_type, str) and frame_type.startswith("desktop_"):
+                    host.desktop_channel.handle_frame(window, envelope, is_desktop_host=is_desktop_host)
+                    continue
                 try:
                     host.router.receive(window, envelope, body)
                 except ContractError as exc:
@@ -311,6 +324,7 @@ def create_app(host: Host) -> FastAPI:
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
+            host.desktop_channel.endpoint_closed(window)
             host.sessions.pop(session, None)
             host.unregister_shell(session)
             host.workspaces.window_closed(session)
@@ -440,15 +454,32 @@ def create_app(host: Host) -> FastAPI:
 
     @app.get("/api/modules/{module_id}/files/{digest}/{path:path}")
     async def module_file(module_id: str, digest: str, path: str):
-        # Only expose declared frontend assets and locale dictionaries, never backend source or private data.
+        # Only expose declared frontend assets, preview bitmaps and locale dictionaries, never backend source or private data.
         item = host.catalog.modules.get(module_id)
         if item is None:
             return failed(ContractError("not_found", t("No module {module_id} is installed", module_id=module_id)), 404)
         root = item.directory.resolve()
-        target = (item.directory / path).resolve()
+        rel_path = Path(path)
+        if rel_path.is_absolute() or "\\" in path or ".." in rel_path.parts:
+            return failed(ContractError("not_found", t("{module_id} has no file {path}", module_id=module_id, path=path)), 404)
+        cur = item.directory
+        for part in rel_path.parts:
+            cur = cur / part
+            is_junction = getattr(cur, "is_junction", None)
+            if cur.is_symlink() or (is_junction and is_junction()):
+                return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
+        target = cur.resolve()
         if not target.is_relative_to(root) or not target.is_file():
             return failed(ContractError("not_found", t("{module_id} has no file {path}", module_id=module_id, path=path)), 404)
         allowed_locales = {(item.directory / loc).resolve() for loc in item.manifest.get("locales", {}).values()}
+        allowed_previews: set[Path] = set()
+        for preview_key in PREVIEW_FIELDS:
+            rel_preview = item.manifest.get(preview_key)
+            if not isinstance(rel_preview, str) or not rel_preview:
+                continue
+            resolved_preview = validate_preview_file(item.directory, rel_preview, preview_key, module_id, warn=False)
+            if resolved_preview is not None:
+                allowed_previews.add(resolved_preview)
         frontend_entry = item.manifest.get("entries", {}).get("frontend")
         frontend_root = (item.directory / frontend_entry).resolve().parent if frontend_entry else None
         in_frontend = (
@@ -457,7 +488,7 @@ def create_app(host: Host) -> FastAPI:
             and target.suffix.lower() in _MODULE_ASSET_SUFFIXES
             and "backend" not in target.relative_to(root).parts
         )
-        if target not in allowed_locales and not in_frontend:
+        if target not in allowed_locales and target not in allowed_previews and not in_frontend:
             return failed(ContractError("permission_denied", t("Private path must stay inside the module")), 403)
         return FileResponse(target, headers=_CACHE_NO_CACHE)
 
@@ -466,6 +497,31 @@ def create_app(host: Host) -> FastAPI:
         if path not in PLATFORM_LOCALES.values():
             return failed(ContractError("not_found", t("The platform has no file {path}", path=path)), 404)
         return FileResponse(PLATFORM_DIRECTORY / path, headers=_CACHE_NO_CACHE)
+
+    @app.get("/api/platform/community/preview/{item_id}/{variant}")
+    async def community_preview(item_id: str, variant: str, request: Request, v: str | None = None):
+        try:
+            path, media_type, sha256, release = await host.community.acquire_preview(item_id, variant)
+        except ContractError as exc:
+            status = 404 if exc.code == "not_found" else 400 if exc.code == "invalid_input" else 502
+            return failed(exc, status)
+        etag = f'"{sha256}"'
+        cache_control = (
+            _CACHE_IMMUTABLE["Cache-Control"]
+            if v and v == sha256[:12]
+            else _CACHE_NO_CACHE["Cache-Control"]
+        )
+        headers = {"ETag": etag, "Cache-Control": cache_control}
+        if_none_match = request.headers.get("if-none-match")
+        if if_none_match and if_none_match.strip() in (etag, f"W/{etag}", "*"):
+            release()
+            return Response(status_code=304, headers=headers)
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers=headers,
+            background=BackgroundTask(release),
+        )
 
     app.router.routes.append(StarletteRoute("/mcp", host.mcp, methods=["GET", "POST", "DELETE"]))
     app.router.routes.append(StarletteRoute("/mcp/workspaces/{workspace_id}", host.mcp, methods=["GET", "POST",

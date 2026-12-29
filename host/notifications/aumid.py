@@ -13,7 +13,7 @@ else:
 APP_USER_MODEL_ID = "TALYX.Desktop"
 APP_DISPLAY_NAME = "TALYX"
 ICON_BACKGROUND_COLOR = "FF050506"
-DEFAULT_ICON_PATH = Path(__file__).resolve().parents[1] / "desktop" / "talyx.ico"
+DEFAULT_ICON_PATH = Path(__file__).resolve().parents[2] / "desktop" / "assets" / "talyx.ico"
 AUMID_REGISTRY_ROOT = r"Software\Classes\AppUserModelId"
 
 __all__ = [

@@ -2436,8 +2436,8 @@ fn test_remediation_q01_q04_q06_rust_core() {
         corporate_actions: vec![vec![]],
         funding_events: vec![vec![]],
         magnifier_bars: vec![vec![
-            SubBarRs { open_time_ns: 0, close_time_ns: 1_800_000_000_000, open: 100.0, high: 101.0, low: 90.0, close: 99.0, volume: 8.0 },
-            SubBarRs { open_time_ns: 1_800_000_000_000, close_time_ns: 3_600_000_000_000, open: 99.0, high: 105.0, low: 95.0, close: 100.0, volume: 12.0 },
+            SubBarRs { open_time_ns: 0, close_time_ns: 1_800_000_000_000, open: 100.0, high: 101.0, low: 90.0, close: 99.0, volume: 8.0, mark_open: 100.0, mark_high: 101.0, mark_low: 98.0, mark_close: 99.5, ..SubBarRs::default() },
+            SubBarRs { open_time_ns: 1_800_000_000_000, close_time_ns: 3_600_000_000_000, open: 99.0, high: 105.0, low: 95.0, close: 100.0, volume: 12.0, mark_open: 99.5, mark_high: 102.0, mark_low: 98.0, mark_close: 100.0, ..SubBarRs::default() },
         ]],
     };
     // Limit Buy 10 @ 98: sub-bar 0 vol=8 -> 50% cap = 4; sub-bar 1 vol=12 -> 50% cap = 6 => total 10 filled inside ONE parent bar!
@@ -3233,7 +3233,7 @@ fn test_q2_08_q2_09_limit_matching_post_only_ioc_and_modify_validation() {
     assert!((core.fills[0].price - 100.0).abs() < 1e-9);
     assert!((core.fills[1].price - 100.5).abs() < 1e-9, "Got stale limit fill price {}", core.fills[1].price);
 
-    // 2. Resting limit gap-through (limit_through_ticks=0) fills at better of limit & executable quote!
+    // 2. Resting limit gap-through (limit_through_ticks=0) fills strictly at own resting limit price (no free tick-gap improvement)!
     let mut sp_gap = sp.clone();
     sp_gap.volume_cap_pct = None;
     let mut core_gap = SimulationCore::new(
@@ -3248,13 +3248,13 @@ fn test_q2_08_q2_09_limit_matching_post_only_ioc_and_modify_validation() {
     r_rest.limit_price = 99.0; // Rests passively (< ask 100.5)
     core_gap.submit_order_from_strategy(None, r_rest).unwrap();
     core_gap.drain_strategy_commands(false).unwrap();
-    // Gap down to bid=94.5, ask=95.0 -> MUST fill at 95.0 (min(99.0, 95.0))!
+    // Gap down to bid=94.5, ask=95.0 -> passive resting buy limit fills at its own resting price 99.0!
     core_gap.process_tick_record(
         &TickRecord { ts_ns: 2_000, price_a: 94.5, price_b: 95.0, ..Default::default() },
         false,
     ).unwrap();
     assert_eq!(core_gap.fills.len(), 1);
-    assert!((core_gap.fills[0].price - 95.0).abs() < 1e-9, "Expected gap improvement 95.0, got {}", core_gap.fills[0].price);
+    assert!((core_gap.fills[0].price - 99.0).abs() < 1e-9, "Expected resting limit fill at 99.0, got {}", core_gap.fills[0].price);
 
     // 3. Tick-mode IOC non-crossing expires immediately on admission + pre-first-quote & StopLimit post_only reject!
     let mut core_pi = SimulationCore::new(
@@ -3785,8 +3785,8 @@ fn test_stage2_q2_07_intrabar_tick_conservation_exit_at_end_and_midbar_funding()
         cfg.intrabar_mode = if is_mag { IntrabarMode::Magnifier } else { IntrabarMode::Tick };
         let trig_price = if buy_before_funding { 95.0 } else { 90.0 };
         let mag_bars = vec![vec![
-            SubBarRs { open_time_ns: t0 + 100, close_time_ns: t0 + 300, open: 100.0, high: 100.0, low: 95.0, close: 96.0, volume: 100.0 },
-            SubBarRs { open_time_ns: t0 + 700, close_time_ns: t0 + 900, open: 96.0, high: 96.0, low: 90.0, close: 91.0, volume: 100.0 },
+            SubBarRs { open_time_ns: t0 + 100, close_time_ns: t0 + 300, open: 100.0, high: 100.0, low: 95.0, close: 96.0, volume: 100.0, ..SubBarRs::default() },
+            SubBarRs { open_time_ns: t0 + 700, close_time_ns: t0 + 900, open: 96.0, high: 96.0, low: 90.0, close: 91.0, volume: 100.0, ..SubBarRs::default() },
         ]];
         let bdata = Arc::new(BarMatrixData {
             n_bars: 1, n_syms: 1, specs: vec![perp.clone()],
@@ -3866,7 +3866,7 @@ fn test_stage2_q2_07_intrabar_tick_conservation_exit_at_end_and_midbar_funding()
         corporate_actions: vec![vec![], vec![]], funding_events: vec![vec![], vec![]],
         interest_days: HashMap::new(),
         magnifier_bars: vec![
-            vec![SubBarRs { open_time_ns: t0 + 100, close_time_ns: t0 + 500, open: 100.0, high: 102.0, low: 99.0, close: 101.0, volume: 500.0 }],
+            vec![SubBarRs { open_time_ns: t0 + 100, close_time_ns: t0 + 500, open: 100.0, high: 102.0, low: 99.0, close: 101.0, volume: 500.0, ..SubBarRs::default() }],
             vec![], // Symbol B has NO magnifier sub-bars on this bar!
         ],
     };
@@ -4392,9 +4392,9 @@ fn test_rev1_remediation_trailing_entry_warmup_isolation_trade_limit_and_default
             interest_days: HashMap::new(),
             magnifier_bars: vec![vec![
                 // Sub-bar 0 [100, 300] dips to 90.0 BEFORE order activate_time_ns=500!
-                SubBarRs { open_time_ns: day1 + 100, close_time_ns: day1 + 300, open: 100.0, high: 100.0, low: 90.0, close: 101.0, volume: 500.0 },
+                SubBarRs { open_time_ns: day1 + 100, close_time_ns: day1 + 300, open: 100.0, high: 100.0, low: 90.0, close: 101.0, volume: 500.0, ..SubBarRs::default() },
                 // Sub-bar 1 [600, 900] stays above 101.0 AFTER activate_time_ns=500!
-                SubBarRs { open_time_ns: day1 + 600, close_time_ns: day1 + 900, open: 101.0, high: 102.0, low: 100.5, close: 101.0, volume: 500.0 },
+                SubBarRs { open_time_ns: day1 + 600, close_time_ns: day1 + 900, open: 101.0, high: 102.0, low: 100.5, close: 101.0, volume: 500.0, ..SubBarRs::default() },
             ]],
         };
         let mut core = SimulationCore::new(

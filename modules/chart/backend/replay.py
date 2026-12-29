@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from bisect import bisect_left, bisect_right
+from typing import Any
 
 from .feeds import ALL_COLUMNS, Feed, ProjectedFeed
 from .wire import MAX_WINDOW
@@ -115,12 +116,13 @@ class ReplayFeed:
         self.instrument, self.series, self.syminfo = base.instrument, base.series, dict(base.syminfo)
         self.price_format = base.price_format
         total = len(base.columns["time"])
-        self.all = {
+        self.all: dict[str, list[Any]] = {
             name: list(base.columns[name]) if name in base.columns else [None] * total
             for name in ALL_COLUMNS
         }
         self.forming: dict | None = None
         self.forming_seq = 0
+        self.columns: dict[str, list[Any]]
 
         if clock_ms is None:
             self.shown = max(1, bisect_right(self.all["time"], at)) if total else 0
@@ -133,6 +135,8 @@ class ReplayFeed:
             self.shown = _closed_count_at(self.all["time"], self.all["closeTime"], clock_ms)
             self.columns = {name: values[:self.shown] for name, values in self.all.items()}
             self._refresh_forming(clock_ms, sub_source)
+            if sub_source is None and self.columns["time"]:
+                self.at = _bar_end(self.columns["time"][-1], self.columns["closeTime"][-1])
 
         self.status = None
         self.realtime = True

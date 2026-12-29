@@ -12,6 +12,7 @@ import type { Bars } from "../engine/bars";
 import type { ChartColors } from "../engine/theme";
 import { BindingSeriesManager } from "../chart/bindingStream";
 import { FUTURE_BARS, FUTURE_LOW_WATER, loadCalendarFuture, maxDrawingFutureTime } from "../chart/bindingHistory";
+import { decideCalendarSync } from "../chart/bindingCalendar";
 import { ChartFeed } from "../feed";
 import { newPanelUi, store, type ChartEntry, type ChartState } from "../store";
 import type { ChartDocument, Command } from "../wire";
@@ -694,6 +695,26 @@ describe("Chart drawing full regression suite (Wave 1C)", () => {
     }
     expect(beforeRefill).toBeDefined();
     expect(FUTURE_LOW_WATER).toBeLessThan(FUTURE_BARS);
+
+    // 0-day backward blindspot: ANY backward move (3 hours, 3 days, 20 days, or 2 years) or unanchored initial future
+    // MUST force a full re-anchor from `lastBarTime` instead of reusing a later-anchored calendar slice.
+    const anchorLive = Date.parse("2026-12-26T12:00:00Z");
+    const future2026 = {
+      kind: "calendar" as const,
+      open: Array.from({ length: 400 }, (_, i) => anchorLive + (i + 1) * 15 * MIN),
+      close: Array.from({ length: 400 }, (_, i) => anchorLive + (i + 2) * 15 * MIN),
+      coveredUntil: Date.parse("2027-01-10T00:00:00Z"),
+    };
+    expect(decideCalendarSync({ future: future2026, lastBarTime: anchorLive - 3 * HOUR, anchoredAt: anchorLive, drawingMax: null })).toBe("reanchor");
+    expect(decideCalendarSync({ future: future2026, lastBarTime: anchorLive - 3 * 24 * HOUR, anchoredAt: anchorLive, drawingMax: null })).toBe("reanchor");
+    expect(decideCalendarSync({ future: future2026, lastBarTime: anchorLive - 20 * 24 * HOUR, anchoredAt: anchorLive, drawingMax: null })).toBe("reanchor");
+    expect(decideCalendarSync({ future: future2026, lastBarTime: Date.parse("2024-05-13T12:00:00Z"), anchoredAt: null, drawingMax: null })).toBe("reanchor");
+    // Forward progression with healthy headroom stays "none"; low headroom or extended drawing triggers "extend".
+    expect(decideCalendarSync({ future: future2026, lastBarTime: anchorLive + 60 * MIN, anchoredAt: anchorLive, drawingMax: null })).toBe("none");
+    expect(decideCalendarSync({ future: future2026, lastBarTime: future2026.open[350], anchoredAt: anchorLive, drawingMax: null })).toBe("extend");
+    expect(decideCalendarSync({ future: future2026, lastBarTime: anchorLive, anchoredAt: anchorLive, drawingMax: future2026.open[399] + HOUR })).toBe("extend");
+    // Jumping past the end of loaded future slots (e.g. exit historical replay back to live) forces fresh "reanchor".
+    expect(decideCalendarSync({ future: future2026, lastBarTime: future2026.open[399] + 24 * HOUR, anchoredAt: anchorLive, drawingMax: null })).toBe("reanchor");
   });
 
   it("clears stale script_error in store when indicator params change so legend returns to calculating", async () => {

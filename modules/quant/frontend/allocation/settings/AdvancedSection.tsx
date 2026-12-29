@@ -11,6 +11,7 @@ export function AdvancedSection({
   values,
   caps,
   shows,
+  hasPerp = true,
   turnoverDisabled,
   groups,
   groupLimits,
@@ -24,6 +25,7 @@ export function AdvancedSection({
   values: Record<string, unknown>;
   caps: MethodCapability;
   shows(field: string): boolean;
+  hasPerp?: boolean;
   turnoverDisabled: boolean;
   groups: string[];
   groupLimits: GroupLimitRow[];
@@ -193,6 +195,44 @@ export function AdvancedSection({
           <NumberBox label={t("Target allocation")} value={Number(values.net ?? DEFAULTS.net)} unit="%" min={0} max={100} onValue={v => { if (v !== null) onValue("net", v); }} />
         </TxParamRow>
       ) : null}
+
+      {shows("borrow_pct") && (
+        <TxParamRow
+          label={t("Short borrow rate (%/yr)")}
+          hint={hasPerp
+            ? t("Annualized borrow fee for non-perpetual shorts; perpetuals settle via funding rates instead")
+            : t("Annualized borrow fee applied to short positions")}
+          changed={changed.has("borrow_pct")}
+        >
+          <NumberBox
+            label={t("Short borrow rate (%/yr)")}
+            value={Number(values.borrow_pct ?? DEFAULTS.borrow_pct)}
+            unit={t("%/yr")}
+            min={0}
+            max={100}
+            onValue={v => { if (v !== null) onValue("borrow_pct", v); }}
+          />
+        </TxParamRow>
+      )}
+
+      {shows("margin_interest_pct") && (
+        <TxParamRow
+          label={t("Margin interest (%/yr)")}
+          hint={hasPerp
+            ? t("Annualized interest rate on borrowed cash for non-perpetual longs above 100%; perpetuals settle via funding rates instead")
+            : t("Annualized interest rate on borrowed cash when long exposure exceeds 100%")}
+          changed={changed.has("margin_interest_pct")}
+        >
+          <NumberBox
+            label={t("Margin interest (%/yr)")}
+            value={Number(values.margin_interest_pct ?? DEFAULTS.margin_interest_pct)}
+            unit={t("%/yr")}
+            min={0}
+            max={100}
+            onValue={v => { if (v !== null) onValue("margin_interest_pct", v); }}
+          />
+        </TxParamRow>
+      )}
 
       {shows("group_limits") && groups.length > 0 && (
         <TxParamRow wide changed={changed.has("group_limits")}>

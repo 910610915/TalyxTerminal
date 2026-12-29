@@ -81,6 +81,7 @@ ORDERFLOW_SPECS: tuple[tuple[str, str], ...] = (
 DERIVATIVE_SPECS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ("funding_rate", mark("Funding"), frozenset({"swap", "perpetual"})),
     ("open_interest", mark("Open interest"), frozenset({"swap", "perpetual", "future", "futures", "option"})),
+    ("liquidations", mark("Liquidations"), frozenset({"swap", "perpetual", "future", "futures"})),
     ("long_short_account_ratio", mark("Long/short account ratio"), frozenset({"swap", "perpetual", "future", "futures"})),
     ("top_trader_account_ratio", mark("Top trader account ratio"), frozenset({"swap", "perpetual", "future", "futures"})),
     ("top_trader_position_ratio", mark("Top trader position ratio"), frozenset({"swap", "perpetual", "future", "futures"})),
@@ -236,8 +237,8 @@ def _collect_bar_price_bases(market, probes: list[dict[str, Any]]) -> list[str]:
     registry = market.registry
     found: list[str] = []
     for probe in probes:
-        for _sid, cov_row in registry.rank(probe, "bars", "1d", history=True) + registry.rank(probe, "bars", "1m", history=True):
-            for basis in (cov_row.get("priceBases") or ["last"]):
+        for tf in ("1d", "1m"):
+            for basis in registry.price_bases(probe, "bars", tf, history=True):
                 if basis not in found:
                     found.append(basis)
     return found or ["last"]
@@ -360,6 +361,7 @@ def _match_extra_kind(
                 kind_name,
                 "1m" if kind_name == "order_book" else None,
                 history=history_only,
+                granularity="any" if kind_name == "liquidations" else None,
             )
         for sid, cov_row in ranked:
             if not _source_allows_historical(market, sid, probe, kind_name):
@@ -427,10 +429,14 @@ def _probe_extra_capabilities(
             depth_label, max_days, earliest_ns = depth_override, None, None
         else:
             depth_label, max_days, earliest_ns = depth_info(best_period, now)
+        fetch_kind: dict[str, Any] = {"kind": kind_name}
+        if kind_name == "liquidations" and cov_row.get("granularity") == "periodic":
+            offered_tfs = [str(p["timeframe"]) for p in periods if isinstance(p, dict) and p.get("timeframe")]
+            fetch_kind["timeframe"] = "5m" if "5m" in offered_tfs else (offered_tfs[0] if offered_tfs else "5m")
         extra_entry: dict[str, Any] = {
             "id": kind_name,
             "group": group,
-            "fetchKind": {"kind": kind_name},
+            "fetchKind": fetch_kind,
             "label": tc("download", "Financials") if kind_name == "financials" else t(label_key),
             "sourceId": sid,
             "sourceName": _source_label(market, sid),
@@ -456,12 +462,24 @@ def _probe_record_kinds(
 ) -> list[dict[str, Any]]:
     registry = market.registry
     record_kinds: list[dict[str, Any]] = []
-    for rec_kind, label_key in (("trades", mark("Trades")), ("order_book", mark("Order-book snapshots"))):
+    for rec_kind, label_key in (
+        ("trades", mark("Trades")),
+        ("order_book", mark("Order-book snapshots")),
+        ("liquidations", mark("Liquidations")),
+    ):
         if rec_kind == "order_book" and (not allow_order_book_record or venue_id.upper() == "CN"):
             continue
         rec_sid: str | None = None
         for probe, _cal_id in probes:
-            for sid, cov_row in registry.rank(probe, rec_kind, None, history=False):
+            if rec_kind == "liquidations" and not _extra_kind_allowed(probe, "liquidations", "derivatives"):
+                continue
+            for sid, cov_row in registry.rank(
+                probe,
+                rec_kind,
+                None,
+                history=False,
+                granularity="tick" if rec_kind == "liquidations" else None,
+            ):
                 if cov_row.get("live") in ("realtime", "delayed") and _source_allows_live_recording(
                     market, sid, probe, rec_kind
                 ):

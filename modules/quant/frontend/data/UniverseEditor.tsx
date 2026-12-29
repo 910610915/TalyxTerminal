@@ -139,14 +139,16 @@ export function UniverseEditor({
       setChecking(true);
       try {
         await api.validateUniverse(objectId, rule);
-        onApply({
+        const codeProposal: DataSettings = {
           ...chooseUniverse(candidateSource, "code"),
           since: data.since ?? candidateSource.since ?? monthsBack(24),
           until: data.until ?? candidateSource.until ?? "latest",
           timeframe: candidates.index ? "1d" : data.timeframe ?? "1d",
           adjustment: data.adjustment,
           candidates,
-        }, rule);
+          ...(data.extras !== undefined ? { extras: data.extras } : {}),
+        };
+        onApply(clearStaleUniverseFields(data, codeProposal), rule);
       } catch (reason) { setIssue(errorMessage(reason)); } finally { setChecking(false); }
       return;
     }

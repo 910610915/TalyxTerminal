@@ -14,7 +14,7 @@ from talyx_sdk.i18n import t
 from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
-from . import bars, calendars
+from . import bars, calendars, liquidation_synthesis
 from .common import DAY_NS, MarketError, time_range
 from .common import now_ns as _common_now_ns
 from .data_fill import MAX_PAGE, READ_REQUEST_LIMIT, ArchiveFetcher, Fill
@@ -112,25 +112,93 @@ class SeriesRenderer:
             source_override,
         )
         result = Fill("skipped" if fill == "none" else "not_needed")
-        if fill == "await" and plan.source_id is not None:
-            plan, start, result = await self._fill_for_page(
-                instrument,
-                series,
-                plan,
-                start,
-                window_end,
-                explicit_start=explicit_start,
-                before=before,
-                request_limit=request_limit,
-                environment=environment,
-                billing=billing,
-            )
-        elif fill == "filling" and plan.source_id is not None:
-            result, start = await in_worker(self.fetcher.held, plan, start, window_end)
+        is_import = plan.key.import_id is not None or (plan.source_id is not None and plan.source_id.startswith("import:"))
+        is_periodic_liq = series.capability == "liquidations" and series.timeframe is not None
+        if fill == "await" and plan.source_id is not None and not is_import:
+            if is_periodic_liq:
+                uncovered = await in_worker(
+                    liquidation_synthesis.uncovered_periodic_liq_spans,
+                    self.market,
+                    instrument,
+                    series.timeframe,
+                    start,
+                    window_end,
+                    environment,
+                )
+                seg_results: list[Fill] = []
+                remaining_reqs = request_limit
+                for u_lo, u_hi in uncovered:
+                    if remaining_reqs is not None and remaining_reqs <= 0:
+                        raise MarketError(
+                            "fill_too_large",
+                            t(
+                                "This read needs more than {limit} source requests; run market.fetch first",
+                                limit=request_limit,
+                            ),
+                        )
+                    plan, _adj_start, step_res = await self._fill_for_page(
+                        instrument,
+                        series,
+                        plan,
+                        u_lo,
+                        u_hi,
+                        explicit_start=True,
+                        before=before,
+                        request_limit=remaining_reqs,
+                        environment=environment,
+                        billing=billing,
+                    )
+                    seg_results.append(step_res)
+                    if remaining_reqs is not None:
+                        remaining_reqs -= step_res.requests
+                if seg_results:
+                    total_reqs = sum(r.requests for r in seg_results)
+                    first_prob = next((r.problem for r in seg_results if r.problem is not None), None)
+                    any_done = any(r.state in ("done", "partial") for r in seg_results)
+                    any_failed = any(r.state == "failed" or r.problem is not None for r in seg_results)
+                    if any_failed:
+                        result = Fill("partial" if any_done else "failed", first_prob, total_reqs)
+                    elif any_done:
+                        result = Fill("done", None, total_reqs)
+                    else:
+                        result = Fill("not_needed", None, total_reqs)
+            else:
+                plan, start, result = await self._fill_for_page(
+                    instrument,
+                    series,
+                    plan,
+                    start,
+                    window_end,
+                    explicit_start=explicit_start,
+                    before=before,
+                    request_limit=request_limit,
+                    environment=environment,
+                    billing=billing,
+                )
+        elif fill == "filling" and plan.source_id is not None and not is_import:
+            if is_periodic_liq:
+                uncovered = await in_worker(
+                    liquidation_synthesis.uncovered_periodic_liq_spans,
+                    self.market,
+                    instrument,
+                    series.timeframe,
+                    start,
+                    window_end,
+                    environment,
+                )
+                if not uncovered:
+                    result = Fill("not_needed")
+                else:
+                    seg_held = [await in_worker(self.fetcher.held, plan, u_lo, u_hi) for u_lo, u_hi in uncovered]
+                    filling_seg = next((r for r, _ in seg_held if r.state == "filling"), None)
+                    result = filling_seg if filling_seg is not None else Fill("not_needed")
+            else:
+                result, start = await in_worker(self.fetcher.held, plan, start, window_end)
         unwritten = extra(plan) if callable(extra) else None
+        liq_meta: dict[str, Any] | None = None
         for attempt in range(3):
             try:
-                rows, first, forming, pointer, revision, has_more, next_before, gaps, wire, result = await in_worker(
+                rows, first, forming, pointer, revision, has_more, next_before, gaps, wire, result, liq_meta = await in_worker(
                     self._assemble_page,
                     plan,
                     series,
@@ -150,7 +218,7 @@ class SeriesRenderer:
             except MarketError as exc:
                 if exc.code != "conflict" or attempt == 2:
                     raise
-        return {
+        out: dict[str, Any] = {
             "instrumentId": instrument["instrumentId"],
             "seriesId": series.seriesId,
             "columns": wire,
@@ -163,6 +231,9 @@ class SeriesRenderer:
             "fill": result.wire(),
             "revision": revision,
         }
+        if liq_meta is not None:
+            out.update(liq_meta)
+        return out
 
     async def _fill_for_page(
         self,
@@ -261,19 +332,60 @@ class SeriesRenderer:
         raise_on_problem: bool,
     ):
         read_revision = self.planner.revision(plan)
-        columns = self.local_rows(plan, start, window_end, unwritten, include_forming=True)
-        forming, columns = self._extract_forming(plan, series, columns)
+        liq_meta: dict[str, Any] | None = None
+        if series.capability == "liquidations":
+            if series.timeframe is not None:
+                columns, liq_meta = liquidation_synthesis.synthesize_periodic_liquidations(
+                    self.market, plan, series.timeframe, start, window_end
+                )
+            else:
+                columns = self.store.read(plan.key, start, window_end)
+                liq_meta = liquidation_synthesis.tick_liquidation_meta(self.market, plan, start, window_end)
+            forming = None
+        else:
+            columns = self.local_rows(plan, start, window_end, unwritten, include_forming=True)
+            forming, columns = self._extract_forming(plan, series, columns)
         if sent is not None and bars.length(sent):
             columns = bars.merge(bars.window(sent, start, window_end), columns)
         has_rows = bool(columns) and bars.length(columns) > 0
         page_result = self._resolve_page_result(plan, start, window_end, before, result, has_rows, raise_on_problem)
-        rows = columns if columns else bars.empty(_columns_for(series))
-        rows = bars.take(rows, slice(max(bars.length(rows) - limit, 0), None)) if end is None else bars.take(rows, slice(0, limit))
+        if series.capability == "liquidations":
+            if columns and bars.length(columns):
+                rows = columns
+            elif series.timeframe is None:
+                rows = bars.empty_for_kind("liquidations", timeframe=None)
+            else:
+                rows = {
+                    "time": np.empty(0, dtype=np.int64),
+                    "longUsd": np.empty(0, dtype=np.float64),
+                    "shortUsd": np.empty(0, dtype=np.float64),
+                    "count": np.empty(0, dtype=np.float64),
+                }
+        else:
+            rows = columns if columns else bars.empty(_columns_for(series))
+        orig_row_count = bars.length(rows)
+        rows = bars.take(rows, slice(max(orig_row_count - limit, 0), None)) if end is None else bars.take(rows, slice(0, limit))
         first = int(rows["time"][0]) if bars.length(rows) else None
+        if liq_meta is not None and orig_row_count > limit and bars.length(rows):
+            if end is None:
+                clip_lo = int(rows["time"][0])
+                clip_hi = None
+            else:
+                clip_lo = start
+                last_ts = int(rows["time"][-1])
+                clip_hi = (
+                    liquidation_synthesis.bucket_close_of(last_ts, series.timeframe)
+                    if series.timeframe is not None
+                    else last_ts + 1
+                )
+            liq_meta = liquidation_synthesis.clip_liquidation_meta(liq_meta, clip_lo=clip_lo, clip_hi=clip_hi)
         pointer = self.store.pointer(plan.key)
         if read_revision != self.planner.revision(plan):
             raise MarketError("conflict", t("The series changed during the read. Retry the request."))
         has_more = self.planner.has_more_before(plan, first if first is not None else start)
+        if not has_more and series.capability == "liquidations":
+            cutoff_before = first if first is not None else start
+            has_more = liquidation_synthesis.has_local_more_before(self.store, plan, cutoff_before)
         if not has_more:
             next_before = None
         elif first is not None:
@@ -293,6 +405,7 @@ class SeriesRenderer:
             self.gaps(plan, start, window_end),
             bars.to_wire(rows, encoded=encoded),
             page_result,
+            liq_meta,
         )
 
     def _empty_next_before(self, plan: FetchPlan, pointer: dict | None, start: int, window_end: int) -> int | None:
@@ -353,12 +466,19 @@ class SeriesRenderer:
         )
         if not explicit_start and series.capability == "derived_value" and target_tf is None and plan.base:
             start = self.planner.window_start(instrument, plan.base, min(window_end, self.now()), limit)
-        if latest and fill_mode == "none":
+        if latest and (fill_mode == "none" or series.importId):
             pointer = self.store.pointer(plan.key)
-            if pointer and pointer.get("last") is not None and int(pointer["last"]) < start:
-                start = self.planner.window_start(
-                    instrument, target_tf or plan.base or "1d", min(window_end, int(pointer["last"]) + 1), limit
-                )
+            if pointer and pointer.get("last") is not None:
+                last_end = int(pointer["last"]) + 1
+                if series.importId:
+                    if last_end < min(window_end, self.now()):
+                        start = self.planner.window_start(
+                            instrument, target_tf or plan.base or "1d", min(window_end, last_end), limit
+                        )
+                elif int(pointer["last"]) < start:
+                    start = self.planner.window_start(
+                        instrument, target_tf or plan.base or "1d", min(window_end, last_end), limit
+                    )
         return plan, start, window_end, explicit_start
 
     # ── coverage ────────────────────────────────────────────────────────────
@@ -373,10 +493,16 @@ class SeriesRenderer:
             ),
         }
 
+    _LIVE_PRIORITY: dict[str, int] = {"realtime": 3, "delayed": 2, "polling": 1, "none": 0}
+
     def _collect_coverage_sources(self, instrument: dict, kind: str) -> dict:
         reg = self.market.registry
         if kind == "bars":
             ranked = reg.rank(instrument, kind, "1d") + reg.rank(instrument, kind, "intraday") + reg.rank(instrument, kind, "1s")
+        elif kind == "liquidations":
+            ranked = reg.rank(instrument, kind, None, granularity="any") + reg.rank(
+                instrument, kind, None, history=False, granularity="any"
+            )
         else:
             ranked = reg.rank(instrument, kind, None) + reg.rank(instrument, kind, None, history=False)
         ordered_sids: list[str] = list(dict.fromkeys(sid for sid, _row in ranked))
@@ -387,10 +513,25 @@ class SeriesRenderer:
         sources: dict = {}
         for source_id in ordered_sids:
             entry = reg.entries.get(source_id)
-            for row in ((entry.coverage or {}).get("rows") or ()) if entry else ():
+            if entry is None:
+                continue
+            can_live = reg.usable(entry) and "live" in (entry.descriptor.get("supports") or ())
+            for row in ((entry.coverage or {}).get("rows") or ()):
                 if row["kind"] != kind or not _in_scope(row.get("scope") or {}, instrument):
                     continue
                 row_periods = row.get("periods") or []
+                if kind == "liquidations" and row.get("granularity") == "tick":
+                    # Index tick liquidations strictly under timeframe=None so they never shadow periodic "1m",
+                    # and merge the best live capability across enabled usable sources (e.g. Tardis history + Binance realtime).
+                    if None not in sources:
+                        sources[None] = (source_id, dict(row), row_periods[0] if row_periods else None)
+                    elif can_live:
+                        ex_sid, ex_row, ex_period = sources[None]
+                        cand_live = row.get("live") or "none"
+                        ex_live = ex_row.get("live") or "none"
+                        if self._LIVE_PRIORITY.get(cand_live, 0) > self._LIVE_PRIORITY.get(ex_live, 0):
+                            sources[None] = (ex_sid, {**ex_row, "live": cand_live}, ex_period)
+                    continue
                 if not row_periods:
                     sources.setdefault(None, (source_id, row, None))
                 for period in row_periods:
@@ -423,10 +564,18 @@ class SeriesRenderer:
     ) -> dict:
         pointer = self.store.pointer(key) if key else None
         source_id, row, period = sources.get(timeframe, (None, None, None))
+        merged_live = (row or {}).get("live") or "none"
         if pointer and pointer.get("source"):
             source_id = pointer["source"]
             if source_id in self.market.registry.entries:
-                row = self.market.registry.row(source_id, instrument, kind, timeframe)
+                gran = ("tick" if timeframe is None else "periodic") if kind == "liquidations" else None
+                row = self.market.registry.row(source_id, instrument, kind, timeframe, granularity=gran)
+        row_live = (row or {}).get("live") or "none"
+        effective_live = (
+            merged_live
+            if (kind == "liquidations" and timeframe is None and self._LIVE_PRIORITY.get(merged_live, 0) > self._LIVE_PRIORITY.get(row_live, 0))
+            else row_live
+        )
         cutoff = now - self.planner.publish_delay(source_id, instrument, kind, timeframe)
         local, plan, first = None, None, None
         if pointer and pointer["rows"] and key is not None:
@@ -454,9 +603,22 @@ class SeriesRenderer:
         available = {
             "periods": [p["timeframe"] for p in ((row or {}).get("periods") or ())],
             "earliest": earliest,
-            "live": (row or {}).get("live") or "none",
+            "live": effective_live,
         }
-        if row and row.get("priceBases"):
+        if source_id and source_id in self.market.registry.entries and kind == "bars":
+            merged_bases = self.market.registry.price_bases(
+                instrument,
+                kind,
+                timeframe,
+                source_id=source_id,
+                history=True,
+                include_unusable=True,
+                explicit_only=True,
+                exact_timeframe=True,
+            )
+            if merged_bases:
+                available["priceBases"] = merged_bases
+        elif row and row.get("priceBases"):
             available["priceBases"] = list(row["priceBases"])
         return {
             "capability": capability,
@@ -543,6 +705,11 @@ class SeriesRenderer:
         include_forming: bool = False,
     ) -> bars.Columns:
         series = plan.series
+        if plan.kind == "liquidations" and series is not None and series.timeframe is not None:
+            cols, _meta = liquidation_synthesis.synthesize_periodic_liquidations(
+                self.market, plan, series.timeframe, start, end
+            )
+            return cols
         if plan.kind != "bars" or series is None:
             return self.store.read(plan.key, start, end)
         target = series.timeframe or plan.base or "1d"
@@ -560,6 +727,8 @@ class SeriesRenderer:
             return rows
         closed = rows["close_time"] <= self.now()
         keep = np.ones(len(closed), dtype=bool) if include_forming else closed.copy()
+        if plan.key.import_id is not None:
+            return bars.take(rows, keep)
         pointer = self.store.pointer(plan.key)
         subminute = _is_subminute(plan.base)
         spans = self._covered_spans_for_local_rows(plan, pointer, extra, subminute)
@@ -603,7 +772,7 @@ class SeriesRenderer:
         if bars.length(out) and plan.kind == "bars":
             if "buyVolume" in out and "sellVolume" in out and "delta" not in out:
                 out = {**out, "delta": out["buyVolume"] - out["sellVolume"]}
-            if not _is_subminute(target_tf):
+            if not _is_subminute(target_tf) and plan.key.import_id is None:
                 micro = getattr(self.market, "microstructure", None)
                 if micro is not None:
                     trades_key = micro.trades_key(plan.instrument, plan.key.environment)
@@ -646,10 +815,21 @@ class SeriesRenderer:
                     "retryAt": str(retry),
                     "problem": self.planner.waiting_text(problem, retry),
                 })
+        if plan.key.import_id is not None:
+            out.sort(key=lambda g: int(g["start"]))
+            return out
         now = self.now()
         layers = self.planner.layers(plan, now)
         reach = layers.reach() if layers is not None else [(0, 2**62)]
         held = sorted(spans + [[a, b, "unavailable"] for a, b, _retry, _problem in unavailable])
+        if plan.kind == "liquidations" and plan.series is not None and plan.series.timeframe is not None:
+            uncovered = liquidation_synthesis.uncovered_periodic_liq_spans(
+                self.market, plan.instrument, plan.series.timeframe, start, min(end, now), plan.key.environment
+            )
+            # Everything inside [start, min(end, now)) NOT in uncovered is already satisfied by ticks or fine rollup.
+            cov_by_synth = Spans.missing([[a, b, "have"] for a, b in uncovered], start, min(end, now))
+            for c_lo, c_hi in cov_by_synth:
+                held = Spans.add(held, c_lo, c_hi, "have")
         holes = [(reach[i][1], reach[i + 1][0]) for i in range(len(reach) - 1)]
         for a, b in Spans.missing(held, start, min(end, now)):
             for lo, hi in reach:

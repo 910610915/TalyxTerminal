@@ -14,6 +14,7 @@ Implements:
 """
 from __future__ import annotations
 
+import math
 import warnings
 from copy import copy
 from typing import Any
@@ -21,15 +22,471 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from .. import capabilities as CAP
 from .. import formula as F
-from ..market_facts import column_aliases, trading_segments
+from ..market_facts import column_aliases, released_indices, trading_segments
 from ..market_facts import instant_ms as _parse_optional_ms
+from .liquidations import (
+    LIQUIDATION_FIELDS,
+    align_causal_flow_matrix,
+    normalize_liquidations_extra,
+    truncate_liquidations_extra,
+)
+from .liquidations import safe_tf_ms as _safe_tf_ms
 
 STALE_TRADING_DAYS = 20
 DEFAULT_NEW_LISTING_DAYS = 60
 DEFAULT_LIQUIDITY_WINDOW = 20
 DEFAULT_ILLIQUID_PERCENTILE = 0.20
 RETURN_CLOCKS = ("close_to_close", "next_open_to_next_open")
+
+# Canonical multi-column derivative signal field mappings (mirrors run_data_plan.DERIVATIVE_SIGNAL_FIELDS).
+DERIVATIVE_FIELD_SPECS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "open_interest": (
+        ("open_interest", ("value", "openInterest")),
+        ("open_interest_value", ("valueQuote",)),
+    ),
+    "taker_volume": (
+        ("taker_volume", ("ratio", "buySellRatio")),
+    ),
+    "long_short_account_ratio": (
+        ("long_short_account_ratio", ("ratio", "longShortRatio")),
+        ("long_account_ratio", ("longAccount",)),
+        ("short_account_ratio", ("shortAccount",)),
+    ),
+    "top_trader_account_ratio": (
+        ("top_trader_account_ratio", ("ratio", "longShortRatio")),
+        ("top_trader_long_account", ("longAccount",)),
+        ("top_trader_short_account", ("shortAccount",)),
+    ),
+    "top_trader_position_ratio": (
+        ("top_trader_position_ratio", ("ratio", "longShortRatio")),
+        ("top_trader_long_position", ("longPosition",)),
+        ("top_trader_short_position", ("shortPosition",)),
+    ),
+}
+
+DERIVED_RATIO_SHARES: dict[str, tuple[str, str, str]] = {
+    "long_short_account_ratio": ("long_short_account_ratio", "long_account_ratio", "short_account_ratio"),
+    "top_trader_account_ratio": ("top_trader_account_ratio", "top_trader_long_account", "top_trader_short_account"),
+    "top_trader_position_ratio": ("top_trader_position_ratio", "top_trader_long_position", "top_trader_short_position"),
+}
+
+MARGIN_FIELD_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("margin_balance", ("financingBalance",)),
+    ("margin_buy", ("financingBuy",)),
+    ("margin_net_buy", ("financingNetBuy",)),
+    ("short_balance", ("lendingBalance",)),
+    ("margin_total", ("totalBalance",)),
+)
+
+REF_OHLC_EXTRAS: tuple[str, ...] = ("mark", "index", "premium")
+
+ALIGNED_EXTRA_FIELDS: frozenset[str] = frozenset({
+    "buy_volume", "sell_volume", "delta", "spread",
+    *(fname for specs in DERIVATIVE_FIELD_SPECS.values() for fname, _ in specs),
+    *LIQUIDATION_FIELDS,
+    "funding_rate",
+    "mark_open", "mark_high", "mark_low", "mark_close",
+    "index_open", "index_high", "index_low", "index_close",
+    "premium", "premium_open", "premium_high", "premium_low", "premium_close",
+    "is_st",
+    *(fname for fname, _ in MARGIN_FIELD_SPECS),
+})
+
+
+def _extract_by_instrument(extra: Any) -> dict[str, Any]:
+    if not isinstance(extra, dict):
+        return {}
+    by_inst = extra.get("byInstrument")
+    if isinstance(by_inst, dict):
+        return by_inst
+    return {}
+
+
+def align_causal_extra_matrix(
+    extra: dict[str, Any] | None,
+    close_times: np.ndarray,
+    columns: list[str],
+    info: dict[str, Any] | None,
+    value_keys: tuple[str, ...],
+    *,
+    time_keys: tuple[str, ...] = ("knownAt", "time"),
+    require_time_keys: bool = False,
+) -> np.ndarray | None:
+    """Align a frozen time-series extra into a strictly causal ``(T, N)`` float64 array."""
+    by_inst = _extract_by_instrument(extra)
+    if not by_inst:
+        return None
+    t_len, n_cols = len(close_times), len(columns)
+    if t_len == 0 or n_cols == 0:
+        return None
+    aliases = column_aliases((info or {}).get("instruments") or [], columns)
+    grid = np.full((t_len, n_cols), np.nan, dtype=np.float64)
+    any_val = False
+    for key, rows in by_inst.items():
+        if not isinstance(rows, list) or not rows:
+            continue
+        target_cols = (
+            list(range(n_cols))
+            if key == "__global__"
+            else ([aliases[str(key)]] if str(key) in aliases else [])
+        )
+        if not target_cols:
+            continue
+        parsed: list[tuple[int, float]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ts: int | None = None
+            for tk in time_keys:
+                raw_ts = row.get(tk)
+                if raw_ts is not None and raw_ts != "":
+                    ts = _parse_optional_ms(raw_ts)
+                    if ts is not None:
+                        break
+            if ts is None:
+                if require_time_keys:
+                    continue
+                ts = 0
+            val: float | None = None
+            for vk in value_keys:
+                if vk in row and row[vk] is not None:
+                    raw_v = row[vk]
+                    if isinstance(raw_v, bool):
+                        val = 1.0 if raw_v else 0.0
+                        break
+                    try:
+                        fv = float(raw_v)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(fv):
+                        val = fv
+                        break
+            if val is not None:
+                parsed.append((int(ts), val))
+        if not parsed:
+            continue
+        parsed.sort(key=lambda item: item[0])
+        times = np.asarray([p[0] for p in parsed], dtype=np.int64)
+        vals = np.asarray([p[1] for p in parsed], dtype=np.float64)
+        pos = released_indices(times, close_times)
+        aligned = np.where(pos >= 0, vals[np.maximum(pos, 0)], np.nan)
+        for c_idx in target_cols:
+            grid[:, c_idx] = aligned
+            any_val = True
+    return grid if any_val else None
+
+
+def parse_st_extra(
+    extra: Any,
+    close_times: np.ndarray,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Align frozen CN ``st`` extra into ``(is_st_float_grid, st_bool_mask)`` with strict causality.
+
+    Non-CN columns remain ``NaN`` in the float grid and ``False`` in ``st_bool_mask``.
+    CN columns default to ``0.0`` when ``st`` extra is present and no ST flag is active yet.
+    """
+    if extra is None or not isinstance(extra, dict):
+        return None
+    t_len, n_cols = len(close_times), len(columns)
+    if t_len == 0 or n_cols == 0:
+        return None
+    instruments = (info or {}).get("instruments") or []
+    by_col = {
+        str(item.get("column") or item.get("displaySymbol") or item.get("instrumentId") or ""): item
+        for item in instruments
+        if isinstance(item, dict)
+    }
+    cn_mask = np.zeros(n_cols, dtype=bool)
+    for j, col in enumerate(columns):
+        inst = by_col.get(str(col))
+        if inst is not None:
+            cn_mask[j] = CAP.classify_instrument(inst).market == "CN"
+        else:
+            upper = str(col).upper()
+            cn_mask[j] = upper.endswith((".SH", ".SS", ".SZ", ".BJ"))
+
+    raw_mat = align_causal_extra_matrix(
+        extra,
+        close_times,
+        columns,
+        info,
+        value_keys=("isST", "isSt", "is_st", "st", "value"),
+        time_keys=("knownAt", "effectiveAt", "date", "time"),
+        require_time_keys=True,
+    )
+    grid = np.full((t_len, n_cols), np.nan, dtype=np.float64)
+    if cn_mask.any():
+        grid[:, cn_mask] = 0.0
+    if raw_mat is not None:
+        finite_cn = cn_mask[None, :] & np.isfinite(raw_mat)
+        grid[finite_cn] = np.where(raw_mat[finite_cn] > 0.5, 1.0, 0.0)
+    st_mask = cn_mask[None, :] & np.isfinite(grid) & (grid > 0.5)
+    return grid, st_mask
+
+
+def parse_funding_events(
+    extra: Any,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Extract sorted per-column funding settlement events ``{time, rate, mark}``."""
+    by_inst = _extract_by_instrument(extra)
+    if not by_inst:
+        return {}
+    aliases = column_aliases((info or {}).get("instruments") or [], columns)
+    out: dict[int, list[dict[str, Any]]] = {}
+    for key, rows in by_inst.items():
+        if not isinstance(rows, list) or not rows:
+            continue
+        c_idx = aliases.get(str(key))
+        if c_idx is None:
+            continue
+        events: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            t_ms = _parse_optional_ms(row.get("time"))
+            raw_rate = row.get("rate")
+            if t_ms is None or raw_rate is None:
+                continue
+            try:
+                rate_f = float(raw_rate)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(rate_f):
+                continue
+            raw_mark = row.get("mark")
+            mark_f: float | None = None
+            if raw_mark is not None and not isinstance(raw_mark, bool):
+                try:
+                    mf = float(raw_mark)
+                    if np.isfinite(mf) and mf > 0.0:
+                        mark_f = mf
+                except (TypeError, ValueError):
+                    mark_f = None
+            events.append({"time": int(t_ms), "rate": rate_f, "mark": mark_f})
+        if events:
+            events.sort(key=lambda ev: ev["time"])
+            out[c_idx] = events
+    return out
+
+
+def parse_terms_by_col(
+    extra: Any,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Map frozen ``limits`` (Market terms) payload to per-column dicts."""
+    by_inst = _extract_by_instrument(extra)
+    if not by_inst:
+        return {}
+    aliases = column_aliases((info or {}).get("instruments") or [], columns)
+    out: dict[int, dict[str, Any]] = {}
+    for key, item in by_inst.items():
+        if not isinstance(item, dict):
+            continue
+        c_idx = aliases.get(str(key))
+        if c_idx is not None:
+            out[c_idx] = item
+    return out
+
+
+def align_extras_to_grid(
+    extras: dict[str, Any],
+    *,
+    close_times: np.ndarray,
+    columns: list[str],
+    info: dict[str, Any] | None = None,
+    open_times: np.ndarray | None = None,
+    bar_opens: np.ndarray | None = None,
+    bar_closes: np.ndarray | None = None,
+    valid_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Causally align all research/derivative/reference/funding/ST/margin/derived extras onto ``(T, N)``.
+
+    Single source of truth shared by ``SignalPanel`` (workbench & notebook) and ``ResearchData``.
+    """
+    fields: dict[str, np.ndarray] = {}
+    st_mask: np.ndarray | None = None
+    funding_events: dict[int, list[dict[str, Any]]] = {}
+    terms_by_col: dict[int, dict[str, Any]] = {}
+    premium_provenance: dict[str, str] = {}
+
+    # 1. Derivative multi-column extras
+    for dkind, field_specs in DERIVATIVE_FIELD_SPECS.items():
+        extra_blob = extras.get(dkind)
+        if not isinstance(extra_blob, dict):
+            continue
+        for fname, vkeys in field_specs:
+            mat = align_causal_extra_matrix(extra_blob, close_times, columns, info, vkeys)
+            if mat is not None:
+                fields[fname] = mat
+        share_spec = DERIVED_RATIO_SHARES.get(dkind)
+        if share_spec is not None and share_spec[0] in fields:
+            ratio_f, long_f, short_f = share_spec
+            r_mat = fields[ratio_f]
+            valid = np.isfinite(r_mat) & (r_mat >= 0.0)
+            derived_long = np.where(valid, r_mat / (1.0 + np.where(valid, r_mat, 0.0)), np.nan)
+            derived_short = np.where(valid, 1.0 / (1.0 + np.where(valid, r_mat, 0.0)), np.nan)
+            if long_f in fields:
+                fields[long_f] = np.where(np.isfinite(fields[long_f]), fields[long_f], derived_long)
+            elif np.isfinite(derived_long).any():
+                fields[long_f] = derived_long
+            if short_f in fields:
+                fields[short_f] = np.where(np.isfinite(fields[short_f]), fields[short_f], derived_short)
+            elif np.isfinite(derived_short).any():
+                fields[short_f] = derived_short
+
+    # 2. Derived values
+    derived_blob = _extract_by_instrument(extras.get("derived_value"))
+    for alias, spec_payload in derived_blob.items():
+        mat = align_causal_extra_matrix(spec_payload, close_times, columns, info, ("value",))
+        if mat is not None:
+            fields[f"derived.{alias}"] = mat
+
+    # 3. Funding rate (strictly causal: settlement time <= bar close) + raw events for portfolio settlement
+    funding_extra = extras.get("funding")
+    if isinstance(funding_extra, dict):
+        fr_mat = align_causal_extra_matrix(
+            funding_extra, close_times, columns, info,
+            value_keys=("rate",), time_keys=("time",), require_time_keys=True,
+        )
+        if fr_mat is not None:
+            fields["funding_rate"] = fr_mat
+        funding_events = parse_funding_events(funding_extra, columns, info)
+
+    # 4. Reference OHLC bars: mark / index / premium (strictly causal by closeTime fallback time)
+    for ref_kind in REF_OHLC_EXTRAS:
+        ref_extra = extras.get(ref_kind)
+        if not isinstance(ref_extra, dict):
+            continue
+        for ohlc in ("open", "high", "low", "close"):
+            mat = align_causal_extra_matrix(
+                ref_extra, close_times, columns, info,
+                value_keys=(ohlc,), time_keys=("closeTime", "time"), require_time_keys=True,
+            )
+            if mat is not None:
+                fields[f"{ref_kind}_{ohlc}"] = mat
+        if ref_kind == "premium":
+            if "premium_close" in fields:
+                fields["premium"] = fields["premium_close"]
+            raw_prov = ref_extra.get("provenance")
+            if isinstance(raw_prov, dict):
+                aliases = column_aliases((info or {}).get("instruments") or [], columns)
+                for key, prov_val in raw_prov.items():
+                    c_idx = aliases.get(str(key))
+                    label = columns[c_idx] if c_idx is not None else str(key)
+                    premium_provenance[label] = str(prov_val)
+
+    # 5. CN ST status (strictly causal knownAt <= bar close)
+    st_extra = extras.get("st")
+    if isinstance(st_extra, dict):
+        parsed_st = parse_st_extra(st_extra, close_times, columns, info)
+        if parsed_st is not None:
+            st_grid, st_mask = parsed_st
+            fields["is_st"] = st_grid
+
+    # 6. CN A-share margin trading (strictly causal knownAt <= bar close, T+1 15:00 CST)
+    margin_extra = extras.get("margin")
+    if isinstance(margin_extra, dict):
+        for fname, vkeys in MARGIN_FIELD_SPECS:
+            mat = align_causal_extra_matrix(
+                margin_extra, close_times, columns, info,
+                value_keys=vkeys, time_keys=("knownAt",), require_time_keys=True,
+            )
+            if mat is not None:
+                fields[fname] = mat
+
+    # 7. Market trading terms / limits (stamp duty & price limit sessions)
+    limits_extra = extras.get("limits")
+    if isinstance(limits_extra, dict):
+        terms_by_col = parse_terms_by_col(limits_extra, columns, info)
+
+    # 8. Perpetual liquidations (strict causal interval flow alignment, NEVER step-hold)
+    liq_extra = extras.get("liquidations")
+    if liq_extra is not None:
+        t_len = len(close_times)
+        n_cols = len(columns)
+        if bar_closes is not None:
+            bc_eff = np.asarray(bar_closes, dtype=np.int64)
+        else:
+            bc_eff = np.broadcast_to(np.asarray(close_times, dtype=np.int64)[:, None], (t_len, n_cols))
+        if bar_opens is not None:
+            bo_eff = np.asarray(bar_opens, dtype=np.int64)
+        elif open_times is not None:
+            bo_eff = np.broadcast_to(np.asarray(open_times, dtype=np.int64)[:, None], (t_len, n_cols))
+        else:
+            step_ms = _safe_tf_ms((info or {}).get("timeframe"))
+            if step_ms is None and t_len >= 2:
+                diffs = np.diff(np.asarray(close_times, dtype=np.int64))
+                pos_diffs = diffs[diffs > 0]
+                step_ms = int(np.median(pos_diffs)) if pos_diffs.size else 86_400_000
+            step_ms = step_ms or 86_400_000
+            bo_eff = bc_eff - int(step_ms)
+        liq_grids = align_causal_flow_matrix(liq_extra, bo_eff, bc_eff, columns, info, valid_mask=valid_mask)
+        if liq_grids is not None:
+            fields.update(liq_grids)
+
+    return {
+        "fields": fields,
+        "st_mask": st_mask,
+        "funding_events": funding_events,
+        "terms_by_col": terms_by_col,
+        "premium_provenance": premium_provenance,
+    }
+
+
+def attach_panel_extras(
+    panel: SignalPanel,
+    extras: dict[str, Any],
+) -> None:
+    """Attach all frozen extras causally onto a ``SignalPanel`` (shared by workbench and notebook)."""
+    industry_extra = extras.get("industry")
+    if industry_extra is not None:
+        panel.industry = parse_industry_extra(
+            industry_extra, panel.dates, panel.columns, panel.info, close_times=panel.close_times,
+        )
+    shares_extra = extras.get("shares")
+    if shares_extra is not None:
+        panel.shares = parse_shares_extra(
+            shares_extra, panel.dates, panel.columns, panel.info, close_times=panel.close_times,
+            ca_extra=extras.get("corporate_actions"),
+        )
+    close_ref = panel.fields.get("raw_close")
+    if close_ref is None:
+        close_ref = panel.fields.get("close")
+    valid_bar_mask = np.isfinite(close_ref) if close_ref is not None else None
+    aligned = align_extras_to_grid(
+        extras,
+        close_times=panel.close_times,
+        columns=panel.columns,
+        info=panel.info,
+        open_times=panel.open_times,
+        bar_opens=panel.bar_opens,
+        bar_closes=panel.bar_closes,
+        valid_mask=valid_bar_mask,
+    )
+    for key, mat in aligned["fields"].items():
+        panel.fields[key] = mat
+    if aligned["st_mask"] is not None:
+        panel.st_mask = aligned["st_mask"]
+    if aligned["funding_events"]:
+        panel.funding_events = aligned["funding_events"]
+    if aligned["terms_by_col"]:
+        panel.terms_by_col = aligned["terms_by_col"]
+    if aligned["premium_provenance"]:
+        panel.premium_provenance = aligned["premium_provenance"]
+    for key, val in extras.items():
+        if val is not None:
+            if key == "liquidations":
+                norm_liq = normalize_liquidations_extra(val)
+                panel.raw_extras[key] = norm_liq if norm_liq is not None else val
+            else:
+                panel.raw_extras[key] = val
 
 
 def normalize_return_clock(clock: str | None) -> str:
@@ -306,6 +763,235 @@ def parse_shares_extra(
     return grid if np.isfinite(grid).any() else None
 
 
+_FUND_SEC_TYPES: frozenset[str] = frozenset({
+    "etf",
+    "mutual_fund",
+    "closed_end_fund",
+    "leveraged_etf",
+})
+
+
+def _inst_lookup_keys(inst: dict[str, Any]) -> tuple[str, ...]:
+    keys: list[str] = []
+    for field in ("instrumentId", "column", "displaySymbol", "symbol"):
+        val = inst.get(field)
+        if isinstance(val, str) and val and val not in keys:
+            keys.append(val)
+    for raw_in in inst.get("inputs") or ():
+        if isinstance(raw_in, str) and raw_in and raw_in not in keys:
+            keys.append(raw_in)
+    return tuple(keys)
+
+
+def _lookup_by_inst(by_inst: dict[str, Any], inst: dict[str, Any]) -> tuple[bool, Any]:
+    for key in _inst_lookup_keys(inst):
+        if key in by_inst:
+            return True, by_inst[key]
+    return False, None
+
+
+def _st_rev_is_bad(rev: Any) -> bool:
+    if not isinstance(rev, dict):
+        return False
+    if rev.get("unavailable"):
+        return True
+    prob = rev.get("problem")
+    if isinstance(prob, dict) and bool(prob):
+        return True
+    if isinstance(prob, str) and bool(prob.strip()):
+        return True
+    return False
+
+
+def _st_rev_is_good(rev: Any) -> bool:
+    if not isinstance(rev, dict) or _st_rev_is_bad(rev):
+        return False
+    return bool(
+        rev.get("source")
+        or rev.get("sourceId")
+        or int(rev.get("revision") or 0) > 0
+        or rev.get("covered") is True
+    )
+
+
+def _st_extra_covers(
+    st_extra: Any,
+    cn_insts: list[dict[str, Any]],
+    *,
+    revisions: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when ``st_extra`` validly covers CN instruments (an empty list ``[]`` for clean stocks is valid)."""
+    if not isinstance(st_extra, dict):
+        return False
+    by_inst = st_extra.get("byInstrument")
+    if not isinstance(by_inst, dict):
+        return False
+
+    rev_by_id: dict[str, Any] = {}
+    if isinstance(revisions, dict):
+        for iid, rev_map in revisions.items():
+            if isinstance(rev_map, dict) and "st" in rev_map:
+                rev_by_id[str(iid)] = rev_map["st"]
+    raw_cov = st_extra.get("coverage")
+    if isinstance(raw_cov, list):
+        for item in raw_cov:
+            if isinstance(item, dict) and item.get("instrumentId"):
+                rev_by_id.setdefault(str(item["instrumentId"]), item)
+    elif isinstance(raw_cov, dict):
+        for iid, item in raw_cov.items():
+            rev_by_id.setdefault(str(iid), item)
+
+    any_in_by_inst = False
+    for inst in cn_insts:
+        iid = str(inst.get("instrumentId") or "")
+        found, _rows = _lookup_by_inst(by_inst, inst)
+        if found:
+            any_in_by_inst = True
+        elif iid in rev_by_id:
+            if not _st_rev_is_good(rev_by_id[iid]):
+                return False
+        elif rev_by_id:
+            return False
+
+    if any_in_by_inst:
+        return True
+    if st_extra.get("covered") is True:
+        return True
+    return bool(cn_insts) and all(_st_rev_is_good(rev_by_id.get(str(inst.get("instrumentId") or ""))) for inst in cn_insts)
+
+
+def _limits_extra_covers_stamp_duty(limits_extra: Any, stamp_insts: list[dict[str, Any]]) -> bool:
+    if not isinstance(limits_extra, dict):
+        return False
+    by_inst = limits_extra.get("byInstrument")
+    if not isinstance(by_inst, dict) or not by_inst:
+        return False
+    for inst in stamp_insts:
+        found, term = _lookup_by_inst(by_inst, inst)
+        if not found or not isinstance(term, dict):
+            return False
+        stock = term.get("stock")
+        if not isinstance(stock, dict):
+            return False
+        taxes = stock.get("taxes")
+        if not isinstance(taxes, list):
+            return False
+        sec_type = str(inst.get("securityType") or "").strip().lower()
+        if sec_type not in _FUND_SEC_TYPES and len(taxes) == 0:
+            return False
+    return True
+
+
+def _session_has_price_limit_bound(sess: Any) -> bool:
+    if not isinstance(sess, dict):
+        return False
+    for key in ("rawLower", "rawUpper"):
+        raw = sess.get(key)
+        if raw in (None, "") or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(val) and val > 0.0:
+            return True
+    return False
+
+
+def _limits_extra_covers_price_limits(limits_extra: Any, limit_insts: list[dict[str, Any]]) -> bool:
+    if not isinstance(limits_extra, dict):
+        return False
+    by_inst = limits_extra.get("byInstrument")
+    if not isinstance(by_inst, dict) or not by_inst:
+        return False
+    any_bounded_session = False
+    for inst in limit_insts:
+        found, term = _lookup_by_inst(by_inst, inst)
+        if not found or not isinstance(term, dict):
+            return False
+        stock = term.get("stock")
+        if not isinstance(stock, dict):
+            return False
+        sessions = stock.get("sessions")
+        if not isinstance(sessions, list):
+            return False
+        if any(_session_has_price_limit_bound(sess) for sess in sessions):
+            any_bounded_session = True
+    return any_bounded_session
+
+
+def _funding_rows_valid(rows: Any) -> bool:
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if _parse_optional_ms(row.get("time")) is None:
+            continue
+        raw_rate = row.get("rate")
+        if raw_rate is None or isinstance(raw_rate, bool):
+            continue
+        try:
+            if np.isfinite(float(raw_rate)):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _funding_extra_covers(funding_extra: Any, perp_insts: list[dict[str, Any]]) -> bool:
+    if not isinstance(funding_extra, dict):
+        return False
+    by_inst = funding_extra.get("byInstrument")
+    if not isinstance(by_inst, dict) or not by_inst:
+        return False
+    for inst in perp_insts:
+        found, rows = _lookup_by_inst(by_inst, inst)
+        if not found or not _funding_rows_valid(rows):
+            return False
+    return True
+
+
+def missing_signal_rules(
+    instruments: list[dict[str, Any]],
+    extras: dict[str, Any],
+    *,
+    exclude_st: bool = True,
+    include_stamp_duty: bool = True,
+    enforce_price_limits: bool = True,
+    include_funding: bool = True,
+    revisions: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return ordered list of required market rules missing from ``extras`` for ``instruments``."""
+    cn_insts: list[dict[str, Any]] = []
+    stamp_insts: list[dict[str, Any]] = []
+    limit_insts: list[dict[str, Any]] = []
+    perp_insts: list[dict[str, Any]] = []
+    for inst in instruments or ():
+        if not isinstance(inst, dict):
+            continue
+        cap = CAP.classify_instrument(inst)
+        if cap.market == "CN":
+            cn_insts.append(inst)
+        if cap.market in ("CN", "HK", "TW"):
+            stamp_insts.append(inst)
+        if cap.market in ("CN", "TW"):
+            limit_insts.append(inst)
+        if cap.market == "CRYPTO_PERP" or cap.market_type == "swap":
+            perp_insts.append(inst)
+
+    missing: list[str] = []
+    if exclude_st and cn_insts and not _st_extra_covers(extras.get("st"), cn_insts, revisions=revisions):
+        missing.append("st")
+    if include_stamp_duty and stamp_insts and not _limits_extra_covers_stamp_duty(extras.get("limits"), stamp_insts):
+        missing.append("stamp_duty")
+    if enforce_price_limits and limit_insts and not _limits_extra_covers_price_limits(extras.get("limits"), limit_insts):
+        missing.append("price_limits")
+    if include_funding and perp_insts and not _funding_extra_covers(extras.get("funding"), perp_insts):
+        missing.append("funding")
+    return missing
+
+
 def _industry_frame(industry, dates: pd.DatetimeIndex, columns: list[str]) -> pd.DataFrame | None:
     if industry is None:
         return None
@@ -388,6 +1074,11 @@ class SignalPanel:
         self.stale_removed: dict[str, int] = {}
         self.delisted_last_bar: dict[str, int] = {}
         self.fundamentals_meta: dict[str, Any] | None = None
+        self.st_mask: np.ndarray | None = None
+        self.funding_events: dict[int, list[dict[str, Any]]] = {}
+        self.terms_by_col: dict[int, dict[str, Any]] = {}
+        self.premium_provenance: dict[str, str] = {}
+        self.raw_extras: dict[str, Any] = {}
         self.member = self._build_effective_member()
         self.eligible = self.member
 
@@ -654,17 +1345,7 @@ class SignalPanel:
                     arr = arr * split_scale
             elif fld == "$turnover":
                 arr = _slice(self.fields.get("turnover", np.full(self.shape, np.nan)))
-            elif fld in (
-                "$buy_volume",
-                "$sell_volume",
-                "$delta",
-                "$spread",
-                "$open_interest",
-                "$long_short_account_ratio",
-                "$top_trader_account_ratio",
-                "$top_trader_position_ratio",
-                "$taker_volume",
-            ):
+            elif fld[1:] in ALIGNED_EXTRA_FIELDS:
                 key = fld[1:]
                 arr = _slice(self.fields.get(key, np.full(self.shape, np.nan)))
             elif fld.startswith("$derived."):
@@ -869,11 +1550,7 @@ class SignalPanel:
             out[f"${name}"] = self.frame(self.derived(name))
         if self.shares is not None:
             out["$shares"] = self.frame(self.shares)
-        for key in (
-            "buy_volume", "sell_volume", "delta", "spread",
-            "open_interest", "long_short_account_ratio", "top_trader_account_ratio",
-            "top_trader_position_ratio", "taker_volume",
-        ):
+        for key in ALIGNED_EXTRA_FIELDS:
             if key in self.fields:
                 out[f"${key}"] = self.frame(self.fields[key])
         for key, arr in self.fields.items():
@@ -887,18 +1564,81 @@ class SignalPanel:
                 out[f"$lib.{safe}"] = tbl
         return out
 
+    def instrument_capabilities(self) -> list[CAP.AssetCapability | None]:
+        """Per-column Layer-1 asset capabilities from ``info['instruments']``."""
+        def compute() -> list[CAP.AssetCapability | None]:
+            instruments = self.info.get("instruments") or []
+            by_col = {
+                str(item.get("column") or item.get("displaySymbol") or item.get("instrumentId") or ""): item
+                for item in instruments
+                if isinstance(item, dict)
+            }
+            out: list[CAP.AssetCapability | None] = []
+            for col in self.columns:
+                inst = by_col.get(str(col))
+                out.append(CAP.classify_instrument(inst) if inst is not None else None)
+            return out
+        return self.cached("instrument_capabilities", compute)
+
+    def is_perpetual_mask(self) -> np.ndarray:
+        """Per-column bool mask: True for perpetual swap contracts."""
+        def compute() -> np.ndarray:
+            caps = self.instrument_capabilities()
+            n_cols = self.shape[1]
+            mask = np.zeros(n_cols, dtype=bool)
+            for j, cap in enumerate(caps):
+                if cap is not None:
+                    mask[j] = cap.market == "CRYPTO_PERP" or cap.market_type == "swap"
+                else:
+                    ac = str(self.asset_classes[j] if j < len(self.asset_classes) else "").lower()
+                    mask[j] = ac == "crypto_perp"
+            return mask
+        return self.cached("is_perpetual_mask", compute)
+
+    def is_short_restricted_market(self) -> bool:
+        """Return True when the universe is naturally long-only (CN A-shares and/or crypto spot), ignoring INDEX references."""
+        caps = [c for c in self.instrument_capabilities() if c is not None and c.market != "INDEX"]
+        if not caps:
+            return False
+        return all(c.market in ("CN", "CRYPTO_SPOT") for c in caps)
+
+    def missing_signal_rules(
+        self,
+        *,
+        exclude_st: bool = True,
+        include_stamp_duty: bool = True,
+        enforce_price_limits: bool = True,
+        include_funding: bool = True,
+    ) -> list[str]:
+        """Check whether required market-rule extras (ST / stamp duty / price limits / funding) are present on this panel."""
+        extras: dict[str, Any] = dict(self.raw_extras)
+        if "limits" not in extras and self.terms_by_col:
+            extras["limits"] = {
+                "kind": "limits",
+                "byInstrument": {self.columns[j]: term for j, term in self.terms_by_col.items() if 0 <= j < len(self.columns)},
+            }
+        if "funding" not in extras and self.funding_events:
+            extras["funding"] = {
+                "kind": "funding",
+                "byInstrument": {self.columns[j]: evs for j, evs in self.funding_events.items() if 0 <= j < len(self.columns)},
+            }
+        return missing_signal_rules(
+            list(self.info.get("instruments") or ()),
+            extras,
+            exclude_st=exclude_st,
+            include_stamp_duty=include_stamp_duty,
+            enforce_price_limits=enforce_price_limits,
+            include_funding=include_funding,
+            revisions=self.info.get("revisions"),
+        )
+
     def volume_bearing_mask(self) -> np.ndarray:
         """Per-column bool mask: False for FX/precious_metal/index/rate/CFD assets that may report 0 volume."""
-        from .. import capabilities as CAP
-
         n_cols = self.shape[1]
-        instruments = self.info.get("instruments") or []
-        by_col = {str(item.get("column") or item.get("displaySymbol") or ""): item for item in instruments}
+        caps = self.instrument_capabilities()
         mask = np.ones(n_cols, dtype=bool)
-        for j, col in enumerate(self.columns):
-            inst = by_col.get(str(col))
-            if inst is not None:
-                cap = CAP.classify_instrument(inst)
+        for j, cap in enumerate(caps):
+            if cap is not None:
                 mask[j] = cap.has_real_volume
             else:
                 ac = str(self.asset_classes[j] if j < len(self.asset_classes) else "").lower()
@@ -910,6 +1650,7 @@ class SignalPanel:
         self,
         *,
         filter_halted: bool = True,
+        exclude_st: bool = True,
         new_listing_days: int = DEFAULT_NEW_LISTING_DAYS,
         illiquid_percentile: float = DEFAULT_ILLIQUID_PERCENTILE,
         liquidity_window: int = DEFAULT_LIQUIDITY_WINDOW,
@@ -923,6 +1664,7 @@ class SignalPanel:
         2 = suspended on own calendarId (missing close or zero volume on active volume-bearing calendar bar)
         3 = newly listed (< `new_listing_days` trading days)
         4 = bottom `illiquid_percentile` cross-sectional liquidity
+        5 = CN ST / *ST stock excluded
         """
         t_len, n_cols = self.shape
         reasons = np.zeros((t_len, n_cols), dtype=np.int8)
@@ -953,19 +1695,41 @@ class SignalPanel:
             reasons[hit] = 2
             eligible &= ~hit
 
+        # 1b. CN ST / *ST filter (no-op for non-CN equities).
+        if exclude_st and self.st_mask is not None:
+            hit = eligible & self.st_mask
+            reasons[hit] = 5
+            eligible &= ~hit
+
         # 2. Configurable IPO / new-listing filter (trading days since listing).
         if new_listing_days and int(new_listing_days) > 0 and t_len > 0:
             min_days = int(new_listing_days)
             young = np.zeros((t_len, n_cols), dtype=bool)
+            annual_fallback = float(self.info.get("dailyAnnualization") or self.annualization)
             for j, listed_ts in enumerate(self.listed_ms):
-                ends = self._session_ends(self.calendar_ids[j])
+                cal = self.calendar_ids[j]
+                ends = self._session_ends(cal)
+                if len(ends) == 0:
+                    continue
                 if listed_ts is None:
                     valid = np.flatnonzero(finite_close[:, j])
-                    if not len(valid) or not self._calendar_active_rows()[self.calendar_ids[j]][:valid[0]].any():
+                    if not len(valid) or not self._calendar_active_rows()[cal][:valid[0]].any():
                         continue
                     listed_ts = self.bar_opens[valid[0], j]
                 completed = np.searchsorted(ends, self.bar_closes[:, j])
-                young[:, j] = completed - np.searchsorted(ends, listed_ts) < min_days
+                if listed_ts < ends[0]:
+                    span_days = (ends[-1] - ends[0]) / 86_400_000.0 if len(ends) >= 2 else 0.0
+                    if cal in ("24_7", "CRYPTO"):
+                        rate = 1.0
+                    elif span_days >= 90.0:
+                        rate = max(0.60, min(1.0, float(len(ends)) / span_days))
+                    else:
+                        rate = max(0.60, min(1.0, annual_fallback / 365.25))
+                    prior_days = int(math.floor(((ends[0] - listed_ts) / 86_400_000.0) * rate))
+                    listed_idx = -prior_days
+                else:
+                    listed_idx = int(np.searchsorted(ends, listed_ts))
+                young[:, j] = (completed - listed_idx) < min_days
             hit = eligible & young
             reasons[hit] = 3
             eligible &= ~hit
@@ -1095,9 +1859,155 @@ class SignalPanel:
         panel.library = {k: v[:cut] for k, v in self.library.items()}
         panel.industry = None if self.industry is None else self.industry.iloc[:cut]
         panel.shares = None if self.shares is None else self.shares[:cut]
+        panel.st_mask = None if self.st_mask is None else self.st_mask[:cut]
+        cutoff_ms = int(panel.close_times[-1])
+        cutoff_day = panel.dates[-1].strftime("%Y-%m-%d")
+        if self.funding_events:
+            panel.funding_events = {
+                j: [ev for ev in evs if int(ev["time"]) <= cutoff_ms]
+                for j, evs in self.funding_events.items()
+            }
+        if self.raw_extras:
+            close_ref = panel.fields.get("raw_close")
+            if close_ref is None:
+                close_ref = panel.fields.get("close")
+            per_col_cutoff_ms: dict[int, int] = {}
+            for j in range(len(panel.columns)):
+                if close_ref is not None:
+                    valid_j = np.flatnonzero(np.isfinite(close_ref[:, j]))
+                    if len(valid_j):
+                        per_col_cutoff_ms[j] = int(panel.bar_closes[int(valid_j[-1]), j])
+                    else:
+                        per_col_cutoff_ms[j] = int(panel.bar_closes[cut - 1, j])
+                else:
+                    per_col_cutoff_ms[j] = int(panel.bar_closes[cut - 1, j])
+            panel.raw_extras = _truncate_raw_extras(
+                self.raw_extras,
+                cutoff_ms,
+                cutoff_day,
+                columns=panel.columns,
+                info=panel.info,
+                per_col_cutoff_ms=per_col_cutoff_ms,
+            )
         panel._derived = {}
         panel._cache = {}
         return panel
+
+
+def _filter_raw_rows_causal(
+    rows: list[Any],
+    cutoff_ms: int,
+    cutoff_day: str,
+    time_keys: tuple[str, ...],
+) -> list[Any]:
+    out: list[Any] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ts: int | None = None
+        for tk in time_keys:
+            raw_ts = row.get(tk)
+            if raw_ts is not None and raw_ts != "":
+                ts = _parse_optional_ms(raw_ts)
+                if ts is not None:
+                    break
+        if ts is not None:
+            if ts <= cutoff_ms:
+                out.append(row)
+        else:
+            raw_d = row.get("date")
+            if raw_d is None or str(raw_d)[:10] <= cutoff_day:
+                out.append(row)
+    return out
+
+
+def _truncate_raw_extras(
+    raw_extras: dict[str, Any],
+    cutoff_ms: int,
+    cutoff_day: str,
+    *,
+    columns: list[str] | None = None,
+    info: dict[str, Any] | None = None,
+    per_col_cutoff_ms: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """Causally truncate raw frozen extra payloads at ``cutoff_ms`` / ``cutoff_day``."""
+    out: dict[str, Any] = {}
+    for kind, payload in raw_extras.items():
+        if not isinstance(payload, dict) or not isinstance(payload.get("byInstrument"), dict):
+            out[kind] = payload
+            continue
+        by_inst = payload["byInstrument"]
+        if kind == "limits":
+            trunc_limits: dict[str, Any] = {}
+            for k, item in by_inst.items():
+                if isinstance(item, dict) and isinstance(item.get("stock"), dict) and isinstance(item["stock"].get("sessions"), list):
+                    sessions = [
+                        s for s in item["stock"]["sessions"]
+                        if not isinstance(s, dict) or not s.get("sessionDate") or str(s["sessionDate"])[:10] <= cutoff_day
+                    ]
+                    trunc_limits[k] = {**item, "stock": {**item["stock"], "sessions": sessions}}
+                else:
+                    trunc_limits[k] = item
+            out[kind] = {**payload, "byInstrument": trunc_limits}
+        elif kind == "derived_value":
+            trunc_derived: dict[str, Any] = {}
+            for alias, spec in by_inst.items():
+                if isinstance(spec, dict) and isinstance(spec.get("byInstrument"), dict):
+                    sub_by = {
+                        sk: _filter_raw_rows_causal(srows, cutoff_ms, cutoff_day, ("knownAt", "time"))
+                        for sk, srows in spec["byInstrument"].items()
+                        if isinstance(srows, list)
+                    }
+                    trunc_derived[alias] = {**spec, "byInstrument": sub_by}
+                else:
+                    trunc_derived[alias] = spec
+            out[kind] = {**payload, "byInstrument": trunc_derived}
+        elif kind in REF_OHLC_EXTRAS:
+            trunc_ref = {
+                k: _filter_raw_rows_causal(rows, cutoff_ms, cutoff_day, ("closeTime", "time"))
+                if isinstance(rows, list) else rows
+                for k, rows in by_inst.items()
+            }
+            out[kind] = {**payload, "byInstrument": trunc_ref}
+        elif kind == "funding":
+            trunc_f = {
+                k: _filter_raw_rows_causal(rows, cutoff_ms, cutoff_day, ("time",))
+                if isinstance(rows, list) else rows
+                for k, rows in by_inst.items()
+            }
+            out[kind] = {**payload, "byInstrument": trunc_f}
+        elif kind == "margin":
+            trunc_m = {
+                k: _filter_raw_rows_causal(rows, cutoff_ms, cutoff_day, ("knownAt",))
+                if isinstance(rows, list) else rows
+                for k, rows in by_inst.items()
+            }
+            out[kind] = {**payload, "byInstrument": trunc_m}
+        elif kind == "st":
+            trunc_st = {
+                k: _filter_raw_rows_causal(rows, cutoff_ms, cutoff_day, ("knownAt", "effectiveAt", "date", "time"))
+                if isinstance(rows, list) else rows
+                for k, rows in by_inst.items()
+            }
+            out[kind] = {**payload, "byInstrument": trunc_st}
+        elif kind in DERIVATIVE_FIELD_SPECS:
+            trunc_d = {
+                k: _filter_raw_rows_causal(rows, cutoff_ms, cutoff_day, ("knownAt", "time"))
+                if isinstance(rows, list) else rows
+                for k, rows in by_inst.items()
+            }
+            out[kind] = {**payload, "byInstrument": trunc_d}
+        elif kind == "liquidations":
+            out[kind] = truncate_liquidations_extra(
+                payload,
+                cutoff_ms,
+                columns=columns,
+                info=info,
+                per_col_cutoff_ms=per_col_cutoff_ms,
+            )
+        else:
+            out[kind] = payload
+    return out
 
 
 def suppress_nan_warning(fn, *args, **kwargs):

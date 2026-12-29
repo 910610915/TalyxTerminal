@@ -6,6 +6,7 @@ from scripts.checks.fast_check import (
     ROOT,
     map_python_tests,
     map_rust_crates,
+    map_vitest_targets,
     matches_module,
     needs_contract_check,
     needs_manifest_tests,
@@ -35,3 +36,12 @@ def test_fast_check_maps_rust_crates_and_module_filter():
     assert matches_module("crates/talyx_quant_engine/src/rules.rs", "quant")
     assert not matches_module("crates/talyx_quant_engine/src/rules.rs", "market")
     assert map_rust_crates(["modules/quant/backend/entry.py"], root=Path(ROOT)) == []
+
+
+def test_fast_check_maps_desktop_files_to_platform_and_skips_vitest():
+    assert matches_module("desktop/src/main.ts", "platform")
+    py_targets = map_python_tests(["desktop/src/main.ts"])
+    assert "tests/platform/test_desktop.py" in py_targets
+    assert "tests/unit/platform/test_desktop_lifecycle.py" in py_targets
+    assert "tests/unit/platform/test_desktop_channel.py" in py_targets
+    assert map_vitest_targets(["desktop/src/main.ts", "desktop/src/desktop.test.ts"]) == []

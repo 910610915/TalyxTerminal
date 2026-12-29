@@ -18,7 +18,7 @@ import pandas as pd
 from . import allocation_results as R
 from . import allocation_work as W
 from . import styles as S
-from .allocation_holdings import composite_benchmark
+from .allocation_holdings import borrow_eligible_mask, composite_benchmark
 from .allocation_prices import build_pool_panel
 from .figures import num
 from .i18n import t
@@ -50,6 +50,8 @@ def execute_allocation_run(
     code_source: str | None = None,
     delisted_dates: dict[str, pd.Timestamp] | None = None,
     strategy_known=None, sessions=None, membership=None, since=None, until=None, check=False, roots=(),
+    funding_events: dict[str, list[dict[str, Any]]] | None = None,
+    instruments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one Allocation backtest (standard or code free-function mode) and persist run artifacts."""
     started = time.perf_counter()
@@ -64,6 +66,8 @@ def execute_allocation_run(
         calendars=calendars,
         strategy_returns=strategy_returns,
         strategy_known=strategy_known, membership=membership, sessions=sessions, until=until,
+        funding_events=funding_events,
+        instruments=instruments,
     )
 
     union_returns = panel["unionReturns"]
@@ -103,7 +107,8 @@ def execute_allocation_run(
                   cov_freq=cov_freq, cov_annual=cov_annual, union_annual=union_annual,
                   calendars=panel["calendars"], delisted_dates=delisted_dates, sessions=sessions,
                   decisions=panel["decisions"], known_at=panel["knownAt"], member=panel["member"],
-                  factors=panel["factors"], since=since)
+                  factors=panel["factors"], since=since,
+                  funding_rates=panel["fundingRates"], instruments=instruments)
     if check:
         return W.check_allocation_lookahead(code_source, union_returns, eff_settings, roots=roots, **inputs)
     fitter = W.code_fitter(code_source, eff_settings, roots) if code_source is not None else None
@@ -118,7 +123,19 @@ def execute_allocation_run(
     daily = bt["daily"]
     gross = bt["gross"]
     costs_series = bt["costsSeries"]
+    borrow_cost = bt["borrowCost"]
+    margin_interest = bt["marginInterest"]
+    funding_pnl = bt["fundingPnl"]
     held_daily = bt["held"]
+
+    if panel["missingFunding"]:
+        bt["warnings"].append({
+            "kind": "missing_funding",
+            "message": t(
+                "Perpetual funding rate data is unavailable in this freeze ({assets}); returns exclude funding.",
+                assets=", ".join(panel["missingFunding"]),
+            ),
+        })
 
     equal = bt["equal"]["daily"]
     is_equal_bench = not bench_cols and not settings.get("benchmarkUnavailable")
@@ -144,6 +161,13 @@ def execute_allocation_run(
         bench_valid = pd.Series(dtype=float)
         bt["warnings"].append({"kind": "missing_benchmark", "message": t("Benchmark coverage is incomplete.")})
 
+    short_cap_val = float(eff_settings.get("short_cap") or 0.0)
+    long_cap_val = float(eff_settings["long_cap"]) if eff_settings.get("long_cap") not in (None, "") else 100.0
+    net_val = float(eff_settings["net"]) if eff_settings.get("net") not in (None, "") else 100.0
+    leveraged_long = long_cap_val > 100.0 or net_val > 100.0
+    has_perpetuals = bool(panel["perpetualAssets"])
+    has_borrow_eligible = bool(np.any(borrow_eligible_mask(used_pool, eff_settings, instruments) > 0.0))
+
     run_metrics = W.metrics(
         daily,
         benchmark_daily=bench_valid if len(bench_valid) else None,
@@ -153,6 +177,12 @@ def execute_allocation_run(
         risk_free=rate,
         benchmark_label=bench_label,
         benchmark_is_equal=is_equal_bench,
+        borrow_cost=borrow_cost,
+        margin_interest=margin_interest,
+        funding_pnl=funding_pnl,
+        include_borrow=short_cap_val > 0.0 and has_borrow_eligible,
+        include_margin=leveraged_long and has_borrow_eligible,
+        include_funding=has_perpetuals and bool(eff_settings.get("include_funding", True)),
     )
     run_metrics["covarianceFrequency"] = bt["covFreq"]
     run_metrics["covarianceSampleObs"] = bt["covSampleObs"]
@@ -169,11 +199,13 @@ def execute_allocation_run(
         bench_returns=bench_valid if len(bench_valid) else bench_series,
         costs_series=costs_series,
         benchmark_costs=bt["equal"]["costsSeries"] if is_equal_bench else None,
+        borrow_costs=borrow_cost,
+        margin_interest=margin_interest,
         cash_rate=cash_rf,
     )
 
     last = periods[-1]
-    last_cash_weight = max(0.0, 1.0 - float(last["weights"].sum()))
+    last_cash_weight = max(0.0, 1.0 - float(last["weights"].clip(lower=0.0).sum()))
     run_metrics["cashWeight"] = last_cash_weight
     run_metrics["cashRateBasis"] = str(eff_settings.get("risk_free") or "zero")
     cov_full = np.zeros((len(used_pool), len(used_pool)), dtype=np.float64)
@@ -183,7 +215,16 @@ def execute_allocation_run(
     # Unified Price Styles v1 exposures (7 styles, zero financial stubs, real dollar volume, no fillna(0) for ended assets).
     style_section = {
         "version": S.VERSION,
-        "rows": R.style_exposures(union_returns, held_daily, groups, panel.get("unionAmount"), union_annual, daily),
+        "rows": R.style_exposures(
+            union_returns,
+            held_daily,
+            groups,
+            panel.get("unionAmount"),
+            union_annual,
+            daily,
+            active_mask=panel.get("activeMask"),
+            last=panel.get("last"),
+        ),
         "groups": brinson_out,
         "benchmarkLabel": bench_label,
     }
@@ -195,6 +236,9 @@ def execute_allocation_run(
         "net": daily.to_numpy(dtype=np.float64),
         "gross": gross.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64),
         "cost": costs_series.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64),
+        "borrowCost": borrow_cost.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64),
+        "marginInterest": margin_interest.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64),
+        "fundingPnl": funding_pnl.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64),
         "equity": np.cumprod(1.0 + daily.to_numpy(dtype=np.float64)),
         "benchmark": (1 + bench_valid.reindex(daily.index)).cumprod().to_numpy(),
         "equal": (1 + equal).cumprod().to_numpy(),
@@ -250,6 +294,14 @@ def execute_allocation_run(
         "unionAnnualization": union_annual,
     }
 
+    snapshot_settings = dict(eff_settings)
+    if not has_perpetuals:
+        snapshot_settings.pop("include_funding", None)
+    if short_cap_val <= 0.0 or not has_borrow_eligible:
+        snapshot_settings.pop("borrow_pct", None)
+    if (not leveraged_long and float(margin_interest.sum()) <= 0.0) or not has_borrow_eligible:
+        snapshot_settings.pop("margin_interest_pct", None)
+
     sections = {
         "summary": {
             "metrics": run_metrics,
@@ -274,7 +326,7 @@ def execute_allocation_run(
         },
         "style": style_section,
         "brinson": brinson_out,
-        "settings": {"settings": eff_settings},
+        "settings": {"settings": snapshot_settings},
     }
 
     return {
@@ -288,5 +340,8 @@ def execute_allocation_run(
         "daily": daily,
         "gross": gross,
         "costsSeries": costs_series,
+        "borrowCost": borrow_cost,
+        "marginInterest": margin_interest,
+        "fundingPnl": funding_pnl,
         "seconds": round(time.perf_counter() - started, 3),
     }

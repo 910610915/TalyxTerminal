@@ -29,6 +29,8 @@
   "name": "Quant",
   "version": "1.1.0",
   "description": "Write, run and compare strategies and research.",
+  "preview": "frontend/preview.webp",
+  "previewLight": "frontend/preview-light.webp",
   "locales": {
     "zh-CN": "locales/zh-CN.json"
   },
@@ -69,9 +71,63 @@
         "additionalProperties": false
       },
       "emits": {}
+    },
+    "optional_packages_settings": {
+      "description": "Quant's optional ML packages page in the settings window (XGBoost and CatBoost on-demand install and uninstall).",
+      "props": {
+        "type": "object",
+        "additionalProperties": false
+      }
     }
   },
   "provides": {
+    "platform.community_content": [
+      {
+        "id": "strategy",
+        "descriptor": {
+          "category": "strategy",
+          "label": "Strategies",
+          "scope": "workspace",
+          "hasImage": true,
+          "importAction": "quant.import_community",
+          "primaryLabel": "Open in workspace…",
+          "order": 20
+        }
+      },
+      {
+        "id": "signal",
+        "descriptor": {
+          "category": "signal",
+          "label": "Signals & Factors",
+          "scope": "workspace",
+          "hasImage": true,
+          "importAction": "quant.import_community",
+          "primaryLabel": "Open in workspace…",
+          "order": 30
+        }
+      },
+      {
+        "id": "allocation",
+        "descriptor": {
+          "category": "allocation",
+          "label": "Allocations",
+          "scope": "workspace",
+          "hasImage": true,
+          "importAction": "quant.import_community",
+          "primaryLabel": "Open in workspace…",
+          "order": 40
+        }
+      }
+    ],
+    "platform.settings_section": [
+      {
+        "id": "optional_packages",
+        "descriptor": {
+          "title": "Optional packages",
+          "view": "optional_packages_settings"
+        }
+      }
+    ],
     "developer.document_source": [
       {
         "id": "quant-docs",

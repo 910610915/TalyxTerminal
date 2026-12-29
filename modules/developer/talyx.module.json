@@ -7,6 +7,8 @@
   "name": "Developer",
   "version": "2.0.0",
   "description": "Source projects, shared documents and writing TALYX modules.",
+  "preview": "frontend/preview.webp",
+  "previewLight": "frontend/preview-light.webp",
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.tsx"

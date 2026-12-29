@@ -10,7 +10,10 @@ import secrets
 import sys
 from pathlib import Path
 
+from talyx_sdk.process import raise_macos_nofile_limit
+
 from .app import ROOT, Host, HostConfig
+from .instance import AppInstallMutex, HostInstance
 from .server import run
 
 DAILY_DATA = ROOT / "data" / "store"
@@ -28,9 +31,12 @@ def main() -> None:
     parser.add_argument("--dev", action="store_true",
                         help="development: every process logs where its event loop gets stuck, and its lag each minute")
     parser.add_argument("--desktop", action="store_true",
-                        help="run for the desktop app: apply sign-in startup and keep-awake from General settings, and "
-                             "stop when the desktop closes this process's standard input")
+                        help="run for the desktop app: enable update checks and stop when the desktop closes "
+                             "this process's standard input")
+    parser.add_argument("--hold-app-mutex", action="store_true",
+                        help="hold the Windows installer AppMutex (TALYX.Desktop) while running")
     args = parser.parse_args()
+    raise_macos_nofile_limit()
     if args.dev:
         os.environ["TALYX_DEV"] = "1"
     default_dist = ROOT / "web" / "dist"
@@ -46,20 +52,19 @@ def main() -> None:
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
     desktop_token = secrets.token_urlsafe(32)
-    instance = None
-    if sys.platform == "win32":
-        from .desktop.instance import HostInstance
-
-        instance = HostInstance(data)   # one Host per data root; the desktop finds it here
-        instance.acquire({"port": args.port, "uiUrl": ui_url, "desktopToken": desktop_token})
+    instance = HostInstance(data)   # one Host per data root on all platforms; desktop & MCP find it here
+    instance.acquire({"port": args.port, "uiUrl": ui_url, "desktopToken": desktop_token})
+    app_mutex = AppInstallMutex() if (args.hold_app_mutex and sys.platform == "win32") else None
     try:
+        if app_mutex is not None:
+            app_mutex.acquire()
         run(Host(HostConfig(data_dir=data, user_dir=user, port=args.port, ui_url=ui_url,
-                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist,
-                             register_toast_aumid=True)),
+                             desktop=args.desktop, desktop_token=desktop_token, web_dist=web_dist)),
             args.port, stop_on_stdin_close=args.desktop)
     finally:
-        if instance is not None:
-            instance.close()
+        if app_mutex is not None:
+            app_mutex.close()
+        instance.close()
 
 
 if __name__ == "__main__":

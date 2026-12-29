@@ -22,7 +22,12 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .materials import plain
-from .run_data_plan import build_run_data_plan, required_market_specs, resolve_plan_symbols
+from .run_data_plan import (
+    build_liquidations_estimate_request,
+    build_run_data_plan,
+    required_market_specs,
+    resolve_plan_symbols,
+)
 from .run_store import resolve_until_intent
 
 FINANCIALS_PRECHECK_MAX_SECONDS = 60.0
@@ -127,7 +132,8 @@ async def run_auto_fill_financials(
                 if isinstance(failures, list) and failures:
                     first = failures[0]
                     if isinstance(first, dict):
-                        prob = first.get("problem") if isinstance(first.get("problem"), dict) else first
+                        raw_prob = first.get("problem")
+                        prob: dict[str, Any] = raw_prob if isinstance(raw_prob, dict) else first
                         cand_code = str(prob.get("code") or first.get("code") or "").strip()
                         if cand_code:
                             code = cand_code
@@ -159,6 +165,7 @@ def _collect_batch_requests(
     instruments: list[dict[str, Any]] | None = None,
     fx_symbols: list[str] | None = None,
     cache_only: bool | None = None,
+    liquidation_remote_symbols: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Build merged batch request(s) for ``market.estimate_fetch`` via ``ResolvedRunDataPlan``."""
     plan = build_run_data_plan(
@@ -172,7 +179,11 @@ def _collect_batch_requests(
         fx_symbols=fx_symbols,
         cache_only=cache_only,
     )
-    return required_market_specs(plan, verify_tick_kind=verify_tick_kind)
+    return required_market_specs(
+        plan,
+        verify_tick_kind=verify_tick_kind,
+        liquidation_remote_symbols=liquidation_remote_symbols,
+    )
 
 
 async def _resolve_precheck_fx_symbols(
@@ -465,6 +476,7 @@ async def precheck_market_fetch(
     fx_symbols: list[str] | None = None,
     cache_only: bool = False,
     auto_fill_financials: bool = False,
+    liquidation_remote_symbols: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run Stage-1 local ``market.estimate_fetch(includeCost=False)`` across the entire batch."""
     index_spec = _index_spec_of(data_cfg)
@@ -489,6 +501,7 @@ async def precheck_market_fetch(
         symbols=symbols, data_cfg=data_cfg, run_cfg=run_cfg, object_kind=object_kind,
         start=eff_start, end=end, verify_tick_kind=verify_tick_kind,
         instruments=instruments, fx_symbols=fx_symbols, cache_only=eff_cache_only,
+        liquidation_remote_symbols=liquidation_remote_symbols,
     )
     if not batch_requests:
         return {"paidRequired": False, "conflicts": [], "checked": False}
@@ -601,6 +614,360 @@ def _reject_tick_code_universe(data_cfg: dict[str, Any], run_cfg: dict[str, Any]
         )
 
 
+def reject_tick_liquidations(data_cfg: dict[str, Any], run_cfg: dict[str, Any]) -> None:
+    """Block liquidations extra in pure-tick and intrabar-tick strategy modes (M4A supports bar-mode only)."""
+    from .run_data_plan import resolve_execution_mode
+
+    extras_set = {str(x) for x in (data_cfg.get("extras") or ()) if x}
+    if "liquidations" not in extras_set:
+        return
+    exec_mode = resolve_execution_mode(run_cfg)
+    if exec_mode.is_tick_driven or exec_mode.uses_intrabar_tick:
+        raise ContractError(
+            "unsupported",
+            t(
+                "Liquidations extra is only supported in bar mode (without intrabar tick simulation) in this release; "
+                "switch to bar mode or remove 'liquidations' from extras."
+            ),
+            details={
+                "code": "liquidations_unsupported_in_tick_mode",
+                "eventMode": exec_mode.event_mode,
+                "intrabar": exec_mode.intrabar,
+            },
+            execution="not_started",
+            effects="none",
+        )
+
+
+def _extract_local_coverage_spans(row: dict[str, Any]) -> list[tuple[int, int]]:
+    """Extract local coverage spans from a ``market.read_coverage`` row, subtracting ``local.gaps``."""
+    from ..native.signal_engine.liquidations import subtract_int_spans
+    from .data_freeze import _coverage_ts_to_ns, _extract_coverage_bounds
+
+    lo, hi = _extract_coverage_bounds(row)
+    if lo is None or hi is None or hi <= lo:
+        return []
+    local = row.get("local")
+    raw_gaps = local.get("gaps") if isinstance(local, dict) else None
+    gap_spans: list[tuple[int, int]] = []
+    if isinstance(raw_gaps, list):
+        for gap in raw_gaps:
+            g_lo: int | None = None
+            g_hi: int | None = None
+            if isinstance(gap, dict):
+                raw_rng = gap.get("range")
+                rng: dict[str, Any] = raw_rng if isinstance(raw_rng, dict) else gap
+                g_lo = _coverage_ts_to_ns(rng.get("start"))
+                g_hi = _coverage_ts_to_ns(rng.get("end"))
+            elif isinstance(gap, (list, tuple)) and len(gap) >= 2:
+                g_lo = _coverage_ts_to_ns(gap[0])
+                g_hi = _coverage_ts_to_ns(gap[1])
+            if g_lo is not None and g_hi is not None and g_hi > g_lo:
+                gap_spans.append((g_lo, g_hi))
+    return subtract_int_spans([(lo, hi)], gap_spans)
+
+
+async def _precheck_liquidations_coverage(
+    ctx: Any,
+    *,
+    symbols: list[str],
+    instruments: list[dict[str, Any]] | None,
+    data_cfg: dict[str, Any],
+    start: str,
+    end: str | None,
+    cache_only: bool = False,
+    out_remote_symbols: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Block before run creation ONLY when the entire universe lacks liquidation coverage across the window."""
+    extras_set = {str(x) for x in (data_cfg.get("extras") or ()) if x}
+    if "liquidations" not in extras_set:
+        return None
+    from vocabulary.identity import timeframe_ms
+    from vocabulary.instruments import MarketInstrument, market_data_series
+
+    from ..native.signal_engine.liquidations import is_perp_instrument_dict, merge_int_spans
+    from . import market_inputs as M
+    from .data_freeze import (
+        _coverage_ts_to_ns,
+        _now_utc_ns,
+        _parse_coverage_request_bounds,
+        _unpack_coverage_rows,
+    )
+    from .run_data_plan import is_perpetual_symbol
+
+    perp_inst_by_id: dict[str, dict[str, Any]] = {}
+    sym_by_iid: dict[str, str] = {}
+    if instruments:
+        perp_insts = [
+            inst
+            for inst in instruments
+            if inst.get("instrumentId") and is_perp_instrument_dict(inst)
+        ]
+        if not perp_insts:
+            raise ContractError(
+                "unsupported",
+                t("Liquidations data is only available for crypto perpetual contracts; none of the selected symbols are perpetuals."),
+                details={"code": "liquidations_unsupported_universe"},
+                execution="not_started",
+                effects="none",
+            )
+        perp_ids = [str(inst["instrumentId"]) for inst in perp_insts]
+        for inst in perp_insts:
+            iid = str(inst["instrumentId"])
+            perp_inst_by_id[iid] = inst
+            sym_by_iid[iid] = str(inst.get("displaySymbol") or inst.get("symbol") or iid)
+    else:
+        perp_ids = [sym for sym in symbols if is_perpetual_symbol(sym)]
+        if not perp_ids:
+            if symbols:
+                raise ContractError(
+                    "unsupported",
+                    t("Liquidations data is only available for crypto perpetual contracts; none of the selected symbols are perpetuals."),
+                    details={"code": "liquidations_unsupported_universe"},
+                    execution="not_started",
+                    effects="none",
+                )
+            return None
+        for sym in perp_ids:
+            sym_by_iid[sym] = sym
+
+    if ctx is None or not hasattr(ctx, "call"):
+        return None
+    mock_actions = getattr(ctx, "actions", None)
+    if isinstance(mock_actions, dict) and "market.read_coverage" not in mock_actions:
+        return None
+
+    req_start_ns, req_end_ns, _ = _parse_coverage_request_bounds(start, end, now_limit_ns=_now_utc_ns())
+    timeframe = str(data_cfg.get("timeframe") or "1d")
+    try:
+        raw_target_ms = timeframe_ms(timeframe, approximate_calendar=True)
+        target_tf_ms = int(raw_target_ms) if raw_target_ms is not None else 0
+    except ValueError:
+        target_tf_ms = 0
+    if end is None and target_tf_ms > 0:
+        # Align open-ended "latest" window to the last closed bar boundary so forming bars do not
+        # trigger false partial-coverage warnings.
+        if timeframe.endswith(("mo", "M")):
+            now_dt = datetime.fromtimestamp(req_end_ns / 1e9, tz=UTC)
+            aligned_end_ns = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()) * 1_000_000_000
+        elif timeframe.endswith("y"):
+            now_dt = datetime.fromtimestamp(req_end_ns / 1e9, tz=UTC)
+            aligned_end_ns = int(now_dt.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()) * 1_000_000_000
+        elif timeframe.endswith("w"):
+            week_ns = 7 * 86_400 * 1_000_000_000
+            mon_offset_ns = 4 * 86_400 * 1_000_000_000
+            aligned_end_ns = ((req_end_ns - mon_offset_ns) // week_ns) * week_ns + mon_offset_ns
+        else:
+            step_ns = target_tf_ms * 1_000_000
+            aligned_end_ns = (req_end_ns // step_ns) * step_ns
+        if aligned_end_ns > req_start_ns:
+            req_end_ns = aligned_end_ns
+
+    def _tf_compatible(tf_val: Any) -> bool:
+        if tf_val is None or str(tf_val).strip() == "":
+            return True
+        try:
+            raw_row_ms = timeframe_ms(str(tf_val).strip(), approximate_calendar=True)
+            row_ms = int(raw_row_ms) if raw_row_ms is not None else 0
+        except ValueError:
+            return False
+        if row_ms <= 0:
+            return False
+        if target_tf_ms <= 0:
+            return True
+        return row_ms <= target_tf_ms and (target_tf_ms % row_ms == 0)
+
+    local_spans: dict[str, list[tuple[int, int]]] = {iid: [] for iid in perp_ids}
+    remote_spans: dict[str, list[tuple[int, int]]] = {iid: [] for iid in perp_ids}
+    remote_periodic_iids: set[str] = set()
+
+    for pos in range(0, len(perp_ids), M.COVERAGE_BATCH_SIZE):
+        batch = perp_ids[pos:pos + M.COVERAGE_BATCH_SIZE]
+        cursor: str | None = None
+        while True:
+            # Omit timeframe so Market returns tick (timeframe=None) and finer periodic rows too.
+            req: dict[str, Any] = {"symbols": batch, "data": "liquidations", "limit": 500}
+            if cursor is not None:
+                req["cursor"] = cursor
+            page = plain(await ctx.call("market.read_coverage", req))
+            for row in _unpack_coverage_rows(page):
+                row_kind = row.get("data") or row.get("capability")
+                iid = str(row.get("instrumentId") or "")
+                if not iid or (row_kind is not None and row_kind != "liquidations"):
+                    continue
+                if row.get("symbol") and (iid not in sym_by_iid or sym_by_iid[iid] == iid):
+                    sym_by_iid[iid] = str(row["symbol"])
+                if not _tf_compatible(row.get("timeframe")):
+                    continue
+                for s_ns, e_ns in _extract_local_coverage_spans(row):
+                    if e_ns > req_start_ns and s_ns < req_end_ns:
+                        local_spans.setdefault(iid, []).append((s_ns, e_ns))
+                if not cache_only and row.get("source") is not None:
+                    raw_avail = row.get("available")
+                    avail: dict[str, Any] = raw_avail if isinstance(raw_avail, dict) else {}
+                    periods = avail.get("periods")
+                    has_compat_period = isinstance(periods, list) and any(_tf_compatible(p) for p in periods)
+                    has_compat_row_tf = (
+                        row.get("timeframe") is not None
+                        and str(row.get("timeframe")).strip() != ""
+                        and _tf_compatible(row.get("timeframe"))
+                    )
+                    if isinstance(periods, list) and len(periods) > 0 and not has_compat_period:
+                        continue
+                    if not has_compat_period and not has_compat_row_tf:
+                        # Tick-recorded-only row (timeframe=None, periods=[]): live recording only, no remote backfill.
+                        continue
+                    e_ns = _coverage_ts_to_ns(avail.get("earliest"))
+                    if e_ns is not None:
+                        if e_ns < req_end_ns:
+                            remote_spans.setdefault(iid, []).append((e_ns, req_end_ns))
+                            remote_periodic_iids.add(iid)
+                    elif has_compat_period:
+                        remote_spans.setdefault(iid, []).append((req_start_ns, req_end_ns))
+                        remote_periodic_iids.add(iid)
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+
+    # Probe read_series(fill="none", limit=1) for quiet exchange-wide exchange_spans whenever
+    # coverage rows do not yet prove 100% coverage across [req_start_ns, req_end_ns).
+    can_probe_series = not isinstance(mock_actions, dict) or "market.read_series" in mock_actions
+    if can_probe_series and perp_inst_by_id:
+        for iid in perp_ids:
+            inst = perp_inst_by_id.get(iid)
+            if inst is None:
+                continue
+            merged_now = merge_int_spans(local_spans.get(iid, []) + ([] if cache_only else remote_spans.get(iid, [])))
+            is_full_combined = any(s <= req_start_ns and e >= req_end_ns for s, e in merged_now)
+            if is_full_combined:
+                continue
+            try:
+                series = market_data_series(MarketInstrument.from_wire(inst), "liquidations", timeframe=timeframe).to_dict()
+                probe = plain(await ctx.call(
+                    "market.read_series",
+                    {
+                        "instrumentId": iid,
+                        "series": series,
+                        "start": str(req_start_ns),
+                        "end": str(req_end_ns),
+                        "limit": 1,
+                        "fill": "none",
+                    },
+                ))
+            except ContractError as exc:
+                if exc.code in ("not_found", "no_data", "unsupported", "unavailable"):
+                    continue
+                raise
+
+            def _ingest_probe_spans(resp: Any) -> None:
+                raw_spans = resp.get("coveredSpans") if isinstance(resp, dict) else None
+                if isinstance(raw_spans, list):
+                    for sp in raw_spans:
+                        if not isinstance(sp, dict):
+                            continue
+                        s_ns = _coverage_ts_to_ns(sp.get("start"))
+                        e_ns = _coverage_ts_to_ns(sp.get("end"))
+                        if s_ns is not None and e_ns is not None and e_ns > req_start_ns and s_ns < req_end_ns:
+                            local_spans.setdefault(iid, []).append((s_ns, e_ns))
+
+            _ingest_probe_spans(probe)
+            # When >1 non-zero bar exists, Market clips coveredSpans on end+limit=1 to [start, first_bar+step],
+            # dropping the silent tail; probe once more with before=req_end_ns (no end) to recover [last_bar, end].
+            probe_cols = probe.get("columns") if isinstance(probe, dict) else None
+            probe_times = probe_cols.get("time") if isinstance(probe_cols, dict) else None
+            has_rows = isinstance(probe_times, list) and len(probe_times) > 0
+            still_not_full = not any(
+                s <= req_start_ns and e >= req_end_ns for s, e in merge_int_spans(local_spans.get(iid, []))
+            )
+            if has_rows and still_not_full:
+                try:
+                    tail_probe = plain(await ctx.call(
+                        "market.read_series",
+                        {
+                            "instrumentId": iid,
+                            "series": series,
+                            "start": str(req_start_ns),
+                            "before": str(req_end_ns),
+                            "limit": 1,
+                            "fill": "none",
+                        },
+                    ))
+                except ContractError as exc:
+                    if exc.code not in ("not_found", "no_data", "unsupported", "unavailable"):
+                        raise
+                else:
+                    _ingest_probe_spans(tail_probe)
+
+    covered_iids: set[str] = set()
+    full_iids: set[str] = set()
+    local_full_iids: set[str] = set()
+    for iid in perp_ids:
+        merged_local = merge_int_spans(local_spans.get(iid, []))
+        if any(s <= req_start_ns and e >= req_end_ns for s, e in merged_local):
+            local_full_iids.add(iid)
+        combined = merge_int_spans(merged_local + ([] if cache_only else remote_spans.get(iid, [])))
+        if any(e > req_start_ns and s < req_end_ns for s, e in combined):
+            covered_iids.add(iid)
+            if any(s <= req_start_ns and e >= req_end_ns for s, e in combined):
+                full_iids.add(iid)
+
+    if not covered_iids:
+        start_s = str(start)[:10]
+        end_s = str(end or "latest")[:10]
+        raise ContractError(
+            "no_data",
+            t(
+                "No liquidation coverage is available for any instrument in the requested window ({start} to {end}). "
+                "Enable live recording or configure a liquidation data source (e.g. Coinalyze).",
+                start=start_s,
+                end=end_s,
+            ),
+            details={
+                "code": "liquidations_no_coverage",
+                "symbols": [sym_by_iid.get(i, i) for i in perp_ids],
+                "start": start_s,
+                "end": end_s,
+            },
+            execution="not_started",
+            effects="none",
+        )
+    if not cache_only:
+        remote_fetch_iids = [iid for iid in perp_ids if iid in remote_periodic_iids and iid not in local_full_iids]
+        if remote_fetch_iids:
+            if out_remote_symbols is not None:
+                out_remote_symbols.extend(remote_fetch_iids)
+            elif not isinstance(mock_actions, dict) or "market.estimate_fetch" in mock_actions:
+                liq_req = build_liquidations_estimate_request(
+                    remote_fetch_iids, timeframe=timeframe, start=start, end=end,
+                )
+                est = plain(await ctx.call("market.estimate_fetch", {**liq_req, "includeCost": False}))
+                if est.get("paidRequired"):
+                    paid_sources = [
+                        sid
+                        for ps in (est.get("paidSources") or ())
+                        if (sid := _normalize_paid_source_id(ps))
+                    ]
+                    _raise_payment_required(
+                        [liq_req],
+                        [],
+                        list(dict.fromkeys(paid_sources)),
+                        total_bytes=int(est.get("estimatedBytes") or 0),
+                        total_seconds=float(est.get("estimatedSeconds") or 0.0),
+                    )
+    missing_or_partial = set(perp_ids) - full_iids
+    if missing_or_partial:
+        sample_labels = sorted(sym_by_iid.get(i, i) for i in missing_or_partial)[:3]
+        return {
+            "liquidationsPartialCoverage": True,
+            "liquidationsWarning": t(
+                "Liquidation coverage is incomplete for {count} instrument(s) (e.g. {sample}); uncovered bars remain NaN.",
+                count=len(missing_or_partial),
+                sample=", ".join(sample_labels),
+            ),
+        }
+    return {"liquidationsPartialCoverage": False}
+
+
 async def _resolve_precheck_instruments_and_symbols(
     obj: dict[str, Any],
     data_cfg: dict[str, Any],
@@ -618,9 +985,11 @@ async def _resolve_precheck_instruments_and_symbols(
     can_lookup = ctx is not None and (not isinstance(mock_actions, dict) or "market.instruments.get" in mock_actions)
     extras_set = set(data_cfg.get("extras") or ())
     needs_equity_lookup = object_kind == "signal" and (
-        bool(extras_set & {"financials", "shares", "corporate_actions"}) or bool(data_cfg.get("rawFinancials"))
+        bool(extras_set & {"financials", "shares", "corporate_actions", "margin", "premium", "mark", "index", "funding", "liquidations"})
+        or bool(data_cfg.get("rawFinancials"))
     )
-    should_resolve = object_kind == "strategy" or needs_equity_lookup
+    needs_alloc_lookup = object_kind == "allocation" and "funding" in extras_set
+    should_resolve = object_kind == "strategy" or needs_equity_lookup or needs_alloc_lookup
     has_selector = any(data_cfg.get(k) for k in ("symbols", "list", "listId", "index", "universe", "candidates"))
     sel: dict[str, Any] = {"symbols": None, "list_id": None, "index": None, "by_code": False}
     if has_selector:
@@ -699,15 +1068,39 @@ def _enrich_precheck_extras(
     settings: dict[str, Any],
     data_cfg: dict[str, Any],
     object_kind: str,
+    services: Any = None,
 ) -> dict[str, Any]:
     extras = set(data_cfg.get("extras") or [])
     if object_kind == "signal":
         from .signal_runs import _collect_signal_extras
 
+        list_members: list[Any] | None = None
+        scope = data_cfg.get("candidates") if data_cfg.get("universe") == "code" else data_cfg
+        list_id = (scope or {}).get("list") or (scope or {}).get("listId") if isinstance(scope, dict) else None
+        if list_id and getattr(services, "lists", None) is not None:
+            try:
+                list_members = services.lists.read(str(list_id)).get("members")
+            except ContractError:
+                list_members = None
         try:
-            extras.update(_collect_signal_extras(obj, settings, data_cfg))
+            extras.update(_collect_signal_extras(obj, settings, data_cfg, members=list_members))
         except ContractError:
             pass
+    elif object_kind == "allocation":
+        params = settings.get("params") or {}
+        if bool(params.get("include_funding", True)) and "funding" not in extras:
+            from .allocation_runs import _pool_has_perpetual
+
+            list_members = None
+            list_id = data_cfg.get("list") or data_cfg.get("listId")
+            if list_id and getattr(services, "lists", None) is not None:
+                try:
+                    list_members = services.lists.read(str(list_id)).get("members")
+                except ContractError:
+                    list_members = None
+            pool_rows = params.get("pool") if isinstance(params.get("pool"), list) else []
+            if _pool_has_perpetual(pool_rows, data_cfg.get("symbols"), None, list_members):
+                extras.add("funding")
     elif object_kind == "strategy":
         from ..native import capabilities as CAP
 
@@ -742,9 +1135,10 @@ async def precheck_object_run(
 
     run_cfg = dict(settings.get("run") or {})
     object_kind = str(obj.get("kind") or "strategy")
-    data_cfg = _enrich_precheck_extras(obj, settings, data_cfg, object_kind)
+    data_cfg = _enrich_precheck_extras(obj, settings, data_cfg, object_kind, services=services)
     if object_kind == "strategy":
         _reject_tick_code_universe(data_cfg, run_cfg)
+        reject_tick_liquidations(data_cfg, run_cfg)
 
     start = data_cfg.get("start") or data_cfg.get("since") or "2020-01-01"
     _, end = resolve_until_intent(data_cfg)
@@ -784,6 +1178,17 @@ async def precheck_object_run(
         data_cfg, run_cfg, object_kind, symbols, start, end, resolved_instruments, services,
     )
     interactive = call is None or getattr(getattr(call, "caller", None), "origin", None) == "user"
+    liq_remote_syms: list[str] = []
+    liq_precheck = await _precheck_liquidations_coverage(
+        services.ctx,
+        symbols=symbols,
+        instruments=resolved_instruments,
+        data_cfg=data_cfg,
+        start=start,
+        end=end,
+        cache_only=cache_only,
+        out_remote_symbols=liq_remote_syms,
+    )
     result = await precheck_market_fetch(
         services.ctx,
         symbols=symbols,
@@ -797,7 +1202,10 @@ async def precheck_object_run(
         fx_symbols=fx_symbols,
         cache_only=cache_only,
         auto_fill_financials=bool(args.get("autoFillFinancials")),
+        liquidation_remote_symbols=liq_remote_syms or None,
     )
+    if liq_precheck:
+        result = {**result, **liq_precheck}
     if object_kind == "strategy" and (resolved_instruments or symbols) and await _precheck_strategy_tick_coverage(
         data_cfg, run_cfg, start, end, services, instruments=resolved_instruments
     ):
@@ -924,6 +1332,10 @@ async def precheck_verify_on_ticks(
     )
 
     eff_data_cfg = dict((run.get("settings") or {}).get("data") or {})
+    if "liquidations" in (meta.get("extras") or {}) and "liquidations" not in (eff_data_cfg.get("extras") or ()):
+        eff_data_cfg["extras"] = [*(eff_data_cfg.get("extras") or ()), "liquidations"]
+    verify_run_cfg = {**dict((run.get("settings") or {}).get("run") or {}), "intrabar": "tick", "tickKind": tick_kind}
+    reject_tick_liquidations(eff_data_cfg, verify_run_cfg)
     if args.get("source"):
         eff_data_cfg["source"] = str(args["source"]).strip()
     if args.get("depthConflictResolution"):

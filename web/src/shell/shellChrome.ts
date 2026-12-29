@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { failure } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import { useWorkspaceActivities, type Activity } from "./workspaceActivityData";
-import type { TalyxDesktop } from "../../../host/desktop/preload";
+import type { DesktopWindowState, TalyxDesktop } from "../kernel/desktop";
 
 /** One open workspace as the top bar shows it: its name, whether its modules report something running, whether it has
     unsaved changes, and how much of that AI asked for (what "Stop AI work" stops). */
@@ -137,16 +137,35 @@ export function useDesktop(): TalyxDesktop | undefined {
   return desktop;
 }
 
-export function useWindowMaximized(desktop: TalyxDesktop | undefined): boolean {
-  const [maximized, setMaximized] = useState(false);
+const DEFAULT_WINDOW_CHROME: DesktopWindowState = { maximized: false, fullScreen: false, insetLeftPx: 0 };
+
+export function useWindowChrome(desktop: TalyxDesktop | undefined): DesktopWindowState {
+  const [chrome, setChrome] = useState<DesktopWindowState>(DEFAULT_WINDOW_CHROME);
   useEffect(() => {
-    if (!desktop) return;
+    if (!desktop) {
+      setChrome(DEFAULT_WINDOW_CHROME);
+      return;
+    }
     let alive = true;
-    void desktop.isWindowMaximized().then(value => { if (alive) setMaximized(value); });
-    const stop = desktop.onWindowStateChanged(state => setMaximized(state.maximized));
+    if (typeof desktop.getWindowChrome === "function") {
+      void desktop.getWindowChrome().then(state => {
+        if (alive) setChrome({ maximized: Boolean(state.maximized), fullScreen: Boolean(state.fullScreen), insetLeftPx: state.insetLeftPx ?? 0 });
+      });
+    } else {
+      void desktop.isWindowMaximized().then(maximized => {
+        if (alive) setChrome({ maximized, fullScreen: false, insetLeftPx: 0 });
+      });
+    }
+    const stop = desktop.onWindowStateChanged(state => {
+      if (alive) setChrome({ maximized: Boolean(state.maximized), fullScreen: Boolean(state.fullScreen), insetLeftPx: state.insetLeftPx ?? 0 });
+    });
     return () => { alive = false; stop(); };
   }, [desktop]);
-  return maximized;
+  return chrome;
+}
+
+export function useWindowMaximized(desktop: TalyxDesktop | undefined): boolean {
+  return useWindowChrome(desktop).maximized;
 }
 
 /** Opens an open workspace's folder in File Explorer (the desktop app only). */

@@ -14,7 +14,7 @@ from pynecore.lib import (
 
 DESCRIPTION = ("Derivatives Basis: a futures or perpetual contract's mark price minus its index price, in percent "
                "of the index, from the venue's mark and index prices; on venues where Market has both.")
-CATEGORY = 'Volume'
+CATEGORY = 'Derivatives'
 
 @script.indicator('Derivatives Basis', shorttitle='Basis', overlay=False, precision=4)
 def main(positive: color.Color = input.color(color.teal, "Positive color"),

@@ -11,7 +11,7 @@ import {
   MIN_LAYOUT_SCALE,
 } from "./layoutScale";
 
-function makeFakeEnv(options: { top?: boolean; chromeWebview?: boolean; setZoom?: (factor: number) => Promise<void> } = {}) {
+function makeFakeEnv(options: { top?: boolean; setZoom?: (factor: number) => Promise<void> } = {}) {
   const props = new Map<string, string>();
   const style = {
     zoom: "",
@@ -34,7 +34,6 @@ function makeFakeEnv(options: { top?: boolean; chromeWebview?: boolean; setZoom?
     },
   };
   win.top = options.top === false ? {} : win;
-  if (options.chromeWebview) win.chrome = { webview: {} };
   if (options.setZoom) win.talyxDesktop = { setZoom: options.setZoom };
   const doc = { documentElement: { style, dataset } };
   return { win, doc, props, style, dataset };
@@ -107,21 +106,23 @@ describe("layout scale", () => {
     });
   });
 
-  it("avoids stacking CSS zoom in WebView2 before adapter injection and syncs on talyx-desktop-ready", () => {
+  it("uses native desktop setZoom without CSS zoom and re-syncs on talyx-desktop-ready", () => {
     const zooms: number[] = [];
-    const env = makeFakeEnv({ chromeWebview: true });
+    const env = makeFakeEnv({ setZoom: async (factor: number) => { zooms.push(factor); } });
     withFakeGlobals(env.win, env.doc, () => {
       initLayoutScale();
-      applyLayoutScale(125);
       expect(env.style.zoom).toBe("");
       expect(env.style.getPropertyValue("--tx-ui-scale")).toBe("");
       expect("uiScale" in env.dataset).toBe(false);
 
-      env.win.talyxDesktop = { setZoom: async (factor: number) => { zooms.push(factor); } };
-      (env.win.dispatch as (type: string) => void)("talyx-desktop-ready");
+      applyLayoutScale(125);
       expect(zooms).toEqual([1.25]);
       expect(env.style.zoom).toBe("");
+      expect(env.style.getPropertyValue("--tx-ui-scale")).toBe("");
       expect("uiScale" in env.dataset).toBe(false);
+
+      (env.win.dispatch as (type: string) => void)("talyx-desktop-ready");
+      expect(zooms).toEqual([1.25, 1.25]);
     });
   });
 

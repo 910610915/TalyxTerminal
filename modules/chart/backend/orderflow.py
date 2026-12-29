@@ -21,6 +21,13 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
 
 from . import bars as wire_bars
+from .derivatives import (
+    DERIVATIVES_OUTPUTS,
+    DERIVATIVES_SPECS,
+    derivative_catalog_entry,
+    derivative_definition,
+    is_native_derivative,
+)
 from .feeds import Feed, ProjectedFeed
 from .orderflow_alerts import (
     ALERT_CONDITION,
@@ -31,6 +38,10 @@ from .orderflow_alerts import (
     fp_row_values,
     supports_footprint_timeframe,
     timeframe_ms,
+)
+from .orderflow_book import (
+    OrderBookImbalanceSession,
+    book_imbalance_meta,
 )
 from .pine.engine import Definition
 from .pine.symbols import color_param
@@ -45,6 +56,7 @@ __all__ = [
     "ALERT_CONDITION",
     "MAX_FP_BARS",
     "MAX_INFERRED_DELTAS",
+    "NATIVE_OUTPUTS",
     "NATIVE_SPECS",
     "FootprintAlertSession",
     "NativeInstance",
@@ -89,9 +101,10 @@ def _bar_polarity_delta(
 
 def _digest() -> str:
     h = hashlib.sha256(_SELF_PATH.read_bytes())
-    alerts_path = _SELF_PATH.with_name("orderflow_alerts.py")
-    if alerts_path.is_file():
-        h.update(alerts_path.read_bytes())
+    for sibling in ("orderflow_alerts.py", "orderflow_book.py"):
+        sib_path = _SELF_PATH.with_name(sibling)
+        if sib_path.is_file():
+            h.update(sib_path.read_bytes())
     return h.hexdigest()
 
 
@@ -191,6 +204,24 @@ NATIVE_SPECS: dict[str, dict] = {
         "error": None,
         "line": None,
     },
+    "book_imbalance": {
+        "source": "builtin",
+        "id": "book_imbalance",
+        "title": mark("Book imbalance"),
+        "shortTitle": "Book Imb",
+        "description": mark("Normalized resting order-book depth imbalance (bid - ask) / (bid + ask) across the top N levels."),
+        "category": mark("Order flow"),
+        "overlay": False,
+        "visibleRange": False,
+        "alertConditions": [],
+        "inputs": [
+            {"id": "levels", "title": mark("Depth levels"), "type": "int", "default": 10, "min": 1, "max": 100},
+            {"id": "up_color", "title": mark("Positive color"), "type": "color", "default": "#26A69AFF"},
+            {"id": "down_color", "title": mark("Negative color"), "type": "color", "default": "#EF5350FF"},
+        ],
+        "error": None,
+        "line": None,
+    },
     "footprint": {
         "source": "builtin",
         "id": "footprint",
@@ -209,6 +240,17 @@ NATIVE_SPECS: dict[str, dict] = {
         "error": None,
         "line": None,
     },
+    **DERIVATIVES_SPECS,
+}
+
+# Single source of truth for numeric plot outputs exposed by every native built-in (shared by actions & alert_health).
+NATIVE_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "cvd": ("cvd",),
+    "delta": ("delta",),
+    "liquidity_heatmap": (),
+    "book_imbalance": ("imbalance",),
+    "footprint": ("buy_imbalance_runs", "sell_imbalance_runs", "poc", "delta"),
+    **DERIVATIVES_OUTPUTS,
 }
 
 
@@ -221,10 +263,14 @@ def native_refs() -> list[dict]:
 
 
 def native_definition(ref: dict) -> Definition:
+    if is_native_derivative(ref):
+        return derivative_definition(ref)
     return Definition(digest=f"native:{ref['id']}:{_digest()[:16]}", path=_SELF_PATH)
 
 
 def native_catalog_entry(ref: dict) -> dict:
+    if is_native_derivative(ref):
+        return derivative_catalog_entry(ref)
     spec = NATIVE_SPECS[ref["id"]]
     title = spec["title"] if spec["id"] == "cvd" else t(spec["title"])
     inputs = [
@@ -294,6 +340,10 @@ class NativeInstance:
             FootprintAlertSession(feed, self.raw, self.params, self._broadcast)
             if indicator_id == "footprint" else None
         )
+        self._book_session: OrderBookImbalanceSession | None = (
+            OrderBookImbalanceSession(feed, self.raw, self.params, self._broadcast)
+            if indicator_id == "book_imbalance" else None
+        )
         self.feed.listeners.append(self)
 
     @property
@@ -312,6 +362,8 @@ class NativeInstance:
     def start(self) -> None:
         if self._fp_session is not None:
             self._fp_session.start()
+        elif self._book_session is not None:
+            self._book_session.start()
         elif self.feed.ready.is_set():
             self._emit_replace()
 
@@ -325,6 +377,10 @@ class NativeInstance:
             self._fp_session.close()
             self._fp_session = FootprintAlertSession(self.feed, self.raw, self.params, self._broadcast)
             self._fp_session.start()
+        elif self._book_session is not None:
+            self._book_session.close()
+            self._book_session = OrderBookImbalanceSession(self.feed, self.raw, self.params, self._broadcast)
+            self._book_session.start()
         elif self.feed.ready.is_set():
             self._emit_replace()
 
@@ -386,6 +442,8 @@ class NativeInstance:
                      "color": up_color, "dynamic": True, "format": "volume"}]
         if self.indicator_id == "footprint":
             return footprint_meta()
+        if self.indicator_id == "book_imbalance":
+            return book_imbalance_meta(self.params)
         return []
 
     def _alignment_times(self, columns: dict) -> list[int] | None:
@@ -753,13 +811,18 @@ class NativeInstance:
             if self._fp_session.bars_by_time or getattr(self.raw, "replay", False):
                 self._fp_session.emit_replace()
             return
+        if self._book_session is not None:
+            self._book_session.on_replaced()
+            return
         self._emit_replace()
 
     def on_appended(self, feed, count: int) -> None:
-        if self.indicator_id in ("footprint", "liquidity_heatmap"):
+        if self.indicator_id in ("footprint", "liquidity_heatmap", "book_imbalance"):
             if self.indicator_id == "liquidity_heatmap":
                 times = feed.columns["time"][-count:]
                 self._broadcast({"op": "append", "time": list(times), "values": {}, "colors": {}})
+            elif self.indicator_id == "book_imbalance" and self._book_session is not None:
+                self._book_session.on_bar_appended(count)
             elif self._fp_session is not None and getattr(self.raw, "replay", False):
                 self._fp_session.replay_append(list(feed.columns["time"][-count:]))
             return
@@ -806,6 +869,10 @@ class NativeInstance:
                 self._maybe_schedule_lower_tf()
 
     def on_forming(self, feed) -> None:
+        if self.indicator_id == "book_imbalance":
+            if self._book_session is not None:
+                self._book_session.on_forming()
+            return
         if self.indicator_id in ("footprint", "liquidity_heatmap") or feed.projected or feed.forming is None:
             return
         bar = feed.forming
@@ -840,6 +907,8 @@ class NativeInstance:
     def on_spliced(self, feed, start: int) -> None:
         if self.indicator_id in ("cvd", "delta", "liquidity_heatmap"):
             self._emit_replace()
+        elif self.indicator_id == "book_imbalance" and self._book_session is not None:
+            self._book_session.on_replaced()
 
     def on_format(self, feed) -> None:
         pass
@@ -853,6 +922,8 @@ class NativeInstance:
             self.feed.listeners.remove(self)
         if self._fp_session is not None:
             self._fp_session.close()
+        if self._book_session is not None:
+            self._book_session.close()
         if self._lower_tf_task is not None and not self._lower_tf_task.done():
             self._lower_tf_task.cancel()
 

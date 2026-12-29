@@ -33,6 +33,50 @@
   background: linear-gradient(180deg, color-mix(in srgb, var(--tx-bg) 36%, transparent), color-mix(in srgb, var(--tx-bg) 10%, transparent));
 }
 
+/* Native desktop window dragging: empty bar drags the window; every interactive control opts out explicitly. */
+.talyx-topbar[data-desktop] {
+  -webkit-app-region: drag;
+}
+.talyx-topbar[data-desktop] :is(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role="button"],
+  [role="menu"],
+  [role="menuitem"],
+  .talyx-logo-trigger,
+  .talyx-capsule,
+  .talyx-ws-row,
+  .talyx-ws-clip,
+  .talyx-ws-tab,
+  .talyx-places,
+  .talyx-topbar-end,
+  .talyx-status-strip,
+  .talyx-update-mark,
+  .talyx-gear,
+  .talyx-platform-controls,
+  .talyx-window-controls,
+  .talyx-window-top-resize
+) {
+  -webkit-app-region: no-drag;
+}
+
+/* macOS traffic light left inset: workspace bar pads left; Home bar uses symmetric left/right padding and shifts
+   only .talyx-brand so the center navigation capsule stays strictly horizontally centered in the window. */
+.talyx-topbar[data-desktop="darwin"] {
+  padding-left: max(var(--tx-space-2-half), var(--talyx-topbar-inset-left, 0px));
+  padding-right: var(--tx-space-2-half);
+}
+.talyx-topbar[data-place="home"][data-desktop="darwin"] {
+  padding-left: var(--tx-space-2-half);
+  padding-right: var(--tx-space-2-half);
+}
+.talyx-topbar[data-place="home"][data-desktop="darwin"] > .talyx-brand {
+  margin-left: max(0px, calc(var(--talyx-topbar-inset-left, 0px) - var(--tx-space-2-half)));
+}
+
 /* Home and Community: mark and wordmark at the left, the places centered. */
 .talyx-topbar[data-place="home"] { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
 .talyx-brand { justify-self: start; display: inline-flex; align-items: center; gap: var(--tx-space-2-half); min-width: 0; }
@@ -213,13 +257,17 @@
   pointer-events: none;
 }
 
-/* The window's top edge and corners, over the bar's top: a press there resizes the window. */
-.talyx-window-edge { position: absolute; top: 0; z-index: 1; height: var(--tx-space-1); }
-.talyx-window-edge[data-edge="top"] { left: var(--tx-space-2); right: var(--tx-space-2); cursor: ns-resize; }
-.talyx-window-edge[data-edge="top-left"] { left: 0; width: var(--tx-space-2); cursor: nwse-resize; }
-.talyx-window-edge[data-edge="top-right"] { right: 0; width: var(--tx-space-2); cursor: nesw-resize; }
+/* Top 4px non-drag resize hit strip on unmaximized frameless Windows windows. */
+.talyx-window-top-resize {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  height: var(--tx-space-1);
+}
 .talyx-topbar-divider { flex: none; width: var(--tx-hairline); height: var(--tx-space-4); margin: 0 var(--tx-space-1); background: var(--tx-line-2); }
-.talyx-window-controls { display: flex; align-self: stretch; }
+.talyx-window-controls { position: relative; z-index: 2; display: flex; align-self: stretch; }
 .talyx-window-btn {
   display: grid;
   place-items: center;

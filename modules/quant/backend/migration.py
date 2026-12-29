@@ -57,6 +57,7 @@ QUANT_PRESERVE_PATHS: tuple[str, ...] = (
     "data/kernels",
     "data/handoff",
     "data/packages",
+    "data/ml-extras",
 )
 _QUANT_SKIP_DIRS = SKIP_DIR_NAMES | {".locks"}
 _FREEZE_SKIP_DIRS = _QUANT_SKIP_DIRS | {"blocks"}

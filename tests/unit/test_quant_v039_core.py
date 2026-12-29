@@ -1197,8 +1197,8 @@ def test_review_mt5_cfd_tick_value_currency_and_margin_currency_conversion():
     inst_row = rep["sections"]["instruments"]["rows"][0]
     assert inst_row["swap"] == pytest.approx(res.costs["swap"], rel=1e-4)
     assert inst_row["costs"] >= inst_row["swap"]
-    sec_row = rep["sections"]["sectors"]["sectors"][0]
-    assert sec_row["costs"] >= inst_row["swap"]
+    # Non-equity MT5 CFD reports intentionally omit the equity-only sectors section (Batch 1 cross-market cleanup).
+    assert "sectors" not in rep["sections"]
 
 
     # 4) CN stock stamp duty propagates separately into trade_rows['tax'], by_inst['tax'], and by_sec['costs'] without double-counting fees
@@ -1340,7 +1340,8 @@ def test_review_multi_cal_ioc_irx_benchmark_and_report_timestamps():
     rf_vals, _ = asyncio.run(strategy_inputs.resolve_risk_free_for_run(fake_store, {"basis": "irx"}, md, 252, "f1"))
     assert len(rf_vals) == 2
     bench_ser, _, _ = asyncio.run(strategy_inputs.resolve_benchmark_for_run(fake_store, {"kind": "symbol", "symbol": "US:SPY"}, md, "f1"))
-    assert bench_ser is not None and len(bench_ser) == 2
+    # Preserves 1 prior-day close before day 0 + 2 union run days so day-0 return is computed against prior close
+    assert bench_ser is not None and len(bench_ser) == 3
 
     class MultiCalStrat:
         def on_bars(self, ctx, bars):

@@ -665,12 +665,15 @@ class DataFreezeStore:
         extra_files: dict[str, Any] = {}
         for kind, value in (extras or {}).items():
             if isinstance(value, dict) and value.get("__parquet_extra__"):
-                linked = self.link_file_block(
-                    stage,
-                    f"{kind}.parquet",
-                    value["srcPath"],
-                    expected_sha256=value.get("sha256"),
-                )
+                if "bytes" in value:
+                    linked = self._link(stage, f"{kind}.parquet", value["bytes"])
+                else:
+                    linked = self.link_file_block(
+                        stage,
+                        f"{kind}.parquet",
+                        value["srcPath"],
+                        expected_sha256=value.get("sha256"),
+                    )
                 extra_meta = strip_volatile_meta(dict(value.get("meta") or {}))
                 extra_files[kind] = {**linked, "format": "parquet", **extra_meta}
             else:
@@ -988,6 +991,18 @@ class DataFreezeStore:
                 return pq.read_table(path)
             except FileNotFoundError as exc:
                 raise ContractError("not_found", t("Frozen data {freeze_id} is missing.", freeze_id=freeze_id)) from exc
+
+    def read_liquidations_extra(self, freeze_id: str) -> dict[str, Any] | None:
+        """Read frozen ``liquidations`` Parquet sidecar (or JSON fallback) preserving coveredSpans even when rows == []."""
+        from ..native.signal_engine.panel import normalize_liquidations_extra
+
+        tbl = self.read_extra_table(freeze_id, "liquidations")
+        if tbl is not None:
+            return normalize_liquidations_extra(tbl)
+        raw = self.read_extra(freeze_id, "liquidations")
+        if raw is not None:
+            return normalize_liquidations_extra(raw)
+        return None
 
     def read_shares_extra(
         self,

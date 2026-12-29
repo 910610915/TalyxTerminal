@@ -1232,10 +1232,45 @@ class Jobs:
         job.task = self.market.track_task(asyncio.ensure_future(self.run(job)))
         self.on_started(job)
 
+    def _resolve_liquidation_fetch_timeframe(
+        self, instrument: dict, explicit_tf: str | None, source_override: str | None
+    ) -> str | None:
+        """When ``liquidations`` fetch omits ``timeframe``, fall back to periodic (e.g. ``5m``) if no tick history exists."""
+        if explicit_tf is not None:
+            return explicit_tf
+        registry = self.market.registry
+        if source_override:
+            tick_row = registry.row(source_override, instrument, "liquidations", granularity="tick")
+            if tick_row and (tick_row.get("periods") or []):
+                return None
+            per_row = registry.row(source_override, instrument, "liquidations", granularity="periodic")
+            if per_row and (per_row.get("periods") or []):
+                offered = [str(p["timeframe"]) for p in per_row["periods"] if p.get("timeframe")]
+                return "5m" if "5m" in offered else (offered[0] if offered else "5m")
+            return None
+        tick_ranked = [
+            (sid, crow)
+            for sid, crow in registry.rank(instrument, "liquidations", None, history=True, granularity="tick")
+            if crow.get("periods")
+        ]
+        if tick_ranked:
+            return None
+        per_ranked = [
+            (sid, crow)
+            for sid, crow in registry.rank(instrument, "liquidations", None, history=True, granularity="periodic")
+            if crow.get("periods")
+        ]
+        if per_ranked:
+            offered = [str(p["timeframe"]) for p in per_ranked[0][1]["periods"] if p.get("timeframe")]
+            return "5m" if "5m" in offered else (offered[0] if offered else "5m")
+        return None
+
     def plan(self, job: Job, item: dict, *, conflict_policy: str = "keep_preferred"):
         """The stored series an item fills: bars, or a crypto capability (funding, open interest, ...); None for
         research kinds, which are documents."""
         kind = item["kind"]
+        req = job.record.get("request") or {}
+        source_override = req.get("source")
         model = MarketInstrument.from_wire(item["instrument"])
         if kind["kind"] == "bars":
             series = ohlcv_series(model, kind.get("timeframe") or "1d", price_basis=kind.get("priceBasis") or "last")
@@ -1247,16 +1282,20 @@ class Jobs:
                 timeframe=kind.get("timeframe"),
             )
         elif kind["kind"] in SERIES_CAPABILITIES:
-            series = market_data_series(model, kind["kind"], timeframe=kind.get("timeframe"))
+            eff_tf = (
+                self._resolve_liquidation_fetch_timeframe(item["instrument"], kind.get("timeframe"), source_override)
+                if kind["kind"] == "liquidations"
+                else kind.get("timeframe")
+            )
+            series = market_data_series(model, kind["kind"], timeframe=eff_tf)
         else:
             return None
-        req = job.record.get("request") or {}
         return self.market.data.plan(
             item["instrument"],
             series,
             job.record["start"],
             environment=job.record["environment"],
-            source_override=req.get("source"),
+            source_override=source_override,
             replace_source=bool(req.get("replaceSource", False)),
             conflict_policy=conflict_policy,
         )

@@ -60,12 +60,50 @@ __all__ = [
     "load_market_data_from_freeze",
     "load_temp_signal_frame",
     "prepare_tick_report_context",
+    "require_corporate_actions_for_freeze",
     "resolve_benchmark_for_run",
     "resolve_risk_free_for_run",
     "resolve_tick_benchmark",
     "resolve_tick_risk_free",
     "session_time_bounds_from_freeze",
 ]
+
+
+_UNSET = object()
+
+
+def require_corporate_actions_for_freeze(
+    info: dict[str, Any] | None,
+    *,
+    ca_extra: Any = _UNSET,
+    freeze_id: str | None = None,
+) -> None:
+    """Block reusing a legacy snapshot lacking ``corporate_actions`` for adjustment-eligible equities.
+
+    Only checks extra presence (``"corporate_actions" not in extras`` / ``ca_extra is None``);
+    never checks ``not byInstrument`` so zero-dividend stocks and Taiwan equities pass cleanly.
+    """
+    if not isinstance(info, dict):
+        return
+    meta = info.get("meta") if isinstance(info.get("meta"), dict) else info
+    instruments = meta.get("instruments") or ()
+    if not any(isinstance(inst, dict) and inst.get("adjustmentEligible") for inst in instruments):
+        return
+    extras_meta = meta.get("extras")
+    if not isinstance(extras_meta, dict):
+        extras_meta = info.get("extras")
+    has_in_meta = isinstance(extras_meta, dict) and "corporate_actions" in extras_meta
+    has_extra = (ca_extra is not None) if ca_extra is not _UNSET else has_in_meta
+    if not has_extra:
+        raise ContractError(
+            "unavailable",
+            t(
+                "Frozen snapshot {freeze_id} is missing corporate actions data required for equity strategies. "
+                "Re-freeze the dataset to run.",
+                freeze_id=str(freeze_id or ""),
+            ),
+            details={"code": "missing_corporate_actions", "freezeId": freeze_id},
+        )
 
 
 def _resolve_daily_annualization(
@@ -127,6 +165,7 @@ def load_market_data_from_freeze(
     funding_payload: dict[str, list[dict[str, Any]]] | None = None,
     signals_frames: dict[str, pd.DataFrame] | None = None,
     adjustment: str = "split_dividend",
+    data_extras: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[MarketData, EngineConfig, dict[str, Any]]:
     """Build contiguous 2D ``MarketData`` + ``EngineConfig`` from a global ``DataFreezeStore`` entry."""
     df, info = freeze_store.read_bars(freeze_id)
@@ -211,6 +250,34 @@ def load_market_data_from_freeze(
                     mv_arr[:, s] = calc_mv[:, s]
 
     extra_series = load_extra_series_from_freeze(freeze_store, freeze_id)
+    liq_grids: dict[str, np.ndarray] = {}
+    has_liq_extra = (
+        "liquidations" in (info.get("extras") or {})
+        or "liquidations" in (data_extras or ())
+    )
+    if has_liq_extra:
+        from ..native.signal_engine.liquidations import align_causal_flow_matrix
+
+        if hasattr(freeze_store, "read_liquidations_extra"):
+            liq_extra = freeze_store.read_liquidations_extra(freeze_id)
+        else:
+            liq_extra = (
+                (freeze_store.read_extra_table(freeze_id, "liquidations") if hasattr(freeze_store, "read_extra_table") else None)
+                or freeze_store.read_extra(freeze_id, "liquidations")
+            )
+        if liq_extra is not None:
+            bo_ms = (bar_open_2d if bar_open_2d is not None else tl["open_ns"]) // 1_000_000
+            bc_ms = (tl["bar_close_2d"] if tl["bar_close_2d"] is not None else tl["close_ns"]) // 1_000_000
+            aligned_liq = align_causal_flow_matrix(
+                liq_extra,
+                bo_ms,
+                bc_ms,
+                [sp.symbol for sp in specs],
+                info,
+                valid_mask=bars["valid_ohlc"],
+            )
+            if aligned_liq is not None:
+                liq_grids = aligned_liq
     fundamentals_ds = None
     if "financials" in (info.get("extras") or {}):
         from ..native.fundamentals import load_fundamentals_from_freeze
@@ -222,10 +289,17 @@ def load_market_data_from_freeze(
     mark_ohlc = align_reference_ohlc(
         "mark", freeze_store=freeze_store, freeze_id=freeze_id, eff_run=eff_run,
         specs=specs, sym_to_idx=sym_to_idx, df=df, bars=bars, tl=tl, info=info,
+        data_extras=data_extras,
     )
     index_ohlc = align_reference_ohlc(
         "index", freeze_store=freeze_store, freeze_id=freeze_id, eff_run=eff_run,
         specs=specs, sym_to_idx=sym_to_idx, df=df, bars=bars, tl=tl, info=info,
+        data_extras=data_extras,
+    )
+    premium_ohlc = align_reference_ohlc(
+        "premium", freeze_store=freeze_store, freeze_id=freeze_id, eff_run=eff_run,
+        specs=specs, sym_to_idx=sym_to_idx, df=df, bars=bars, tl=tl, info=info,
+        data_extras=data_extras,
     )
 
     md = build_market_data(
@@ -243,10 +317,16 @@ def load_market_data_from_freeze(
         sell_volume=bars["sell_vol"],
         delta=bars["delta"],
         spread=bars["spread"],
+        liq_long=liq_grids.get("liq_long"),
+        liq_short=liq_grids.get("liq_short"),
+        liq_total=liq_grids.get("liq_total"),
+        liq_net=liq_grids.get("liq_net"),
+        liq_count=liq_grids.get("liq_count"),
         mp=mp_arg,
         mv=mv_arg,
         mark_ohlc=mark_ohlc,
         index_ohlc=index_ohlc,
+        premium_ohlc=premium_ohlc,
         lower_limit=lower_lim,
         upper_limit=upper_lim,
         corporate_actions=ca_by_sym,

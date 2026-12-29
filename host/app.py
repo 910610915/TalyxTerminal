@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from talyx_sdk import i18n, memory, network, stall, upgrade, wire
+from talyx_sdk import i18n, memory, network, network_changes, stall, upgrade, wire
 from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
@@ -32,6 +32,8 @@ from . import catalog as catalog_module
 from . import module_lifecycle
 from .ai import AI, MCP
 from .catalog import Catalog, read_docs, read_guide
+from .community import CommunityService
+from .desktop_channel import DesktopChannel
 from .files import PLATFORM_LOCALES, finish_before_cancel, platform_locale_files
 from .files import default_data_dir as default_data_dir
 from .migration import (
@@ -106,6 +108,7 @@ COPY_SECONDS = 60.0
 WINDOW_CALL_SECONDS = 30.0
 WINDOW_SAVE_SECONDS = 60.0
 FOCUS_WORKSPACE_SECONDS = 15.0
+MAX_PINNED_MODULES = 10
 
 
 @dataclass
@@ -119,9 +122,8 @@ class HostConfig:
     secrets_store: Any = None
     only: set[str] | None = field(default=None)   # start only these modules (tests)
     desktop_token: str | None = field(default=None, repr=False)
-    desktop: bool = False                         # run for the desktop app: apply the machine's General settings
+    desktop: bool = False                         # run for the desktop app: enable update checks and stdin exit
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
-    register_toast_aumid: bool = False            # register HKCU AppUserModelId for real launches only (never tests/trials)
     signal_port: int | None = None                # None = signalWebhookPort setting (8752); 0 = ephemeral loopback; -1 = disabled
 
 
@@ -484,8 +486,11 @@ class Host:
         self.shell_sessions: list[str] = []
         self.tasks = Tasks(self.cancel_task)
         self.runs = Runs(lambda: f"http://127.0.0.1:{self.config.port}/api/runs/call", self.calls)
+        self.community = CommunityService(self)
         self.migration = MigrationService(self)
-        self.toasts = Toasts(register_aumid=config.register_toast_aumid)
+        self.desktop_channel = DesktopChannel(on_power_resume=self.handle_power_resume)
+        self.toasts = Toasts(self.desktop_channel, on_activate=self._emit_toast_click)
+        self.desktop_channel.on_toast_clicked = self.toasts.handle_click
         self.click_listeners: set[asyncio.Queue] = set()
         self.banner_listeners: set[asyncio.Queue] = set()
         self.supervisor = Supervisor(self.router, config.platform_root, self.check_workspace, self.process_changed,
@@ -501,7 +506,6 @@ class Host:
         self.mcp = MCP(self.ai)
         self.change_listeners: set[asyncio.Queue] = set()
         self.activity_listeners: set[asyncio.Queue] = set()
-        self.desktop = None
         services.HOST = self
         self.updates = Updates(lambda: self.settings.read("platform", GLOBAL, ["checkForUpdates"])["values"]["checkForUpdates"]["value"],
                                update_folder(data), fresh=fresh, dependencies=installed_dependencies())
@@ -581,9 +585,66 @@ class Host:
         cfg = self._raw_proxy_settings()
         return {**cfg, "password": self._proxy_password}
 
+    @staticmethod
+    def _has_launcher_panel(item: catalog_module.Installed) -> bool:
+        return any(bool(spec.get("launcher")) for spec in item.manifest.get("panels", {}).values())
+
+    def _pinnable_module_ids(self) -> set[str]:
+        return {
+            item.id for item in self.catalog.modules.values()
+            if item.enabled and self._has_launcher_panel(item)
+        }
+
+    def sanitize_pinned_modules(self, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        pinnable = self._pinnable_module_ids()
+        return [mid for mid in dict.fromkeys(value) if isinstance(mid, str) and mid in pinnable][:MAX_PINNED_MODULES]
+
+    async def maybe_pin_installed_module(self, item: catalog_module.Installed) -> None:
+        if not item.enabled or not self._has_launcher_panel(item):
+            return
+        raw = self.settings.values["global"].get("platform", {}).get("pinnedModules")
+        if not isinstance(raw, list):
+            return
+        pinnable = self._pinnable_module_ids()
+        valid = [mid for mid in dict.fromkeys(raw) if isinstance(mid, str) and mid in pinnable]
+        if item.id in valid or len(valid) >= MAX_PINNED_MODULES:
+            return
+        await self.settings.write("platform", GLOBAL, {"pinnedModules": [*valid, item.id]})
+
+    async def unpin_module(self, module_id: str) -> None:
+        raw = self.settings.values["global"].get("platform", {}).get("pinnedModules")
+        if not isinstance(raw, list) or module_id not in raw:
+            return
+        pinnable = self._pinnable_module_ids()
+        next_pinned = [
+            mid for mid in dict.fromkeys(raw)
+            if isinstance(mid, str) and mid != module_id and mid in pinnable
+        ][:MAX_PINNED_MODULES]
+        await self.settings.write("platform", GLOBAL, {"pinnedModules": next_pinned})
+
     def _validate_settings_write(self, module: str, workspace_id: str, values: dict[str, Any]) -> None:
         if module != "platform" or workspace_id != GLOBAL:
             return
+        if "pinnedModules" in values and values["pinnedModules"] is not None:
+            raw = values["pinnedModules"]
+            if not isinstance(raw, list) or not all(isinstance(mid, str) for mid in raw):
+                raise ContractError("invalid_input", t("Pinned modules must be a list of module ids"))
+            deduped = list(dict.fromkeys(raw))
+            if len(deduped) > MAX_PINNED_MODULES:
+                raise ContractError(
+                    "invalid_input",
+                    t("At most {max} modules can be pinned", max=MAX_PINNED_MODULES),
+                )
+            pinnable = self._pinnable_module_ids()
+            invalid = [mid for mid in deduped if mid not in pinnable]
+            if invalid:
+                raise ContractError(
+                    "invalid_input",
+                    t("Only enabled modules with a workspace panel can be pinned ({modules})", modules=", ".join(invalid)),
+                )
+            values["pinnedModules"] = deduped
         if "signalWebhookPort" in values and values["signalWebhookPort"] == self.config.port:
             raise ContractError(
                 "invalid_input",
@@ -613,6 +674,8 @@ class Host:
             log.warning("Global network proxy configuration invalid: %s", exc)
             network.set_global_proxy_policy_error(str(exc))
         network.retire_network_connections()
+        if hasattr(self, "community"):
+            self.community.invalidate_session()
         if broadcast:
             self.signals.notify_network_changed()
             encoded = wire.encode(payload)
@@ -623,6 +686,17 @@ class Host:
     def on_module_connected(self, process: ModuleProcess) -> None:
         if process.endpoint is not None:
             process.endpoint.deliver({"t": "network_policy"}, wire.encode(self.network_policy_payload()))
+
+    def handle_power_resume(self) -> None:
+        """After OS sleep/wake resume, invalidate cached routes and sockets in Host and running modules."""
+        network_changes.bump_route_epoch()
+        network.retire_network_connections()
+        if hasattr(self, "community"):
+            self.community.invalidate_session()
+        self.signals.notify_network_changed()
+        for process in self.supervisor.processes.values():
+            if process.endpoint is not None:
+                process.endpoint.deliver({"t": "power_resume"})
 
     async def read_proxy_settings(self) -> dict[str, Any]:
         cfg = self._raw_proxy_settings()
@@ -690,9 +764,6 @@ class Host:
         else:
             await self._start_configured_modules()
         if self.config.desktop:
-            from .desktop_effects import DesktopEffects
-            self.desktop = DesktopEffects(self, self.config.data_dir)
-            self.desktop.start()
             # Only the desktop app looks for a newer version by itself (the installed TALYX always runs as it).
             self.update_checks = asyncio.create_task(self.updates.run())
             self.module_update_checks = asyncio.create_task(self._startup_module_update_check())
@@ -751,11 +822,11 @@ class Host:
                     await task
         self.staging.clear_all()
         self.migration.close()
+        self.desktop_channel.close()
         self.router.end_streams("platform.", ContractError("unavailable", t("TALYX is closing")))
         await self.platform.close_tasks()
+        await self.community.close()
         await self.stop_runtime_services()
-        if self.desktop is not None:
-            await self.desktop.close()
 
     # ── where calls go and who may make them ─────────────────────────────
 
@@ -934,6 +1005,7 @@ class Host:
             item.enabled = False
             self.catalog.disabled.add(module_id)
             self.catalog.save_state()
+            await self.unpin_module(module_id)
             self.modules_changed()
             return self.module_state(item)
 
@@ -954,7 +1026,11 @@ class Host:
             self.tasks.module_gone(module_id)
 
     def _is_packaged_install(self) -> bool:
-        return bool(os.environ.get("TALYX_RELEASE_LAUNCHER")) or not (self.config.platform_root / "web/node_modules").is_dir()
+        return (
+            os.environ.get("TALYX_PACKAGED_INSTALL") == "1"
+            or bool(os.environ.get("TALYX_RELEASE_LAUNCHER"))
+            or not (self.config.platform_root / "web/node_modules").is_dir()
+        )
 
     async def reload(self, module_id: str) -> dict:
         """Regenerate the contract from the code, then restart only this module; other modules keep running. The
@@ -1081,6 +1157,9 @@ class Host:
                     raise ContractError("permission_denied", t("{name} comes with TALYX and cannot be uninstalled", name=failed.name))
                 await asyncio.to_thread(catalog_module.remove_code, failed.directory, failed.name)
                 del self.catalog.skipped[module_id]
+                await self.unpin_module(failed.directory.name)
+                if failed.directory.name != module_id:
+                    await self.unpin_module(module_id)
                 self.modules_changed()
                 return
             item = self.catalog.get(module_id)
@@ -1096,6 +1175,7 @@ class Host:
                 self.modules_changed()
                 raise
             self.module_sources.remove(module_id)
+            await self.unpin_module(module_id)
             self.modules_changed()
 
     async def module_changes(self):
@@ -1513,6 +1593,10 @@ class Host:
                 effective.update(ws_entry["value"])
         return bool(effective.get(module_id, True))
 
+    def _emit_toast_click(self, event: dict[str, Any]) -> None:
+        for queue in list(self.click_listeners):
+            queue.put_nowait(event)
+
     async def toast(self, caller: dict, value: dict) -> None:
         module_id = self.calling_module(caller)
         navigation = value.get("navigation")
@@ -1533,20 +1617,16 @@ class Host:
             for queue in list(self.banner_listeners):
                 queue.put_nowait(banner)
             banner_delivered = True
-        activate = None
-        if navigation is not None:
-            loop, event = asyncio.get_running_loop(), {"id": secrets.token_hex(8), "navigation": navigation}
-
-            def activate():
-                if loop.is_closed():
-                    return
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(lambda: [queue.put_nowait(event) for queue in list(self.click_listeners)])
         try:
-            await self.toasts.show(value["title"], value["message"], activate=activate, silent=bool(value.get("silent", False)))
+            await self.toasts.show(
+                value["title"],
+                value["message"],
+                navigation=navigation,
+                silent=bool(value.get("silent", False)),
+            )
         except ContractError as exc:
             if banner_delivered:
-                log.warning("Windows toast unavailable (%s); delivered via in-app banner", exc.message)
+                log.warning("Desktop toast unavailable (%s); delivered via in-app banner", exc.message)
                 return
             raise
 

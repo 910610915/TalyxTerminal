@@ -10,9 +10,9 @@ export type ChartGlyphName =
 
 const GLYPHS: Record<ChartGlyphName, ReactNode> = {
   layout: <><rect x="3" y="3" width="12" height="12" rx="1" /><path d="M9 3v12M3 9h12" /></>,
-  replay: <><path d="M5 6H2.5V3.5" /><path d="M3 6a6 6 0 1 1-.2 5" /></>,
+  replay: <><path d="M4.5 6H2.25V3.75" strokeWidth="1.5" /><path d="M2.6 6a6.4 6.4 0 1 1-.3 5.2" strokeWidth="1.5" /></>,
   "return-live": <><path d="M3 9h9" /><path d="m9 6 3 3-3 3" /><path d="M14.5 4.5v9" /></>,
-  "step-forward": <><path d="m5 4 7 5-7 5z" /><path d="M13.5 4v10" /></>,
+  "step-forward": <><path d="M3.75 3.75 11.25 9l-7.5 5.25z" strokeWidth="1.5" /><path d="M14.25 3.75v10.5" strokeWidth="1.5" /></>,
   templates: <><path d="M3.5 4.5h11v9h-11z" /><path d="M6 2.5h6M6 15.5h6M6.5 7h5M6.5 10h3" /></>,
   unlock: <><rect x="4" y="8" width="10" height="7" rx="1.5" /><path d="M6.5 8V6.5a2.5 2.5 0 0 1 4.7-1.2" /></>,
   "zoom-in": <><circle cx="8" cy="8" r="4.5" /><path d="m11.5 11.5 3 3M8 5.5v5M5.5 8h5" /></>,

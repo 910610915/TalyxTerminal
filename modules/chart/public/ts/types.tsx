@@ -24,9 +24,17 @@ backfill_chart: {
 input: BackfillChart
 output: BackfillResult
 }
+check_community_conflict: {
+input: CommunityCheckConflictInput
+output: CommunityCheckConflictOutput
+}
 export_chart: {
 input: ExportChart
 output: ExportedChart
+}
+import_community: {
+input: CommunityImportInput
+output: CommunityImportOutput
 }
 manage_panel: {
 input: ManagePanelInput
@@ -202,6 +210,23 @@ hasMoreAfter?: boolean
 reattached?: boolean
 historyNotice?: (string | null)
 }
+export interface CommunityCheckConflictInput {
+itemId: string
+category: string
+title: string
+payload?: {
+[k: string]: unknown
+}
+files?: {
+[k: string]: string
+}
+}
+export interface CommunityCheckConflictOutput {
+hasConflict: boolean
+existingName?: (string | null)
+hasUnsavedEdits?: boolean
+message?: (string | null)
+}
 export interface ExportChart {
 chartId: string
 format: ("csv" | "json" | "parquet")
@@ -211,6 +236,43 @@ filename: string
 mediaType: string
 rows: number
 file: FileRef
+}
+export interface CommunityImportInput {
+itemId: string
+category: string
+title: string
+payload?: {
+[k: string]: unknown
+}
+files?: {
+[k: string]: string
+}
+extraPackages?: string[]
+conflictResolution?: ("ask" | "overwrite" | "copy")
+openInWorkspace?: boolean
+}
+export interface CommunityImportOutput {
+status: ("imported" | "conflict")
+conflict?: (CommunityConflictInfo | null)
+importedName?: (string | null)
+openTarget?: (CommunityPanelTarget | null)
+missingPackages?: string[]
+notice?: (CommunityNoticeInfo | null)
+}
+export interface CommunityConflictInfo {
+existingName: string
+hasUnsavedEdits?: boolean
+message: string
+}
+export interface CommunityPanelTarget {
+module: string
+panelType: string
+objectId: string
+}
+export interface CommunityNoticeInfo {
+message: string
+actionLabel?: (string | null)
+actionTarget?: (CommunityPanelTarget | null)
 }
 export interface ManagePanelInput {
 panelId?: (string | null)
@@ -732,7 +794,7 @@ objectId: string
 }
 
 export const MODULE = "chart";
-export const ACTIONS = ["backfill_chart", "export_chart", "manage_panel", "navigate_chart", "read_alert", "read_chart", "read_data", "read_indicator", "replay_chart", "restart_indicators", "retry_alert_save", "retry_indicator", "write_alert", "write_chart", "write_indicator", "write_template"] as const;
+export const ACTIONS = ["backfill_chart", "check_community_conflict", "export_chart", "import_community", "manage_panel", "navigate_chart", "read_alert", "read_chart", "read_data", "read_indicator", "replay_chart", "restart_indicators", "retry_alert_save", "retry_indicator", "write_alert", "write_chart", "write_indicator", "write_template"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = [] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

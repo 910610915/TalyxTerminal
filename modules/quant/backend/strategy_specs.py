@@ -815,8 +815,34 @@ def _parse_causal_rows(rows: Any, *, value_only: bool = False) -> list[dict[str,
     return parsed
 
 
+_REFERENCE_SERIES_KINDS: tuple[str, ...] = ("mark", "index", "premium")
+
+
+def _parse_reference_causal_rows(rows: Any) -> list[dict[str, Any]]:
+    """Parse mark/index/premium OHLC bar records with strictly causal ``known_ns`` (``closeTime``)."""
+    if not isinstance(rows, list):
+        return []
+    parsed: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict) or r.get("time") is None:
+            continue
+        t_ns = int(r["time"]) * 1_000_000
+        raw_known = r.get("knownAt")
+        if raw_known is None:
+            raw_known = r.get("closeTime")
+        if raw_known is None:
+            raw_known = r["time"]
+        k_ns = int(raw_known) * 1_000_000
+        rec = {k: v for k, v in r.items() if k not in ("time", "knownAt", "closeTime")}
+        rec["time_ns"] = t_ns
+        rec["known_ns"] = k_ns
+        parsed.append(rec)
+    parsed.sort(key=lambda item: item["known_ns"])
+    return parsed
+
+
 def load_extra_series_from_freeze(freeze_store: Any, freeze_id: str) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    """Load frozen derivative & derived_value extras into causal nanosecond-sorted records for ``StrategyContext``."""
+    """Load frozen derivative, reference OHLC & derived_value extras into causal nanosecond-sorted records."""
     if freeze_store is None or not freeze_id:
         return {}
     out: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -826,6 +852,15 @@ def load_extra_series_from_freeze(freeze_store: Any, freeze_id: str) -> dict[str
         if not isinstance(by_inst, dict):
             continue
         bucket = {str(iid): recs for iid, rows in by_inst.items() if (recs := _parse_causal_rows(rows))}
+        if bucket:
+            out[kind] = bucket
+
+    for kind in _REFERENCE_SERIES_KINDS:
+        payload = freeze_store.read_extra(freeze_id, kind)
+        by_inst = (payload or {}).get("byInstrument") if isinstance(payload, dict) else None
+        if not isinstance(by_inst, dict):
+            continue
+        bucket = {str(iid): recs for iid, rows in by_inst.items() if (recs := _parse_reference_causal_rows(rows))}
         if bucket:
             out[kind] = bucket
 
@@ -905,8 +940,12 @@ def resolve_tick_benchmark(
     bench_spec: dict[str, Any] | None,
     res: Any,
     freeze_id: str | None,
+    *,
+    account_currency: str | None = None,
 ) -> tuple[pd.Series | None, str | None, str]:
-    """Align frozen symbol benchmark prices onto a pure-tick run's daily timeline."""
+    """Align frozen symbol benchmark prices onto a pure-tick run's daily timeline (with prior close & FX)."""
+    from .strategy_inputs_market import align_symbol_benchmark_series
+
     spec = bench_spec if isinstance(bench_spec, dict) else {"kind": "none"}
     mode = str(spec.get("kind") or "none")
     if mode == "none":
@@ -917,16 +956,21 @@ def resolve_tick_benchmark(
     close_ms, days = _tick_daily_close_ms(res)
     if not symbol or freeze_store is None or not freeze_id or close_ms is None:
         return None, symbol or None, "symbol"
-    material = freeze_store.read_extra(freeze_id, "benchmark")
-    by_inst = material.get("byInstrument") if isinstance(material, dict) else None
-    rows = ((by_inst or {}).get(symbol) or {}).get("rows") or []
-    if not rows:
-        return None, symbol, "symbol"
-    pos = released_indices([int(r["knownAt"]) for r in rows], close_ms)
-    if np.any(pos < 0):
-        return None, symbol, mode
-    prices = np.array([float(r["close"]) for r in rows], dtype=np.float64)[pos]
-    return pd.Series(prices, index=pd.to_datetime(days, utc=True)), symbol, mode
+    first_open_ms: int | None = None
+    bar_opens = getattr(res, "bar_open_times_ns", None)
+    if bar_opens is not None and len(bar_opens) > 0:
+        first_open_ms = int(bar_opens[0]) // 1_000_000
+    eff_acct_ccy = account_currency or getattr(res, "currency", None)
+    series = align_symbol_benchmark_series(
+        freeze_store,
+        freeze_id,
+        symbol,
+        close_ms,
+        days,
+        account_currency=eff_acct_ccy,
+        first_open_ms=first_open_ms,
+    )
+    return series, symbol, mode
 
 
 def prepare_tick_report_context(
@@ -947,7 +991,10 @@ def prepare_tick_report_context(
     if rf_spec.get("basis") == "irx" and isinstance(rf_val, np.ndarray) and len(daily_returns) == len(rf_val) and len(rf_val) > 1:
         res.stats["sharpe"] = M.sharpe(daily_returns, cfg.annualization, rf_val)
         res.stats["sortino"] = M.sortino(daily_returns, cfg.annualization, rf_val)
-    bench_prices, bench_label, bench_mode = resolve_tick_benchmark(freeze_store, eff_run.get("benchmark"), res, freeze_id)
+    acct_ccy = eff_run.get("currency") or cfg.currency
+    bench_prices, bench_label, bench_mode = resolve_tick_benchmark(
+        freeze_store, eff_run.get("benchmark"), res, freeze_id, account_currency=acct_ccy
+    )
     return report_cfg, rf_info, bench_prices, bench_label, bench_mode
 
 

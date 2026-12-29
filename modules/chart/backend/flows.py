@@ -18,6 +18,7 @@ from talyx_sdk.i18n import t
 
 from . import bars as wire_bars
 from .charts import Charts, Entry
+from .derivatives_parts.native_base import NativeIndicatorInstanceBase
 from .derived_native import is_derived_indicator
 from .document import BRICK_TYPES, ChartDocument, drawing_group
 from .feeds import ALL_COLUMNS, Feed, Hub, ProjectedFeed, is_feed_historical
@@ -40,7 +41,7 @@ from .pine.indicators import ALERT_CONDITION, Indicators
 from .replay import Replay, ReplayFeed
 from .signals import SignalHub, degraded_message
 from .streams import Outbox
-from .wire import MAX_WINDOW
+from .wire import GENERIC_INDICATOR_EXTRA_KEYS, MAX_WINDOW
 
 PROJECTED = ("heikin_ashi", *BRICK_TYPES)
 DEFAULT_VIEW = {"bars": 200}  # a chart opens on about its newest 200 bars; it sends its own range at once
@@ -94,7 +95,10 @@ class IndicatorBinding:
                 "time": message["time"], "colors": message["colors"],
                 "values": {key: value for key, value in message["values"].items()
                            if not key.startswith(ALERT_CONDITION)}}  # alertcondition values are for alerts
-        for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges", "barIndexOffset"):
+        for key in (
+            "start", "meta", "behindChart", "noScale", "drawings", "drawingChanges", "barIndexOffset",
+            *GENERIC_INDICATOR_EXTRA_KEYS,
+        ):
             if key in message:
                 item[key] = message[key]
         self.flow.out.put(item)
@@ -129,7 +133,7 @@ class IndicatorBinding:
         indicators, params = self.flow.indicators, self.params
         definition = indicators.catalog.definition(self.ref)
         self.digest = definition.digest
-        self.view = self._effective_view(feed) if indicators.catalog.reads_view(definition) else None
+        self.view = self._effective_view(feed) if indicators.catalog.reads_view(definition, self.params) else None
         if self.view is not None:
             params = {**params, visible.VIEW: self.view}
         self.reads_signals = indicators.catalog.reads_signals(definition)
@@ -1115,7 +1119,7 @@ class ChartFlow:
                         defn = self.indicators.catalog.definition(ref)
                     except ContractError:
                         defn = None
-                    if defn is not None and self.indicators.catalog.reads_view(defn):
+                    if defn is not None and self.indicators.catalog.reads_view(defn, params):
                         self._schedule_view_grace()
                         continue
                 binding = bindings[indicator_id] = IndicatorBinding(self, indicator_id, ref, params, replay)
@@ -1264,6 +1268,9 @@ class ChartFlow:
                 for binding in [*self.bindings.values(), *self.replay_bindings.values()]:
                     wanted_view = binding._effective_view(binding.feed)
                     if binding.view is not None and binding.view != wanted_view and binding.instance is not None:
+                        if isinstance(binding.instance, NativeIndicatorInstanceBase) and binding.instance.on_view_changed(wanted_view):
+                            binding.view = wanted_view
+                            continue
                         binding.unbind()
                         try:
                             await binding.bind(binding.feed)

@@ -1,4 +1,4 @@
-"""Pydantic models for Quant's 6 public events and 1 trigger stream (`research_facts`)."""
+"""Pydantic models for Quant's 7 public events and 1 trigger stream (`research_facts`)."""
 from __future__ import annotations
 
 from typing import Any, Literal
@@ -47,6 +47,12 @@ class PackagesChangedEvent(_Event):
     state: Literal["completed", "failed", "cancelled"]
     mode: Literal["host", "overlay"]
     packages: list[str] = []
+
+
+class OptionalPackagesChangedEvent(_Event):
+    package: Literal["xgboost", "catboost"]
+    status: Literal["not_installed", "installing", "installed", "user_overlay"]
+    source: Literal["ml_extras", "user_overlay", "environment", "missing"]
 
 
 class ResearchListsChangedEvent(_Event):

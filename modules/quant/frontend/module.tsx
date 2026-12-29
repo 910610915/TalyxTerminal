@@ -1,9 +1,25 @@
 import { t } from "./i18n";
 import { createRoot } from "react-dom/client";
 import { ModuleContextProvider, TxRoot, type Json, type LeaveDecision, type ModuleContext } from "@talyx/sdk";
-import { QuantShell, readShellState, type PanelHost, type ShellState } from "./QuantShell";
+import { QuantShell, parseOpenTarget, readShellState, type PanelHost, type ShellHandle, type ShellState } from "./QuantShell";
+import { OptionalPackagesSettings } from "./OptionalPackagesSettings";
 import { notebookApi } from "./notebook";
 import { route } from "./types";
+
+/** Route an incoming `openTarget` into an already-open `quant.workspace` panel unless it has unsaved edits or running cells. */
+export function acceptQuantTarget(
+  host: PanelHost,
+  shellHandle: ShellHandle | null,
+  objectId: string,
+): boolean {
+  if (!shellHandle) return false;
+  if (host.leave.guard !== null && host.leave.guard().decision !== "allow") return false;
+  const ready = host.flush.current?.();
+  if (ready !== undefined && ready !== true) return false;
+  const next = parseOpenTarget(objectId);
+  shellHandle.navigate(next);
+  return true;
+}
 
 /** Closing the panel: the notebook shown asks when cells run (its guard), and so does one left earlier with cells running then. */
 function closing(host: PanelHost): LeaveDecision {
@@ -33,16 +49,19 @@ export function activate(ctx: ModuleContext): void {
     // Only closing the panel itself stops its notebooks' kernels; going to another page of the panel, a workspace being replaced or the
     // window closing leaves them running (closing the workspace stops them with its other work).
     const host: PanelHost = {module: ctx, flush: {current: null}, leave: {reason: "detach", confirmed: false, guard: null}, detached: new Map()};
+    let shellHandle: ShellHandle | null = null;
     let disposed = false;
     const render = () => root.render(<ModuleContextProvider.Provider value={panel}><TxRoot overlay={panel.overlayRoot} style={{height: "100%", minHeight: 0}}>
-      <QuantShell ctx={panel} host={host} stateRef={stateRef} register={() => {}} />
+      <QuantShell ctx={panel} host={host} stateRef={stateRef} register={handle => { shellHandle = handle; }} />
     </TxRoot></ModuleContextProvider.Provider>);
     if (stateRef.current.objectId || stateRef.current.runId) {
       void route<ShellState>(panel, "POST", "/workspace/adopt", stateRef.current).then(adopted => {
         if (!disposed) { stateRef.current = adopted; render(); }
       }, error => { if (!disposed) root.render(<p role="alert">{String(error)}</p>); });
     } else render();
-    return {captureState: () => stateRef.current as unknown as Json,
+    return {
+      acceptTarget: (objectId: string) => acceptQuantTarget(host, shellHandle, objectId),
+      captureState: () => stateRef.current as unknown as Json,
       prepareLeave: (reason: string) => {
         const ready = host.flush.current?.();
         if (ready !== undefined && ready !== true) {
@@ -62,4 +81,15 @@ export function activate(ctx: ModuleContext): void {
   };
   ctx.panels.provide("workspace", mount);
   ctx.views.provide("result", mount);
+  ctx.views.provide("optional_packages_settings", (element, view) => {
+    const root = createRoot(element);
+    root.render(
+      <ModuleContextProvider.Provider value={view}>
+        <TxRoot overlay={view.overlayRoot}>
+          <OptionalPackagesSettings ctx={view} />
+        </TxRoot>
+      </ModuleContextProvider.Provider>,
+    );
+    return { dispose: () => root.unmount() };
+  });
 }

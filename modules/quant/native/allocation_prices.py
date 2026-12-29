@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .allocation_calendar import close_stamps, primary_dates
+from .allocation_holdings import is_perpetual_instrument
 from .i18n import t
 from .market_facts import released_indices
 
@@ -109,15 +110,15 @@ def align_auxiliary(cutoff, part):
 
 def adjusted_bar_close(ordered: pd.DataFrame) -> pd.Series:
     """Compute split+dividend adjusted close from raw ``close`` and exact float64 ``mp`` multiplier when present."""
-    close_s = pd.to_numeric(ordered["close"], errors="coerce").astype(float)
+    close_s = pd.Series(pd.to_numeric(ordered["close"], errors="coerce"), index=ordered.index, dtype=float)
     if ordered.empty or "mp" not in ordered.columns:
         return close_s
     col_keys = ordered["column"].astype(str)
-    mp_s = pd.to_numeric(ordered["mp"], errors="coerce").astype(float)
+    mp_s = pd.Series(pd.to_numeric(ordered["mp"], errors="coerce"), index=ordered.index, dtype=float)
     mp_ff = mp_s.groupby(col_keys).ffill().fillna(1.0)
     anchor = mp_ff.groupby(col_keys).transform("last")
     scale = np.where(np.isfinite(anchor) & (anchor > 0.0), mp_ff / anchor, 1.0)
-    return close_s * scale
+    return pd.Series(close_s.to_numpy(dtype=float) * scale, index=ordered.index, dtype=float)
 
 
 def complete_weekly_returns(
@@ -135,7 +136,7 @@ def complete_weekly_returns(
     closes = union_closes.loc[:as_of] if as_of is not None else union_closes
     if closes.empty:
         return pd.DataFrame(columns=closes.columns, dtype=float)
-    idx = closes.index
+    idx: Any = pd.DatetimeIndex(closes.index)
     idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
     periods = idx_naive.to_period("W-FRI")
     weekly = closes.groupby(periods).last()
@@ -171,7 +172,7 @@ def complete_monthly_returns(
     closes = union_closes.loc[:as_of] if as_of is not None else union_closes
     if closes.empty:
         return pd.DataFrame(columns=closes.columns, dtype=float)
-    idx = closes.index
+    idx: Any = pd.DatetimeIndex(closes.index)
     idx_naive = idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx
     periods = idx_naive.to_period("M")
     monthly = closes.groupby(periods).last()
@@ -204,6 +205,84 @@ def aligned_lookback(settings: dict[str, Any], *, cov_freq: str | None = None) -
     return lookback
 
 
+def _utc_day_end_ms(dates: pd.DatetimeIndex) -> np.ndarray:
+    """UTC end-of-day timestamp in ms for each normalized date (d + 1 day)."""
+    naive = dates.tz_convert("UTC").tz_localize(None) if dates.tz is not None else dates
+    return (naive.normalize() + pd.Timedelta(days=1)).as_unit("ms").asi8
+
+
+def aggregate_daily_funding(
+    close_dates: pd.DatetimeIndex,
+    columns: list[str],
+    funding_events: dict[str, list[dict[str, Any]]] | None,
+    *,
+    perp_columns: list[str] | set[str] | tuple[str, ...] = (),
+    close_ms_by_col: dict[str, pd.Series] | None = None,
+    fallback_close_ms: pd.Series | None = None,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Aggregate perpetual funding settlements strictly inside ``(prev_bar_close_ms, cur_bar_close_ms]``.
+
+    Returns ``(funding_rates, missing_perps)`` where ``funding_rates`` is indexed by ``close_dates[1:]``
+    with ``0.0`` for non-perpetuals and days without settlements.
+    Positive rate means long pays (``-rate``) and short receives (``+rate``).
+    """
+    ret_index = close_dates[1:]
+    out = pd.DataFrame(0.0, index=ret_index, columns=list(columns), dtype=np.float64)
+    perp_list = [col for col in columns if col in set(perp_columns)]
+    if not perp_list or len(close_dates) < 2:
+        return out, []
+
+    default_close = _utc_day_end_ms(close_dates)
+    fb_arr = None
+    if fallback_close_ms is not None:
+        fb_aligned = pd.to_numeric(fallback_close_ms.reindex(close_dates), errors="coerce").to_numpy(dtype=np.float64)
+        fb_arr = np.where(np.isfinite(fb_aligned), fb_aligned, default_close.astype(np.float64)).astype(np.int64)
+
+    missing_perps: list[str] = []
+    for col in perp_list:
+        raw_rows = funding_events.get(col) if isinstance(funding_events, dict) else None
+        if funding_events is None or not raw_rows:
+            missing_perps.append(col)
+            continue
+
+        pairs: list[tuple[int, float]] = []
+        for ev in raw_rows:
+            if not isinstance(ev, dict):
+                continue
+            raw_t = ev.get("time")
+            raw_r = ev.get("rate")
+            if raw_t is None or raw_r is None:
+                continue
+            r_val = float(raw_r)
+            if not np.isfinite(r_val):
+                continue
+            pairs.append((int(raw_t), r_val))
+        if not pairs:
+            missing_perps.append(col)
+            continue
+        pairs.sort(key=lambda item: item[0])
+        ev_times = np.array([item[0] for item in pairs], dtype=np.int64)
+        ev_rates = np.array([item[1] for item in pairs], dtype=np.float64)
+        prefix = np.concatenate(([0.0], np.cumsum(ev_rates)))
+
+        base_ms = fb_arr if fb_arr is not None else default_close
+        col_timing = (close_ms_by_col or {}).get(col)
+        if col_timing is not None:
+            aligned = pd.to_numeric(col_timing.reindex(close_dates), errors="coerce").to_numpy(dtype=np.float64)
+            col_ms = np.where(np.isfinite(aligned), aligned, base_ms.astype(np.float64)).astype(np.int64)
+        else:
+            col_ms = base_ms.copy()
+        col_ms = np.maximum.accumulate(col_ms)
+
+        prev_ms = col_ms[:-1]
+        cur_ms = col_ms[1:]
+        lo_idx = np.searchsorted(ev_times, prev_ms, side="right")
+        hi_idx = np.maximum(lo_idx, np.searchsorted(ev_times, cur_ms, side="right"))
+        out[col] = prefix[hi_idx] - prefix[lo_idx]
+
+    return out, missing_perps
+
+
 def build_pool_panel(
     bars: pd.DataFrame,
     pool: list[str],
@@ -216,6 +295,8 @@ def build_pool_panel(
     sessions=None,
     membership=None,
     until=None,
+    funding_events: dict[str, list[dict[str, Any]]] | None = None,
+    instruments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build unified Allocation price & return panel supporting:
     - Pure symbols, pure strategies, or mixed pools
@@ -384,6 +465,64 @@ def build_pool_panel(
             union_ff[name] = union_ff[name] / union_ff[name].iat[0]
     dates = union_returns.index
 
+    # Identify perpetual swap assets in the pool and apply strictly causal funding total return when enabled.
+    inst_by_col: dict[str, dict[str, Any]] = {}
+    for inst in instruments or ():
+        if isinstance(inst, dict):
+            for k in (inst.get("column"), inst.get("instrumentId"), inst.get("symbol"), inst.get("displaySymbol")):
+                if k:
+                    inst_by_col[str(k)] = inst
+    row_by_col: dict[str, dict[str, Any]] = {}
+    for row in settings.get("pool") or ():
+        if isinstance(row, dict) and row.get("ticker"):
+            row_by_col[str(row["ticker"])] = row
+    strat_set = set((strategy_returns or {}).keys())
+    perpetual_assets = [
+        col
+        for col in present_pool
+        if col not in strat_set
+        and is_perpetual_instrument(col, inst_by_col.get(col) or row_by_col.get(col))
+    ]
+    include_funding = bool(settings.get("include_funding", True))
+    funding_rates: pd.DataFrame | None = None
+    missing_funding: list[str] = []
+    if include_funding and perpetual_assets:
+        all_close_stamps = close_stamps(sliced.index, calendars, sessions, timing)
+        funding_rates, missing_funding = aggregate_daily_funding(
+            sliced.index,
+            present_pool,
+            funding_events,
+            perp_columns=perpetual_assets,
+            close_ms_by_col=timing,
+            fallback_close_ms=all_close_stamps,
+        )
+        for col in perpetual_assets:
+            active_mask = union_returns[col].notna()
+            last_col = last.get(col)
+            if last_col is not None:
+                active_mask = active_mask & (union_returns.index <= last_col)
+            f_col = funding_rates[col].where(active_mask, 0.0)
+            funding_rates[col] = f_col
+            if float(np.abs(f_col.to_numpy(dtype=np.float64)).sum()) > 0.0:
+                total_r = union_returns[col] - f_col
+                union_returns[col] = total_r
+                # Keep union_ff as a causal total-return price index so weekly/monthly
+                # covariance windows reflect funding carry identically to daily returns.
+                fv = union_ff[col].first_valid_index()
+                if fv is not None:
+                    p0 = float(union_ff.loc[fv, col])
+                    rebuilt = pd.Series(np.nan, index=sliced.index, dtype=np.float64)
+                    after = sliced.index >= fv
+                    after_idx = sliced.index[after]
+                    if len(after_idx) > 0:
+                        step_r = total_r.reindex(after_idx[1:]).fillna(0.0).to_numpy(dtype=np.float64)
+                        levels = np.empty(len(after_idx), dtype=np.float64)
+                        levels[0] = p0
+                        if len(step_r):
+                            levels[1:] = p0 * np.cumprod(1.0 + step_r)
+                        rebuilt.loc[after_idx] = levels
+                    union_ff[col] = rebuilt
+
     decisions = close_stamps(dates, calendars, sessions, timing)
     if (known or membership) and (decisions is None or decisions.isna().any()):
         raise ValueError(t("This historical freeze lacks the metadata required to rerun."))
@@ -418,10 +557,22 @@ def build_pool_panel(
         if all_amounts is not None
         else None
     )
+    active_mask = pd.DataFrame(
+        {
+            col: (
+                union_returns[col].notna() & (dates <= last[col])
+                if last.get(col) is not None
+                else pd.Series(False, index=dates, dtype=bool)
+            )
+            for col in present_pool
+        },
+        index=dates,
+    )
 
     return {
         "unionReturns": union_returns,
         "unionCloses": union_ff,
+        "activeMask": active_mask,
         "decisions": decisions,
         "knownAt": known_at,
         "member": member,
@@ -440,4 +591,7 @@ def build_pool_panel(
         "cutShort": cut_short,
         "start": start,
         "calendars": dict(calendars or {}),
+        "fundingRates": funding_rates,
+        "missingFunding": missing_funding,
+        "perpetualAssets": perpetual_assets,
     }

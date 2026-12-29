@@ -214,6 +214,47 @@
     "unavailable"
    ]
   },
+  "import_community": {
+   "description": "Import a verified community strategy, signal, or allocation into the active workspace.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityImportResult"
+   },
+   "examples": [
+    {
+     "itemId": "demo-ma-cross",
+     "category": "strategy",
+     "title": "MA Cross",
+     "payload": {
+      "entry": "main.py",
+      "data": {
+       "symbols": [
+        "US:SPY"
+       ]
+      }
+     },
+     "files": {
+      "main.py": "class Strategy:\n    def on_bars(self, ctx, bars):\n        pass\n"
+     },
+     "extraPackages": [],
+     "conflictResolution": "ask",
+     "openInWorkspace": true
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "conflict"
+   ]
+  },
   "install_packages": {
    "description": "Install extra Python 3.13 packages into an isolated ctx.environments overlay without modifying the host .venv.",
    "effects": [
@@ -511,6 +552,80 @@
     "unavailable"
    ]
   },
+  "optional_packages.install": {
+   "description": "Download, hash-verify, and install one optional tabular ML package (xgboost or catboost) into Quant's isolated ml-extras store.",
+   "effects": [
+    "external",
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": true,
+   "input": {
+    "$ref": "#/$defs/OptionalPackageAction"
+   },
+   "output": {
+    "$ref": "#/$defs/OptionalPackageItem"
+   },
+   "examples": [
+    {
+     "package": "xgboost"
+    },
+    {
+     "package": "catboost"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "conflict",
+    "unavailable"
+   ]
+  },
+  "optional_packages.status": {
+   "description": "Read availability, version, download size, disk usage, and install progress of optional tabular ML packages (XGBoost and CatBoost).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/OptionalPackagesStatus"
+   },
+   "output": {
+    "$ref": "#/$defs/OptionalPackagesStatusResult"
+   },
+   "examples": [
+    {}
+   ]
+  },
+  "optional_packages.uninstall": {
+   "description": "Remove an installed optional tabular ML package (xgboost or catboost) from Quant's isolated ml-extras store.",
+   "effects": [
+    "delete"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/OptionalPackageAction"
+   },
+   "output": {
+    "$ref": "#/$defs/OptionalPackageItem"
+   },
+   "examples": [
+    {
+     "package": "xgboost"
+    },
+    {
+     "package": "catboost"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "conflict"
+   ]
+  },
   "preview_snapshot_import": {
    "description": "Preview a workspace-local CSV or Parquet signal/strategy-returns file with point-in-time symbol mapping and market session timing validation.\nSpecify timingRule unless columns.availableAt is supplied. Continue with cursor and unchanged inputs.\nResolve individual rows using the returned rowKey.",
    "effects": [
@@ -631,7 +746,8 @@
     "permission_denied",
     "too_large",
     "execution_failed",
-    "unavailable"
+    "unavailable",
+    "optional_package_missing"
    ]
   },
   "read_library": {
@@ -947,7 +1063,8 @@
     "unavailable",
     "conflict",
     "busy",
-    "execution_failed"
+    "execution_failed",
+    "optional_package_missing"
    ]
   },
   "update_object": {
@@ -1165,6 +1282,12 @@
    "description": "A Quant run changed state, stage, or annotations.",
    "payload": {
     "$ref": "#/$defs/ObjectRunChangedEvent"
+   }
+  },
+  "optional_packages_changed": {
+   "description": "An on-demand optional ML package (XGBoost or CatBoost) changed installation state.",
+   "payload": {
+    "$ref": "#/$defs/OptionalPackagesChangedEvent"
    }
   },
   "packages_changed": {
@@ -1636,6 +1759,226 @@
    "title": "CellWritten",
    "type": "object"
   },
+  "CommunityConflictInfo": {
+   "additionalProperties": true,
+   "properties": {
+    "existingName": {
+     "title": "Existingname",
+     "type": "string"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "existingName",
+    "message"
+   ],
+   "title": "CommunityConflictInfo",
+   "type": "object"
+  },
+  "CommunityImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "category": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Category",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "payload": {
+     "additionalProperties": true,
+     "title": "Payload",
+     "type": "object"
+    },
+    "files": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "title": "Files",
+     "type": "object"
+    },
+    "extraPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Extrapackages",
+     "type": "array"
+    },
+    "conflictResolution": {
+     "default": "ask",
+     "enum": [
+      "ask",
+      "overwrite",
+      "copy"
+     ],
+     "title": "Conflictresolution",
+     "type": "string"
+    },
+    "openInWorkspace": {
+     "default": false,
+     "title": "Openinworkspace",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "itemId",
+    "category",
+    "title"
+   ],
+   "title": "CommunityImportInput",
+   "type": "object"
+  },
+  "CommunityImportResult": {
+   "additionalProperties": true,
+   "properties": {
+    "status": {
+     "enum": [
+      "imported",
+      "conflict"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "conflict": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityConflictInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "importedName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Importedname"
+    },
+    "openTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "missingPackages": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Missingpackages",
+     "type": "array"
+    },
+    "notice": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityNoticeInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "status"
+   ],
+   "title": "CommunityImportResult",
+   "type": "object"
+  },
+  "CommunityNoticeInfo": {
+   "additionalProperties": true,
+   "properties": {
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "actionLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Actionlabel"
+    },
+    "actionTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "title": "CommunityNoticeInfo",
+   "type": "object"
+  },
+  "CommunityPanelTarget": {
+   "additionalProperties": true,
+   "properties": {
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "panelType": {
+     "title": "Paneltype",
+     "type": "string"
+    },
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "module",
+    "panelType",
+    "objectId"
+   ],
+   "title": "CommunityPanelTarget",
+   "type": "object"
+  },
   "ControlNotebookKernel": {
    "additionalProperties": false,
    "properties": {
@@ -2083,6 +2426,31 @@
      ],
      "default": null,
      "title": "Borrowpct"
+    },
+    "portfolioMode": {
+     "default": "auto",
+     "enum": [
+      "auto",
+      "long_short",
+      "long_only"
+     ],
+     "title": "Portfoliomode",
+     "type": "string"
+    },
+    "includeFunding": {
+     "default": true,
+     "title": "Includefunding",
+     "type": "boolean"
+    },
+    "includeStampDuty": {
+     "default": true,
+     "title": "Includestampduty",
+     "type": "boolean"
+    },
+    "enforcePriceLimits": {
+     "default": true,
+     "title": "Enforcepricelimits",
+     "type": "boolean"
     },
     "neutralize": {
      "default": "none",
@@ -2666,6 +3034,22 @@
      "default": null,
      "title": "Rawfinancials"
     },
+    "derivedSeries": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Derivedseries"
+    },
     "extras": {
      "anyOf": [
       {
@@ -2676,16 +3060,19 @@
          "corporate_actions",
          "financials",
          "st",
+         "margin",
          "limits",
          "funding",
          "mark",
          "index",
+         "premium",
          "fx",
          "open_interest",
          "long_short_account_ratio",
          "top_trader_account_ratio",
          "top_trader_position_ratio",
          "taker_volume",
+         "liquidations",
          "derived_value"
         ],
         "type": "string"
@@ -4750,6 +5137,263 @@
     "objectId"
    ],
    "title": "OpenTarget",
+   "type": "object"
+  },
+  "OptionalPackageAction": {
+   "additionalProperties": false,
+   "properties": {
+    "package": {
+     "enum": [
+      "xgboost",
+      "catboost"
+     ],
+     "title": "Package",
+     "type": "string"
+    }
+   },
+   "required": [
+    "package"
+   ],
+   "title": "OptionalPackageAction",
+   "type": "object"
+  },
+  "OptionalPackageItem": {
+   "additionalProperties": true,
+   "properties": {
+    "id": {
+     "enum": [
+      "xgboost",
+      "catboost"
+     ],
+     "title": "Id",
+     "type": "string"
+    },
+    "displayName": {
+     "title": "Displayname",
+     "type": "string"
+    },
+    "version": {
+     "title": "Version",
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "not_installed",
+      "installing",
+      "installed",
+      "user_overlay"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "source": {
+     "enum": [
+      "ml_extras",
+      "user_overlay",
+      "environment",
+      "missing"
+     ],
+     "title": "Source",
+     "type": "string"
+    },
+    "canUninstall": {
+     "default": false,
+     "title": "Canuninstall",
+     "type": "boolean"
+    },
+    "estimatedDownloadMb": {
+     "title": "Estimateddownloadmb",
+     "type": "number"
+    },
+    "installedBytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Installedbytes"
+    },
+    "taskId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Taskid"
+    },
+    "progress": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/OptionalPackageProgress"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Error"
+    },
+    "algorithms": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Algorithms",
+     "type": "array"
+    }
+   },
+   "required": [
+    "id",
+    "displayName",
+    "version",
+    "status",
+    "source",
+    "estimatedDownloadMb"
+   ],
+   "title": "OptionalPackageItem",
+   "type": "object"
+  },
+  "OptionalPackageProgress": {
+   "additionalProperties": true,
+   "properties": {
+    "stage": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Stage"
+    },
+    "progress": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Progress"
+    },
+    "message": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Message"
+    }
+   },
+   "title": "OptionalPackageProgress",
+   "type": "object"
+  },
+  "OptionalPackagesChangedEvent": {
+   "additionalProperties": true,
+   "properties": {
+    "package": {
+     "enum": [
+      "xgboost",
+      "catboost"
+     ],
+     "title": "Package",
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "not_installed",
+      "installing",
+      "installed",
+      "user_overlay"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "source": {
+     "enum": [
+      "ml_extras",
+      "user_overlay",
+      "environment",
+      "missing"
+     ],
+     "title": "Source",
+     "type": "string"
+    }
+   },
+   "required": [
+    "package",
+    "status",
+    "source"
+   ],
+   "title": "OptionalPackagesChangedEvent",
+   "type": "object"
+  },
+  "OptionalPackagesStatus": {
+   "additionalProperties": false,
+   "properties": {},
+   "title": "OptionalPackagesStatus",
+   "type": "object"
+  },
+  "OptionalPackagesStatusResult": {
+   "additionalProperties": true,
+   "properties": {
+    "platform": {
+     "title": "Platform",
+     "type": "string"
+    },
+    "pythonVersion": {
+     "title": "Pythonversion",
+     "type": "string"
+    },
+    "builtInAlternatives": {
+     "default": [],
+     "items": {
+      "type": "string"
+     },
+     "title": "Builtinalternatives",
+     "type": "array"
+    },
+    "packages": {
+     "default": [],
+     "items": {
+      "$ref": "#/$defs/OptionalPackageItem"
+     },
+     "title": "Packages",
+     "type": "array"
+    }
+   },
+   "required": [
+    "platform",
+    "pythonVersion"
+   ],
+   "title": "OptionalPackagesStatusResult",
    "type": "object"
   },
   "PackagesChangedEvent": {
@@ -6866,6 +7510,23 @@
      },
      "title": "Publishedversions",
      "type": "array"
+    },
+    "calcEpoch": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Calcepoch"
+    },
+    "legacyCalc": {
+     "default": false,
+     "title": "Legacycalc",
+     "type": "boolean"
     }
    },
    "required": [
@@ -7133,6 +7794,23 @@
      ],
      "default": null,
      "title": "Enginebuildid"
+    },
+    "calcEpoch": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Calcepoch"
+    },
+    "legacyCalc": {
+     "default": false,
+     "title": "Legacycalc",
+     "type": "boolean"
     },
     "summary": {
      "anyOf": [
@@ -8655,7 +9333,8 @@
    "data/factor-engine",
    "data/kernels",
    "data/handoff",
-   "data/packages"
+   "data/packages",
+   "data/ml-extras"
   ],
   "extraReplacePaths": {
    "library_snapshots": [

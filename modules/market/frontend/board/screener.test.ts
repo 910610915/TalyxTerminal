@@ -15,7 +15,9 @@ import {
   shouldApplyCatalogDefinition,
   suggestCopyScreenName,
   toBoardInst,
+  type ScreenRowObj,
 } from "./screenerModel";
+import { buildScreenerGroups } from "./ScreenerResults";
 
 describe("Screener User Rule 1: save, Save As, preset copy, catalog decoupling, debounce, abort & sort", () => {
   it("updates saved user screens in place with screenId and revision on Save", () => {
@@ -266,5 +268,46 @@ describe("Screener User Rule 1: save, Save As, preset copy, catalog decoupling, 
     expect(usdEtf.ccy).toBe("USD");
     const cnyEtf = toBoardInst({ ...row, symbol: "00639K.TW", currency: "CNY" });
     expect(cnyEtf.ccy).toBe("CNY");
+  });
+
+  it("groups non-boards screener fields like industry by string value without NaN while keeping boards numeric", () => {
+    const mkRow = (symbol: string, extra: Partial<ScreenRowObj> = {}): ScreenRowObj => ({
+      symbol,
+      instrumentId: `us:${symbol}`,
+      name: symbol,
+      venueId: "US",
+      last: 100,
+      pct: 1.5,
+      volume: 1000,
+      turnover: 100000,
+      ...extra,
+    });
+
+    const industryRows = [
+      mkRow("NVDA", { industry: "Semiconductors" }),
+      mkRow("AMD", { industry: "Semiconductors" }),
+      mkRow("MSFT", { industry: "Software" }),
+      mkRow("UNKNOWN", { industry: null }),
+      mkRow("BLANK", { industry: "   " }),
+    ];
+    const groups = buildScreenerGroups(industryRows, "industry");
+    expect(groups).toBeDefined();
+    expect(groups!.map(g => g.name)).toEqual(["Semiconductors", "Software", "Other"]);
+    expect(groups![0].rows.map(r => r.symbol)).toEqual(["NVDA", "AMD"]);
+    expect(groups![1].rows.map(r => r.symbol)).toEqual(["MSFT"]);
+    expect(groups![2].rows.map(r => r.symbol)).toEqual(["UNKNOWN", "BLANK"]);
+    for (const g of groups!) {
+      expect(g.name).not.toContain("NaN");
+      expect(g.name).not.toContain("boards in a row");
+    }
+
+    const boardRows = [
+      mkRow("000001.SZ", { venueId: "CN", boards: 1 }),
+      mkRow("000002.SZ", { venueId: "CN", boards: 3 }),
+      mkRow("000003.SZ", { venueId: "CN", boards: 3 }),
+    ];
+    const boardGroups = buildScreenerGroups(boardRows, "boards");
+    expect(boardGroups!.map(g => g.name)).toEqual(["3 boards in a row", "First board"]);
+    expect(boardGroups![0].rows.map(r => r.symbol)).toEqual(["000002.SZ", "000003.SZ"]);
   });
 });

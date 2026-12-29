@@ -1,4 +1,4 @@
-"""Quant module declarations: 26 public actions, 1 trigger stream, 6 events, 1 setting, and data_format(7).
+"""Quant module declarations: 30 public actions, 1 trigger stream, 7 events, 1 setting, and data_format(7).
 
 The public contract (`modules/quant/public/contract.json`) is generated directly from this file
 via ``scripts/contracts/generate.py quant``.
@@ -206,16 +206,19 @@ async def start(ctx: Context) -> None:
     records = WorkRecords(Path(quant.data_dir))
     shell = Services(quant, records)
     await shell.store.recover()
-    notebooks = NotebookServices(quant, records, shell.store, shell.common, shell.packages)
+    notebooks = NotebookServices(quant, records, shell.store, shell.common, shell.packages, ml_extras=shell.ml_extras)
     notebooks.runs = shell.run_store
     notebooks.task_links = shell.task_links
     shell.notebooks = notebooks
+    shell.ml_extras.kernels = notebooks.kernels
     state.update(
         shell=shell,
         notebooks=notebooks,
         records=records,
         triggers=TriggerFeed(quant, records),
-        language=install_development_support(quant, records, shell.store, shell.common, shell.packages),
+        language=install_development_support(
+            quant, records, shell.store, shell.common, shell.packages, ml_extras=shell.ml_extras
+        ),
     )
     handle_actions(quant, shell)
     BACKGROUND.add(asyncio.create_task(_follow_workspace_closes(ctx, quant)))
@@ -317,6 +320,7 @@ def routes(ctx: Context):
         "unsupported": 400,
         "ambiguous": 400,
         "too_large": 400,
+        "optional_package_missing": 400,
     }
 
     @app.exception_handler(ContractError)
@@ -333,12 +337,13 @@ def routes(ctx: Context):
     return workspace_of
 
 
-# ── 6 Public Events ───────────────────────────────────────────────────────────
+# ── 7 Public Events ───────────────────────────────────────────────────────────
 module.event("research_completed", m.ResearchCompletedEvent, "A Quant run reached a terminal state (completed, failed, cancelled, or interrupted).")
 module.event("object_changed", m.ObjectChangedEvent, "A Quant object (signal, allocation, strategy, notebook) or folder changed.")
 module.event("object_run_changed", m.ObjectRunChangedEvent, "A Quant run changed state, stage, or annotations.")
 module.event("library_changed", m.LibraryChangedEvent, "An immutable snapshot library version was published, deleted, or had references switched.")
 module.event("packages_changed", m.PackagesChangedEvent, "The Python 3.13 Quant overlay environment finished or cancelled installation.")
+module.event("optional_packages_changed", m.OptionalPackagesChangedEvent, "An on-demand optional ML package (XGBoost or CatBoost) changed installation state.")
 module.event("research_lists_changed", m.ResearchListsChangedEvent, "A shared research list was created, updated, or deleted.")
 
 
@@ -431,7 +436,7 @@ async def validate_object(input: i.ValidateObject, call: Call) -> r.ValidationRe
 @module.action(
     effects=["code", "write"],
     task=True,
-    errors=["not_found", "invalid_input", "payment_required", "permission_denied", "value_outside_declared", "too_few_windows", "no_data", "unavailable", "conflict", "busy", "execution_failed"],
+    errors=["not_found", "invalid_input", "payment_required", "permission_denied", "value_outside_declared", "too_few_windows", "no_data", "unavailable", "conflict", "busy", "execution_failed", "optional_package_missing"],
     examples=[
         {"mode": "single", "objectId": "str_1234567890abcd"},
         {"mode": "sweep", "objectId": "str_1234567890abcd", "axes": [{"name": "fast", "values": [5, 10]}]},
@@ -587,7 +592,7 @@ async def preview_snapshot_import(input: i.PreviewSnapshotImport, call: Call) ->
         },
     },
     task=True,
-    errors=["not_found", "invalid_input", "conflict", "ambiguous", "permission_denied", "too_large", "execution_failed", "unavailable"],
+    errors=["not_found", "invalid_input", "conflict", "ambiguous", "permission_denied", "too_large", "execution_failed", "unavailable", "optional_package_missing"],
     examples=[
         {"source": "from_run", "runId": "run-1234567890abcdef", "name": "mom_20d"},
         {"source": "from_import", "previewId": "imp_1234567890abcdef", "name": "ext_signal"},
@@ -674,7 +679,7 @@ async def control_notebook_kernel(input: i.ControlNotebookKernel, call: Call) ->
     return await serve("control_notebook_kernel", input, call)
 
 
-# ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages (Actions 21-26)
+# ── Group 5: Freeze Layer, Lists, Folders, Resources & Packages (Actions 21-29)
 
 @module.action(
     effects=["read"],
@@ -761,6 +766,47 @@ async def install_packages(input: i.InstallPackages, call: Call) -> r.PackagesSt
 
 
 @module.action(
+    "optional_packages.status",
+    effects=["read"],
+    examples=[{}],
+)
+async def optional_packages_status(input: i.OptionalPackagesStatus, call: Call) -> r.OptionalPackagesStatusResult:
+    """Read availability, version, download size, disk usage, and install progress of optional tabular ML packages (XGBoost and CatBoost)."""
+    return await serve("optional_packages.status", input, call)
+
+
+@module.action(
+    "optional_packages.install",
+    effects=["external", "write"],
+    callers=["user"],
+    task=True,
+    errors=["invalid_input", "conflict", "unavailable"],
+    examples=[
+        {"package": "xgboost"},
+        {"package": "catboost"},
+    ],
+)
+async def optional_packages_install(input: i.OptionalPackageAction, call: Call) -> r.OptionalPackageItem:
+    """Download, hash-verify, and install one optional tabular ML package (xgboost or catboost) into Quant's isolated ml-extras store."""
+    return await serve("optional_packages.install", input, call)
+
+
+@module.action(
+    "optional_packages.uninstall",
+    effects=["delete"],
+    callers=["user"],
+    errors=["invalid_input", "conflict"],
+    examples=[
+        {"package": "xgboost"},
+        {"package": "catboost"},
+    ],
+)
+async def optional_packages_uninstall(input: i.OptionalPackageAction, call: Call) -> r.OptionalPackageItem:
+    """Remove an installed optional tabular ML package (xgboost or catboost) from Quant's isolated ml-extras store."""
+    return await serve("optional_packages.uninstall", input, call)
+
+
+@module.action(
     effects=["read"],
     task=True,
     errors=["invalid_input", "not_found", "no_data", "unavailable", "conflict"],
@@ -780,3 +826,26 @@ async def install_packages(input: i.InstallPackages, call: Call) -> r.PackagesSt
 async def evaluate_formulas(input: i.EvaluateFormulas, call: Call) -> r.EvaluateFormulasResult:
     """Read-only batch formula screener and library correlation check (creates no objects, runs, or persisted reports)."""
     return await serve("evaluate_formulas", input, call)
+
+
+@module.action(
+    "import_community",
+    effects=["write"],
+    callers=["user"],
+    errors=["invalid_input", "conflict"],
+    examples=[
+        {
+            "itemId": "demo-ma-cross",
+            "category": "strategy",
+            "title": "MA Cross",  # i18n: ignore
+            "payload": {"entry": "main.py", "data": {"symbols": ["US:SPY"]}},
+            "files": {"main.py": "class Strategy:\n    def on_bars(self, ctx, bars):\n        pass\n"},
+            "extraPackages": [],
+            "conflictResolution": "ask",
+            "openInWorkspace": True,
+        }
+    ],
+)
+async def import_community(input: i.CommunityImportInput, call: Call) -> r.CommunityImportResult:
+    """Import a verified community strategy, signal, or allocation into the active workspace."""
+    return await serve("import_community", input, call)

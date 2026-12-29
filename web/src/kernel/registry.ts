@@ -8,7 +8,7 @@ import { WorkspaceContextRuntime } from "../runtime/workspaceContext";
 import { validateView } from "./viewSchemas";
 import {
   Scope, signalValue, failure, installUiStyles, TX_ROOT_CLASS, createViewUnavailable, registerFaultTarget,
-  type Json, type Schema, type ModuleDefinition, type ModuleContext, type PanelActionHandler, type Caller,
+  type CommunityOpenTarget, type Json, type Schema, type ModuleDefinition, type ModuleContext, type PanelActionHandler, type Caller,
   type PanelRef, type ViewRef, type Mount, type Instance, type CallOptions, type Contribution, type LeaveDecision,
   type PanelStatus, type BusinessView, type ViewReport, type Subscription, type StreamOptions,
 } from "@talyx/sdk";
@@ -53,7 +53,7 @@ export interface PanelShell {
   activate(ref: PanelRef): void;
   close(ref: PanelRef, options?: { force?: boolean }): Promise<void>;
   settings(section?: string): void;
-  community?(moduleId?: string | null): void;
+  community?(target?: CommunityOpenTarget): void;
   panelLayout?(panelId: string): PanelLayoutInfo | null;
   arrange?(input: PanelArrangeInput): void;
   saveWorkspace?(name?: string): Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
@@ -659,7 +659,7 @@ export class FrontendKernel {
         close: async ref => { this.panel(ref); await this.shell?.close(ref); },
       },
       settings: { open: section => { this.shell?.settings(section); } },
-      community: { open: moduleId => { ensureLive(); this.shell?.community?.(moduleId ?? null); } },
+      community: { open: target => { ensureLive(); this.shell?.community?.(target ?? null); } },
       files: {
         pickPath: async options => {
           ensureLive();

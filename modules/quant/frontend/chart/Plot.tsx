@@ -557,7 +557,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
       });
     };
     const wheel = (event: WheelEvent) => {
-      if (!event.ctrlKey || !active) return;
+      if (!(event.ctrlKey || event.metaKey) || !active) return;
       event.preventDefault();
       const x = (node as any)._fullLayout?.xaxis;
       if (!x?.range || !x.p2l) return;
@@ -600,7 +600,7 @@ export function Plot({ figure, ariaLabel, height, keepTitle = false, onPoint, on
         if (points[0]) linkNow.current?.cursor(member.current, points[0].x);
         show(points, false, event?.event as MouseEvent | undefined);
       });
-      // The wheel scrolls the page; with Ctrl held it zooms the time around the pointer.
+      // The wheel scrolls the page; with Ctrl/Cmd held it zooms the time around the pointer.
       if (zoomable) node.addEventListener("wheel", wheel, { passive: false });
       showAt = show;
       function show(points: HoverPoint[], linked: boolean, mouse?: MouseEvent) {

@@ -682,13 +682,14 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         enabled: true, state: "ready", problem: null, pid: 101, digest: "d-chart", assetBase: "",
         manifest: {
           manifestVersion: 5, id: "chart", name: "Chart", version: "1.0.0",
-          entries: {}, panels: { main: { title: "Chart", icon: "chart" } },
+          entries: {}, panels: { main: { title: "Chart", icon: "chart", launcher: true } },
         },
         contract: {
           contractVersion: "1", module: "chart",
           actions: {
             open: { description: "Open a chart panel" },
             read_data: { description: "Read OHLCV bars for an instrument" },
+            user_secret_action: { description: "Only for user UI", callers: ["user"] },
           },
           streams: {}, events: {}, extensionPoints: {}, settings: {}, $defs: {},
         },
@@ -704,7 +705,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         enabled: true, state: "ready", problem: null, pid: 102, digest: "d-custom", assetBase: "",
         manifest: {
           manifestVersion: 5, id: "custom_ext", name: "Custom External", version: "0.4.0",
-          author: "Acme", entries: {}, panels: { main: { title: "Custom Panel", icon: "blocks" } },
+          author: "Acme", entries: {}, panels: { main: { title: "Custom Panel", icon: "blocks", launcher: true } },
         },
         contract: { contractVersion: "1", module: "custom_ext", actions: {}, streams: {}, events: {}, extensionPoints: {}, settings: {}, $defs: {} },
       },
@@ -715,21 +716,132 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
       enabled: d.enabled, state: d.state, problem: d.problem, pid: d.pid,
     }));
 
+    let pinnedModules = null;
+    let communityMode = "online";
+    window.__pinnedWrites = [];
+    window.__discoverImports = [];
+    window.__setCommunityMode = mode => { communityMode = mode; };
+    const discoverCategories = [
+      {
+        category: "indicator", module: "chart", label: "Indicators", scope: "global",
+        hasImage: true, importAction: "chart.import_community", checkConflictAction: "chart.check_community_conflict",
+        primaryLabel: "Add to My indicators", openInWorkspaceLabel: "Open in chart…", order: 10,
+      },
+      {
+        category: "strategy", module: "legacy_off", label: "Strategies", scope: "workspace",
+        hasImage: true, importAction: "legacy_off.import_community", checkConflictAction: null,
+        primaryLabel: "Open in workspace…", openInWorkspaceLabel: null, order: 20,
+      },
+      {
+        category: "screener", module: "custom_ext", label: "Screeners", scope: "workspace",
+        hasImage: false, importAction: "custom_ext.import_community", checkConflictAction: null,
+        primaryLabel: "Open in workspace…", openInWorkspaceLabel: null, order: 30,
+      },
+      {
+        category: "empty_cat", module: "chart", label: "Empty Category", scope: "global",
+        hasImage: true, importAction: "chart.import_community", checkConflictAction: null,
+        primaryLabel: "Add", openInWorkspaceLabel: null, order: 40,
+      },
+    ];
+    const discoverItems = [
+      {
+        id: "chart-vwap", module: "chart", category: "indicator", official: true, featured: 1,
+        version: "1.2.0", license: "MIT", minPlatformVersion: "0.4.0",
+        author: { name: "TALYX", github: "TalyxTerminal" },
+        domains: ["universal"], tags: ["vwap", "trend"], updatedAt: "2026-12-20",
+        defaultLocale: "en", locales: { en: { title: "Chart VWAP Bands", summary: "Anchored VWAP with bands." } },
+        itemCommit: "a".repeat(40), ruleSnippet: null, compatible: true,
+        previewUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        previewLightUrl: null, detailCached: true,
+      },
+      {
+        id: "us-momentum", module: "legacy_off", category: "strategy", official: false, featured: 2,
+        version: "1.0.0", license: "Apache-2.0", minPlatformVersion: "0.4.0",
+        author: { name: "Alice Quant", github: "aliceq" },
+        domains: ["us"], tags: ["momentum", "trend"], updatedAt: "2026-12-18",
+        defaultLocale: "en", locales: { en: { title: "US Momentum Rotation", summary: "Disabled module strategy." } },
+        itemCommit: "b".repeat(40), ruleSnippet: null, compatible: true,
+        previewUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        previewLightUrl: null, detailCached: true,
+      },
+      {
+        id: "future-ind", module: "chart", category: "indicator", official: false, featured: 3,
+        version: "2.0.0", license: "MIT", minPlatformVersion: "9.9.0",
+        author: { name: "Bob Dev", github: "bobdev" },
+        domains: ["cn"], tags: ["future"], updatedAt: "2026-12-19",
+        defaultLocale: "en", locales: { en: { title: "Future Indicator", summary: "Needs newer platform." } },
+        itemCommit: "c".repeat(40), ruleSnippet: null, compatible: false,
+        previewUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        previewLightUrl: null, detailCached: true,
+      },
+      {
+        id: "breakout-screen", module: "custom_ext", category: "screener", official: true, featured: null,
+        version: "1.0.0", license: "MIT", minPlatformVersion: "0.4.0",
+        author: { name: "TALYX", github: "TalyxTerminal" },
+        domains: ["us"], tags: ["breakout"], updatedAt: "2026-12-15",
+        defaultLocale: "en", locales: { en: { title: "Volume Breakout", summary: "Imageless screener rule." } },
+        itemCommit: "d".repeat(40), ruleSnippet: "pct > 3 and vol_ratio > 2", compatible: true,
+        previewUrl: null, previewLightUrl: null, detailCached: false,
+      },
+    ];
     window.__shellTestRuntime = {
       kernel,
       faults: new Map(),
       refresh: async () => undefined,
       retry: async () => undefined,
       bridge: {
+        call: async (name, input) => {
+          if (name === "platform.settings.read") {
+            return { module: "platform", workspaceId: "global", values: { pinnedModules: { value: pinnedModules, source: pinnedModules === null ? "default" : "global", globalOnly: true } } };
+          }
+          if (name === "platform.settings.write") {
+            pinnedModules = input.values.pinnedModules;
+            window.__pinnedWrites.push(pinnedModules);
+            return { module: "platform", workspaceId: "global", values: { pinnedModules: { value: pinnedModules, source: "global", globalOnly: true } } };
+          }
+          return {};
+        },
         subscribe: async () => ({ id: "s", close: async () => undefined }),
       },
       platform: {
         "modules.list": async () => listed,
         "modules.sources": async () => [],
         "workspace.list": async () => ({ saved: [] }),
+        "workspace.list_open": async () => [],
         "modules.reload": async () => ({}),
         "modules.enable": async () => ({}),
         "modules.disable": async () => ({}),
+        "community.catalog": async () => communityMode === "offline_empty"
+          ? { status: "offline_empty", platformVersion: "0.4.1", fetchedAt: null, staleReason: "Network unreachable", categories: discoverCategories, items: [] }
+          : { status: "online", platformVersion: "0.4.1", fetchedAt: "2026-12-20T00:00:00Z", staleReason: null, categories: discoverCategories, items: discoverItems },
+        "community.detail": async ({ itemId }) => {
+          if (itemId === "breakout-screen") {
+            return {
+              itemId, itemCommit: "d".repeat(40), cached: false, staleReason: "Offline",
+              dataRequirements: "", extraPackages: [], methodology: null, params: null,
+              readmeMarkdown: "", files: [],
+            };
+          }
+          return {
+            itemId, itemCommit: "a".repeat(40), cached: true, staleReason: null,
+            dataRequirements: "Free daily bars", extraPackages: [],
+            methodology: null, params: [{ name: "length", default: "20", description: "Window size" }],
+            readmeMarkdown: [
+              "### Notes",
+              "Read [TALYX Docs](https://github.com/TalyxTerminal/TalyxTerminal) or [Bad](javascript:alert(1)) or [Insecure](http://example.com).",
+              "![Blocked Img](https://evil.example/pixel.png)",
+              "<script>window.__xss = true;<" + "/script>",
+            ].join("\\n\\n"),
+            files: [{ path: "vwap.py", content: "def calc(n=20):\\n    return n\\n", size: 28 }],
+          };
+        },
+        "community.check_conflict": async ({ itemId }) => itemId === "chart-vwap"
+          ? { hasConflict: true, existingName: "chart-vwap.py", hasUnsavedEdits: true, message: "Existing indicator has unsaved edits." }
+          : { hasConflict: false, existingName: null, hasUnsavedEdits: false, message: null },
+        "community.import": async input => {
+          window.__discoverImports.push(input);
+          return { status: "imported", importedName: input.itemId + "_2.py", openTarget: null, missingPackages: [], notice: null };
+        },
       },
     };
 
@@ -742,7 +854,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         React.Fragment,
         null,
         React.createElement("div", { "data-testid": "community-wrap", hidden: shellHidden },
-          React.createElement(CommunityScreen, { onOpenModule: () => undefined, initialFocus: null }),
+          React.createElement(CommunityScreen, { onOpenModule: () => undefined, initialTarget: null }),
         ),
         React.createElement(TxDialog, {
           open: dialogOpen,
@@ -799,6 +911,10 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
           if (source === "../kernel/runtime" && importer?.includes("ExternalSignalsSettings.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("communityData.ts")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("communityManage.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("CommunityDiscover.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("CommunityDiscoverViews.tsx")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("pinnedModules.ts")) return "\0shell-test-runtime";
+          if (source === "../kernel/runtime" && importer?.includes("modulePreview.ts")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("ModuleIcon.tsx")) return "\0shell-test-runtime";
           if (source === "../kernel/runtime" && importer?.includes("InAppNotificationBanner.tsx")) return "\0shell-test-runtime";
         },
@@ -1387,106 +1503,227 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     await page.close();
   }, 30_000);
 
-  it("keeps Discover detail back bar sticky, exits on re-click or Esc without hijacking dialogs, and organizes Installed details", async () => {
+  it("places detail back link in top header, respects Esc layering, and renders unified Installed grid, pin management, and detail views", async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1280, height: 640 });
     await page.goto(`${origin}/__sw_community__`);
 
-    // Open Chart official module detail page in Discover.
+    // Open Chart official module detail page in Discover: Back link sits in .cm-head (no sticky .cm-back-bar).
     await page.locator(".cm-feature", { hasText: "Chart" }).click();
-    const backBar = page.locator(".cm-back-bar");
-    await backBar.waitFor({ timeout: 10_000 });
-    expect(await backBar.textContent()).toContain("Back");
-    expect(await backBar.textContent()).toContain("All");
+    const headBack = page.locator(".cm-head .cm-head-back");
+    await headBack.waitFor({ timeout: 10_000 });
+    expect(await page.locator(".cm-back-bar").count()).toBe(0);
+    expect(await headBack.textContent()).toContain("Back");
+    expect(await headBack.textContent()).toContain("All");
 
-    // Mask is disabled on detail page so the sticky back bar is not faded/clipped, and stays pinned while scrolling.
-    const maskImage = await page.locator(".cm-main").evaluate(el => getComputedStyle(el).maskImage);
-    expect(maskImage).toBe("none");
-    await page.locator(".cm-main").evaluate(el => { el.scrollTop = 280; });
-    const pinnedDelta = await page.evaluate(() => {
-      const mainRect = document.querySelector(".cm-main")!.getBoundingClientRect();
-      const barRect = document.querySelector(".cm-back-bar")!.getBoundingClientRect();
-      return Math.abs(barRect.top - mainRect.top);
-    });
-    expect(pinnedDelta).toBeLessThanOrEqual(2);
-
-    // Clicking the Back button returns to the Discover front page.
-    await page.locator(".cm-back").click();
+    // Clicking the header Back button returns to the Discover front page.
+    await headBack.click();
     await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
 
     // Re-open Chart detail, then click already-selected Discover segment to return to list.
     await page.locator(".cm-feature", { hasText: "Chart" }).click();
-    await backBar.waitFor({ timeout: 5_000 });
+    await headBack.waitFor({ timeout: 5_000 });
     await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Discover" }).click();
     await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
 
-    // Re-open Chart detail; Esc must close an overlaid dialog first without closing the detail page, then exit detail page on next Esc.
+    // Re-open Chart detail; Esc closes an overlaid dialog first without closing the detail page, then exits detail on next Esc.
     await page.locator(".cm-feature", { hasText: "Chart" }).click();
-    await backBar.waitFor({ timeout: 5_000 });
+    await headBack.waitFor({ timeout: 5_000 });
     await page.evaluate(() => (window as unknown as { __setCommunityDialogOpen: (open: boolean) => void }).__setCommunityDialogOpen(true));
     await page.locator(".tx-dialog", { hasText: "Overlay dialog" }).waitFor({ timeout: 5_000 });
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.querySelector(".tx-dialog"));
-    expect(await backBar.isVisible()).toBe(true);
+    expect(await headBack.isVisible()).toBe(true);
     await page.keyboard.press("Escape");
     await page.locator(".cm-feature", { hasText: "Chart" }).waitFor({ timeout: 5_000 });
 
     // Re-open Chart detail, switch to Installed, verify Esc does not close hidden Discover detail.
     await page.locator(".cm-feature", { hasText: "Chart" }).click();
-    await backBar.waitFor({ timeout: 5_000 });
+    await headBack.waitFor({ timeout: 5_000 });
     await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Installed" }).click();
-    await page.locator(".cm-mod").waitFor({ timeout: 5_000 });
+    await page.locator('.cm-mod-card[data-module="chart"]').waitFor({ timeout: 5_000 });
     await page.keyboard.press("Escape");
 
-    // Installed: Official enabled module (Chart) hides Disable… / Uninstall… and shows Reload + Logs.
-    await page.getByRole("option", { name: /Chart/ }).click();
-    const actionsBar = page.locator(".cm-mod-head .cm-item-actions");
-    await actionsBar.getByRole("button", { name: "Reload" }).waitFor({ timeout: 5_000 });
-    await actionsBar.getByRole("button", { name: "Logs" }).waitFor({ timeout: 5_000 });
-    expect(await actionsBar.getByRole("button", { name: "Disable…" }).count()).toBe(0);
-    expect(await actionsBar.getByRole("button", { name: "Uninstall…" }).count()).toBe(0);
+    // Installed Manage pinned mode ignores active filters, locks disabled/non-launcher modules, and saves immediately.
+    await page.getByRole("group", { name: "Source filter" }).getByRole("button", { name: "Official" }).click();
+    expect(await page.locator('.cm-mod-card[data-module="custom_ext"]').count()).toBe(0);
+    await page.getByRole("button", { name: "Manage pinned" }).click();
+    await page.locator('.cm-mod-card[data-module="custom_ext"]').waitFor({ timeout: 5_000 });
+    expect(await page.locator('.cm-mod-card[data-module="legacy_off"]').getAttribute("data-locked")).toBe("true");
+    await page.locator('.cm-mod-card[data-module="custom_ext"] .cm-mod-card-btn').click();
+    await page.waitForFunction(() => (window as unknown as { __pinnedWrites: string[][] }).__pinnedWrites.length === 1);
+    expect(await page.evaluate(() => (window as unknown as { __pinnedWrites: string[][] }).__pinnedWrites[0])).toEqual(["chart"]);
+    await page.getByRole("button", { name: "Done" }).click();
+    await page.getByRole("group", { name: "Source filter" }).getByRole("button", { name: "All" }).click();
 
-    // Installed section order: Panels -> On this computer -> AI actions (collapsed by default with count).
-    const sectionOrder = await page.locator(".cm-mod > .cm-mod-section").evaluateAll(nodes =>
-      nodes.map(node => node.getAttribute("aria-label")),
-    );
-    expect(sectionOrder).toEqual(["Panels", "Use", "AI actions"]);
+    // Installed detail for Official enabled module (Chart): Pin + Open primary button + ⋯ menu (no Disable…/Uninstall…).
+    const installedPane = page.locator(".cm-installed-full");
+    await page.locator('.cm-mod-card[data-module="chart"] .cm-mod-card-btn').click();
+    await installedPane.locator(".cm-det-page").waitFor({ timeout: 5_000 });
+    expect(await headBack.textContent()).toContain("Installed modules");
+    await installedPane.locator(".cm-det-actions").getByRole("button", { name: "Open in a new workspace" }).waitFor({ timeout: 5_000 });
+    await installedPane.locator(".cm-det-actions .cm-more-btn").click();
+    await page.getByRole("menuitem", { name: "Reload module" }).waitFor({ timeout: 5_000 });
+    await page.getByRole("menuitem", { name: "Logs" }).waitFor({ timeout: 5_000 });
+    expect(await page.getByRole("menuitem", { name: "Disable…" }).count()).toBe(0);
+    expect(await page.getByRole("menuitem", { name: "Uninstall…" }).count()).toBe(0);
+    await page.keyboard.press("Escape");
 
-    const disclosureBtn = page.locator(".cm-actions-disclosure > .tx-disclosure");
-    expect(await disclosureBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(await disclosureBtn.textContent()).toContain("AI actions");
-    expect(await disclosureBtn.textContent()).toContain("2");
-    expect(await page.locator(".cm-action", { hasText: "chart.open" }).isVisible()).toBe(false);
-    await disclosureBtn.click();
-    expect(await disclosureBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(await page.locator(".cm-action", { hasText: "chart.open" }).isVisible()).toBe(true);
-    expect(await page.locator(".cm-action", { hasText: "chart.read_data" }).isVisible()).toBe(true);
+    // Panels & capabilities tab exposes AI actions while filtering out callers=["user"] actions.
+    await page.getByRole("tab", { name: /Panels & capabilities/ }).click();
+    await page.getByText("chart.open", { exact: true }).waitFor({ timeout: 5_000 });
+    await page.getByText("chart.read_data", { exact: true }).waitFor({ timeout: 5_000 });
+    expect(await page.getByText("chart.user_secret_action").count()).toBe(0);
+    await headBack.click();
 
-    // Legacy disabled official module keeps Enable recovery button, still no Disable… / Uninstall….
-    await page.getByRole("option", { name: /Legacy Official/ }).click();
-    await actionsBar.getByRole("button", { name: "Enable" }).waitFor({ timeout: 5_000 });
-    expect(await actionsBar.getByRole("button", { name: "Disable…" }).count()).toBe(0);
-    expect(await actionsBar.getByRole("button", { name: "Uninstall…" }).count()).toBe(0);
+    // Legacy disabled official module shows Enable primary button, still no Disable…/Uninstall….
+    await page.locator('.cm-mod-card[data-module="legacy_off"] .cm-mod-card-btn').click();
+    await installedPane.locator(".cm-det-actions").getByRole("button", { name: "Enable" }).waitFor({ timeout: 5_000 });
+    await installedPane.locator(".cm-det-actions .cm-more-btn").click();
+    expect(await page.getByRole("menuitem", { name: "Disable…" }).count()).toBe(0);
+    expect(await page.getByRole("menuitem", { name: "Uninstall…" }).count()).toBe(0);
+    await page.keyboard.press("Escape");
+    await headBack.click();
 
-    // Third-party module keeps Upgrade…, Reload, Disable…, Uninstall… and shows simplified None for 0 AI actions.
-    await page.getByRole("option", { name: /Custom External/ }).click();
-    await actionsBar.getByRole("button", { name: "Upgrade…" }).waitFor({ timeout: 5_000 });
-    await actionsBar.getByRole("button", { name: "Disable…" }).waitFor({ timeout: 5_000 });
-    await actionsBar.getByRole("button", { name: "Uninstall…" }).waitFor({ timeout: 5_000 });
-    expect(await page.locator(".cm-actions-disclosure").count()).toBe(0);
-    expect(await page.locator('.cm-mod-section[aria-label="AI actions"]').textContent()).toContain("None");
+    // Third-party module exposes Manual upgrade…, Disable…, Uninstall… in ⋯ menu.
+    await page.locator('.cm-mod-card[data-module="custom_ext"] .cm-mod-card-btn').click();
+    await installedPane.locator(".cm-det-actions .cm-more-btn").click();
+    await page.getByRole("menuitem", { name: "Manual upgrade…" }).waitFor({ timeout: 5_000 });
+    await page.getByRole("menuitem", { name: "Disable…" }).waitFor({ timeout: 5_000 });
+    await page.getByRole("menuitem", { name: "Uninstall…" }).waitFor({ timeout: 5_000 });
+    await page.keyboard.press("Escape");
+    await headBack.click();
 
     // Switching back to Discover confirms Esc while on Installed did not reset Discover's opened detail page.
     await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Discover" }).click();
-    expect(await backBar.isVisible()).toBe(true);
+    expect(await headBack.isVisible()).toBe(true);
 
     // Hiding the entire Community container (as WorkspaceWindows does when a workspace is active) must also ignore Esc.
     await page.evaluate(() => (window as unknown as { __setCommunityHidden: (hidden: boolean) => void }).__setCommunityHidden(true));
-    await backBar.waitFor({ state: "hidden", timeout: 5_000 });
+    await headBack.waitFor({ state: "hidden", timeout: 5_000 });
     await page.keyboard.press("Escape");
     await page.evaluate(() => (window as unknown as { __setCommunityHidden: (hidden: boolean) => void }).__setCommunityHidden(false));
     await page.waitForFunction(() => !document.querySelector('[data-testid="community-wrap"]')?.hasAttribute("hidden"), undefined, { timeout: 5_000 });
-    expect(await backBar.isVisible()).toBe(true);
+    expect(await headBack.isVisible()).toBe(true);
+    await page.close();
+  }, 30_000);
+
+  it("renders Discover catalog, safe Markdown, reverse lookup, conflict guard, module/version notices, offline_empty rail, and guide links", async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1280, height: 760 });
+    await page.goto(`${origin}/__sw_community__`);
+
+    // Featured stage shows top 3 imaged items while grid below keeps all 4 items to match header count.
+    await page.locator(".cm-feature", { hasText: "Chart VWAP Bands" }).waitFor({ timeout: 10_000 });
+    expect(await page.locator(".cm-head-main .cm-count").textContent()).toBe("4");
+    expect(await page.locator(".cm-grid > button").count()).toBe(4);
+    // 0-item category is hidden in online mode.
+    expect(await page.locator(".cm-rail .cm-rail-item", { hasText: "Empty Category" }).count()).toBe(0);
+    // Imageless screener renders monospace rule snippet card.
+    expect(await page.locator(".cm-rule-card .cm-rule-snippet").textContent()).toContain("pct > 3");
+
+    // Asset class filter: US Equities matches both US-specific and universal items (3 of 4; excludes CN-only future-ind).
+    await page.locator(".cm-menu-trigger-flat", { hasText: "All asset classes" }).click();
+    await page.getByRole("menuitemcheckbox", { name: "US Equities" }).click();
+    expect(await page.locator(".cm-grid > button").count()).toBe(3);
+    await page.getByRole("button", { name: "Reset" }).click();
+    expect(await page.locator(".cm-grid > button").count()).toBe(4);
+
+    // Open Chart VWAP Bands detail: Safe Markdown blocks <script>, <img>, javascript:, http:, keeps https://.
+    await page.locator('.cm-grid [data-item-id="chart-vwap"]').click();
+    await page.locator(".cm-det-page").waitFor({ timeout: 5_000 });
+    const mdStats = await page.evaluate(() => {
+      const md = document.querySelector(".cm-md");
+      const links = [...(md?.querySelectorAll("a") ?? [])].map(a => ({ href: a.getAttribute("href"), rel: a.getAttribute("rel") }));
+      return {
+        scripts: md?.querySelectorAll("script").length ?? -1,
+        imgs: md?.querySelectorAll("img").length ?? -1,
+        links,
+        xssRan: Boolean((window as unknown as { __xss?: boolean }).__xss),
+      };
+    });
+    expect(mdStats.scripts).toBe(0);
+    expect(mdStats.imgs).toBe(0);
+    expect(mdStats.xssRan).toBe(false);
+    expect(mdStats.links).toEqual([{ href: "https://github.com/TalyxTerminal/TalyxTerminal", rel: "noreferrer" }]);
+
+    // Source tab shows file count 1 and renders file content.
+    const sourceTab = page.getByRole("tab", { name: /Source/ });
+    expect(await sourceTab.textContent()).toContain("1");
+    await sourceTab.click();
+    await page.locator(".cm-code-panel").getByText("vwap.py").waitFor({ timeout: 5_000 });
+    await page.getByRole("tab", { name: "Overview" }).click();
+
+    // Global conflict dialog disables Overwrite when hasUnsavedEdits is true, and allows Save as copy.
+    await page.getByRole("button", { name: "Add to My indicators" }).click();
+    const conflictDialog = page.locator(".tx-dialog").last();
+    await conflictDialog.waitFor({ timeout: 5_000 });
+    expect(await conflictDialog.getByRole("button", { name: "Overwrite" }).isDisabled()).toBe(true);
+    await conflictDialog.getByRole("button", { name: "Save as copy" }).click();
+    await page.waitForFunction(() => (window as unknown as { __discoverImports: unknown[] }).__discoverImports.length === 1);
+    expect(await page.evaluate(() => (window as unknown as { __discoverImports: Array<{ conflictResolution: string }> }).__discoverImports[0].conflictResolution)).toBe("copy");
+
+    // Click #trend tag from detail -> returns to list with active #trend chip.
+    await page.locator(".cm-detail-tag-btn", { hasText: "#trend" }).click();
+    await page.locator(".cm-filter-active-chip", { hasText: "#trend" }).waitFor({ timeout: 5_000 });
+    expect(await page.locator(".cm-grid > button").count()).toBe(2);
+    await page.locator(".cm-filter-active-chip", { hasText: "#trend" }).click();
+    expect(await page.locator(".cm-grid > button").count()).toBe(4);
+
+    // Incompatible item shows upgrade notice and disables import buttons.
+    await page.locator('.cm-grid [data-item-id="future-ind"]').click();
+    await page.locator(".cm-det-notice", { hasText: "Upgrade required" }).waitFor({ timeout: 5_000 });
+    expect(await page.getByRole("button", { name: "Add to My indicators" }).isDisabled()).toBe(true);
+
+    // Offline uncached item hides source count on Source tab and disables import.
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "All" }).click();
+    await page.locator('.cm-grid [data-item-id="breakout-screen"]').click();
+    await page.locator(".cm-det-notice", { hasText: "not cached locally" }).waitFor({ timeout: 5_000 });
+    expect(await page.getByRole("tab", { name: /Source/ }).locator(".cm-det-tab-count").count()).toBe(0);
+
+    // Disabled target module shows notice with Manage module jumping directly to Installed detail.
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "All" }).click();
+    await page.locator('.cm-grid [data-item-id="us-momentum"]').click();
+    await page.locator(".cm-det-notice", { hasText: "Module disabled" }).waitFor({ timeout: 5_000 });
+    await page.getByRole("button", { name: "Manage module" }).click();
+    await page.locator(".cm-det-page h1", { hasText: "Legacy Official" }).waitFor({ timeout: 5_000 });
+
+    // Switch back to Discover -> verify Guide pages (neutral eyebrow, fixed links).
+    await page.getByRole("group", { name: "Community" }).getByRole("button", { name: "Discover" }).click();
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "Submit work" }).click();
+    const kickerColors = await page.evaluate(() => {
+      const kicker = document.querySelector(".cm-editorial-kicker")!;
+      const probe = document.createElement("span");
+      probe.style.color = "var(--tx-ember)";
+      document.querySelector(".cm-root")!.appendChild(probe);
+      const ember = getComputedStyle(probe).color;
+      probe.style.color = "var(--tx-text-3)";
+      const text3 = getComputedStyle(probe).color;
+      probe.remove();
+      return { actual: getComputedStyle(kicker).color, ember, text3 };
+    });
+    expect(kickerColors.actual).toBe(kickerColors.text3);
+    expect(kickerColors.actual).not.toBe(kickerColors.ember);
+    const submitLinks = await page.locator(".cm-editorial a.tx-btn").evaluateAll(els => els.map(el => el.getAttribute("href")));
+    expect(submitLinks).toEqual([
+      "https://github.com/TalyxTerminal/tt-community",
+      "https://github.com/TalyxTerminal/tt-community/issues/new?template=third-party-module.yml",
+      "https://github.com/TalyxTerminal/TalyxTerminal/blob/main/docs/developer-guide.md",
+    ]);
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "Discussions" }).click();
+    const forumLinks = await page.locator(".cm-editorial-actions a.tx-btn").evaluateAll(els => els.map(el => el.getAttribute("href")));
+    expect(forumLinks).toEqual([
+      "https://discord.gg/7GZ87RJ8CU",
+      "https://github.com/TalyxTerminal/TalyxTerminal/issues",
+    ]);
+
+    // Switch mock to offline_empty and refresh -> left rail shows ALL registered categories with zero fake counts.
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "All" }).click();
+    await page.evaluate(() => (window as unknown as { __setCommunityMode: (m: string) => void }).__setCommunityMode("offline_empty"));
+    await page.locator(".cm-head-main").getByRole("button", { name: "Refresh" }).click();
+    await page.locator(".cm-empty-title", { hasText: "Unable to connect" }).waitFor({ timeout: 5_000 });
+    await page.locator(".cm-rail .cm-rail-item", { hasText: "Empty Category" }).waitFor({ timeout: 5_000 });
+    expect(await page.locator(".cm-rail .cm-rail-count").count()).toBe(0);
     await page.close();
   }, 30_000);
 

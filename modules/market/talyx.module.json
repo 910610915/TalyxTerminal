@@ -12,6 +12,8 @@
   "name": "Market",
   "version": "2.1.0",
   "description": "Market data: instruments, watchlists, screener, events, local history, live data and sources",
+  "preview": "frontend/preview.webp",
+  "previewLight": "frontend/preview-light.webp",
   "locales": {"zh-CN": "locales/zh-CN.json"},
   "entries": {
     "backend": "backend.entry",
@@ -238,6 +240,20 @@
     }
   },
   "provides": {
+    "platform.community_content": [
+      {
+        "id": "screener",
+        "descriptor": {
+          "category": "screener",
+          "label": "Screeners",
+          "scope": "workspace",
+          "hasImage": false,
+          "importAction": "market.import_community",
+          "primaryLabel": "Open in workspace…",
+          "order": 50
+        }
+      }
+    ],
     "platform.settings_section": [
       {
         "id": "sources",
@@ -306,7 +322,12 @@
             "trades",
             "order_book",
             "funding_rate",
-            "open_interest"
+            "open_interest",
+            "liquidations",
+            "long_short_account_ratio",
+            "top_trader_account_ratio",
+            "top_trader_position_ratio",
+            "taker_volume"
           ],
           "assetClasses": [
             "crypto",
@@ -1058,7 +1079,8 @@
           ],
           "kinds": [
             "trades",
-            "order_book"
+            "order_book",
+            "liquidations"
           ],
           "assetClasses": [
             "crypto"
@@ -1076,6 +1098,91 @@
               "type": "string",
               "secret": true,
               "required": false
+            }
+          ]
+        }
+      },
+      {
+        "id": "coinalyze",
+        "descriptor": {
+          "name": "Coinalyze",
+          "sourceIds": [
+            "coinalyze"
+          ],
+          "kinds": [
+            "liquidations",
+            "open_interest",
+            "funding_rate",
+            "long_short_account_ratio"
+          ],
+          "assetClasses": [
+            "crypto"
+          ],
+          "category": "crypto",
+          "credentials": "required",
+          "paid": false,
+          "defaultRole": "supplement",
+          "supports": [
+            "history",
+            "configure"
+          ],
+          "settings": [
+            {
+              "name": "apiKey",
+              "label": "Coinalyze API key (free)",
+              "type": "string",
+              "secret": true,
+              "required": true
+            },
+            {
+              "name": "requestsPerMinute",
+              "label": "Requests per minute",
+              "type": "integer",
+              "secret": false,
+              "required": false,
+              "default": 40
+            }
+          ]
+        }
+      },
+      {
+        "id": "coinglass",
+        "descriptor": {
+          "name": "CoinGlass",
+          "sourceIds": [
+            "coinglass"
+          ],
+          "kinds": [
+            "liquidations",
+            "open_interest",
+            "funding_rate"
+          ],
+          "assetClasses": [
+            "crypto"
+          ],
+          "category": "paid",
+          "credentials": "required",
+          "paid": true,
+          "defaultRole": "supplement",
+          "supports": [
+            "history",
+            "configure"
+          ],
+          "settings": [
+            {
+              "name": "apiKey",
+              "label": "CoinGlass v4 API key (Hobbyist supports >= 4h)",
+              "type": "string",
+              "secret": true,
+              "required": true
+            },
+            {
+              "name": "requestsPerMinute",
+              "label": "Requests per minute",
+              "type": "integer",
+              "secret": false,
+              "required": false,
+              "default": 30
             }
           ]
         }

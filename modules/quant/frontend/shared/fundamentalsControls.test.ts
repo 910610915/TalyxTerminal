@@ -376,9 +376,9 @@ describe("D1 Fundamentals real Chromium DOM tests", () => {
     expect(state.confirmed).toBe(1);
     expect(state.mounted).toEqual([]);
 
-    // 7. SignalFormulaBar Fields popover renders Market & derivatives + Fundamentals (PIT) groups
+    // 7. SignalFormulaBar Fields popover renders Market & orderflow + Fundamentals (PIT) groups
     await page.getByRole("button", { name: "Fields", exact: true }).click();
-    await page.getByText("Market & derivatives").waitFor({ timeout: 5_000 });
+    await page.getByText("Market & orderflow").waitFor({ timeout: 5_000 });
     expect(await page.getByText("Fundamentals (PIT)").isVisible()).toBe(true);
     await page.getByRole("button", { name: /\$pe_ttm/ }).click();
     const formulaVal = await page.evaluate(() => (window as unknown as { __formulaVal: string }).__formulaVal);

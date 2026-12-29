@@ -17,10 +17,6 @@
   --talyx-home-head-height: 46px;
   --talyx-home-name: 20px;
   --talyx-home-plus: 52px;
-  --talyx-home-mini-radius: 8px;
-  --talyx-home-mini-tab: 22px;
-  --talyx-home-mini-tab-icon: 11px;
-  --talyx-home-mini-icon: 26px;
   --talyx-home-community: 30px;
   --talyx-home-arrow: 20px;
   --talyx-home-tile: 64px;
@@ -108,20 +104,179 @@
 .talyx-home-saved { flex: none; font-size: var(--tx-size-sm); color: var(--tx-text-3); }
 .talyx-home-modules { display: block; margin-top: var(--tx-space-1-quarter); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--tx-size-sm); color: var(--tx-text-3); }
 
-/* The miniature: the saved layout drawn the way a workspace looks */
-.talyx-home-mini {
-  position: relative; display: block; width: 100%; height: 100%; overflow: hidden; border-radius: var(--talyx-home-mini-radius); background: var(--tx-line-2);
-  box-shadow: 0 0 0 var(--tx-hairline) var(--tx-line-2), 0 18px 40px -18px var(--tx-black-50);
-  transition: transform var(--tx-slow) var(--tx-ease), box-shadow var(--tx-slow) var(--tx-ease);
+/* Synthesized workspace preview (shared by Home left card and ManagerScreen thumbnails) */
+.talyx-synth-ws {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--tx-line-2);
+  overflow: hidden;
 }
-.talyx-home-mini-panel { position: absolute; display: flex; flex-direction: column; background: var(--tx-panel); transition: background var(--tx-slow) var(--tx-ease); }
-.talyx-home-mini-tab { flex: none; display: flex; align-items: stretch; height: var(--talyx-home-mini-tab); padding: 0 var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); overflow: hidden; }
-.talyx-home-mini-tab > span { display: flex; align-items: center; gap: var(--tx-space-1-quarter); font-size: var(--tx-size-2xs); color: var(--tx-text-3); white-space: nowrap; }
-.talyx-home-mini-tab svg { width: var(--talyx-home-mini-tab-icon); height: var(--talyx-home-mini-tab-icon); }
-.talyx-home-mini-body { flex: 1; min-height: 0; display: grid; place-items: center; color: var(--tx-white-07); }
-.talyx-home-mini-body svg { width: var(--talyx-home-mini-icon); height: var(--talyx-home-mini-icon); }
-.talyx-home-body:hover .talyx-home-mini { transform: translateY(calc(-1 * var(--tx-space-half))); box-shadow: 0 0 0 var(--tx-hairline) var(--tx-line-3), 0 26px 50px -20px var(--tx-black-50); }
-.talyx-home-body:hover .talyx-home-mini-panel { background: var(--tx-card); }
+.talyx-synth-pane {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--tx-panel);
+  box-sizing: border-box;
+}
+.talyx-synth-tabs {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 21px;
+  padding: 0 5px;
+  background: color-mix(in srgb, var(--tx-panel) 94%, var(--tx-bg));
+  border-bottom: var(--tx-hairline) solid var(--tx-line);
+  overflow: hidden;
+}
+.talyx-synth-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  line-height: 1.25;
+  color: var(--tx-text-3);
+  white-space: nowrap;
+  flex-shrink: 2;
+  overflow: hidden;
+}
+.talyx-synth-tab > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.talyx-synth-tab .tx-icon { width: 9px; height: 9px; flex: none; opacity: .72; }
+.talyx-synth-tab[data-active="true"] {
+  background: var(--tx-white-07);
+  color: var(--tx-text);
+  font-weight: var(--tx-weight-medium);
+  flex-shrink: 1;
+  min-width: 0;
+}
+:root[data-theme="light"] .talyx-synth-tab[data-active="true"] {
+  background: var(--tx-hover);
+}
+.talyx-synth-tab[data-active="true"] .tx-icon { opacity: .95; }
+.talyx-synth-tab-more {
+  flex: none;
+  padding: 0 4px;
+  font-family: var(--tx-font-mono);
+  font-size: 9px;
+  color: var(--tx-text-3);
+}
+.talyx-synth-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--tx-bg);
+}
+.talyx-synth-body img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+  transition: transform 420ms var(--tx-ease);
+}
+.talyx-home-ws-stage:hover .talyx-synth-body img { transform: scale(1.018); }
+.talyx-synth-fallback {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--tx-panel);
+  color: var(--tx-text-3);
+}
+.talyx-synth-fallback .tx-icon { width: 18px; height: 18px; }
+.talyx-synth-stack-pill {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: 2;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tx-bg) 82%, transparent);
+  border: var(--tx-hairline) solid var(--tx-line-3);
+  color: var(--tx-text);
+  font-family: var(--tx-font-mono);
+  font-size: 8.5px;
+  line-height: 1.25;
+  font-weight: var(--tx-weight-medium);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+:root[data-theme="light"] .talyx-synth-body.cm-shot-framed {
+  box-shadow: inset 0 0 0 var(--tx-hairline) var(--tx-line-3);
+}
+
+/* Home workspace hero stage + progressive glass footer */
+#talyx-layout-manager-candidate .talyx-home-ws-hero:hover { border-color: var(--tx-white-16); }
+#talyx-layout-manager-candidate .talyx-home-ws-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--tx-bg);
+  cursor: pointer;
+  overflow: hidden;
+  text-align: left;
+}
+.talyx-home-glass-foot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  padding: 34px var(--tx-space-5) var(--tx-space-5);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  pointer-events: none;
+  text-align: left;
+}
+.talyx-home-glass-foot::before {
+  content: "";
+  position: absolute;
+  inset: -14px 0 0 0;
+  z-index: -1;
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-mask-image: linear-gradient(to top, var(--tx-text) 50%, color-mix(in srgb, var(--tx-text) 55%, transparent) 76%, transparent 100%);
+  mask-image: linear-gradient(to top, var(--tx-text) 50%, color-mix(in srgb, var(--tx-text) 55%, transparent) 76%, transparent 100%);
+  background: linear-gradient(to top, color-mix(in srgb, var(--tx-bg) 90%, transparent) 0%, color-mix(in srgb, var(--tx-bg) 62%, transparent) 56%, transparent 100%);
+}
+.talyx-home-glass-foot .talyx-home-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--tx-space-3);
+}
+.talyx-home-glass-foot .talyx-home-name {
+  font-size: 18px;
+  font-weight: var(--tx-weight-strong);
+  color: var(--tx-text);
+  letter-spacing: var(--tx-tracking-tight);
+}
+.talyx-home-glass-foot .talyx-home-saved {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-2);
+  white-space: nowrap;
+}
+.talyx-home-glass-foot .talyx-home-modules {
+  margin-top: 0;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
 
 /* No workspace saved yet: the body makes a new one */
 .talyx-home-new { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--tx-space-3); color: var(--tx-text-2); }
@@ -134,11 +289,34 @@
 .talyx-home-plus > svg { width: var(--talyx-home-arrow); height: var(--talyx-home-arrow); }
 .talyx-home-body:hover .talyx-home-plus { border-color: var(--tx-text-3); background: var(--tx-white-04); }
 
-/* Community: one entry; its surface is a tilted plane of the installed modules' icons, texture rather than a list */
+/* Community: tilted plane of glass module tiles + warm ember glow from upper-left */
 #talyx-layout-manager-candidate .talyx-home-community:hover { border-color: var(--tx-white-16); }
+#talyx-layout-manager-candidate .talyx-home-community-glass {
+  background: linear-gradient(155deg, color-mix(in srgb, var(--tx-panel) 94%, var(--tx-bg)) 0%, var(--tx-bg) 100%);
+  box-shadow: inset 0 var(--tx-hairline) 0 var(--tx-glass-card-top), var(--tx-glass-shadow);
+}
+:root[data-theme="light"] #talyx-layout-manager-candidate .talyx-home-community-glass {
+  background: linear-gradient(155deg, var(--tx-card) 0%, var(--tx-panel) 100%);
+}
+.talyx-home-ember-wash {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(64% 72% at 6% 8%, var(--tx-ember-30) 0%, var(--tx-ember-14) 38%, transparent 80%),
+    radial-gradient(46% 52% at 22% 24%, var(--tx-ember-14) 0%, transparent 70%);
+  transition: opacity 380ms var(--tx-ease), transform 420ms var(--tx-ease);
+}
+:root[data-theme="light"] .talyx-home-ember-wash {
+  background: radial-gradient(64% 72% at 6% 8%, var(--tx-ember-14) 0%, var(--tx-ember-wash) 44%, transparent 76%);
+}
+.talyx-home-community-glass:hover .talyx-home-ember-wash {
+  transform: translate(6px, 4px) scale(1.04);
+}
 .talyx-home-plane-clip {
-  position: absolute; inset: 0; overflow: hidden; pointer-events: none;
-  -webkit-mask-image: linear-gradient(105deg, var(--tx-clear) 22%, var(--tx-bg) 62%); mask-image: linear-gradient(105deg, var(--tx-clear) 22%, var(--tx-bg) 62%);
+  position: absolute; inset: 0; z-index: 1; overflow: hidden; pointer-events: none;
+  -webkit-mask-image: linear-gradient(108deg, var(--tx-clear) 18%, var(--tx-bg) 62%); mask-image: linear-gradient(108deg, var(--tx-clear) 18%, var(--tx-bg) 62%);
 }
 .talyx-home-plane {
   position: absolute; left: 8%; top: 50%; display: grid; grid-template-columns: repeat(10, var(--talyx-home-tile)); gap: var(--talyx-home-tile-gap);
@@ -158,18 +336,24 @@
 }
 .talyx-home-tile > svg { width: var(--talyx-home-tile-icon); height: var(--talyx-home-tile-icon); }
 .talyx-home-community:hover .talyx-home-tile { color: var(--tx-text-2); }
-.talyx-home-community::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: radial-gradient(75% 60% at 0% 100%, var(--tx-black-50), var(--tx-clear) 72%); }
-:root[data-theme="light"] .talyx-home-community::after { background: radial-gradient(75% 60% at 0% 100%, color-mix(in srgb, var(--tx-panel) 66%, transparent), var(--tx-clear) 72%); }
-.talyx-home-community-text { position: absolute; z-index: 1; left: var(--tx-space-6); right: var(--tx-space-5); bottom: var(--tx-space-5-half); }
-.talyx-home-community-title { display: flex; align-items: center; gap: var(--tx-space-3); font-size: var(--talyx-home-community); font-weight: var(--tx-weight-medium); letter-spacing: var(--talyx-home-tracking-title); line-height: 1; }
-.talyx-home-community-title > svg {
-  width: var(--talyx-home-arrow); height: var(--talyx-home-arrow); color: var(--tx-text-3);
-  transition: color var(--tx-fast) var(--tx-ease), transform var(--tx-fast) var(--tx-ease);
+.talyx-home-cm-foot .talyx-home-community-title {
+  display: flex;
+  align-items: center;
+  gap: var(--tx-space-3);
+  font-size: 20px;
+  font-weight: var(--tx-weight-strong);
+  letter-spacing: var(--talyx-home-tracking-title);
+  line-height: 1.1;
+  color: var(--tx-text);
 }
-.talyx-home-community:hover .talyx-home-community-title > svg { color: var(--tx-text); transform: translate(var(--tx-space-3-quarter), calc(-1 * var(--tx-space-3-quarter))); }
-.talyx-home-community-sub { display: block; margin-top: var(--tx-space-2-quarter); font-size: var(--tx-size-sm); color: var(--tx-text-3); }
+.talyx-home-cm-foot .talyx-home-community-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
 /* Inside the workspace card the ring is drawn inside the row, which the card's rounded clip would cut. */
-#talyx-layout-manager-candidate .talyx-home-card :is(.talyx-home-head, .talyx-home-body):focus-visible { outline-offset: calc(-2 * var(--tx-hairline)); }
+#talyx-layout-manager-candidate .talyx-home-card :is(.talyx-home-head, .talyx-home-body, .talyx-home-ws-stage):focus-visible { outline-offset: calc(-2 * var(--tx-hairline)); }
 
 @media (max-width: 760px) {
   #talyx-layout-manager-candidate .talyx-home {

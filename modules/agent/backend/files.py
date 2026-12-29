@@ -17,7 +17,7 @@ from deepagents.middleware.filesystem import (
 from langchain_core.messages import ToolMessage
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.jobs import spawn_detached
+from talyx_sdk.platform_open import reveal_file
 from wcmatch import glob as wcglob
 
 from .changes import MAX_SNAPSHOT_BYTES, oversized_token
@@ -210,7 +210,7 @@ class Files:
             target = implementations[0]
             return await ctx.call_extension("open_file", target["moduleId"], target["id"], "open",
                                             {"path": str(path)}, workspace=workspace)
-        await asyncio.to_thread(spawn_detached, ["explorer.exe", "/select,", str(path)])
+        await asyncio.to_thread(reveal_file, path)
         return {}
 
     async def mount(self, turn):

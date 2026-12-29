@@ -158,6 +158,23 @@ export function CostsSection({
   const top = Math.max(...rows.map(row => Math.abs(row.amount ?? 0)), 1e-9);
   const isTotal = (name: string) => name === "Gross P&L" || name === "Net P&L";
 
+  const sensitivityTooltip = (() => {
+    const scaled = projection?.hasTax
+      ? t("commissions, tax, spread, slippage and impact")
+      : t("commissions, spread, slippage and impact");
+    const fixedParts: string[] = [];
+    if (projection?.hasBorrow || projection?.hasMargin) fixedParts.push(t("interest"));
+    if (projection?.hasFunding) fixedParts.push(t("funding rates"));
+    if (projection?.hasSwap) fixedParts.push(t("overnight swap"));
+    if (fixedParts.length === 0) {
+      return t("Multiples scale {scaled}.", { scaled });
+    }
+    return t("Multiples scale {scaled} ({fixed} unchanged).", {
+      scaled,
+      fixed: fixedParts.join(", "),
+    });
+  })();
+
   return (
     <>
       <Sec title={t("From gross to net")} sub={data.currency || undefined}>
@@ -179,7 +196,7 @@ export function CostsSection({
       </Sec>
 
       <div className="qx-note2">
-        <span title={t("Multiples scale commissions, tax, spread, slippage and impact. Interest and funding rates stay fixed.")}>{t("Cost multiples & capital capacity sensitivity")}</span>
+        <span title={sensitivityTooltip}>{t("Cost multiples & capital capacity sensitivity")}</span>
         {onRunSensitivity && (
           <TxButton size="sm" variant="quiet" disabled={sensitivityBusy} onClick={onRunSensitivity}>
             {sensitivityBusy ? t("Running sensitivity…") : sensitivity ? t("Re-run sensitivity") : t("Run cost & capital sensitivity")}

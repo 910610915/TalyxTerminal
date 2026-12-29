@@ -18,7 +18,7 @@ from ._runtime_codec import (
     _sync_order_from_dict,
 )
 from .market_data import MarketData
-from .types import Order, OrderSide, OrderStatus, OrderType, RunResult
+from .types import Order, OrderSide, OrderStatus, OrderType, RunResult, trading_day_ns_for_specs
 
 DAY_NS = 86_400_000_000_000
 _MMAP_MAGIC = b"TLXMMAP2"
@@ -53,14 +53,11 @@ def _normalize_subdaily_equity_for_stats(
     """Normalize sub-daily equity observations for return/Sharpe stats:
     - Merge tiny stub buckets (`dt < 0.5 * bucket_ns`) into the preceding bucket so short
       trailing/boundary stubs never distort annualized Sharpe/volatility.
-    - Expand multi-bucket gaps (`dt > 1.5 * bucket_ns`) with flat intermediate steps (capped
-      at 1 day per gap) so gap returns are not mis-scaled as single-bucket returns.
+    - Never pad lunch breaks or overnight market-closed gaps with synthetic 0.0 return steps.
     """
     if times_ns is None or bucket_ns <= 0 or len(times_ns) < 2 or len(eq_series) != len(times_ns) + 1:
         return eq_series
     half_b = bucket_ns * 0.5
-    gap_thresh = bucket_ns * 1.5
-    max_fill = max(1, int(DAY_NS // bucket_ns))
 
     kept_t: list[int] = [int(times_ns[0])]
     kept_e: list[float] = [float(eq_series[1])]
@@ -75,15 +72,7 @@ def _normalize_subdaily_equity_for_stats(
             kept_t.append(ti)
             kept_e.append(ei)
 
-    out: list[float] = [float(eq_series[0]), kept_e[0]]
-    for i in range(1, len(kept_t)):
-        dt = kept_t[i] - kept_t[i - 1]
-        if dt > gap_thresh:
-            k_fill = min(max_fill, max(1, int(round(dt / float(bucket_ns))) - 1))
-            prev_eq = out[-1]
-            out.extend([prev_eq] * k_fill)
-        out.append(kept_e[i])
-    return np.asarray(out, dtype=np.float64)
+    return np.asarray([float(eq_series[0]), *kept_e], dtype=np.float64)
 
 
 def compute_subdaily_stats(
@@ -100,9 +89,11 @@ def compute_subdaily_stats(
     subdaily_times_ns: np.ndarray | None = None,
     subdaily_bucket_ns: int = 0,
     bar_open_times_ns: np.ndarray | None = None,
+    bar_close_times_ns: np.ndarray | None = None,
     equity_curve: np.ndarray | None = None,
     trade_from_bar: int = 0,
     initial_capital: float = 100_000.0,
+    specs: Any = None,
 ) -> tuple[dict[str, Any], np.ndarray | None, np.ndarray | None, int]:
     """Compute run_statistics with automatic sub-daily equidistant bucketing when ``len(daily_returns) <= 1``."""
     if len(daily_returns) > 1:
@@ -125,10 +116,20 @@ def compute_subdaily_stats(
         sl_eq = np.asarray(equity_curve[trade_from_bar:], dtype=np.float64)
         sl_ts = np.asarray(bar_open_times_ns[trade_from_bar:], dtype=np.int64)
         if len(sl_eq) >= 2:
-            diffs = np.diff(sl_ts)
-            pos_diffs = diffs[diffs > 0]
-            if len(pos_diffs) > 0:
-                b_ns = int(np.median(pos_diffs))
+            bar_b_ns = 0
+            if bar_close_times_ns is not None and len(bar_close_times_ns) == len(bar_open_times_ns):
+                sl_close = np.asarray(bar_close_times_ns[trade_from_bar:], dtype=np.int64)
+                durs = sl_close - sl_ts
+                pos_durs = durs[durs > 0]
+                if len(pos_durs) > 0:
+                    bar_b_ns = int(np.median(pos_durs))
+            if bar_b_ns <= 0:
+                diffs = np.diff(sl_ts)
+                pos_diffs = diffs[diffs > 0]
+                if len(pos_diffs) > 0:
+                    bar_b_ns = int(np.median(pos_diffs))
+            if bar_b_ns > 0:
+                b_ns = bar_b_ns
                 eq_series = np.empty(len(sl_eq) + 1, dtype=np.float64)
                 eq_series[0] = float(initial_capital)
                 eq_series[1:] = sl_eq
@@ -136,7 +137,8 @@ def compute_subdaily_stats(
 
     if eq_series is not None and len(eq_series) >= 3 and b_ns > 0:
         stats_eq = _normalize_subdaily_equity_for_stats(eq_series, subdaily_times_ns, b_ns)
-        buckets_per_day = max(1.0, float(DAY_NS) / float(b_ns))
+        day_ns = trading_day_ns_for_specs(specs, annualization=annualization)
+        buckets_per_day = max(1.0, float(day_ns) / float(b_ns))
         eff_ann = max(1, int(round(float(annualization) * buckets_per_day)))
         if isinstance(risk_free_per_day, (int, float)):
             eff_rf = float(risk_free_per_day) / buckets_per_day
@@ -155,6 +157,10 @@ def compute_subdaily_stats(
             traded=total_traded_notional,
             costs=total_costs,
         )
+        actual_days = int(len(daily_returns))
+        stats["days"] = actual_days
+        stats["shortSample"] = bool(actual_days < M.RUN_MINIMUM)
+        stats["subdailyObservations"] = int(len(sub_ret))
         stats["subdailyBucketSec"] = b_ns / 1_000_000_000.0
         stats["subdailyAnnualization"] = eff_ann
         return stats, eq_series, sub_ret, b_ns
@@ -745,9 +751,11 @@ def assemble_bar_result(
         total_traded_notional=common["total_traded"],
         total_costs=common["total_costs"],
         bar_open_times_ns=data.open_times_ns,
+        bar_close_times_ns=data.close_times_ns,
         equity_curve=equity_curve,
         trade_from_bar=cfg.trade_from_bar,
         initial_capital=init_cap,
+        specs=data.specs,
     )
     warnings = [*data.data_warnings, *data.funding_warnings, *summary["warnings"]]
     _append_bar_warnings(warnings, data, common["assumptions"])
@@ -863,6 +871,7 @@ def assemble_tick_result(engine: Any, summary: dict[str, Any]) -> RunResult:
         subdaily_times_ns=sub_times,
         subdaily_bucket_ns=sub_bns,
         initial_capital=init_cap,
+        specs=engine.specs,
     )
     bankrupt, deficit, intraday_metrics = _attach_bankruptcy_and_intraday_stats(stats, summary, len(sub_times))
 

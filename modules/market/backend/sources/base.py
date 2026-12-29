@@ -295,11 +295,11 @@ class MeteredSource(Source):
                 raise MarketError("invalid_input", t("Requests per minute must be a positive integer"))
         return await super().configure(source_id, values)
 
-    async def request(self, send, url, **options):
+    async def request(self, send, url, *, cost: int = 1, **options):
         from ..routing import PRIORITY
 
         gate = self.market.registry.entry(self.id).gate
-        await gate.acquire(PRIORITY.get())
+        await gate.acquire(PRIORITY.get(), cost=cost)
         try:
             return await send(self.id, url, **options)
         finally:
@@ -320,7 +320,8 @@ def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none"
         live_limit: int | None = None, publish_delay: str | None = None, history_role: str = "bulk",
         delisted: bool = False, point_in_time: bool = False, statutory_lag: bool = False,
         completeness: str | None = None, live_periods: list[str] | None = None,
-        price_bases: list[str] | None = None, metrics: list[dict] | None = None) -> dict:
+        price_bases: list[str] | None = None, metrics: list[dict] | None = None,
+        granularity: str | None = None) -> dict:
     """A coverage row; each period is (timeframe, depth, request rows[, more period fields: archives, basisRows])."""
     value = {"scope": scope, "kind": kind,
              "periods": [{"timeframe": tf, "depth": depth, **({"requestRows": rows} if rows else {}), **dict(*more)}
@@ -335,6 +336,8 @@ def row(scope: dict, kind: str, periods: list[tuple] = (), *, live: str = "none"
         value["priceBases"] = list(price_bases)
     if metrics is not None:
         value["metrics"] = list(metrics)
+    if granularity is not None:
+        value["granularity"] = granularity
     return value
 
 

@@ -8,7 +8,6 @@ import {
   closeChart,
   focusChart,
   openChart,
-  setAutoScale,
   setLayout,
   setUi,
   store,
@@ -213,7 +212,7 @@ export async function executeChartNavigation(
       break;
     case "reset_view":
       view.resetView();
-      setAutoScale(chartId, true);
+      setAuto(view, chartId, true);
       break;
     case "set_auto_scale":
       setAuto(view, chartId, Boolean(command.autoScale));

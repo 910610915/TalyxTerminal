@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@talyx/sdk": ["../sdk/ui/src/linkage.tsx"],
+      "@talyx/sdk-ui": ["../sdk/ui/src/index.ts"],
+      "@talyx/vocab": ["../vocabulary/ts/index.ts"],
+      "react": ["../web/node_modules/@types/react/index.d.ts"],
+      "react/*": ["../web/node_modules/@types/react/*"],
+      "react-dom": ["../web/node_modules/@types/react-dom/index.d.ts"],
+      "react-dom/*": ["../web/node_modules/@types/react-dom/*"],
+      "@radix-ui/*": ["../web/node_modules/@radix-ui/*"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

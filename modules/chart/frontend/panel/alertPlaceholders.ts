@@ -126,23 +126,42 @@ export function buildAlertPlaceholderGroups(
       if (!refCountKnown) indexKnown = false;
 
       const plotSpecs = liveMeta.length > 0
-        ? liveMeta.map(meta => ({ id: meta.id, title: meta.title || meta.id }))
-        : ref.fallbackOutputs.map(id => ({
-          id,
-          title: ref.definition.source === "derived" && id === "value" ? indName : id,
-        }));
+        ? liveMeta.map(meta => ({
+          id: (meta.id ?? "").trim(),
+          title: (meta.title ?? "").trim() || (meta.id ?? "").trim(),
+        }))
+        : ref.fallbackOutputs.map(id => {
+          const trimmedId = (id ?? "").trim();
+          return {
+            id: trimmedId,
+            title: ref.definition.source === "derived" && trimmedId === "value" ? indName : trimmedId,
+          };
+        });
 
       for (const plot of plotSpecs) {
+        const currentIndex = globalPlotIndex;
+        globalPlotIndex += 1;
+        if (!plot.title) {
+          if (!indexKnown) continue;
+          const fallbackName = t("Plot {index}", { index: currentIndex + 1 });
+          const label = multiRef
+            ? t("{source}: {field}", { source: indName, field: fallbackName })
+            : fallbackName;
+          plotItems.push({
+            token: `{{plot_${currentIndex}}}`,
+            label,
+          });
+          continue;
+        }
         const displayPlot = indicatorLabel(ref.definition.source, plot.title);
         const label = multiRef && displayPlot.toLowerCase() !== indName.toLowerCase()
           ? t("{source}: {field}", { source: indName, field: displayPlot })
           : displayPlot;
         plotItems.push({
           token: `{{plot("${escapePlotTitle(plot.title)}")}}`,
-          ...(indexKnown ? { secondaryToken: `{{plot_${globalPlotIndex}}}` } : {}),
+          ...(indexKnown ? { secondaryToken: `{{plot_${currentIndex}}}` } : {}),
           label,
         });
-        globalPlotIndex += 1;
       }
     }
 

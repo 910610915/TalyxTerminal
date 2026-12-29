@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import math
-from datetime import date
+from collections.abc import Iterable
+from datetime import date, timedelta
 from typing import Any, cast
 
 import numpy as np
@@ -384,16 +385,28 @@ def align_reference_ohlc(
     bars: dict[str, Any],
     tl: dict[str, Any],
     info: dict[str, Any],
+    data_extras: Iterable[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Align perp mark/index OHLC reference prices onto bar timestamps (with causal sub-minute step alignment)."""
+    """Align perp mark/index/premium OHLC reference series onto bar timestamps (with causal sub-minute step alignment)."""
     has_perp = any(sp.market == "CRYPTO_PERP" for sp in specs)
-    if eff_run["exchange"]["stopTrigger"] != basis and not (
+    required_by_engine = eff_run["exchange"]["stopTrigger"] == basis or (
         has_perp and basis == "mark" and eff_run["exchange"]["liquidation"]
-    ):
+    )
+    requested_in_info = basis in (info.get("extras") or {})
+    explicitly_requested = (
+        requested_in_info
+        or basis in (eff_run.get("extras") or ())
+        or basis in (data_extras or ())
+    )
+    if not (required_by_engine or explicitly_requested):
+        return None
+    if not has_perp and not required_by_engine:
         return None
     payload = freeze_store.read_extra(freeze_id, basis)
     if payload is None:
-        raise ContractError("no_data", t("The freeze lacks {basis} prices.", basis=basis))
+        if required_by_engine or has_perp:
+            raise ContractError("no_data", t("The freeze lacks {basis} prices.", basis=basis))
+        return None
 
     ro, rh, rl, rc = bars["ro"], bars["rh"], bars["rl"], bars["rc"]
     n_bars: int = tl["n_bars"]
@@ -414,10 +427,11 @@ def align_reference_ohlc(
     for spec in specs:
         s = sym_to_idx[spec.symbol]
         if spec.market != "CRYPTO_PERP":
-            for array, src in zip(arrays, (ro, rh, rl, rc), strict=True):
-                array[:, s] = src[:, s]
+            if basis != "premium":
+                for array, src in zip(arrays, (ro, rh, rl, rc), strict=True):
+                    array[:, s] = src[:, s]
             continue
-        items = payload["byInstrument"].get(spec.instrument_id, ())
+        items = (payload.get("byInstrument") or {}).get(spec.instrument_id, ())
         if not items:
             continue
         if is_sub_minute:
@@ -466,8 +480,12 @@ def align_reference_ohlc(
         if spec.market != "CRYPTO_PERP":
             continue
         valid_s = np.isfinite(rc[:, s])
-        if any((~np.isfinite(x[valid_s, s]) | (x[valid_s, s] <= 0)).any() for x in arrays):
-            raise ContractError("no_data", t("The {basis} prices do not cover all trading bars.", basis=basis))
+        if basis == "premium":
+            if any((~np.isfinite(x[valid_s, s])).any() for x in arrays):
+                raise ContractError("no_data", t("The {basis} prices do not cover all trading bars.", basis=basis))
+        else:
+            if any((~np.isfinite(x[valid_s, s]) | (x[valid_s, s] <= 0)).any() for x in arrays):
+                raise ContractError("no_data", t("The {basis} prices do not cover all trading bars.", basis=basis))
     return arrays
 
 
@@ -578,6 +596,119 @@ def build_fx_rate_matrices(
                         raise
 
     return fx_rates_arr, tax_fx_rates_arr, margin_fx_rates_arr
+
+
+def _causal_usd_per_unit_at_ms(
+    fx_by_pair: dict[str, Any],
+    code_raw: str,
+    eval_ms: np.ndarray,
+) -> np.ndarray | None:
+    """Resolve causal USD-per-unit FX rate series at ``eval_ms`` from frozen ``fx`` extra."""
+    code = money(code_raw)
+    if not code or code == "USD":
+        return np.ones(len(eval_ms), dtype=np.float64)
+    codes_to_try = [code]
+    if code == "CNH":
+        codes_to_try.append("CNY")
+    elif code == "CNY":
+        codes_to_try.append("CNH")
+    for cand in codes_to_try:
+        entry = fx_by_pair.get(f"FX:{cand}_USD")
+        rows = entry.get("rows") if isinstance(entry, dict) else None
+        if not rows:
+            continue
+        known_arr = np.array([int(r["knownAt"]) for r in rows], dtype=np.int64)
+        closes_arr = np.array([float(r["close"]) for r in rows], dtype=np.float64)
+        pos = released_indices(known_arr, eval_ms)
+        if np.any(pos < 0):
+            return None
+        raw = closes_arr[pos]
+        if np.any(~np.isfinite(raw) | (raw <= 0.0)):
+            return None
+        return (1.0 / raw) if entry.get("invert") else raw
+    return None
+
+
+def align_symbol_benchmark_series(
+    freeze_store: Any,
+    freeze_id: str | None,
+    symbol: str,
+    close_ms: np.ndarray,
+    days: list[date],
+    *,
+    account_currency: str | None = None,
+    first_open_ms: int | None = None,
+) -> pd.Series | None:
+    """Shared Bar/Tick helper aligning a frozen symbol benchmark onto ``days``.
+
+    - Preserves the most recent closed benchmark price strictly before day 0 (prepended at
+      ``days[0] - 1 day``) so downstream report builders compute a true day-0 return
+      ``close[0] / prev_close - 1`` instead of forcing day-0 return to ``0.0``.
+    - Causally converts benchmark prices into ``account_currency`` via frozen ``fx`` extra
+      whenever the benchmark's currency differs from the strategy account currency.
+    """
+    if freeze_store is None or not freeze_id or not symbol or len(close_ms) == 0 or len(days) != len(close_ms):
+        return None
+    material = freeze_store.read_extra(freeze_id, "benchmark")
+    by_inst = material.get("byInstrument") if isinstance(material, dict) else None
+    data = (by_inst or {}).get(symbol)
+    if not isinstance(data, dict):
+        return None
+    rows = data.get("rows") or []
+    if not rows:
+        return None
+
+    known_arr = np.array([int(r["knownAt"]) for r in rows], dtype=np.int64)
+    closes_arr = np.array([float(r["close"]) for r in rows], dtype=np.float64)
+    close_ms_i64 = np.asarray(close_ms, dtype=np.int64)
+    pos = released_indices(known_arr, close_ms_i64)
+    if np.any(pos < 0):
+        return None
+
+    prior_pos: int | None = None
+    prior_eval_ms: int | None = None
+    pos0 = int(pos[0])
+    p0 = (
+        int(released_indices(known_arr, np.array([int(first_open_ms)], dtype=np.int64))[0])
+        if first_open_ms is not None
+        else -1
+    )
+    if 0 <= p0 < pos0:
+        prior_pos = p0
+        prior_eval_ms = int(known_arr[p0])
+    elif pos0 > 0:
+        prior_pos = pos0 - 1
+        prior_eval_ms = int(known_arr[prior_pos])
+    elif p0 >= 0:
+        prior_pos = p0
+        prior_eval_ms = int(known_arr[p0])
+
+    if prior_pos is not None and prior_eval_ms is not None:
+        prices = np.concatenate(([closes_arr[prior_pos]], closes_arr[pos])).astype(np.float64, copy=False)
+        eval_ms = np.concatenate(([prior_eval_ms], close_ms_i64)).astype(np.int64, copy=False)
+        out_days = [days[0] - timedelta(days=1), *days]
+    else:
+        prices = closes_arr[pos].astype(np.float64, copy=False)
+        eval_ms = close_ms_i64
+        out_days = list(days)
+
+    bench_inst = data.get("instrument") if isinstance(data.get("instrument"), dict) else {}
+    bench_ccy = money(bench_inst.get("currency") or bench_inst.get("quote"))
+    acct_ccy = money(account_currency)
+    if bench_ccy and acct_ccy and bench_ccy != acct_ccy:
+        fx_extra = freeze_store.read_extra(freeze_id, "fx")
+        fx_by_pair = (fx_extra or {}).get("byInstrument") if isinstance(fx_extra, dict) else None
+        if not isinstance(fx_by_pair, dict) or not fx_by_pair:
+            return None
+        u_bench = _causal_usd_per_unit_at_ms(fx_by_pair, bench_ccy, eval_ms)
+        u_acct = _causal_usd_per_unit_at_ms(fx_by_pair, acct_ccy, eval_ms)
+        if u_bench is None or u_acct is None:
+            return None
+        prices = prices * (u_bench / u_acct)
+
+    if np.any(~np.isfinite(prices) | (prices <= 0.0)):
+        return None
+    return pd.Series(prices, index=pd.to_datetime(out_days, utc=True))
 
 
 def align_session_price_limits(

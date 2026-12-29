@@ -24,7 +24,7 @@ export const BENCHMARKS: Record<string, { label: () => string; title?: string }>
   symbol: { label: () => t("Symbol"), title: t("Any Market symbol's daily closes, adjusted for splits and dividends") },
 };
 
-const RISK_FREE = [["zero", t("Zero")], ["irx", t("T-bill (^IRX)")], ["fixed", t("Fixed…")]] as const;
+const RISK_FREE = [["zero", t("Zero")], ["irx", t("USD 13-week T-bill (^IRX)")], ["fixed", t("Fixed…")]] as const;
 
 /** Sync `maxPosition` when raising leverage unless the user explicitly set a distinct position cap. */
 export function leveragePatch(
@@ -253,7 +253,17 @@ export function RunSettingsSection({
             </PropertySelect>
           </Row>
         )}
-        <Row id="benchmark" label={t("Benchmark")} changed={changed.has("benchmark.kind")} onRevert={() => restoreRun("benchmark.kind")}>
+        <Row
+          id="benchmark"
+          label={t("Benchmark")}
+          hint={run.benchmark.kind === "symbol"
+            ? (isEquityUniverse(data, view.markets)
+              ? t("Any Market symbol's daily closes, adjusted for splits and dividends")
+              : t("Any Market symbol's daily closes"))
+            : undefined}
+          changed={changed.has("benchmark.kind")}
+          onRevert={() => restoreRun("benchmark.kind")}
+        >
           <PropertySelect
             aria-label={t("Benchmark")}
             value={naming ? "symbol" : run.benchmark.kind}
@@ -286,7 +296,15 @@ export function RunSettingsSection({
             />
           </Row>
         )}
-        <Row id="riskFree" label={t("Risk-free")} changed={changed.has("riskFree.basis")} onRevert={() => restoreRun("riskFree.basis")}>
+        <Row
+          id="riskFree"
+          label={t("Risk-free")}
+          hint={run.riskFree.basis === "irx" && run.currency && run.currency.toUpperCase() !== "USD"
+            ? t("USD 13-week T-bill (^IRX) is a US Dollar rate; consider Fixed or Zero for {ccy} accounts", { ccy: run.currency.toUpperCase() })
+            : undefined}
+          changed={changed.has("riskFree.basis")}
+          onRevert={() => restoreRun("riskFree.basis")}
+        >
           <PropertySelect
             aria-label={t("Risk-free")}
             value={run.riskFree.basis}
@@ -475,7 +493,7 @@ export function RunSettingsSection({
           <Check label={t("Overnight swap")} checked={run.costs.swap !== false} changed={changed.has("costs.swap")} onRevert={() => restoreRun("costs.swap")} onChange={next => set("costs", "swap", next)} />
         )}
         {data && onDataChange && isEquityUniverse(data, view.markets) && (
-          <FundamentalsControls data={data} onDataChange={onDataChange} context="strategy" />
+          <FundamentalsControls data={data} onDataChange={onDataChange} context="strategy" markets={view.markets} />
         )}
         {view.notes && view.notes.length > 0 && (
           <div className="fx-paramnone">{view.notes.join(" · ")}</div>

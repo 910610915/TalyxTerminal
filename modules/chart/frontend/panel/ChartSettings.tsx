@@ -9,7 +9,7 @@ import { DocumentInput } from "./DocumentField";
 import { clampMagnetRange, MAX_MAGNET_RANGE } from "../drawings/magnet";
 import { TemplateMenu } from "./TemplateMenu";
 import { chartColors, chartColorsWith } from "../engine/theme";
-import { isMacroEventsEnabled } from "../engine/eventMarksPrimitive";
+import { isEquityEventsAssetClass, isMacroEventsEnabled } from "../engine/eventMarksPrimitive";
 import type { Appearance, Display } from "../wire";
 import { ZONES } from "./BottomBar";
 
@@ -92,17 +92,19 @@ function Checks<K extends string>({ values, items, onChange }: { values: Partial
   return <>{items.map(([key, label]) => <TxCheckbox key={key} label={label} checked={values?.[key] !== false} onCheckedChange={checked => onChange({ ...values, [key]: checked } as Partial<Record<K, boolean>>)} />)}</>;
 }
 
-/** Events settings page: macro defaults off on equities and on for other asset classes so the switch matches the chart. */
+/** Events settings page: equity-only events (dividends, splits, earnings) are hidden on non-equities;
+    macro defaults off on equities and on for other asset classes so the switch matches the chart. */
 function EventsPage({ events, assetClass, onChange }: {
   events: Display["events"];
   assetClass: string;
   onChange(next: NonNullable<Display["events"]>): void;
 }) {
   const set = (patch: Partial<NonNullable<Display["events"]>>) => onChange({ ...events, ...patch });
+  const isEquity = isEquityEventsAssetClass(assetClass);
   return <>
     <TxCheckbox label={t("Show events on chart")} checked={events?.enabled !== false} onCheckedChange={enabled => set({ enabled })} />
-    <TxCheckbox label={t("Dividends & splits (D / S)")} checked={events?.corporate !== false} onCheckedChange={corporate => set({ corporate })} />
-    <TxCheckbox label={t("Earnings (E)")} checked={events?.earnings !== false} onCheckedChange={earnings => set({ earnings })} />
+    {isEquity && <TxCheckbox label={t("Dividends & splits (D / S)")} checked={events?.corporate !== false} onCheckedChange={corporate => set({ corporate })} />}
+    {isEquity && <TxCheckbox label={t("Earnings (E)")} checked={events?.earnings !== false} onCheckedChange={earnings => set({ earnings })} />}
     <TxCheckbox label={t("High-importance macro (M)")} checked={isMacroEventsEnabled(events, assetClass)} onCheckedChange={macro => set({ macro })} />
   </>;
 }

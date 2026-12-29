@@ -54,8 +54,11 @@ export const boardStyles = `
 .mkb-h { flex: none; display: flex; align-items: center; gap: var(--tx-space-2-half); height: 40px; padding: 0 var(--tx-space-2) 0 var(--tx-pad); }
 .mkb-h h3 { font-size: var(--tx-size); font-weight: var(--tx-weight-strong); white-space: nowrap; }
 .mkb-end { margin-left: auto; display: flex; align-items: center; gap: var(--tx-space-2); }
-.mkb-h .tx-seg { margin-left: calc(-1 * var(--tx-space-1)); }
+.mkb-h .mkb-end { flex-shrink: 0; }
+.mkb-h > .tx-seg { margin-left: calc(-1 * var(--tx-space-1)); }
 .mkb-h .tx-btn + .tx-seg { margin-left: 0; }
+.mkb-h .mkb-end .tx-seg { margin-left: 0; max-width: none; }
+.mkb-h .mkb-end .tx-seg button { flex: none; overflow: visible; text-overflow: clip; }
 
 /* An instrument in a row: what the user reads first, then the code (codes stay unclipped so 5-digit HK codes never truncate). */
 .mkb-inst { display: flex; align-items: baseline; gap: var(--tx-space-2); min-width: 0; overflow: hidden; }
@@ -113,7 +116,11 @@ export const boardStyles = `
 .mkb-w-title.tx-btn { width: auto; flex: none; height: var(--tx-button); min-height: 0; margin-left: calc(-1 * var(--tx-space-2)); padding: 0 var(--tx-space-2); gap: var(--tx-space-1-half); }
 .mkb-w-name { font-size: var(--tx-size-lg); font-weight: var(--tx-weight-strong); letter-spacing: var(--tx-tracking-tight); }
 .mkb-w-n { font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); color: var(--tx-text-3); letter-spacing: var(--tx-tracking-tight); margin-left: 2px; }
-.mkb-w-title .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-3); }
+.mkb-w-title .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-3); flex: none; }
+.mkb-sc-side > .mkb-pg-bar { gap: var(--tx-space-2); }
+.mkb-sc-side > .mkb-pg-bar > .mkb-w-title.tx-btn { flex: 0 1 auto; min-width: 0; }
+.mkb-sc-side > .mkb-pg-bar > .mkb-w-title .mkb-w-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mkb-sc-side > .mkb-pg-bar > .mkb-sc-community { flex: none; white-space: nowrap; }
 .mkb-scroll { flex: 1; min-height: 0; overflow: auto; border-top: var(--tx-hairline) solid var(--tx-line); }
 .mkb-scroll > .tx-empty { margin-top: 120px; }
 .mkb-qt td.mkb-w-rm-col { padding: 0 var(--tx-space-1) 0 0; text-align: right; }
@@ -532,6 +539,35 @@ export const boardStyles = `
 .mkb-cg-bar .mkb-num { color: var(--tx-text); margin-left: var(--tx-space-1); }
 .mkb-cg-attr { margin-left: auto; font-size: var(--tx-size-2xs); color: var(--tx-text-3); }
 
+/* Crypto All-Exchanges Perpetual panorama table & exchange breakdown drawer */
+.mkb-cr-head { flex-wrap: wrap; height: auto; min-height: 40px; padding-top: var(--tx-space-1); padding-bottom: var(--tx-space-1); row-gap: var(--tx-space-1); }
+.mkb-cr-head .tx-seg, .mkb-cr-agg-unit-row .tx-seg { flex-shrink: 0; white-space: nowrap; max-width: none; }
+.mkb-cr-head .tx-seg button, .mkb-cr-agg-unit-row .tx-seg button { flex: none; white-space: nowrap; overflow: visible; text-overflow: clip; }
+.mkb-cr-head .mkb-end { flex-shrink: 0; white-space: nowrap; }
+.mkb-cr-agg-unit-row .mkb-f-mode { flex-shrink: 0; }
+.mkb-cr-pano-wrap { border-top: var(--tx-hairline) solid var(--tx-line); overflow-x: hidden; }
+.mkb-cr-pano { width: 100%; table-layout: fixed; font-size: var(--tx-size); }
+.mkb-cr-pano th, .mkb-cr-pano td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mkb-cr-pano th:first-child, .mkb-cr-pano td:first-child { padding-left: var(--tx-pad); width: 88px; }
+.mkb-cr-pano th:last-child, .mkb-cr-pano td:last-child { padding-right: var(--tx-pad); }
+.mkb-cr-pano tbody tr { cursor: pointer; }
+.mkb-cr-sort { cursor: pointer; user-select: none; }
+.mkb-cr-px-cell { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
+.mkb-cr-px-cell > span:last-child { font-size: var(--tx-size-2xs); }
+.mkb-cr-oi-cell { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
+.mkb-cr-sub { font-size: var(--tx-size-2xs); color: var(--tx-text-3); }
+.mkb-cr-agg-unit-row { padding: var(--tx-space-1) var(--tx-pad) 0; }
+.mkb-cr-venue-wrap { overflow-x: hidden; }
+.mkb-cr-venue-tbl { width: 100%; table-layout: fixed; font-size: var(--tx-size-xs); }
+.mkb-cr-venue-tbl th, .mkb-cr-venue-tbl td { padding-left: var(--tx-space-1); padding-right: var(--tx-space-1); white-space: nowrap; overflow: visible; text-overflow: clip; vertical-align: middle; }
+.mkb-cr-venue-tbl th:first-child, .mkb-cr-venue-tbl td:first-child { padding-left: 0; width: 29%; overflow: hidden; text-overflow: ellipsis; }
+.mkb-cr-venue-tbl th:nth-child(2), .mkb-cr-venue-tbl td:nth-child(2) { width: 25%; }
+.mkb-cr-venue-tbl th:nth-child(3), .mkb-cr-venue-tbl td:nth-child(3) { width: 23%; }
+.mkb-cr-venue-tbl th:last-child, .mkb-cr-venue-tbl td:last-child { padding-right: 0; width: 23%; }
+.mkb-cr-venue-row { cursor: pointer; }
+.mkb-cr-venue-row[data-unclickable="true"] { cursor: default; }
+.mkb-cr-venue-name { color: var(--tx-text); font-weight: var(--tx-weight-medium); }
+
 /* Structured condition builder in Screener */
 .mkb-sc-cond-add { display: flex; flex-direction: column; gap: var(--tx-space-1-half); padding: var(--tx-space-2) var(--tx-pad); border-top: var(--tx-hairline) solid var(--tx-line); background: var(--tx-card); }
 .mkb-sc-cond-row { display: flex; align-items: center; gap: var(--tx-space-1-half); }
@@ -566,7 +602,8 @@ export const boardStyles = `
   .mkb-o3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(360px, 1fr); align-items: start; overflow-y: auto; overflow-x: hidden; }
   .mkb-o3 > section { min-height: 0; min-width: 0; }
   .mkb-o3 > section:nth-child(1) { grid-column: 1; grid-row: 1; align-self: stretch; overflow: hidden; }
-  .mkb-o3 > section:nth-child(1) > .mkb-focus[data-place="inplace"] { max-height: 600px; }
+  .mkb-o3 > section:nth-child(1) .mkb-focus[data-place="inplace"] { min-height: 440px; max-height: 560px; }
+  .mkb-o3 > section:nth-child(1) .mkb-focus[data-place="inplace"] .mkb-f-stats { padding-top: var(--tx-space-2); padding-bottom: var(--tx-space-2); }
   .mkb-o3 > section:nth-child(2) { grid-column: 1 / -1; grid-row: 2; min-height: 360px; align-self: stretch; overflow: hidden; border-left: 0; border-top: var(--tx-hairline) solid var(--tx-line); }
   .mkb-o3 > section:nth-child(3) { grid-column: 2; grid-row: 1; align-self: stretch; overflow: hidden; border-left: var(--tx-hairline) solid var(--tx-line); }
   .mkb-o3 > section:nth-child(3) .mkb-cr-news { max-height: 180px; overflow-y: auto; }

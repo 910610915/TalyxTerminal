@@ -9,6 +9,7 @@ export type CnPage = "overview" | "sectors" | "dragon-tiger";
 export type ScreenList = "mine" | "limit" | "yest" | "margin";
 export type ScreenMode = "conditions" | "formula" | "script";
 export type DataView = "library" | "sources" | "get";
+export type GetTab = "history" | "live";
 export type EventsKindFilter = "all" | "D" | "C" | "E";
 export type EventsMarketFilter = "all" | "CN" | "US" | "HK" | "CR";
 
@@ -19,6 +20,7 @@ export interface Place {
   list: ScreenList;
   mode: ScreenMode;
   data: DataView;
+  getTab?: GetTab;
   eventsKind?: EventsKindFilter;
   eventsMarket?: EventsMarketFilter;
 }

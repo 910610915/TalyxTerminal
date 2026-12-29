@@ -11,9 +11,12 @@ import { tokenValue } from "@talyx/sdk";
 import { MEASURED_SCALE, type ChartView } from "./ChartView";
 import { BrokenLineSeries, type BrokenLineMode } from "./brokenLine";
 import { lastValueLabel } from "./priceLabels";
-import { VOLUME_FORMAT, dynamicVolumeFormat, seriesFormat, unitFormat, type PriceFormat } from "./precision";
-import type { PlotStyle } from "../wire";
+import { VOLUME_FORMAT, dynamicVolumeFormat, formatPrice, percentFormat, seriesFormat, unitFormat, type PriceFormat } from "./precision";
+import type { HeatmapGridData, PlotStyle, ProblemRemedy, RealizedLiquidationColors, RealizedLiquidationRow } from "../wire";
 import { BandFill, BarBackground, NA_COLOR, PineDrawings, drawnColor, pineColor, scriptColor, type PineDrawingSet, type PineLabelHit } from "./pinePrimitives";
+import { HeatmapPrimitive } from "./heatmapPrimitive";
+import { logicalToX } from "./timeMap";
+import { defaultRealizedLiqColors, RealizedLiquidationsPrimitive } from "./realizedLiquidationsPrimitive";
 
 export interface PineMeta {
   id: string; kind: "plot" | "shape" | "char" | "arrow" | "candle" | "bar" | "bgcolor" | "barcolor" | "hline" | "fill";
@@ -21,7 +24,7 @@ export interface PineMeta {
   style?: string; color?: string; linewidth?: number; trackprice?: boolean; histbase?: number; join?: boolean;
   location?: string; size?: string; text?: string; textcolor?: string; char?: string; colorup?: string; colordown?: string;
   wickcolor?: string; bordercolor?: string; price?: number; linestyle?: string;
-  plot1?: string; plot2?: string; hline1?: string; hline2?: string; fillgaps?: boolean; dynamic?: boolean;
+  plot1?: string; plot2?: string; hline1?: string; hline2?: string; fillgaps?: boolean; dynamic?: boolean; invert?: boolean; stackWith?: string;
 }
 
 /** What the chart stream has delivered for one instance, held in place and grown row by row. */
@@ -42,6 +45,20 @@ export interface IndicatorData {
   /** The script's `indicator(scale=scale.none)`: on the price pane its plots are on a scale of their own that is not
       shown, in the pane's bottom fifth (TradingView's Volume). */
   noScale: boolean;
+  /** Optional concise plain status note shown inline in the indicator legend row. */
+  statusText?: string | null;
+  /** Optional hover detail tooltip for `statusText`. */
+  statusDetail?: string | null;
+  /** Optional generic remedy button rendered inline next to `statusText`. */
+  remedy?: ProblemRemedy | null;
+  /** Price-binned realized liquidation bars for `realized_liquidations`. */
+  profileRows?: RealizedLiquidationRow[] | null;
+  /** Horizontal dock edge for `realized_liquidations`. */
+  profileDock?: "left" | "right";
+  /** Optional customized bar colors forwarded from `realized_liquidations` indicator params. */
+  profileColors?: RealizedLiquidationColors | null;
+  /** Dual-channel estimated liquidation heatmap grid for `liquidation_heatmap`. */
+  heatmapGrid?: HeatmapGridData | null;
   /** True once at least one replace frame has arrived for the current symbol/window (distinguishes pure-drawing scripts from loading). */
   received?: boolean;
 }
@@ -104,6 +121,8 @@ export class IndicatorView {
   private overlayDrawings: PineDrawings | null = null;
   private drawingPrimitives: { target: ISeriesApi<SeriesType, number>; primitive: PineDrawings }[] = [];
   private backgroundPrimitives: { target: ISeriesApi<SeriesType, number>; primitive: BarBackground }[] = [];
+  private profilePrimitive: { target: ISeriesApi<SeriesType, number>; primitive: RealizedLiquidationsPrimitive } | null = null;
+  private heatmapPrimitive: { target: ISeriesApi<SeriesType, number>; primitive: HeatmapPrimitive } | null = null;
   private hlines: IPriceLine[] = [];
   private hiddenOutput: Output | null = null;
   private hiddenAnchor: number | null = null;
@@ -160,6 +179,58 @@ export class IndicatorView {
     return null;
   }
 
+  private resolveProfileColors(): { longColor: string; shortColor: string } {
+    const defaults = defaultRealizedLiqColors();
+    const longRaw = this.data.profileColors?.long ?? null;
+    const shortRaw = this.data.profileColors?.short ?? null;
+    return {
+      longColor: pineColor(longRaw) ?? defaults.longColor,
+      shortColor: pineColor(shortRaw) ?? defaults.shortColor,
+    };
+  }
+
+  /** Realized liquidation price profile rows changed. */
+  profileChanged(): void {
+    if (!this.placement.visible) return;
+    const rows = this.data.profileRows;
+    if (!rows) {
+      if (this.profilePrimitive) this.rebuild();
+      return;
+    }
+    const { longColor, shortColor } = this.resolveProfileColors();
+    if (this.profilePrimitive) {
+      this.profilePrimitive.primitive.update({
+        rows,
+        dock: this.data.profileDock ?? "left",
+        longColor,
+        shortColor,
+      });
+    } else {
+      this.rebuild();
+    }
+  }
+
+  /** Dual-channel liquidation heatmap grid changed. */
+  heatmapChanged(): void {
+    if (!this.placement.visible) return;
+    const grid = this.data.heatmapGrid;
+    if (!grid) {
+      if (this.heatmapPrimitive) this.rebuild();
+      return;
+    }
+    if (this.heatmapPrimitive) {
+      this.heatmapPrimitive.primitive.configure({
+        enabled: true,
+        colors: this.view.colors,
+        colorMode: grid.colorMode === "intensity" ? "intensity" : "bipolar",
+        priceStep: grid.priceStep,
+      });
+      this.heatmapPrimitive.primitive.setDualChannelGrid(grid);
+    } else {
+      this.rebuild();
+    }
+  }
+
   /** New meta, a replace, or other look: everything again. */
   rebuild(): void { this.dispose(); this.build(); }
 
@@ -174,6 +245,14 @@ export class IndicatorView {
     this.overlayDrawings = null;
     for (const entry of this.backgroundPrimitives) entry.target.detachPrimitive(entry.primitive);
     this.backgroundPrimitives = [];
+    if (this.profilePrimitive) {
+      this.profilePrimitive.target.detachPrimitive(this.profilePrimitive.primitive);
+      this.profilePrimitive = null;
+    }
+    if (this.heatmapPrimitive) {
+      this.heatmapPrimitive.target.detachPrimitive(this.heatmapPrimitive.primitive);
+      this.heatmapPrimitive = null;
+    }
     for (const line of this.hlines) this.host?.removePriceLine(line);
     this.hlines = [];
     this.stopWindow?.(); this.stopWindow = null;
@@ -320,6 +399,36 @@ export class IndicatorView {
         this.drawingPrimitives.push({ target: this.view.main, primitive: this.overlayDrawings });
       }
     }
+    if (this.data.profileRows && this.placement.visible) {
+      const target = this.attachTarget();
+      const { longColor, shortColor } = this.resolveProfileColors();
+      const primitive = new RealizedLiquidationsPrimitive({
+        rows: this.data.profileRows,
+        dock: this.data.profileDock ?? "left",
+        longColor,
+        shortColor,
+      });
+      target.attachPrimitive(primitive);
+      this.profilePrimitive = { target, primitive };
+    }
+    if (this.data.heatmapGrid && this.placement.visible) {
+      const target = this.attachTarget();
+      const grid = this.data.heatmapGrid;
+      const primitive = new HeatmapPrimitive(this.view.colors, t => {
+        const logical = this.view.timeMap?.toLogical?.(t);
+        if (logical !== null && logical !== undefined) return logicalToX(this.view.chart.timeScale(), logical);
+        return this.view.chart.timeScale().timeToCoordinate(t);
+      });
+      primitive.configure({
+        enabled: true,
+        colors: this.view.colors,
+        colorMode: grid.colorMode === "intensity" ? "intensity" : "bipolar",
+        priceStep: grid.priceStep,
+      });
+      primitive.setDualChannelGrid(grid);
+      target.attachPrimitive(primitive);
+      this.heatmapPrimitive = { target, primitive };
+    }
     for (const output of this.outputs) output.all();
     this.applied = this.view.barCount();
     // The chart's series window moved: the same rows as the bars.
@@ -328,7 +437,10 @@ export class IndicatorView {
 
   private firstSeries: ISeriesApi<SeriesType, number> | null = null;
 
-  private volumeRangeFor(series: ISeriesApi<SeriesType, number>, values: (number | null)[] | undefined): () => { min: number; max: number } | null {
+  private volumeRangeFor(
+    series: ISeriesApi<SeriesType, number>,
+    valueAt: ((index: number) => number | null | undefined) | (number | null)[] | undefined,
+  ): () => { min: number; max: number } | null {
     return () => {
       try {
         const height = series.getPane().getHeight();
@@ -342,10 +454,11 @@ export class IndicatorView {
         // Fall back to visible values when the pane is not laid out yet.
       }
       const visible = this.view.visibleBars();
-      if (!visible || !values?.length) return null;
+      if (!visible || !valueAt) return null;
+      const read = typeof valueAt === "function" ? valueAt : (idx: number) => valueAt[idx];
       let min = Infinity, max = -Infinity;
       for (let i = visible.from; i <= visible.to; i++) {
-        const v = values[i];
+        const v = read(i);
         if (v !== null && v !== undefined && Number.isFinite(v)) {
           if (v < min) min = v;
           if (v > max) max = v;
@@ -363,11 +476,24 @@ export class IndicatorView {
     const lineStyle = LINE_STYLES[look.lineStyle ?? "solid"];
     const format = item.precision !== undefined ? { precision: item.precision, minMove: 10 ** -item.precision } : pane === this.view.pricePane ? this.placement.format : null;
     const values = this.data.values[item.id], colors = item.dynamic ? this.data.colors[item.id] : undefined;
+    const stackValues = item.stackWith && this.placement.styles[item.stackWith]?.visible !== false
+      ? this.data.values[item.stackWith]
+      : undefined;
     const isVolume = item.format === "volume";
+    const isPercent = item.format === "percent";
     const isBroken = BROKEN_STYLES.has(style);
     let volumeRange: (() => { min: number; max: number } | null) | undefined;
+    const priceFormat = isVolume
+      ? VOLUME_FORMAT
+      : isPercent
+        ? percentFormat(item.precision ?? format?.precision ?? 2)
+        : format
+          ? (item.precision !== undefined
+            ? { type: "custom" as const, minMove: format.minMove, formatter: (p: number) => formatPrice(p, format.precision) }
+            : seriesFormat(format))
+          : undefined;
     const common = { lastValueVisible: false, priceLineVisible: item.trackprice === true, crosshairMarkerVisible: false, title: "",
-      priceScaleId: this.scaleOf(pane), ...(isVolume ? { priceFormat: VOLUME_FORMAT } : format ? { priceFormat: seriesFormat(format) } : {}) };
+      priceScaleId: this.scaleOf(pane), ...(priceFormat ? { priceFormat } : {}) };
     let series: ISeriesApi<SeriesType, number>;
     if (isBroken) {
       series = this.view.chart.addCustomSeries(new BrokenLineSeries(), {
@@ -389,13 +515,22 @@ export class IndicatorView {
         pointMarkersRadius: isPointMarker && rawWidth > 0 ? rawWidth + 1 : undefined,
       }, pane);
     }
+    const plottedValueAt = (index: number): number | null => {
+      const rawValue = values?.[index];
+      if (rawValue === null || rawValue === undefined) return null;
+      const stackAdd = stackValues?.[index];
+      const stacked = stackAdd !== null && stackAdd !== undefined ? rawValue + stackAdd : rawValue;
+      return item.invert ? -stacked : stacked;
+    };
+    const volumeFormatOpts = item.invert ? { abs: true } : undefined;
     if (isVolume) {
-      volumeRange = this.volumeRangeFor(series, values);
-      series.applyOptions({ priceFormat: dynamicVolumeFormat(volumeRange, 1) as never });
+      volumeRange = this.volumeRangeFor(series, plottedValueAt);
+      series.applyOptions({ priceFormat: dynamicVolumeFormat(volumeRange, 1, volumeFormatOpts) as never });
     }
     if (pane === this.view.pricePane && this.data.noScale) this.view.chart.priceScale(this.ownScale, this.view.pricePane).applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     // A last bar in na (drawn clear or missing at the visible/terminal edge) has no label either.
-    else if (this.placement.labels) {
+    // Behind-stacked sum series (e.g. stacked short_liq plotted at short+long) omit right-axis pill so the axis never mislabels the sum as short_liq.
+    else if (this.placement.labels && !stackValues) {
       this.view.labels.attach(series, shown =>
         lastValueLabel(shown, this.view.labels.terminalIndex(offset, this.data.computedBars ?? this.data.values[item.id]?.length))
           .filter(label => label.color !== clear),
@@ -413,14 +548,14 @@ export class IndicatorView {
       if (logical < 0) return null;
       const time = this.view.timeAtLogical(logical);
       if (time === null) return null;
-      const value = values?.[index];
-      if (value === null || value === undefined) return { time };
+      const value = plottedValueAt(index);
+      if (value === null) return { time };
       const drawn = drawnColor(look.color, scriptColor(colors?.[index], item.color));
       const base = isBroken ? { time, value, logical } : { time, value };
       if (drawn === null) return { ...base, ...paint(clear) };
       return colors && drawn ? { ...base, ...paint(drawn) } : base;
     };
-    return this.seriesOutput(series, point, item.show_last, volumeRange);
+    return this.seriesOutput(series, point, item.show_last, volumeRange, 0, 0, volumeFormatOpts);
   }
 
   /** plotcandle and plotbar, coloured like a plot: per bar while the script's colour varies, the whole output in the
@@ -429,6 +564,7 @@ export class IndicatorView {
     const pane = this.paneOf(item), offset = item.offset ?? 0;
     const user = this.placement.styles[item.id]?.color, clear = tokenValue("--tx-clear");
     const isVolume = item.format === "volume";
+    const isPercent = item.format === "percent";
     const format = item.precision !== undefined ? { precision: item.precision, minMove: 10 ** -item.precision } : pane === this.view.pricePane ? this.placement.format : null;
     const bodyStatic = item.color === NA_COLOR ? clear : color;
     const wick = item.wickcolor === NA_COLOR ? clear : (user ?? pineColor(item.wickcolor) ?? bodyStatic);
@@ -436,7 +572,13 @@ export class IndicatorView {
     const common = {
       lastValueVisible: false, priceLineVisible: false,
       priceScaleId: this.scaleOf(pane),
-      ...(isVolume ? { priceFormat: VOLUME_FORMAT } : format ? { priceFormat: seriesFormat(format) } : {}),
+      ...(isVolume
+        ? { priceFormat: VOLUME_FORMAT }
+        : isPercent
+          ? { priceFormat: percentFormat(item.precision ?? format?.precision ?? 2) }
+          : format
+            ? { priceFormat: seriesFormat(format) }
+            : {}),
     };
     const series = this.placed(item.kind === "candle"
       ? this.view.chart.addSeries(CandlestickSeries, { ...common, upColor: bodyStatic, downColor: bodyStatic, wickColor: wick, borderColor: border }, pane)
@@ -507,6 +649,7 @@ export class IndicatorView {
     volumeRange?: () => { min: number; max: number } | null,
     extraBars = 0,
     minOffset = 0,
+    volumeFormatOpts?: { abs?: boolean },
   ): Output {
     const endRow = () => this.view.barCount() + extraBars;
     const first = () => Math.max(this.view.firstRow, showLast === undefined ? 0 : this.view.barCount() - showLast);
@@ -515,7 +658,7 @@ export class IndicatorView {
     const use = (next: number) => {
       if (next !== unit) {
         unit = next;
-        const nextFormat = volumeRange ? dynamicVolumeFormat(volumeRange, unit) : unitFormat(format, unit);
+        const nextFormat = volumeRange ? dynamicVolumeFormat(volumeRange, unit, volumeFormatOpts) : unitFormat(format, unit);
         series.applyOptions({ priceFormat: nextFormat as never });
       }
     };
@@ -738,8 +881,16 @@ function inUnit<T extends Point>(item: T, unit: number): T {
   return scaled as T;
 }
 
-function widen(base: AutoscaleInfo | null, extra: { min: number; max: number } | null): AutoscaleInfo | null {
-  if (!extra) return base;
-  if (!base?.priceRange) return { priceRange: { minValue: extra.min, maxValue: extra.max } };
-  return { ...base, priceRange: { minValue: Math.min(base.priceRange.minValue, extra.min), maxValue: Math.max(base.priceRange.maxValue, extra.max) } };
+export function widen(base: AutoscaleInfo | null, extra: { min: number; max: number } | null): AutoscaleInfo | null {
+  if (!base?.priceRange) return null;
+  let minValue = base.priceRange.minValue;
+  let maxValue = base.priceRange.maxValue;
+  if (extra) {
+    minValue = Math.min(minValue, extra.min);
+    maxValue = Math.max(maxValue, extra.max);
+  }
+  if (minValue === 0 && maxValue === 0) {
+    return { ...base, priceRange: { minValue: 0, maxValue: 1 } };
+  }
+  return { ...base, priceRange: { minValue, maxValue } };
 }

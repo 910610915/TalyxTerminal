@@ -70,12 +70,13 @@ def text_of(output: dict[str, Any]) -> dict[str, Any]:
 class NotebookServices:
     """Notebook kernel, cell execution, and variable inspection service."""
 
-    def __init__(self, ctx: Any, records: Any, store: Any, common: Any, packages: Any) -> None:
+    def __init__(self, ctx: Any, records: Any, store: Any, common: Any, packages: Any, ml_extras: Any = None) -> None:
         self.ctx = ctx
         self.store = store
         self.packages = packages
+        self.ml_extras = ml_extras
         self.task_links: Any = None
-        self.kernels: Any = Kernels(ctx, records, common, packages)
+        self.kernels: Any = Kernels(ctx, records, common, packages, ml_extras=ml_extras)
         self.panel_tasks: set[asyncio.Task[Any]] = set()
         ctx.register_workspace_closer(self.close_workspace)
 

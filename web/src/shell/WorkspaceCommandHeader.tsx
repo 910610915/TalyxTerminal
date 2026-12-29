@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { TxButton, TxDialog, TxField, TxIcon, TxInput, TxSearch, type IconName } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxDialog, TxField, TxIcon, TxInput, TxSearch, type IconName } from "@talyx/sdk";
 
 import { ShellTopBar } from "./ShellTopBar";
 import { below, ShellNameDialog, WorkspaceMenu, WorkspaceTabMenu } from "./ShellMenus";
@@ -147,7 +147,7 @@ export default function WorkspaceCommandHeader(props: WorkspaceCommandHeaderProp
     const call = (pick: (value: WorkspaceCommandHeaderProps) => void) => () => pick(latest.current);
     const current = latest.current;
     return [
-      { id: "save", group: t("This workspace"), label: t("Save"), icon: "download", shortcut: "Ctrl S", run: call(value => value.onSave()) },
+      { id: "save", group: t("This workspace"), label: t("Save"), icon: "download", shortcut: formatShortcut("Ctrl S"), run: call(value => value.onSave()) },
       { id: "rename", group: t("This workspace"), label: t("Rename…"), icon: "edit", keywords: "name", run: call(value => value.onStartRename()) },
       ...(current.canDuplicate ? [{ id: "duplicate", group: t("This workspace"), label: t("Duplicate"), icon: "copy" as IconName, keywords: "copy clone", run: call(value => value.onDuplicate()) }] : []),
       { id: "folder", group: t("This workspace"), label: t("Folder…"), icon: "folder", run: () => setFolder(true) },

@@ -410,4 +410,147 @@ describe("Signal Research 4-mode logic & projections", () => {
     expect(fullSnap).toContainEqual(["Min names", "3"]);
     expect(fullSnap).toContainEqual(["Weighting", "Rolling IC"]);
   });
+
+  it("supports long-only portfolio mode KPIs, charts, cost breakdown fields, and v0.4.1 settings labels", () => {
+    // 1. signalKeyNumbers switches to Top group net + excess when effectivePortfolioMode === 'long_only'
+    const loItems = signalKeyNumbers(
+      {
+        rankIc: 0.041,
+        icir: 1.6,
+        longShortNet: 0.12,
+        topGroupNet: 0.185,
+        excessReturn: 0.072,
+        turnover: 1.4,
+        effectivePortfolioMode: "long_only",
+        shortRestrictedMarket: true,
+      },
+      {
+        rankIc: 0.031,
+        icir: 1.2,
+        longShortNet: 0.10,
+        topGroupNet: 0.145,
+        excessReturn: 0.052,
+        turnover: 1.5,
+        effectivePortfolioMode: "long_only",
+      },
+      2,
+    );
+    expect(loItems[2].label).toBe("Top group net");
+    expect(String(loItems[2].value)).toBe("+18.50%");
+    expect(loItems[2].unit).toContain("+7.20%");
+
+    // 2. portfolioBasis & buildQuantileFigure render Top group net, Equal-weight benchmark, and Excess return in long_only mode
+    const loTab: SignalReturnsTab = {
+      dates: ["2024-01-02", "2024-01-03"],
+      groups: { G1: [0.0, -0.01], G5: [0.0, 0.02] },
+      longShortGross: [0.0, 0.03],
+      longShortNet: [0.0, 0.025],
+      topGroupNet: [0.0, 0.02],
+      equalWeightCurve: [0.0, 0.005],
+      excessCurve: [0.0, 0.015],
+      annual: [],
+      longShortGrossAnnualized: 0.18,
+      longShortNetAnnualized: 0.14,
+      topGroupNetAnnualized: 0.21,
+      excessReturnAnnualized: 0.08,
+      informationRatio: 1.35,
+      effectivePortfolioMode: "long_only",
+      shortRestrictedMarket: true,
+      sharpe: 1.5,
+      maxDrawdown: -0.06,
+    };
+    expect(portfolioBasis(loTab)).toContain("Long only");
+    const loFig = buildQuantileFigure(loTab);
+    const traceNames = (loFig?.data ?? []).map(t => String(t.name));
+    expect(traceNames).toContain("Top group net");
+    expect(traceNames).toContain("Equal-weight benchmark");
+    expect(traceNames).toContain("Excess return");
+    expect(traceNames).not.toContain("Long-short net");
+
+    // 3. normalizeSignalRunRow preserves v0.4.1 metrics
+    const row = normalizeSignalRunRow({
+      runId: "r_lo",
+      number: 5,
+      state: "completed",
+      numbers: {
+        rankIc: 0.03,
+        icir: 1.1,
+        longShortNet: 0.1,
+        topGroupNet: 0.15,
+        excessReturn: 0.06,
+        informationRatio: 1.25,
+        fundingCost: -0.012,
+        stampDutyCost: 0.004,
+        effectivePortfolioMode: "long_only",
+        shortRestrictedMarket: true,
+      },
+    });
+    expect(row.metrics?.effectivePortfolioMode).toBe("long_only");
+    expect(row.metrics?.shortRestrictedMarket).toBe(true);
+    expect(row.metrics?.topGroupNet).toBe(0.15);
+    expect(row.metrics?.excessReturn).toBe(0.06);
+    expect(row.metrics?.informationRatio).toBe(1.25);
+    expect(row.metrics?.fundingCost).toBe(-0.012);
+    expect(row.metrics?.stampDutyCost).toBe(0.004);
+
+    // 4. flattenSignalSettings translates all new v0.4.1 settings cleanly
+    const rows = flattenSignalSettings({
+      data: { derivedSeries: [{ provider: "glassnode", key: "mvrv" }] },
+      run: {
+        portfolioMode: "long_only",
+        includeFunding: true,
+        includeStampDuty: false,
+        enforcePriceLimits: true,
+        filters: { excludeSt: true },
+      },
+    });
+    expect(rows).toContainEqual(["Derived series", "1 items"]);
+    expect(rows).toContainEqual(["Portfolio mode", "Long only"]);
+    expect(rows).toContainEqual(["Funding rate settlement", "On"]);
+    expect(rows).toContainEqual(["Exchange stamp duty", "Off"]);
+    expect(rows).toContainEqual(["Price limit locks", "On"]);
+    expect(rows).toContainEqual(["Exclude ST / *ST stocks", "On"]);
+
+    // 5. signalDiffEntries produces 0 false diffs on pre-v0.4.1 runs lacking new run/filter defaults and diffs derivedSeries
+    const legacyRun = normalizeSignalRunSummary({
+      runId: "r_legacy",
+      objectId: "o_sig",
+      number: 1,
+      state: "completed",
+      settings: {
+        mode: "formula",
+        formula: "CSRank($close)",
+        data: { list: "l1", timeframe: "1d", start: "2023-01-01", end: "latest" },
+        params: {},
+        run: { holding: 5, groups: 5, filters: { halted: true, newListingDays: 60, illiquidPercentile: 0.1 } },
+        libraryInputs: {},
+      },
+    });
+    const baseDraft = {
+      mode: "formula" as const,
+      data: { list: "l1", timeframe: "1d" as const, since: "2023-01-01", until: "latest", adjustment: "split_dividend" as const },
+      formula: "CSRank($close)",
+      params: {},
+      run: {
+        holding: 5,
+        groups: 5,
+        portfolioMode: "auto",
+        includeFunding: true,
+        includeStampDuty: true,
+        enforcePriceLimits: true,
+        filters: { halted: true, excludeSt: true, newListingDays: 60, illiquidPercentile: 0.1 },
+      },
+      libraryInputs: {},
+    };
+    expect(signalDiffEntries(baseDraft, legacyRun)).toEqual([]);
+
+    const editedDiffs = signalDiffEntries({
+      ...baseDraft,
+      data: { ...baseDraft.data, derivedSeries: [{ provider: "glassnode", key: "mvrv", scope: "global" }] },
+      run: { ...baseDraft.run, portfolioMode: "long_only", includeFunding: false },
+    }, legacyRun);
+    expect(editedDiffs).toContainEqual({ label: "Derived series", before: "None", after: "glassnode.mvrv" });
+    expect(editedDiffs).toContainEqual({ label: "Portfolio mode", before: "Auto", after: "Long only" });
+    expect(editedDiffs).toContainEqual({ label: "Funding rate settlement", before: "On", after: "Off" });
+  });
 });

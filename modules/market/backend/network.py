@@ -144,6 +144,8 @@ _SOURCE_NAMES: dict[str, str] = {
     "yfinance": mark("Yahoo Finance"),
     "yahoo_news": mark("Yahoo Finance"),
     "coingecko": mark("CoinGecko"),
+    "coinalyze": "Coinalyze",
+    "coinglass": "CoinGlass",
     "dukascopy": "Dukascopy",
     "ib": "IB Gateway",
     "futu": "OpenD",

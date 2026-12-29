@@ -209,6 +209,23 @@ function resolveExecutionModes(
   };
 }
 
+/** Strip `"liquidations"` from `data.extras` when switching into a tick or intrabar-tick execution mode. */
+export function stripLiquidationsForTickMode(
+  data: DataSettings,
+  run: { eventMode?: string; intrabar?: string } | null | undefined,
+): DataSettings | null {
+  const isTick = run?.eventMode === "quotes" || run?.eventMode === "trades" || run?.intrabar === "tick";
+  if (!isTick) return null;
+  const curExtras = (data as { extras?: string[] | null }).extras;
+  if (!Array.isArray(curExtras) || !curExtras.includes("liquidations")) return null;
+  const filtered = curExtras.filter(k => k !== "liquidations");
+  return {
+    ...data,
+    extras: filtered.length ? filtered : null,
+    ...(data.freezeId ? { freezeId: null } : {}),
+  } as unknown as DataSettings;
+}
+
 export interface UseStrategySettingsArgs {
   ctx: ModuleContext;
   api: Api;
@@ -262,7 +279,9 @@ export function useStrategySettings({
     const next = enrichedView ? pruneRunForView(merged, enrichedView, data.timeframe) : normalizeExecutionRun(merged, caps);
     setStoredRun(next);
     const runDelta = runPatch(detail.settings.run ?? {}, next);
-    const dataDelta = data.freezeId && touchesStreamMode(patch) ? { ...data, freezeId: null } : undefined;
+    const activeData = (draft.snapshot?.data as DataSettings | undefined) ?? data;
+    const stripped = stripLiquidationsForTickMode(activeData, next);
+    const dataDelta = stripped ?? (activeData.freezeId && touchesStreamMode(patch) ? { ...activeData, freezeId: null } : undefined);
     draft.change(dataDelta ? { data: dataDelta, run: runDelta } : { run: runDelta });
   }, [enrichedView, strategyCapabilities, storedRun, draft, detail.settings.run, data]);
 
@@ -271,8 +290,8 @@ export function useStrategySettings({
     nextData: DataSettings | null,
     runUpdates?: Record<string, unknown> | null,
   ): Promise<ObjectDetail> => {
-    const effNextData = nextData ?? (data.freezeId && touchesStreamMode(runUpdates) ? { ...data, freezeId: null } : null);
-    const { patch, nextStoredRun } = buildAtomicSettingsPatch({
+    let effNextData = nextData ?? (data.freezeId && touchesStreamMode(runUpdates) ? { ...data, freezeId: null } : null);
+    const preview = buildAtomicSettingsPatch({
       baseRun: detail.settings.run ?? {},
       currentStoredRun: storedRun,
       view: enrichedView,
@@ -280,6 +299,20 @@ export function useStrategySettings({
       nextData: effNextData,
       runUpdates,
     });
+    const stripped = stripLiquidationsForTickMode(effNextData ?? data, preview.nextStoredRun);
+    if (stripped) {
+      effNextData = stripped;
+    }
+    const { patch, nextStoredRun } = stripped
+      ? buildAtomicSettingsPatch({
+          baseRun: detail.settings.run ?? {},
+          currentStoredRun: storedRun,
+          view: enrichedView,
+          strategyCapabilities,
+          nextData: effNextData,
+          runUpdates,
+        })
+      : preview;
     if (runUpdates && Object.keys(runUpdates).length > 0) {
       setStoredRun(nextStoredRun);
     }
@@ -315,8 +348,15 @@ export function useStrategySettings({
     const nextRun = enrichedView ? pruneRunForView(rawRun, enrichedView, data.timeframe) : normalizeExecutionRun(rawRun, strategyCapabilities);
     setStoredRun(nextRun);
     setParams({ ...run.settings.params });
-    void draft.save({ run: runPatch(detail.settings.run ?? {}, nextRun), params: run.settings.params }).then(saved, fail);
-  }, [run, settingsView, enrichedView, strategyCapabilities, draft, detail.settings.run, data.timeframe, saved, fail]);
+    const activeData = (draft.snapshot?.data as DataSettings | undefined) ?? data;
+    const stripped = stripLiquidationsForTickMode(activeData, nextRun);
+    const patch: ResearchPatch = {
+      run: runPatch(detail.settings.run ?? {}, nextRun),
+      params: run.settings.params,
+      ...(stripped ? { data: stripped } : {}),
+    };
+    void draft.save(patch).then(saved, fail);
+  }, [run, settingsView, enrichedView, strategyCapabilities, draft, detail.settings.run, data, saved, fail]);
 
   const [library, setLibrary] = useState<LibraryItemSummary[] | null>(null);
   const needsLibrary = detail.parameters.some(item => item.type === "library");

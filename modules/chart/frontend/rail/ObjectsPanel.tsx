@@ -5,27 +5,44 @@ import { t } from "../i18n";
    the bar under the pointer (the newest bar otherwise) for the symbol and every indicator. */
 import { useState } from "react";
 import { TxIconButton, TxTabs, type ModuleContext } from "@talyx/sdk";
-import { commit, removeComparison, shownZone, useStore, type ChartEntry } from "../store";
+import { commit, focusChart, isDrawingEffectivelyHidden, removeComparison, selectDrawing, shownZone, useStore, type ChartEntry, type PanelUi } from "../store";
 import { overlayTool } from "../drawings/registry";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
-import { BRICK_TYPES, PRICE_PANE } from "../wire";
+import { BRICK_TYPES, PRICE_PANE, type Drawing } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "../chart/timeframes";
 import { clockText, dateText } from "../engine/timeZone";
 import { useFeedVersion } from "../chart/feedVersion";
 import { matchesLayer } from "../engine/researchLayer";
+
+export { isDrawingEffectivelyHidden };
+
+/** Midpoint timestamp across finite anchor points for jumping to a drawing (`null` for hline or anchorless drawings). */
+export function drawingFocusTime(drawing: Pick<Drawing, "tool" | "points">): number | null {
+  if (drawing.tool === "hline") return null;
+  let minTime = Number.POSITIVE_INFINITY;
+  let maxTime = Number.NEGATIVE_INFINITY;
+  for (const point of drawing.points) {
+    if (!Number.isFinite(point.time)) continue;
+    if (point.time < minTime) minTime = point.time;
+    if (point.time > maxTime) maxTime = point.time;
+  }
+  if (!Number.isFinite(minTime) || !Number.isFinite(maxTime)) return null;
+  return Math.round((minTime + maxTime) / 2);
+}
 
 export function ObjectsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const [tab, setTab] = useState<"tree" | "data">("tree");
   const chartId = useStore(state => state.layouts[panelId]?.active);
   const multiChart = useStore(state => (state.layouts[panelId]?.charts.length ?? 1) > 1);
   const entry = useStore(state => chartId ? state.charts[chartId] : undefined);
+  const ui = useStore(state => state.ui[panelId]);
   return <div className="chart-rail-panel">
     <div className="chart-rail-head"><TxTabs value={tab} onChange={setTab} label={t("Objects")} options={[{ value: "tree", label: t("Object tree") }, { value: "data", label: t("Data window") }]} /></div>
-    {entry?.chart && (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} multiChart={multiChart} /> : <DataWindow entry={entry} />)}
+    {entry?.chart && (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} ui={ui} multiChart={multiChart} /> : <DataWindow entry={entry} />)}
   </div>;
 }
 
-function ObjectTree({ ctx, chartId, entry, multiChart }: { ctx: ModuleContext; chartId: string; entry: ChartEntry; multiChart: boolean }) {
+function ObjectTree({ ctx, chartId, entry, ui, multiChart }: { ctx: ModuleContext; chartId: string; entry: ChartEntry; ui: PanelUi | undefined; multiChart: boolean }) {
   const catalog = useStore(state => state.catalog);
   const { document, drawingGroup } = entry.chart!;
   const drawings = document.drawings[drawingGroup] ?? [];
@@ -64,21 +81,46 @@ function ObjectTree({ ctx, chartId, entry, multiChart }: { ctx: ModuleContext; c
             <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "indicator.delete", id: item.id })} />
           </span>
         </div>)}
-        {paneDrawings.map(item => <div key={item.id} className="chart-tree-row" role="treeitem" data-hidden={!item.visible || undefined}>
-          <span>{item.name || overlayTool(item.tool).label}</span>
-          <span className="chart-tree-actions">
-            {multiChart && item.paneId === PRICE_PANE && !isBrick && (
-              <TxIconButton size="sm" icon="link"
-                label={item.sync === "layout" ? t("Stop syncing") : t("Sync in layout")}
-                tone={item.sync === "layout" ? "active" : "default"}
-                aria-pressed={item.sync === "layout"}
-                onClick={() => run({ type: "drawing.update", id: item.id, patch: { sync: item.sync === "layout" ? null : "layout" } })} />
-            )}
-            <TxIconButton size="sm" icon={item.visible ? "eye" : "eye-off"} label={item.visible ? t("Hide") : t("Show")} onClick={() => run({ type: "drawing.update", id: item.id, patch: { visible: !item.visible } })} />
-            <TxIconButton size="sm" icon="lock" label={item.locked ? t("Unlock") : t("Lock")} aria-pressed={item.locked} onClick={() => run({ type: "drawing.update", id: item.id, patch: { locked: !item.locked } })} />
-            <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "drawing.delete", id: item.id })} />
-          </span>
-        </div>)}
+        {paneDrawings.map(item => {
+          const hidden = isDrawingEffectivelyHidden(entry, ui, item);
+          const selected = !hidden && entry.selectedDrawing === item.id;
+          const selectAndFocus = () => {
+            if (hidden) return;
+            selectDrawing(chartId, item.id);
+            const at = drawingFocusTime(item);
+            if (at !== null) {
+              focusChart(chartId, {
+                at,
+                seriesId: document.series.seriesId,
+                instrumentId: document.instrument.instrumentId,
+              });
+            }
+          };
+          return <div
+            key={item.id}
+            className="chart-tree-row chart-tree-drawing"
+            role="treeitem"
+            aria-selected={selected}
+            data-selected={selected || undefined}
+            data-hidden={hidden || undefined}
+            data-clickable={!hidden || undefined}
+            onClick={selectAndFocus}
+          >
+            <span>{item.name || overlayTool(item.tool).label}</span>
+            <span className="chart-tree-actions" onClick={event => event.stopPropagation()}>
+              {multiChart && item.paneId === PRICE_PANE && !isBrick && (
+                <TxIconButton size="sm" icon="link"
+                  label={item.sync === "layout" ? t("Stop syncing") : t("Sync in layout")}
+                  tone={item.sync === "layout" ? "active" : "default"}
+                  aria-pressed={item.sync === "layout"}
+                  onClick={() => run({ type: "drawing.update", id: item.id, patch: { sync: item.sync === "layout" ? null : "layout" } })} />
+              )}
+              <TxIconButton size="sm" icon={item.visible ? "eye" : "eye-off"} label={item.visible ? t("Hide") : t("Show")} onClick={() => run({ type: "drawing.update", id: item.id, patch: { visible: !item.visible } })} />
+              <TxIconButton size="sm" icon="lock" label={item.locked ? t("Unlock") : t("Lock")} aria-pressed={item.locked} onClick={() => run({ type: "drawing.update", id: item.id, patch: { locked: !item.locked } })} />
+              <TxIconButton size="sm" icon="trash" label={t("Remove")} onClick={() => run({ type: "drawing.delete", id: item.id })} />
+            </span>
+          </div>;
+        })}
       </div>;
     })}
   </div>;

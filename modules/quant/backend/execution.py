@@ -149,8 +149,8 @@ async def _stop_tree(starting):
         job.close()
 
 
-async def _launch(work, executable, call):
-    env = research_process.environment()
+async def _launch(work, executable, call, *, ml_extras_paths=()):
+    env = research_process.environment(ml_extras_paths=ml_extras_paths)
     env["PYTHONPATH"] = os.pathsep.join(map(str, (MODULE.parent, REPO_ROOT, REPO_ROOT / "sdk")))
     command = [executable, "-B", "-s", "-m", f"{MODULE.name}.backend.engine_worker", str(work)]
     log = work / "engine.log"
@@ -215,19 +215,24 @@ def _merge_precheck_args(args: dict[str, Any], precheck_info: dict[str, Any]) ->
         out["tickCoverageChecked"] = True
     if precheck_info.get("autoFillFinancialRequests"):
         out["autoFillFinancialRequests"] = precheck_info["autoFillFinancialRequests"]
+    if precheck_info.get("liquidationsWarning"):
+        out["liquidationsWarning"] = precheck_info["liquidationsWarning"]
     return out
 
 
 class RunController:
     """A run has one owner from queue admission until workers stop and outputs are committed."""
 
-    def __init__(self, store, queue, packages, common_root):
+    def __init__(self, store, queue, packages, common_root, *, ml_extras=None):
         self.store = store
         self.queue = queue or RunQueue()
         self.packages = packages
         self.common_root = common_root
+        self.ml_extras = ml_extras
         self.notifications = Notifications(packages.ctx, store.records) if packages else None
         self.active = {}
+        self.active_runs: dict[str, str] = {}
+        self.active_ml_extras: dict[str, set[str]] = {}
         self.analyses = set()
         self.scratch = store.records.root / "computations"
         self.scratch.mkdir(exist_ok=True)
@@ -282,10 +287,16 @@ class RunController:
         await asyncio.gather(*(_stop(task) for task in targets))
 
     @contextmanager
-    def _track(self, services, run, call, execution_id):
+    def _track(self, services, run, call, execution_id, *, extras=None):
         task = asyncio.current_task()
         task_id = call.task_id if call is not None else None
+        extras_mgr = extras or getattr(services, "ml_extras", None) or self.ml_extras
         self.active[execution_id] = (run["workspaceId"], task)
+        self.active_runs[execution_id] = run["id"]
+        if execution_id not in self.active_ml_extras:
+            self.active_ml_extras[execution_id] = (
+                set(extras_mgr.installed_package_ids()) if extras_mgr is not None else set()
+            )
         services.task_links.bind_run(run_id=execution_id, task_id=task_id, cancel_hook=lambda: _stop(task))
         try:
             attach_task_target({"module": "quant", "panelType": "workspace", "objectId": "run:" + run["id"]},
@@ -300,7 +311,9 @@ class RunController:
             raise
         finally:
             services.task_links.unbind_run(run_id=execution_id)
-            self.active.pop(execution_id)
+            self.active.pop(execution_id, None)
+            self.active_runs.pop(execution_id, None)
+            self.active_ml_extras.pop(execution_id, None)
 
     def _admit(self, adapter, mode, args, obj, services, saved):
         run_id = "run-" + uuid4().hex[:16]
@@ -392,6 +405,12 @@ class RunController:
             if latest["state"] not in ACTIVE:
                 return latest
             if state == COMPLETED:
+                from ..native import metrics as M
+
+                existing_epoch = latest.get("calcEpoch")
+                if not isinstance(existing_epoch, int) or isinstance(existing_epoch, bool):
+                    existing_epoch = M.CALC_EPOCH
+                fields.setdefault("calcEpoch", existing_epoch)
                 _bind(library, run, "run")
             else:
                 library.delete_owner_refs(run["id"])
@@ -414,16 +433,21 @@ class RunController:
             obj = {**obj, "directory": str(self.store.run_dir(saved["id"]) / "source"), "entry": saved["entry"],
                    "settings": saved["settings"], "version": saved["objectVersion"]}
             freeze = saved["freezeId"]
+        extras = getattr(services, "ml_extras", None) or self.ml_extras
+        if extras is not None:
+            extras.require_for_object(obj)
         from . import market_precheck
 
         # Stage-1 local paid-source, source-depth conflict & real-tick gap precheck strictly BEFORE _admit() creates any qrun record.
         precheck_info = await market_precheck.precheck_object_run(obj, args, services, call, freeze=freeze)
+        if extras is not None:
+            extras.require_for_object(obj)
         args = _merge_precheck_args(args, precheck_info)
         run = self._admit(adapter, mode, args, obj, services, saved)
         args = run["invocation"]
         run_id = run["id"]
         try:
-            with self._track(services, run, call, run_id):
+            with self._track(services, run, call, run_id, extras=extras):
                 _publish(services, run)
                 _progress(call, run, QUEUED, progress=0)
                 async with self.queue.slot(owner=run_id, label=run["name"], interactive=mode == "single",
@@ -490,6 +514,9 @@ class RunController:
         obj = {"id": version["objectId"], "kind": adapter.kind, "name": item["name"], "entry": meta["entry"],
                "version": saved["objectVersion"], "workspaceId": services.library.ctx.workspace(),
                "directory": str(root / "source"), "settings": settings}
+        extras = getattr(services, "ml_extras", None) or self.ml_extras
+        if extras is not None:
+            extras.require_for_object(obj)
         invocation = {**saved["invocation"], "baseVersionId": version["versionId"]}
         invocation.pop("ofRunId", None)
         fixed_freeze = args.get("freezeId")
@@ -525,23 +552,32 @@ class RunController:
                 raise ContractError("invalid_input", t("Choose a sweep with a saved grid."))
             selected = cell_params(self.store.run_dir(run["id"]), run, args["cell"], adapter)
             run = {**run, "settings": {**run["settings"], "params": selected}}
-        # Host-side analysis preparation (e.g. paid precheck + tick coverage validation + real tick freeze for verify_on_ticks).
-        prepared_args = await adapter.prepare_analysis(kind, args, run, services, call)
-        verify_freeze_id = prepared_args.get("verifyFreezeId")
+        extras = getattr(services, "ml_extras", None) or self.ml_extras
         key = "analysis-" + uuid4().hex
-        _bind(services.library.store, {**run, "id": key}, "run_pending")
-        self.analyses.add(run["id"])
+        self.active_runs[key] = run["id"]
+        self.active_ml_extras[key] = set(extras.installed_package_ids()) if extras is not None else set()
+        verify_freeze_id = None
+        analysis_registered = False
         try:
+            # Host-side analysis preparation (e.g. paid precheck + tick coverage validation + real tick freeze for verify_on_ticks).
+            prepared_args = await adapter.prepare_analysis(kind, args, run, services, call)
+            verify_freeze_id = prepared_args.get("verifyFreezeId")
+            _bind(services.library.store, {**run, "id": key}, "run_pending")
+            self.analyses.add(run["id"])
+            analysis_registered = True
             if verify_freeze_id and services.freeze_store is not None:
                 services.freeze_store.add_ref(verify_freeze_id, "analysis", key, run["workspaceId"])
-            with self._track(services, run, call, key):
+            with self._track(services, run, call, key, extras=extras):
                 result = await self._evaluate(run, services, prepared_args, call, key, analysis=kind, adapter=adapter)
                 if kind == "lookahead" and prepared_args.get("cell") is None:
                     self.store.update(run["id"], lookaheadBadge=result["data"])
                 return result
         finally:
-            self.analyses.remove(run["id"])
-            services.library.store.delete_owner_refs(key)
+            self.active_runs.pop(key, None)
+            self.active_ml_extras.pop(key, None)
+            if analysis_registered:
+                self.analyses.discard(run["id"])
+                services.library.store.delete_owner_refs(key)
             if verify_freeze_id and services.freeze_store is not None:
                 services.freeze_store.remove_ref("analysis", key)
 
@@ -575,28 +611,45 @@ class RunController:
                 request = {"run": run, "args": args, "analysis": analysis, "freezeRoot": str(services.freeze_store.root),
                            "libraryRoot": str(services.library.root.parent)}
                 executable = run["environment"]["interpreterPath"]
-                if manifest and (manifest["meta"].get("requested") or {}).get("byCode"):
-                    meta = manifest["meta"]
-                    has_bars = bool(meta.get("partitions") or (meta.get("streams") or {}).get("bars"))
-                    if meta.get("eventMode") in ("quotes", "trades") or not has_bars:
-                        raise ContractError(
-                            "unsupported",
-                            t("Code-selected universes (universe='code') are not supported in pure-tick mode; select explicit symbols, a list, or switch eventMode to 'bars'."),
-                            details={"code": "code_universe_unsupported_in_tick_mode"},
-                        )
-                    if analysis:
-                        shutil.copyfile(folder / "membership.npz", work / "membership.npz")
-                    else:
-                        write_json_atomic(work / "request.json", {**request, "select": True})
-                        await _launch(work, executable, call)
-                        (work / "response.json").unlink()
-                        if source_identity(work / "source") != run["sourceIdentity"]:
-                            raise ContractError("conflict", t("The project changed while reading."))
-                        shutil.copyfile(work / "membership.npz", folder / "membership.npz")
-                elif run["dataRequest"].get("universe") == "code":
-                    raise ContractError("conflict", t("The frozen input manifest failed verification."))
-                write_json_atomic(work / "request.json", {**request, "select": False})
-                result = await _launch(work, executable, call)
+                extras = getattr(services, "ml_extras", None) or self.ml_extras
+                ml_extras_paths = extras.installed_site_packages() if extras is not None else []
+                ml_extras_pkgs = set(extras.installed_package_ids()) if extras is not None else set()
+                had_tracked_extras = key in self.active_ml_extras
+                had_tracked_run = key in self.active_runs
+                if had_tracked_extras:
+                    self.active_ml_extras[key].update(ml_extras_pkgs)
+                else:
+                    self.active_ml_extras[key] = ml_extras_pkgs
+                if not had_tracked_run:
+                    self.active_runs[key] = run["id"]
+                try:
+                    if manifest and (manifest["meta"].get("requested") or {}).get("byCode"):
+                        meta = manifest["meta"]
+                        has_bars = bool(meta.get("partitions") or (meta.get("streams") or {}).get("bars"))
+                        if meta.get("eventMode") in ("quotes", "trades") or not has_bars:
+                            raise ContractError(
+                                "unsupported",
+                                t("Code-selected universes (universe='code') are not supported in pure-tick mode; select explicit symbols, a list, or switch eventMode to 'bars'."),
+                                details={"code": "code_universe_unsupported_in_tick_mode"},
+                            )
+                        if analysis:
+                            shutil.copyfile(folder / "membership.npz", work / "membership.npz")
+                        else:
+                            write_json_atomic(work / "request.json", {**request, "select": True})
+                            await _launch(work, executable, call, ml_extras_paths=ml_extras_paths)
+                            (work / "response.json").unlink()
+                            if source_identity(work / "source") != run["sourceIdentity"]:
+                                raise ContractError("conflict", t("The project changed while reading."))
+                            shutil.copyfile(work / "membership.npz", folder / "membership.npz")
+                    elif run["dataRequest"].get("universe") == "code":
+                        raise ContractError("conflict", t("The frozen input manifest failed verification."))
+                    write_json_atomic(work / "request.json", {**request, "select": False})
+                    result = await _launch(work, executable, call, ml_extras_paths=ml_extras_paths)
+                finally:
+                    if not had_tracked_extras:
+                        self.active_ml_extras.pop(key, None)
+                    if not had_tracked_run:
+                        self.active_runs.pop(key, None)
                 if not analysis:
                     self.store.update(run["id"], stage="writing")
                 output = work / "outputs" / run["id"]

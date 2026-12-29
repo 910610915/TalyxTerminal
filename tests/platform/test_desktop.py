@@ -1,7 +1,5 @@
-"""The desktop app on the new platform: it runs the Host with ``--desktop`` and talks to it as a window does.
-
-Quitting lists what would stop (every open workspace with its running work, from public platform actions) and then
-closes the Host's standard input, which stops the Host the way Ctrl+C does."""
+"""The desktop Host contract: ``python -m host --desktop`` communicates over ``/ws/bridge`` and exits cleanly when
+its standard input closes, and the Electron desktop shell assets are present and valid."""
 
 from __future__ import annotations
 
@@ -17,10 +15,9 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from websockets.sync.client import connect
 
 from tests.platform.harness import REPO, free_port, prepare
-
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the desktop app is Windows only")
 
 HOST = """
 import sys
@@ -51,40 +48,66 @@ run(Host(HostConfig(data_dir=data, user_dir=data, port=port, ui_url="http://127.
 """
 
 
-def test_login_command_uses_the_declared_release_launcher_without_system_node(tmp_path, monkeypatch):
-    from host.desktop.settings import LoginStartup
-    from installer.launch import launch_arguments
-
-    program = tmp_path / "Program Files" / "TALYX"
-    scripts = program / ".venv" / "Scripts"
-    scripts.mkdir(parents=True)
-    pythonw = scripts / "pythonw.exe"
-    pythonw.touch()
-    launcher = program / "launch.py"
-    launcher.touch()
-    data = tmp_path / "User Data"
-    monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setenv("TALYX_RELEASE_LAUNCHER", str(launcher))
-    monkeypatch.setenv("TALYX_DATA_DIR", str(tmp_path / "other"))
-
-    args = ["--start-in-tray", "--data-root", str(data)]
-    assert LoginStartup(data).command() == subprocess.list2cmdline([pythonw, "-B", "-X", "utf8", launcher, *args])
-    assert launch_arguments(args) == (data, ["--start-in-tray"])
-    assert launch_arguments(["--uninstall"]) == (tmp_path / "other", ["--uninstall"])
+class _BridgeError(RuntimeError):
+    def __init__(self, err: dict):
+        super().__init__(err.get("message") or err.get("code"))
+        self.code = err.get("code")
 
 
-def test_source_login_command_keeps_the_development_entry_and_node(tmp_path, monkeypatch):
-    from host.desktop.settings import LoginStartup
+class _DesktopTestBridge:
+    """Minimal authenticated `/ws/bridge` client mimicking the Electron main process for Host integration tests."""
 
-    monkeypatch.delenv("TALYX_RELEASE_LAUNCHER", raising=False)
-    node = tmp_path / "node.exe"
-    node.touch()
-    monkeypatch.setenv("PATH", str(tmp_path))
-    assert LoginStartup(tmp_path).command() == subprocess.list2cmdline([
-        Path(sys.executable).with_name("pythonw.exe"), "-B", REPO / "host/desktop/login.py",
-        "--start-in-tray", "--data-root", tmp_path, "--node", node,
-    ])
+    def __init__(self, url: str, data_root: Path):
+        instance = json.loads((data_root / "host" / "instance.json").read_bytes())
+        self._cm = connect(
+            url,
+            additional_headers={"Authorization": f"Bearer {instance['desktopToken']}"},
+            proxy=None,
+            max_size=None,
+            compression=None,
+        )
+        self.sock = self._cm.__enter__()
+        welcome = json.loads(self.sock.recv(timeout=30).partition(b"\n")[0])
+        assert welcome.get("t") == "welcome", welcome
+        self._send({"t": "desktop_hello", "capabilities": ["toast", "capture", "activate"]})
+        self._next_id = 1
+
+    def _send(self, envelope: dict, body=None) -> None:
+        raw = json.dumps(envelope).encode("utf-8") + b"\n"
+        if body is not None:
+            raw += json.dumps(body).encode("utf-8")
+        self.sock.send(raw)
+
+    def call(self, capability: str, value: dict | None = None, timeout: float = 60.0):
+        req_id = f"t{self._next_id}"
+        self._next_id += 1
+        self._send({"t": "call", "id": req_id, "cap": capability}, {} if value is None else value)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = max(0.05, deadline - time.monotonic())
+            raw = self.sock.recv(timeout=remaining)
+            head, _, body = raw.partition(b"\n")
+            envelope = json.loads(head)
+            if envelope.get("id") != req_id:
+                continue
+            if envelope.get("t") == "error":
+                raise _BridgeError(envelope["err"])
+            if envelope.get("t") == "result":
+                return json.loads(body) if body else None
+
+    def close(self) -> None:
+        self._cm.__exit__(None, None, None)
+
+
+def test_desktop_assets_and_manifest_exist():
+    assets = REPO / "desktop" / "assets"
+    assert (assets / "talyx.ico").is_file()
+    assert (assets / "talyx.icns").is_file()
+    assert (assets / "tray-template.png").is_file()
+    assert (assets / "tray-template@2x.png").is_file()
+    assert (assets / "talyx.icns").read_bytes()[:4] == b"icns"
+    pkg = json.loads((REPO / "desktop" / "package.json").read_text(encoding="utf-8"))
+    assert pkg["main"] == "dist/main.cjs"
 
 
 def test_host_does_not_announce_the_desktop_url_if_listening_fails(tmp_path):
@@ -101,9 +124,6 @@ def test_host_does_not_announce_the_desktop_url_if_listening_fails(tmp_path):
 
 
 def test_quitting_lists_what_stops_then_stops_the_host(tmp_path):
-    from host.desktop.app import Desktop
-    from host.desktop.bridge import Bridge
-
     root = prepare(tmp_path / "modules", ("echo",))
     port = free_port()
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk"), str(root)])}
@@ -111,263 +131,31 @@ def test_quitting_lists_what_stops_then_stops_the_host(tmp_path):
                              str(port)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=env, cwd=REPO, text=True, encoding="utf8")
     try:
+        assert host.stdout is not None
         for line in host.stdout:
             if line.startswith("TALYX UI: "):
                 break
         else:
             raise AssertionError(f"The Host did not start: exit code {host.wait()}")
-        bridge = Bridge(f"ws://127.0.0.1:{port}/ws/bridge", tmp_path / "data")
+        bridge = _DesktopTestBridge(f"ws://127.0.0.1:{port}/ws/bridge", tmp_path / "data")
         try:
             deadline = time.monotonic() + 30
             while bridge.call("platform.modules.list")[0]["state"] != "ready":
                 assert time.monotonic() < deadline, "echo did not start"
                 time.sleep(0.1)
             opened = bridge.call("platform.workspace.open", {"name": "One"})
-            desktop = Desktop("http://127.0.0.1:1/", port, attach=True, data_root=tmp_path / "data")
-            desktop.bridge = bridge
-            preview = desktop.exit_preview()
-            assert [item["workspace"]["workspaceId"] for item in preview["workspaces"]] == [opened["workspaceId"]]
-            assert preview == {"workspaces": [{"workspace": opened, "activities": []}]}
+            workspaces = bridge.call("platform.workspace.list_open")
+            assert [item["workspaceId"] for item in workspaces] == [opened["workspaceId"]]
+            activities = bridge.call("platform.activity.list", {"workspaceId": opened["workspaceId"]})
+            assert activities["activities"] == []
         finally:
             bridge.close()
+        assert host.stdin is not None
         host.stdin.close()
         assert host.wait(timeout=60) == 0
     finally:
         if host.poll() is None:
             host.kill()
-
-
-def test_cancelling_an_inflight_power_request_still_allows_shutdown():
-    import asyncio
-    import threading
-
-    from host.desktop.settings import PowerRequest
-
-    async def scenario():
-        entered, release = threading.Event(), threading.Event()
-
-        def execute(flags):
-            entered.set()
-            return release.wait(3)
-
-        power = PowerRequest(execute)
-        setting = asyncio.create_task(power.set(True))
-        assert await asyncio.to_thread(entered.wait, 3)
-        setting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await setting
-        release.set()
-        await asyncio.wait_for(power.close(), 3)
-        assert not power.thread.is_alive()
-
-    asyncio.run(scenario())
-
-
-DPI_PROCESS_CHECK = """
-import ctypes
-from ctypes import wintypes
-from host.desktop.dpi import DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, enable_per_monitor_dpi
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
-user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-user32.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
-user32.SetProcessDPIAware.restype = wintypes.BOOL
-
-enable_per_monitor_dpi()
-enable_per_monitor_dpi()
-assert user32.AreDpiAwarenessContextsEqual(
-    user32.GetThreadDpiAwarenessContext(),
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-)
-user32.SetProcessDPIAware()
-assert user32.AreDpiAwarenessContextsEqual(
-    user32.GetThreadDpiAwarenessContext(),
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-)
-"""
-
-
-FRAME_DPI_CHECK = """
-import ctypes
-from ctypes import wintypes
-from host.desktop.app import MIN_SIZE
-from host.desktop.dpi import DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, enable_per_monitor_dpi
-from host.desktop.frame import (
-    Frame,
-    ICON_BIG,
-    ICON_SMALL,
-    MINMAXINFO,
-    WM_DPICHANGED,
-    WM_GETMINMAXINFO,
-    user32,
-)
-
-enable_per_monitor_dpi()
-user32.SetProcessDPIAware()
-
-probe = ctypes.WinDLL("user32", use_last_error=True)
-probe.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
-probe.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
-probe.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-probe.AreDpiAwarenessContextsEqual.restype = wintypes.BOOL
-probe.GetIconInfo.argtypes = [wintypes.HICON, ctypes.c_void_p]
-probe.GetIconInfo.restype = wintypes.BOOL
-gdi32 = ctypes.WinDLL("gdi32")
-gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-
-
-class ICONINFO(ctypes.Structure):
-    _fields_ = [
-        ("fIcon", wintypes.BOOL),
-        ("xHotspot", wintypes.DWORD),
-        ("yHotspot", wintypes.DWORD),
-        ("hbmMask", wintypes.HBITMAP),
-        ("hbmColor", wintypes.HBITMAP),
-    ]
-
-
-def icon_is_live(handle):
-    info = ICONINFO()
-    ok = bool(probe.GetIconInfo(handle, ctypes.byref(info)))
-    if info.hbmMask:
-        gdi32.DeleteObject(info.hbmMask)
-    if info.hbmColor:
-        gdi32.DeleteObject(info.hbmColor)
-    return ok
-
-
-import clr
-clr.AddReference("System.Windows.Forms")
-clr.AddReference("System.Drawing")
-import System.Windows.Forms as WinForms
-from System.Drawing import Size
-
-
-def make_hidden_form(size, locked_min_size, frame_min_size):
-    form = WinForms.Form()
-    form.Size = Size(*size)
-    form.MinimumSize = Size(*locked_min_size)
-    form.ShowInTaskbar = False
-    form.Opacity = 0.0
-    hwnd = form.Handle.ToInt64()
-    assert probe.AreDpiAwarenessContextsEqual(
-        probe.GetWindowDpiAwarenessContext(hwnd),
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    )
-    form.MinimumSize = Size(0, 0)
-    return form, hwnd, Frame(hwnd, frame_min_size)
-
-
-def send_dpi_changed(hwnd, dpi, left, top, width, height):
-    rect = wintypes.RECT(left, top, left + width, top + height)
-    wparam = (dpi << 16) | dpi
-    return user32.SendMessageW(hwnd, WM_DPICHANGED, wparam, ctypes.addressof(rect))
-
-
-def min_track_size(hwnd):
-    info = MINMAXINFO()
-    user32.SendMessageW(hwnd, WM_GETMINMAXINFO, 0, ctypes.addressof(info))
-    return (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
-
-
-# 1) Scale up 96 -> 192, scale down 192 -> 96 (unclamped by MinimumSize), WM_GETMINMAXINFO scaling, icon cleanup
-form, hwnd, frame = make_hidden_form((1000, 650), (MIN_SIZE[0] * 2, MIN_SIZE[1] * 2), MIN_SIZE)
-try:
-    assert send_dpi_changed(hwnd, 96, 20, 20, 1000, 650) == 0
-    assert min_track_size(hwnd) == (960, 600)
-    icons_96 = dict(frame._icons)
-    assert icons_96[ICON_BIG] and icons_96[ICON_SMALL]
-    assert icon_is_live(icons_96[ICON_BIG]) and icon_is_live(icons_96[ICON_SMALL])
-
-    assert send_dpi_changed(hwnd, 144, 20, 20, 1500, 950) == 0
-    assert min_track_size(hwnd) == (1440, 900)
-    assert not icon_is_live(icons_96[ICON_BIG])
-    assert not icon_is_live(icons_96[ICON_SMALL])
-    icons_144 = dict(frame._icons)
-
-    assert send_dpi_changed(hwnd, 192, 0, 0, 1920, 1200) == 0
-    assert frame._window_size() == (1920, 1200)
-    assert min_track_size(hwnd) == (1920, 1200)
-    assert not icon_is_live(icons_144[ICON_BIG])
-    assert not icon_is_live(icons_144[ICON_SMALL])
-
-    assert send_dpi_changed(hwnd, 96, 20, 20, 1000, 650) == 0
-    assert frame._window_size() == (1000, 650)
-    assert min_track_size(hwnd) == (960, 600)
-
-    icons_before_destroy = dict(frame._icons)
-finally:
-    form.Close()
-    form.Dispose()
-    WinForms.Application.DoEvents()
-
-assert frame._icons == {}
-assert not icon_is_live(icons_before_destroy[ICON_BIG])
-assert not icon_is_live(icons_before_destroy[ICON_SMALL])
-
-# 2) Maximize at 192 DPI -> WM_DPICHANGED to 96 DPI stays maximized -> Restore scales proportionally
-form2, hwnd2, frame2 = make_hidden_form((600, 350), (960, 600), (480, 300))
-try:
-    assert send_dpi_changed(hwnd2, 192, 40, 40, 1200, 700) == 0
-    assert frame2._window_size() == (1200, 700)
-    form2.Show()
-    WinForms.Application.DoEvents()
-    form2.WindowState = WinForms.FormWindowState.Maximized
-    WinForms.Application.DoEvents()
-    assert frame2.maximized()
-
-    assert send_dpi_changed(hwnd2, 96, 0, 0, 1920, 1080) == 0
-    WinForms.Application.DoEvents()
-    assert frame2.maximized()
-    assert frame2._dpi == 96
-
-    form2.WindowState = WinForms.FormWindowState.Normal
-    WinForms.Application.DoEvents()
-    assert not frame2.maximized()
-    assert frame2._window_size() == (600, 350)
-
-    # Same-DPI maximize -> restore preserves height without WinForms caption growth
-    form2.WindowState = WinForms.FormWindowState.Maximized
-    WinForms.Application.DoEvents()
-    assert frame2.maximized()
-    form2.WindowState = WinForms.FormWindowState.Normal
-    WinForms.Application.DoEvents()
-    assert not frame2.maximized()
-    assert frame2._window_size() == (600, 350)
-finally:
-    form2.Close()
-    form2.Dispose()
-    WinForms.Application.DoEvents()
-"""
-
-
-def test_enable_per_monitor_dpi_persists_past_legacy_set_process_dpi_aware():
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk")])}
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", "-c", DPI_PROCESS_CHECK],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf8",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_frame_handles_per_monitor_dpi_changes_without_leaking_icons():
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk")])}
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", "-c", FRAME_DPI_CHECK],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf8",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
 
 
 def _build_local_wheel(folder: Path, package: str, value: int) -> Path:
@@ -405,6 +193,7 @@ def _stripped_windows_path(tmp_path: Path) -> str:
     return os.pathsep.join(entries)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows stripped PATH packaged lifecycle check")
 def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(tmp_path):
     """Issue #19 regression gate: under --desktop (stdin=PIPE, stop_on_stdin_close=True), without web/node_modules
     and with global PATH stripped:
@@ -412,8 +201,6 @@ def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(
     2) official module disable returns permission_denied;
     3) generate_contract + install + reload of a no-contract third-party module with a local wheel succeeds;
     4) closing stdin stops the Host with exit code 0."""
-    from host.desktop.bridge import Bridge, BridgeError
-
     platform_root = tmp_path / "packaged_app"
     gen_dst = platform_root / "scripts" / "contracts" / "generate.py"
     gen_dst.parent.mkdir(parents=True)
@@ -470,6 +257,7 @@ def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(
         **os.environ,
         "PATH": clean_path,
         "PYTHONPATH": os.pathsep.join([str(REPO), str(REPO / "sdk"), str(official_root)]),
+        "TALYX_PACKAGED_INSTALL": "1",
     }
     env.pop("TALYX_RELEASE_LAUNCHER", None)
     host = subprocess.Popen(
@@ -494,7 +282,7 @@ def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(
         encoding="utf8",
     )
 
-    def _wait_ready(bridge: Bridge, module_id: str, timeout: float = 90.0) -> dict:
+    def _wait_ready(bridge: _DesktopTestBridge, module_id: str, timeout: float = 90.0) -> dict:
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
@@ -528,22 +316,19 @@ def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(
         assert ready_event.wait(timeout=60), f"The Host did not start in time:\n{''.join(output_lines[-40:])}"
         if not any(line.startswith("TALYX UI: ") for line in output_lines):
             raise AssertionError(f"The Host did not start (exit {host.wait(timeout=10)}):\n{''.join(output_lines[-40:])}")
-        bridge = Bridge(f"ws://127.0.0.1:{port}/ws/bridge", data_dir)
+        bridge = _DesktopTestBridge(f"ws://127.0.0.1:{port}/ws/bridge", data_dir)
         try:
-            # 1. Official module reload succeeds without web/node_modules and without stdin deadlock
             echo_before = _wait_ready(bridge, "echo", timeout=30.0)
             bridge.call("platform.modules.reload", {"id": "echo"}, timeout=60)
             echo_after = _wait_ready(bridge, "echo", timeout=30.0)
             assert echo_after["pid"] and echo_after["pid"] != echo_before["pid"]
 
-            # 2. Official module disable returns permission_denied
-            with pytest.raises(BridgeError) as denied:
+            with pytest.raises(_BridgeError) as denied:
                 bridge.call("platform.modules.disable", {"id": "echo"}, timeout=30)
             assert denied.value.code == "permission_denied"
             echo_still = _wait_ready(bridge, "echo", timeout=10.0)
             assert echo_still["enabled"] is True
 
-            # 3. generate_contract + install + reload of no-contract third-party module with local wheel
             generated = bridge.call("platform.modules.generate_contract", {"path": str(gen_dir)}, timeout=120)
             assert generated["moduleId"] == "desk_gen" and generated["actions"] == 1
             assert (gen_dir / "public" / "contract.json").is_file()
@@ -560,7 +345,6 @@ def test_desktop_packaged_install_lifecycle_without_node_modules_or_global_path(
             assert info_2["value"] == 77 and info_2["pid"] == ext_after["pid"]
         finally:
             bridge.close()
-        # 4. Closing stdin exits cleanly with code 0
         assert host.stdin is not None
         host.stdin.close()
         assert host.wait(timeout=60) == 0

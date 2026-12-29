@@ -6,17 +6,43 @@ use crate::bar_data::BarMatrixData;
 use crate::engine::SimulationCore;
 use crate::ledger::{PortfolioLedger, QuoteVal};
 use crate::matcher::PricePointMatcher;
+use crate::rules::supports_funding;
 use crate::types::{
-    IntrabarMode, MarketKind, OrderRequest, OrderSide, OrderType, PositionMode, PositionSide,
-    TriggerBasis,
+    CapitalModel, IntrabarMode, MarketKind, OrderRequest, OrderSide, OrderType, PositionMode,
+    PositionSide, TriggerBasis,
 };
 
 impl SimulationCore {
+    /// True only when cash is non-negative and EVERY active position is a fully-paid cash long
+    /// (`CapitalModel::Cash` with `qty > 0.0`), guaranteeing intraday equity can never hit `<= 0`.
+    #[inline]
+    pub(super) fn all_active_positions_fully_paid_cash_long(&self) -> bool {
+        self.ledger.cash >= 0.0
+            && self.ledger.active_indices.iter().all(|&idx| {
+                let p = &self.ledger.positions[idx];
+                p.qty > 0.0 && self.ledger.capital_models[p.symbol_idx] == CapitalModel::Cash
+            })
+    }
+
     fn intraday_ohlc(&mut self, data: &BarMatrixData, bar: usize) -> Result<(), String> {
         self.intraday_ohlc_for_symbols(data, bar, None, true)
     }
 
     fn intraday_ohlc_for_symbols(
+        &mut self,
+        data: &BarMatrixData,
+        bar: usize,
+        sym_filter: Option<&[bool]>,
+        expire_ioc: bool,
+    ) -> Result<(), String> {
+        let prev_coarse = self.in_coarse_ohlc;
+        self.in_coarse_ohlc = true;
+        let res = self.intraday_ohlc_for_symbols_inner(data, bar, sym_filter, expire_ioc);
+        self.in_coarse_ohlc = prev_coarse;
+        res
+    }
+
+    fn intraday_ohlc_for_symbols_inner(
         &mut self,
         data: &BarMatrixData,
         bar: usize,
@@ -45,7 +71,10 @@ impl SimulationCore {
         if active.is_empty() {
             return Ok(());
         }
-        if !has_eligible_orders && !self.liquidation_possible && self.ledger.cash >= 0.0 {
+        if !has_eligible_orders
+            && !self.liquidation_possible
+            && self.all_active_positions_fully_paid_cash_long()
+        {
             for &idx in &self.ledger.active_indices {
                 let s = self.ledger.positions[idx].symbol_idx;
                 if sym_filter.is_none_or(|mask| mask[s]) && data.is_valid(bar, s) {
@@ -60,6 +89,7 @@ impl SimulationCore {
 
         let n_syms = data.n_syms;
         let mut directions = vec![0.0; n_syms];
+        let mut started_sides = vec![(false, false); n_syms];
         for &s in &active {
             let mut has_long = false;
             let mut has_short = false;
@@ -75,6 +105,7 @@ impl SimulationCore {
                     }
                 }
             }
+            started_sides[s] = (has_long, has_short);
             if has_long && has_short {
                 self.venue.assumptions.hedged_ohlc_ambiguity += 1;
                 if net.abs() <= 1e-12 && data.is_valid(bar, s) {
@@ -191,6 +222,7 @@ impl SimulationCore {
                 index_path.as_deref(),
                 leg,
                 false,
+                Some(&started_sides),
                 None,
                 &mut raw,
                 &mut marks,
@@ -232,6 +264,9 @@ impl SimulationCore {
         if sub_events.is_empty() {
             self.settle_mid_bar_funding(data, bar)?;
             self.event_ns = close_ns;
+            if self.venue.has_in_flight() {
+                self.drain_in_flight_commands(false)?;
+            }
             if self.ledger.bankrupt
                 || (!self.ledger.has_positions && !self.venue.has_open_book())
             {
@@ -240,30 +275,6 @@ impl SimulationCore {
             return self.intraday_ohlc(data, bar);
         }
         sub_events.sort_by_key(|e| (e.0, e.1));
-
-        let map_sub_basis = |pts: [f64; 4],
-                             r_lo: f64,
-                             r_hi: f64,
-                             b_op: f64,
-                             b_lo: f64,
-                             b_hi: f64,
-                             b_cl: f64|
-         -> [f64; 4] {
-            let span = r_hi - r_lo;
-            if span > 1e-12 && b_hi >= b_lo && b_lo.is_finite() && b_hi.is_finite() {
-                let scale = (b_hi - b_lo) / span;
-                [
-                    (b_lo + (pts[0] - r_lo) * scale).clamp(b_lo, b_hi),
-                    (b_lo + (pts[1] - r_lo) * scale).clamp(b_lo, b_hi),
-                    (b_lo + (pts[2] - r_lo) * scale).clamp(b_lo, b_hi),
-                    (b_lo + (pts[3] - r_lo) * scale).clamp(b_lo, b_hi),
-                ]
-            } else if pts[1] > pts[2] {
-                [b_op, b_hi, b_lo, b_cl]
-            } else {
-                [b_op, b_lo, b_hi, b_cl]
-            }
-        };
 
         let loop_res: Result<bool, String> = (|| {
             for (_, s, sb) in sub_events {
@@ -275,15 +286,41 @@ impl SimulationCore {
                 if self.ledger.bankrupt {
                     break;
                 }
-                if !self.ledger.has_positions && !self.venue.has_open_book() {
+                if !self.ledger.has_positions
+                    && !self.venue.has_open_book()
+                    && !self.venue.has_in_flight()
+                {
                     if sb.close.is_finite() && sb.close > 0.0 {
                         self.event_quotes[s] = QuoteVal::from_single(sb.close);
                         self.live_last[s] = sb.close;
                         self.live_bids[s] = sb.close;
                         self.live_asks[s] = sb.close;
                     }
+                    if sb.mark_close.is_finite() && sb.mark_close > 0.0 {
+                        self.live_mark[s] = sb.mark_close;
+                    }
+                    if sb.index_close.is_finite() && sb.index_close > 0.0 {
+                        self.live_index[s] = sb.index_close;
+                    }
                     continue;
                 }
+                if sb.open.is_finite() && sb.open > 0.0 {
+                    self.event_quotes[s] = QuoteVal::from_single(sb.open);
+                    self.live_last[s] = sb.open;
+                    self.live_bids[s] = sb.open;
+                    self.live_asks[s] = sb.open;
+                }
+                if sb.mark_open.is_finite() && sb.mark_open > 0.0 {
+                    self.live_mark[s] = sb.mark_open;
+                }
+                if sb.index_open.is_finite() && sb.index_open > 0.0 {
+                    self.live_index[s] = sb.index_open;
+                }
+                self.event_ns = sb.open_time_ns;
+                if self.venue.has_in_flight() {
+                    self.drain_in_flight_commands(false)?;
+                }
+
                 let mut has_long = false;
                 let mut has_short = false;
                 for &idx in &self.ledger.active_indices {
@@ -305,80 +342,65 @@ impl SimulationCore {
                 } else {
                     [sb.open, sb.low, sb.high, sb.close]
                 };
-                self.event_ns = sb.open_time_ns;
-                if self.venue.has_in_flight() {
-                    self.drain_in_flight_commands(true)?;
-                }
 
                 let mut sub_path = vec![[0.0; 4]; n_syms];
                 sub_path[s] = pts;
 
-                let need_mark_s = self.use_mark_by_sym[s]
-                    || self
-                        .venue
-                        .open_orders_slice()
-                        .iter()
-                        .any(|o| o.symbol_idx == s && o.trigger_basis == TriggerBasis::Mark);
-                let sub_mark_path = if need_mark_s && data.is_valid(bar, s) {
-                    let (m_op, m_lo, m_hi, m_cl) =
-                        PricePointMatcher::basis_ohlc(self, data, bar, s, TriggerBasis::Mark)?;
-                    if m_op.is_finite()
-                        && m_lo.is_finite()
-                        && m_hi.is_finite()
-                        && m_cl.is_finite()
-                        && m_op > 0.0
-                        && m_lo > 0.0
-                        && m_hi > 0.0
-                        && m_cl > 0.0
+                let is_perp_s = supports_funding(self.ledger.specs[s].market);
+                let need_mark_s = is_perp_s
+                    && ((self.liquidation_possible && self.use_mark_by_sym[s])
+                        || self.venue.has_order_with_basis(s, TriggerBasis::Mark));
+                let sub_mark_path = if need_mark_s {
+                    if sb.mark_open.is_finite()
+                        && sb.mark_low.is_finite()
+                        && sb.mark_high.is_finite()
+                        && sb.mark_close.is_finite()
+                        && sb.mark_open > 0.0
+                        && sb.mark_low > 0.0
+                        && sb.mark_high > 0.0
+                        && sb.mark_close > 0.0
                     {
                         let mut mp = vec![[0.0; 4]; n_syms];
-                        mp[s] = map_sub_basis(
-                            pts,
-                            data.raw_low_at(bar, s),
-                            data.raw_high_at(bar, s),
-                            m_op,
-                            m_lo,
-                            m_hi,
-                            m_cl,
-                        );
+                        mp[s] = if net_q < 0.0 {
+                            [sb.mark_open, sb.mark_high, sb.mark_low, sb.mark_close]
+                        } else {
+                            [sb.mark_open, sb.mark_low, sb.mark_high, sb.mark_close]
+                        };
                         Some(mp)
                     } else {
-                        None
+                        return Err(format!(
+                            "{}: missing real sub-bar mark prices for magnifier mode; switch stopTrigger to 'last' or use intrabar='tick'",
+                            self.ledger.specs[s].symbol
+                        ));
                     }
                 } else {
                     None
                 };
 
-                let need_index_s = self
-                    .venue
-                    .open_orders_slice()
-                    .iter()
-                    .any(|o| o.symbol_idx == s && o.trigger_basis == TriggerBasis::Index);
-                let sub_index_path = if need_index_s && data.is_valid(bar, s) {
-                    let (i_op, i_lo, i_hi, i_cl) =
-                        PricePointMatcher::basis_ohlc(self, data, bar, s, TriggerBasis::Index)?;
-                    if i_op.is_finite()
-                        && i_lo.is_finite()
-                        && i_hi.is_finite()
-                        && i_cl.is_finite()
-                        && i_op > 0.0
-                        && i_lo > 0.0
-                        && i_hi > 0.0
-                        && i_cl > 0.0
+                let need_index_s =
+                    is_perp_s && self.venue.has_order_with_basis(s, TriggerBasis::Index);
+                let sub_index_path = if need_index_s {
+                    if sb.index_open.is_finite()
+                        && sb.index_low.is_finite()
+                        && sb.index_high.is_finite()
+                        && sb.index_close.is_finite()
+                        && sb.index_open > 0.0
+                        && sb.index_low > 0.0
+                        && sb.index_high > 0.0
+                        && sb.index_close > 0.0
                     {
                         let mut ip = vec![[0.0; 4]; n_syms];
-                        ip[s] = map_sub_basis(
-                            pts,
-                            data.raw_low_at(bar, s),
-                            data.raw_high_at(bar, s),
-                            i_op,
-                            i_lo,
-                            i_hi,
-                            i_cl,
-                        );
+                        ip[s] = if net_q < 0.0 {
+                            [sb.index_open, sb.index_high, sb.index_low, sb.index_close]
+                        } else {
+                            [sb.index_open, sb.index_low, sb.index_high, sb.index_close]
+                        };
                         Some(ip)
                     } else {
-                        None
+                        return Err(format!(
+                            "{}: missing real sub-bar index prices for magnifier mode; switch stopTrigger to 'last' or use intrabar='tick'",
+                            self.ledger.specs[s].symbol
+                        ));
                     }
                 } else {
                     None
@@ -386,6 +408,14 @@ impl SimulationCore {
 
                 let mut raw = self.event_quotes.clone();
                 let mut marks = raw.clone();
+                for k in 0..n_syms {
+                    if self.use_mark_by_sym[k]
+                        && self.live_mark[k].is_finite()
+                        && self.live_mark[k] > 0.0
+                    {
+                        marks[k] = QuoteVal::from_single(self.live_mark[k]);
+                    }
+                }
                 if let Some(ref mp) = sub_mark_path {
                     if self.use_mark_by_sym[s] {
                         marks[s] = QuoteVal::from_single(mp[s][0]);
@@ -405,6 +435,9 @@ impl SimulationCore {
                     } else {
                         sb.close_time_ns
                     };
+                    if leg == 1 && self.venue.has_in_flight() {
+                        self.drain_in_flight_commands_for_symbol(s, false)?;
+                    }
                     let liquidated = PricePointMatcher::advance_price_segment(
                         self,
                         data,
@@ -415,6 +448,7 @@ impl SimulationCore {
                         sub_index_path.as_deref(),
                         leg,
                         true,
+                        None,
                         Some(&mut sub_filled),
                         &mut raw,
                         &mut marks,
@@ -428,6 +462,12 @@ impl SimulationCore {
                     self.live_last[s] = sb.close;
                     self.live_bids[s] = sb.close;
                     self.live_asks[s] = sb.close;
+                }
+                if sb.mark_close.is_finite() && sb.mark_close > 0.0 {
+                    self.live_mark[s] = sb.mark_close;
+                }
+                if sb.index_close.is_finite() && sb.index_close > 0.0 {
+                    self.live_index[s] = sb.index_close;
                 }
             }
             Ok(false)
@@ -590,12 +630,19 @@ impl SimulationCore {
                 }
             }
             if !ready.is_empty() {
-                self.close_all_for_liquidation(Some(data), bar as i64, &ready, 1, None)?;
+                self.close_all_for_liquidation(Some(data), bar as i64, &ready, 1, None, true)?;
                 for &(s, _) in &ready {
-                    self.pending_liquidation_syms.remove(&s);
+                    let has_any = self
+                        .ledger
+                        .positions
+                        .iter()
+                        .any(|p| p.symbol_idx == s && p.qty != 0.0);
+                    if !has_any {
+                        self.pending_liquidation_syms.remove(&s);
+                    }
                 }
+                let eq_now = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
                 if self.pending_liquidation_syms.is_empty() {
-                    let eq_now = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
                     if eq_now <= 0.0 || (!self.ledger.has_positions && self.ledger.cash <= 0.0) {
                         let deficit = if !self.ledger.has_positions {
                             self.ledger.cash
@@ -604,6 +651,8 @@ impl SimulationCore {
                         };
                         self.trigger_bankruptcy(Some(data), bar as i64, deficit, 1)?;
                     }
+                } else if eq_now <= 0.0 {
+                    self.trigger_bankruptcy(Some(data), bar as i64, eq_now, 1)?;
                 }
             }
         }
@@ -617,8 +666,10 @@ impl SimulationCore {
             return Ok(());
         }
 
-        // 1b. Opening margin check
-        if self.ledger.has_positions && self.liquidation_possible {
+        // 1b. Opening margin / bankruptcy check
+        if self.ledger.has_positions
+            && (self.liquidation_possible || !self.all_active_positions_fully_paid_cash_long())
+        {
             let raw_open_q = self.event_quotes.clone();
             if let Some(ref mo) = data.mark_open {
                 let mark_open_q: Vec<QuoteVal> = (0..n_syms)
@@ -712,7 +763,10 @@ impl SimulationCore {
             return Ok(());
         }
 
-        if !self.venue.has_open_book() && !self.liquidation_possible && self.ledger.cash >= 0.0 {
+        if !self.venue.has_open_book()
+            && !self.liquidation_possible
+            && self.all_active_positions_fully_paid_cash_long()
+        {
             if !self.config.lightweight {
                 for &idx in &self.ledger.active_indices {
                     let s = self.ledger.positions[idx].symbol_idx;
@@ -812,6 +866,46 @@ impl SimulationCore {
         }
         if self.venue.has_queued_close() || (!intrabar_tick && self.volume_caps) {
             PricePointMatcher::match_queued_bar(self, data, bar, 3)?;
+        }
+
+        // Retry deferred liquidations (e.g. limit-down opened off limit by close)
+        if !self.pending_liquidation_syms.is_empty() && !self.ledger.bankrupt {
+            let mut ready_close: Vec<(usize, f64)> = Vec::new();
+            let pending: Vec<usize> = self.pending_liquidation_syms.iter().copied().collect();
+            for s in pending {
+                let has_any = self
+                    .ledger
+                    .positions
+                    .iter()
+                    .any(|p| p.symbol_idx == s && p.qty != 0.0);
+                if !has_any {
+                    self.pending_liquidation_syms.remove(&s);
+                    continue;
+                }
+                if data.is_valid(bar, s) {
+                    ready_close.push((s, data.raw_close_at(bar, s)));
+                }
+            }
+            if !ready_close.is_empty() {
+                self.close_all_for_liquidation(
+                    Some(data),
+                    bar as i64,
+                    &ready_close,
+                    3,
+                    None,
+                    true,
+                )?;
+                for &(s, _) in &ready_close {
+                    let has_any = self
+                        .ledger
+                        .positions
+                        .iter()
+                        .any(|p| p.symbol_idx == s && p.qty != 0.0);
+                    if !has_any {
+                        self.pending_liquidation_syms.remove(&s);
+                    }
+                }
+            }
         }
 
         // 3c. Delisting forced close

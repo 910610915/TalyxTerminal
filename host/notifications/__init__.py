@@ -1,4 +1,4 @@
-"""Notifications: outbound push channels with durable, idempotent deliveries, and Windows desktop toasts."""
+"""Notifications: outbound push channels with durable, idempotent deliveries, and desktop toasts."""
 
 from __future__ import annotations
 

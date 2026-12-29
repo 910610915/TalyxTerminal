@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -30,8 +30,18 @@ from .catalog import (
     QUARTERLY_STALE_PERIOD_NS,
 )
 
-# Each fact row tuple is: (known_at_ns, period_end_ns, revision, value)
-FactRow = tuple[int, int, int, float]
+# Each fact row tuple is: (known_at_ns, period_end_ns, revision, value[, period_kind])
+FactRow = tuple[int, int, int, float] | tuple[int, int, int, float, str]
+
+ANNUAL_PERIOD_GAP_DAYS = 300.0
+QUARTERLY_PERIOD_GAP_MAX_DAYS = 150.0
+_QUARTERLY_PERIOD_KINDS = frozenset({"FQ", "MRQ", "Q1", "Q2", "Q3", "Q4"})
+
+
+class AnnualMetricRows(tuple):
+    """Picklable tuple of ``FactRow`` tagged as annual-cadence at the individual metric level."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,11 +172,91 @@ def is_stale(
     return cutoff_ns > stale_cutoff_ns(known_at_ns, period_end_ns, reporting_cadence)
 
 
+def _row_period_kind(row: FactRow) -> str:
+    if len(row) >= 5 and row[4]:
+        return str(row[4]).strip().upper()
+    return ""
+
+
+def _period_gap_stats_days(rows: Iterable[FactRow]) -> tuple[float, float] | None:
+    """Return ``(median_gap_days, min_gap_days)`` across consecutive distinct ``periodEnd`` timestamps."""
+    distinct_ends = sorted({int(row[1]) for row in rows})
+    if len(distinct_ends) < 2:
+        return None
+    gaps = sorted((distinct_ends[i] - distinct_ends[i - 1]) / float(DAY_NS) for i in range(1, len(distinct_ends)))
+    mid = len(gaps) // 2
+    median_gap = gaps[mid] if len(gaps) % 2 == 1 else 0.5 * (gaps[mid - 1] + gaps[mid])
+    return median_gap, gaps[0]
+
+
+def _median_period_gap_days(rows: Iterable[FactRow]) -> float | None:
+    stats = _period_gap_stats_days(rows)
+    return stats[0] if stats is not None else None
+
+
+def symbol_has_quarterly_disclosures(
+    facts_by_metric: Mapping[str, Iterable[FactRow]],
+    *,
+    exclude_metric: str | None = None,
+) -> bool:
+    """Return True when another stored metric on the same symbol exhibits quarterly disclosure cadence."""
+    for metric, rows in facts_by_metric.items():
+        if exclude_metric is not None and metric == exclude_metric:
+            continue
+        row_tuple = rows if isinstance(rows, tuple) else tuple(rows)
+        if not row_tuple:
+            continue
+        if any(_row_period_kind(r) in _QUARTERLY_PERIOD_KINDS for r in row_tuple):
+            return True
+        gap = _median_period_gap_days(row_tuple)
+        if gap is not None and gap < QUARTERLY_PERIOD_GAP_MAX_DAYS:
+            return True
+    return False
+
+
+def resolve_metric_cadence(
+    rows: Iterable[FactRow],
+    *,
+    reporting_cadence: str = "quarterly",
+    has_quarterly_peers: bool = False,
+) -> str:
+    """Determine metric-level stale-decay cadence ('annual' vs 'quarterly').
+
+    Uses the annual window (400/510d) when:
+    (a) instrument ``reporting_cadence == "annual"``, OR
+    (b) every record for this metric carries ``periodKind == "FY"`` (or pre-tagged ``AnnualMetricRows``), OR
+    (c) no record carries an explicit quarterly ``periodKind``, no consecutive ``periodEnd`` step is
+        quarterly (< 150d), consecutive distinct ``periodEnd`` median gap >= 300 days, AND other stored
+        metrics on the same symbol have quarterly disclosures (proving the issuer is actively filing
+        quarterly and only this metric is reported annually, rather than being genuinely overdue).
+    """
+    if reporting_cadence == "annual":
+        return "annual"
+    if isinstance(rows, AnnualMetricRows):
+        return "annual"
+    row_tuple = rows if isinstance(rows, tuple) else tuple(rows)
+    if not row_tuple:
+        return "quarterly"
+    kinds = [_row_period_kind(r) for r in row_tuple]
+    if kinds and all(k == "FY" for k in kinds):
+        return "annual"
+    if any(k in _QUARTERLY_PERIOD_KINDS for k in kinds):
+        return "quarterly"
+    if has_quarterly_peers:
+        gap_stats = _period_gap_stats_days(row_tuple)
+        if gap_stats is not None:
+            median_gap, min_gap = gap_stats
+            if median_gap >= ANNUAL_PERIOD_GAP_DAYS and min_gap >= QUARTERLY_PERIOD_GAP_MAX_DAYS:
+                return "annual"
+    return "quarterly"
+
+
 def compile_pit_fact_schedule(
     rows: Iterable[FactRow],
     reporting_cadence: str = "quarterly",
     *,
     presorted: bool = False,
+    has_quarterly_peers: bool = False,
 ) -> PitFactSchedule:
     """Compile sorted ``FactRow`` tuples into a minimal piecewise-constant PIT schedule.
 
@@ -174,6 +264,7 @@ def compile_pit_fact_schedule(
     ``(periodEnd, knownAt, revision)``) and stale-decay boundaries across cursor, bar view,
     and vectorized panel alignment.
     """
+    is_annual_tagged = isinstance(rows, AnnualMetricRows)
     ordered = rows if isinstance(rows, tuple) else tuple(rows)
     n = len(ordered)
     if n == 0:
@@ -190,10 +281,16 @@ def compile_pit_fact_schedule(
                 break
             prev_k = cur_k_chk
         if needs_sort:
-            ordered = tuple(sorted(ordered, key=lambda r: (r[0], r[1], r[2])))
+            sorted_rows = tuple(sorted(ordered, key=lambda r: (r[0], r[1], r[2])))
+            ordered = AnnualMetricRows(sorted_rows) if is_annual_tagged else sorted_rows
 
-    known_lim = ANNUAL_STALE_KNOWN_NS if reporting_cadence == "annual" else QUARTERLY_STALE_KNOWN_NS
-    period_lim = ANNUAL_STALE_PERIOD_NS if reporting_cadence == "annual" else QUARTERLY_STALE_PERIOD_NS
+    eff_cadence = resolve_metric_cadence(
+        ordered,
+        reporting_cadence=reporting_cadence,
+        has_quarterly_peers=has_quarterly_peers,
+    )
+    known_lim = ANNUAL_STALE_KNOWN_NS if eff_cadence == "annual" else QUARTERLY_STALE_KNOWN_NS
+    period_lim = ANNUAL_STALE_PERIOD_NS if eff_cadence == "annual" else QUARTERLY_STALE_PERIOD_NS
     isfinite = math.isfinite
 
     starts: list[int] = []
@@ -211,7 +308,8 @@ def compile_pit_fact_schedule(
         cur_k = ordered[idx][0]
         changed = False
         while idx < n and ordered[idx][0] == cur_k:
-            k_at, p_end, rev, val = ordered[idx]
+            row = ordered[idx]
+            k_at, p_end, rev, val = row[0], row[1], row[2], row[3]
             if not has_best or (
                 p_end > best_p_end
                 or (p_end == best_p_end and (k_at > best_k_at or (k_at == best_k_at and rev > best_rev)))

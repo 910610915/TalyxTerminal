@@ -9,7 +9,7 @@ import { useMemo, useState } from "react";
 import { TxKeyNumbers, TxSegmented, txDelta, type TxKeyNumber } from "@talyx/sdk";
 import { TxRegionHead } from "../ui";
 import { Plot, type PlotPoint } from "../chart/Plot";
-import { nf, pc, pct, pp, sgn } from "../shared/format";
+import { nf, pc, pct, pp, sgn, toneClass } from "../shared/format";
 import { ThisPeriod } from "./ThisPeriod";
 import {
   allocationNotices,
@@ -196,6 +196,30 @@ export function AllocationWork({
             {metrics.cashWeight != null && Math.abs(metrics.cashWeight) > 1e-4 && (
               <span className="fx-t3">
                 {t("Cash")}: <b className="fx-num">{pct(metrics.cashWeight, 1)}</b> ({cashRateLabel(metrics.cashRateBasis)})
+              </span>
+            )}
+            {metrics.borrowCostTotal != null && (
+              <span className="fx-t3">
+                {t("Short borrow cost")}:{" "}
+                <b className={`fx-num ${metrics.borrowCostTotal > 0 ? "tx-down" : ""}`}>
+                  {metrics.borrowCostTotal > 0 ? pc(-metrics.borrowCostTotal, 2) : "0.00%"}
+                </b>
+              </span>
+            )}
+            {metrics.marginInterestTotal != null && (
+              <span className="fx-t3">
+                {t("Margin interest")}:{" "}
+                <b className={`fx-num ${metrics.marginInterestTotal > 0 ? "tx-down" : ""}`}>
+                  {metrics.marginInterestTotal > 0 ? pc(-metrics.marginInterestTotal, 2) : "0.00%"}
+                </b>
+              </span>
+            )}
+            {metrics.fundingPnlTotal != null && (
+              <span className="fx-t3">
+                {t("Perpetual funding")}:{" "}
+                <b className={`fx-num ${toneClass(metrics.fundingPnlTotal) ?? ""}`}>
+                  {pc(metrics.fundingPnlTotal, 2)}
+                </b>
               </span>
             )}
             {lhText && (

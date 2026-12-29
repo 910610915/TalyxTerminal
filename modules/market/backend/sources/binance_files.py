@@ -293,7 +293,23 @@ class BinanceFiles:
             row(swap, "funding_rate",
                 [("8h", "P90D", 100, {"archives": [archive("month", "2020-01-01", "P3D")]})],
                 live="realtime", delisted=True),
-            row(swap, "open_interest", [("5m", "P30D", 500, metrics)], live="realtime", delisted=True),
+            row(
+                swap,
+                "open_interest",
+                [
+                    ("5m", "P30D", 500, metrics),
+                    ("15m", "P29D", 500),
+                    ("30m", "P29D", 500),
+                    ("1h", "P29D", 500),
+                    ("2h", "P29D", 500),
+                    ("4h", "P29D", 500),
+                    ("6h", "P29D", 500),
+                    ("12h", "P29D", 500),
+                    ("1d", "P29D", 500),
+                ],
+                live="realtime",
+                delisted=True,
+            ),
             *[row(swap, kind, [("5m", "P30D", 500, metrics)], delisted=True) for kind in RATIOS]]
 
     async def history(self, target, kind: str, timeframe: str | None, basis: str, start: int, end: int,

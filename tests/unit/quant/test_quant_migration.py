@@ -128,6 +128,7 @@ def test_quant_migration_declaration_paths():
         "data/kernels",
         "data/handoff",
         "data/packages",
+        "data/ml-extras",
     )
 
 
@@ -162,7 +163,7 @@ def test_quant_inspect_and_export_with_and_without_library_snapshots(tmp_path: P
     (common_dir / "helpers.py").write_text("VALUE = 42\n", encoding="utf-8")
 
     # Caches that must stay excluded
-    for excluded in ("factor-data", "factor-engine", "kernels", "handoff", "packages"):
+    for excluded in ("factor-data", "factor-engine", "kernels", "handoff", "packages", "ml-extras"):
         (data_dir / excluded).mkdir()
         (data_dir / excluded / "cache.bin").write_bytes(b"z" * 2048)
 

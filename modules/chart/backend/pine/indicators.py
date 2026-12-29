@@ -21,6 +21,12 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import derived_value_instrument
 
+from ..derivatives import (
+    NativeDerivativeInstance,
+    NativeDerivativesManager,
+    derivative_reads_view,
+    is_native_derivative,
+)
 from ..derived import PRICE_SUFFIXES, PointsFeed, derived_of, parse_derived_suffix
 from ..derived_native import (
     NativeDerivedInstance,
@@ -101,9 +107,11 @@ class Catalog:
         raise ContractError("not_found", t("No indicator {id}", id=ref['id']))
 
     @staticmethod
-    def reads_view(definition: Definition) -> bool:
+    def reads_view(definition: Definition, params: dict | None = None) -> bool:
         """Whether the code reads the chart's visible range: it runs on charts only."""
-        if definition.digest.startswith(("native:", "derived:")):
+        if definition.digest.startswith("native:"):
+            return derivative_reads_view(definition, params)
+        if definition.digest.startswith("derived:"):
             return False
         return visible.uses(definition.digest, definition.path, definition.root)
 
@@ -142,8 +150,8 @@ class Catalog:
         return channels
 
     # Built-in Pine scripts superseded by native backend implementations stay resolvable by id
-    # for saved charts, but are hidden from catalog listings to avoid duplicate entries (e.g. CVD).
-    _HIDDEN_BUILTINS = frozenset({"cumulative_volume_delta"})
+    # for saved charts, but are hidden from catalog listings to avoid duplicate entries.
+    _HIDDEN_BUILTINS = frozenset({"cumulative_volume_delta", "open_interest", "funding_rate"})
 
     def refs(self) -> list[dict]:
         builtin = [
@@ -392,14 +400,14 @@ class Pins:
             return Definition(digest=copy.name, path=copy / "main.py", root=copy)
         return Definition(digest=copy.name, path=copy / (ref["id"] if ref["source"] == "user" else f"{ref['id']}.py"))
 
-    def pin(self, ref: dict) -> str:
+    def pin(self, ref: dict, params: dict | None = None) -> str:
         if is_derived_indicator(ref):
             return derived_definition(ref).digest
         definition = self.catalog.definition(ref)
+        if self.catalog.reads_view(definition, params):
+            raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
         if definition.digest.startswith(("native:", "derived:")):
             return definition.digest
-        if self.catalog.reads_view(definition):
-            raise ContractError("unsupported", t("{id} reads the chart's visible range, so it runs on charts only", id=ref['id']))
         if self.catalog.reads_signals(definition):
             raise ContractError("unsupported", t("{id} reads external signals, so it runs on charts only", id=ref['id']))
         copy = self.directory / definition.digest
@@ -469,6 +477,7 @@ class Indicators:
         self.warm_max = 8
         self._warm_links: OrderedDict[str, tuple[PineLink, asyncio.TimerHandle]] = OrderedDict()
         self.native = NativeOrderFlowManager()
+        self.derivatives = NativeDerivativesManager(hub.market)
         self.derived = NativeDerivedManager(hub.market)
         engine.supply = self.supply
         engine.supply_scoped = self.supply_scoped
@@ -581,8 +590,14 @@ class Indicators:
     async def attach(self, feed: Feed | ProjectedFeed, ref: dict, params: dict,
                      listener: Callable[[dict], None], definition: Definition | None = None,
                      signals: dict | None = None, *, isolated: bool = False
-                     ) -> Instance | NativeInstance | NativeDerivedInstance:
+                     ) -> Instance | NativeInstance | NativeDerivativeInstance | NativeDerivedInstance:
         """``definition``: exact code to run instead of the catalog's current one (an alert's pin)."""
+        if is_native_derivative(ref):
+            if not await feed.wait_ready():
+                problem = (feed.status or {}).get("problem") or {}
+                raise ContractError(problem.get("code", "unavailable"),
+                                    problem.get("message") or t("That didn't go through"), execution="failed")
+            return await self.derivatives.attach(feed, ref, params, listener)
         if is_native_builtin(ref):
             if not await feed.wait_ready():
                 problem = (feed.status or {}).get("problem") or {}
@@ -617,9 +632,9 @@ class Indicators:
                 link.close()
             raise
 
-    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance) -> None:
+    async def retry(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivativeInstance | NativeDerivedInstance) -> None:
         """Restart one indicator instance on ``feed`` (clears stuck/error state and recomputes)."""
-        if isinstance(instance, (NativeInstance, NativeDerivedInstance)):
+        if isinstance(instance, (NativeInstance, NativeDerivativeInstance, NativeDerivedInstance)):
             instance.restart()
             return
         await self.engine.retry_instance(instance)
@@ -670,8 +685,11 @@ class Indicators:
         for key in list(self._warm_links):
             self.evict_warm_key(key)
 
-    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivedInstance,
+    def detach(self, feed: Feed | ProjectedFeed, instance: Instance | NativeInstance | NativeDerivativeInstance | NativeDerivedInstance,
                listener: Callable[[dict], None], *, keep_warm: bool = False) -> None:
+        if isinstance(instance, NativeDerivativeInstance):
+            self.derivatives.detach(instance, listener)
+            return
         if isinstance(instance, NativeInstance):
             self.native.detach(instance, listener)
             return

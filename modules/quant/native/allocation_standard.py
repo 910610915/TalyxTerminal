@@ -164,6 +164,31 @@ l1 = q.param("l1", 0.0, min=0.0, label="L1", group="Advanced")
 l2 = q.param("l2", 0.0, min=0.0, label="L2", group="Advanced")
 long_cap = q.param("long_cap", 100.0, min=0.0, label="Long cap (%)", group="Advanced")
 short_cap = q.param("short_cap", 0.0, min=0.0, label="Short cap (%)", group="Advanced")
+borrow_pct = q.param(
+    "borrow_pct",
+    0.3,
+    min=0.0,
+    max=100.0,
+    label="Short borrow rate (%/yr)",
+    group="Advanced",
+    help="Annualized borrow fee for non-perpetual shorts; perpetuals settle via funding rates instead",
+)
+margin_interest_pct = q.param(
+    "margin_interest_pct",
+    6.0,
+    min=0.0,
+    max=100.0,
+    label="Margin interest (%/yr)",
+    group="Advanced",
+    help="Annualized interest rate on borrowed cash when non-perpetual long exposure exceeds 100%",
+)
+include_funding = q.param(
+    "include_funding",
+    True,
+    label="Include perpetual funding",
+    group="Run settings",
+    help="Apply historical perpetual funding rate settlements to daily returns",
+)
 net = q.param("net", 100.0, label="Net exposure (%)", group="Advanced")
 group_limits = q.table("group_limits", [], columns=["group", "max", "min"], label="By group", group="Advanced")
 max_turnover = q.param("max_turnover", "", label="Portfolio turnover cap (%)", group="Advanced")
@@ -239,6 +264,9 @@ settings = {
     "l2": l2,
     "long_cap": long_cap,
     "short_cap": short_cap,
+    "borrow_pct": borrow_pct,
+    "margin_interest_pct": margin_interest_pct,
+    "include_funding": include_funding,
     "net": net,
     "group_limits": group_limits,
     "max_turnover": max_turnover,

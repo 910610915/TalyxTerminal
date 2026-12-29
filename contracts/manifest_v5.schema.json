@@ -15,6 +15,23 @@
     "homepage": {"type": "string", "minLength": 8, "maxLength": 500, "pattern": "^https://"},
     "repository": {"type": "string", "minLength": 19, "maxLength": 300, "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
     "minPlatformVersion": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"},
+    "preview": {
+      "type": "string",
+      "pattern": "^frontend/(?!.*\\.\\.)[A-Za-z0-9_./-]+\\.(?:webp|png|jpg|jpeg)$",
+      "description": "Optional 16:9 bitmap preview image (default/dark theme) inside frontend/."
+    },
+    "previewLight": {
+      "type": "string",
+      "pattern": "^frontend/(?!.*\\.\\.)[A-Za-z0-9_./-]+\\.(?:webp|png|jpg|jpeg)$",
+      "description": "Optional 16:9 bitmap preview image for light theme inside frontend/."
+    },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["win32", "darwin", "linux"]},
+      "description": "Optional OS platforms supported by this module (sys.platform values). Omit when cross-platform."
+    },
     "ai": {
       "type": "object", "additionalProperties": false, "required": ["guide"],
       "properties": {

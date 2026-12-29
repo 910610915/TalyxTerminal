@@ -161,6 +161,14 @@ export function ItemOverview({
         <div className="lb-sub">
           <b>{t("Frozen metadata")}</b>
           <span className="lb-num">{`v${version.version}`}</span>
+          {version.legacyCalc && (
+            <span
+              className="lb-t3"
+              title={t("Produced by an earlier calculation engine; recompute to refresh.")}
+            >
+              {t("Legacy")}
+            </span>
+          )}
           <span className="lb-sp" />
           <TxButton size="sm" variant="quiet" onClick={onOpenCode}>
             {t("Inspect frozen source & report")}

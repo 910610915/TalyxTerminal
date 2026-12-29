@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from talyx_sdk.i18n import t
 
-from ..common import DAY_NS, NS, MarketError
+from ..common import DAY_NS, NS, MarketError, default_session_scope_for
 from ..display import presented
 from ..routing import in_worker
 
@@ -406,7 +406,7 @@ def _count_stored_daily(store: Any, records: list[dict[str, Any]], lookback_days
     have = 0
     min_rows = max(1, min(lookback_days // 2, 10))
     for rec in records:
-        session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+        session_scope = default_session_scope_for(rec)
         key = SeriesKey(rec["instrumentId"], "ohlcv", "last", session_scope, "1d")
         ptr = store.pointer(key)
         if ptr and int(ptr.get("rows") or 0) >= min_rows:

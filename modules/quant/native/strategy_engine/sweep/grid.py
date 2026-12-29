@@ -5,10 +5,11 @@ import asyncio
 import concurrent.futures
 import itertools
 import math
-import os
+import sys
 from typing import Any
 
 import numpy as np
+import psutil
 
 from ... import metrics as M
 
@@ -134,34 +135,21 @@ def sweep_edges(axes: list[dict[str, Any]], params: dict[str, Any]) -> list[dict
 
 
 def _peak_rss_bytes() -> int:
-    if os.name != "nt":
+    if sys.platform != "win32":
         import resource
-        import sys
 
-        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * (1 if sys.platform == "darwin" else 1024)
-    import ctypes
-    from ctypes import wintypes
-
-    class _PMC(ctypes.Structure):
-        _fields_ = [
-            ("cb", wintypes.DWORD),
-            ("PageFaultCount", wintypes.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-        ]
-
-    pmc = _PMC()
-    pmc.cb = ctypes.sizeof(_PMC)
-    handle = wintypes.HANDLE(-1)
-    if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-        return int(pmc.PeakWorkingSetSize)
-    return 0
+        ru = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if ru > 0:
+            # macOS reports ru_maxrss in bytes; Linux/BSD report KiB.
+            return ru if sys.platform == "darwin" else ru * 1024
+    try:
+        info = psutil.Process().memory_info()
+    except (psutil.Error, OSError):
+        return 0
+    peak = getattr(info, "peak_wset", None)
+    if isinstance(peak, int) and peak > 0:
+        return peak
+    return int(info.rss)
 
 
 def _chunk_combos(combos: list[dict[str, Any]], n_chunks: int) -> list[list[tuple[int, dict[str, Any]]]]:

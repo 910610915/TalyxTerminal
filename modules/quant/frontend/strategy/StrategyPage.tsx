@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { TxButton, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { formatShortcut, TxButton, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import { DataSettingsChip, dateCaption } from "../DataSettings";
 import { t } from "../i18n";
 import {
@@ -394,7 +394,7 @@ export function StrategyPage(props: StrategyPageProps) {
             onRun={() => validation.run(() => void startSingle().catch(fail))}
             onKind={validation.onKind}
             disabled={blocked !== null}
-            title={blocked ?? t("Run backtest (Ctrl+Enter)")}
+            title={blocked ?? t("Run backtest ({shortcut})", { shortcut: formatShortcut("Ctrl+Enter") })}
           />}
           publish={runData.canPublish ? runData.openPublishDialog : undefined}
         >
@@ -480,6 +480,7 @@ export function StrategyPage(props: StrategyPageProps) {
               section: state.section,
               parameters: detail.parameters,
               firstLines,
+              isRunning,
             }}
             analyses={{
               byYear: runData.year.value,
@@ -525,6 +526,7 @@ export function StrategyPage(props: StrategyPageProps) {
                 update({ view: "work", tab: (runData.currentResults?.work?.kind ?? runData.activeWork?.kind) === "multi" ? "rebalances" : "trades" });
               },
               onUse: askApply,
+              onRerun: () => void startSingle().catch(fail),
             }}
           />
         ) : (
@@ -643,7 +645,7 @@ export function StrategyPage(props: StrategyPageProps) {
               <span>{detail.entry}</span>
               <TxButton size="sm" variant="quiet" onClick={() => void openCommonCode(ctx, api).catch(fail)}>{t("Open common code")}</TxButton>
               <span className="tx-spacer" />
-              <span>{t("Ctrl+Enter runs")}</span>
+              <span>{t("{shortcut} runs", { shortcut: formatShortcut("Ctrl+Enter") })}</span>
             </>
           }
         />

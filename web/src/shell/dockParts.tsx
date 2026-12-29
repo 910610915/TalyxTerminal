@@ -22,6 +22,7 @@ export interface DockPreviewContextValue {
   panels: ShellPanel[];
   modules: ShellModuleChoice[];
   onAddModuleKind?: (module: ShellModuleChoice) => void;
+  onManageModules?: () => void;
 }
 
 export const DockPreviewContext = createContext<DockPreviewContextValue | null>(null);
@@ -183,7 +184,7 @@ function DockModuleSurface({ params, api }: IDockviewPanelProps) {
 
 export function DockEmptyWatermark() {
   const context = useContext(DockPreviewContext);
-  return <DockEmptyState modules={context?.modules ?? []} onPick={module => context?.onAddModuleKind?.(module)} />;
+  return <DockEmptyState modules={context?.modules ?? []} onPick={module => context?.onAddModuleKind?.(module)} onManageModules={context?.onManageModules} />;
 }
 
 export const dockComponents: Record<string, FunctionComponent<IDockviewPanelProps>> = {

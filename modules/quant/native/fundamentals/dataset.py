@@ -20,7 +20,16 @@ from .catalog import (
     STANDARD_STORED_SET,
     format_source_display_name,
 )
-from .math import CashDividendEvent, FactRow, ShareObservation, SplitEvent, _zoneinfo
+from .math import (
+    AnnualMetricRows,
+    CashDividendEvent,
+    FactRow,
+    ShareObservation,
+    SplitEvent,
+    _zoneinfo,
+    resolve_metric_cadence,
+    symbol_has_quarterly_disclosures,
+)
 
 _FACT_SORT_KEY = itemgetter(0, 1, 2)
 
@@ -552,8 +561,8 @@ def build_fundamentals_dataset(
             )
             period_kinds = (
                 financials_table.column("periodKind").to_pylist()
-                if (has_raw and "periodKind" in col_names)
-                else None
+                if "periodKind" in col_names
+                else [""] * n_rows
             )
             if "value" in col_names:
                 val_col = financials_table.column("value")
@@ -587,7 +596,7 @@ def build_fundamentals_dataset(
             metrics = cols.get("metric") or []
             p_ends_ns = [_parse_ts_ns(v) for v in (cols.get("periodEnd") or [])]
             k_ats_ns = [_parse_ts_ns(v) for v in (cols.get("knownAt") or [])]
-            period_kinds = (cols.get("periodKind") or [""] * n_rows) if has_raw else None
+            period_kinds = cols.get("periodKind") or [""] * n_rows
             values = cols.get("value") or []
             currencies = cols.get("currency") or [""] * n_rows
             revs = cols.get("revision") or [1] * n_rows
@@ -597,8 +606,8 @@ def build_fundamentals_dataset(
         last_std_map: dict[str, list[FactRow]] | None = None
 
         if not has_raw:
-            for iid, sid, met, p_end_ns, val, ccy, k_at_ns, rev, scope in zip(
-                iids, sources, metrics, p_ends_ns, values, currencies, k_ats_ns, revs, scopes,
+            for iid, sid, met, p_end_ns, pk, val, ccy, k_at_ns, rev, scope in zip(
+                iids, sources, metrics, p_ends_ns, period_kinds, values, currencies, k_ats_ns, revs, scopes,
                 strict=True,
             ):
                 if iid is None or met is None or p_end_ns is None or k_at_ns is None:
@@ -617,6 +626,8 @@ def build_fundamentals_dataset(
                 met_s = met if isinstance(met, str) else str(met)
                 if (scope is None or scope == "standard") and met_s in std_stored:
                     rev_i = rev if revs_are_ints else int(rev or 0)
+                    pk_s = pk.strip().upper() if isinstance(pk, str) else str(pk or "").strip().upper()
+                    row_tuple: FactRow = (k_at_ns, p_end_ns, rev_i, fval, pk_s)
                     if iid_s != last_iid:
                         last_iid = iid_s
                         last_std_map = std_facts.get(iid_s)
@@ -626,13 +637,12 @@ def build_fundamentals_dataset(
                     assert last_std_map is not None
                     mlist = last_std_map.get(met_s)
                     if mlist is None:
-                        last_std_map[met_s] = [(k_at_ns, p_end_ns, rev_i, fval)]
+                        last_std_map[met_s] = [row_tuple]
                     else:
-                        mlist.append((k_at_ns, p_end_ns, rev_i, fval))
+                        mlist.append(row_tuple)
                     if ccy and iid_s not in row_currency_by_id:
                         row_currency_by_id[iid_s] = str(ccy).upper().strip()
         else:
-            assert period_kinds is not None
             for iid, sid, met, p_end_ns, pk, val, ccy, k_at_ns, rev, scope in zip(
                 iids, sources, metrics, p_ends_ns, period_kinds, values, currencies, k_ats_ns, revs, scopes,
                 strict=True,
@@ -651,7 +661,8 @@ def build_fundamentals_dataset(
                 met_s = met if isinstance(met, str) else str(met)
                 sid_s = sid if isinstance(sid, str) else str(sid or "")
                 rev_i = rev if revs_are_ints else int(rev or 0)
-                row_tuple: FactRow = (k_at_ns, p_end_ns, rev_i, fval)
+                pk_s = pk.strip().upper() if isinstance(pk, str) else str(pk or "").strip().upper()
+                row_tuple = (k_at_ns, p_end_ns, rev_i, fval, pk_s)
 
                 if sid_s and iid_s not in row_source_by_id:
                     row_source_by_id[iid_s] = sid_s
@@ -674,7 +685,6 @@ def build_fundamentals_dataset(
 
                 raw_targets = raw_by_metric.get(met_s)
                 if raw_targets is not None:
-                    pk_s = str(pk or "").upper()
                     for alias, src_f, pk_f in raw_targets:
                         if src_f and sid_s != src_f:
                             continue
@@ -737,14 +747,22 @@ def build_fundamentals_dataset(
         )
         tz_name = inst_tz_by_id.get(iid) or _inst_timezone({"instrumentId": iid}, {})
 
-        sorted_std = {
+        sorted_std: dict[str, tuple[FactRow, ...]] = {
             m: tuple(sorted(rows, key=_FACT_SORT_KEY))
             for m, rows in (std_facts.get(iid) or {}).items()
         }
-        sorted_raw = {
+        for m, rows_tuple in list(sorted_std.items()):
+            has_q_peers = symbol_has_quarterly_disclosures(sorted_std, exclude_metric=m)
+            if resolve_metric_cadence(rows_tuple, reporting_cadence=cadence, has_quarterly_peers=has_q_peers) == "annual":
+                sorted_std[m] = AnnualMetricRows(rows_tuple)
+        sorted_raw: dict[str, tuple[FactRow, ...]] = {
             a: tuple(sorted(rows, key=_FACT_SORT_KEY))
             for a, rows in (raw_facts.get(iid) or {}).items()
         }
+        has_q_std = symbol_has_quarterly_disclosures(sorted_std)
+        for a, rows_tuple in list(sorted_raw.items()):
+            if resolve_metric_cadence(rows_tuple, reporting_cadence=cadence, has_quarterly_peers=has_q_std) == "annual":
+                sorted_raw[a] = AnnualMetricRows(rows_tuple)
         by_id[iid] = SymbolFundamentals(
             instrument_id=iid,
             symbol=display_sym,

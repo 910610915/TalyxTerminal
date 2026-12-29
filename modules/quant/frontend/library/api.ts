@@ -73,6 +73,8 @@ export interface SnapshotVersion {
   netOfCost: boolean | null;
   rowCount: number;
   createdAt: number;
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
   meta: Record<string, unknown>;
 }
 
@@ -259,6 +261,8 @@ function normalizeVersion(raw: Record<string, unknown>): SnapshotVersion {
     netOfCost: typeof raw.netOfCost === "boolean" ? raw.netOfCost : null,
     rowCount: typeof raw.rowCount === "number" ? raw.rowCount : 0,
     createdAt: typeof raw.createdAt === "number" ? raw.createdAt : 0,
+    calcEpoch: typeof raw.calcEpoch === "number" ? raw.calcEpoch : null,
+    legacyCalc: raw.legacyCalc === true,
     meta: raw.meta && typeof raw.meta === "object" && !Array.isArray(raw.meta)
       ? (raw.meta as Record<string, unknown>)
       : {},

@@ -71,7 +71,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       view: {} as never,
       document: doc({ timeframe: "1d", keepCenter: true }),
       futureFor: "binance:BTCUSDT:1d",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:1h",
       barsTimeframe: "1h",
       barsInstrument: "binance:BTCUSDT",
@@ -86,7 +85,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
         seenAtBuild.push({ barsTimeframe: host.barsTimeframe, keepCenterAt: host.keepCenterAt, resetAfterBuild });
       },
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -123,15 +121,16 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       },
     });
 
+    const setBars = vi.fn();
+    const setScale = vi.fn();
     const centerOn = vi.fn(() => true);
     const resetView = vi.fn();
     let keepCenterAt: number | null = 15_000;
     const host: FeedFlushHost = {
       chartId: "c1",
-      view: { setFormat: vi.fn(), setBars: vi.fn(), centerOn, resetView } as never,
+      view: { setFormat: vi.fn(), setBars, setScale, centerOn, resetView } as never,
       document: doc({ timeframe: "1h", keepCenter: true }),
       futureFor: "binance:BTCUSDT:1h",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:15m",
       barsTimeframe: "15m",
       barsInstrument: "binance:BTCUSDT",
@@ -144,7 +143,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -158,7 +156,9 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
     batch.replace = true;
     flushFeedBatch(host, batch, null);
 
-    expect(centerOn).toHaveBeenCalledWith(15_000, false);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, { centerAt: 15_000, interactive: false });
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
+    expect(centerOn).not.toHaveBeenCalled();
     expect(resetView).not.toHaveBeenCalled();
   });
 
@@ -189,7 +189,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       get view() { return currentView as never; },
       document: doc({ timeframe: "1d", keepCenter: true }),
       futureFor: "binance:BTCUSDT:1d",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:1h",
       barsTimeframe: "1h",
       barsInstrument: "binance:BTCUSDT",
@@ -202,7 +201,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -240,16 +238,17 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       },
     });
 
+    const setBars = vi.fn();
+    const setScale = vi.fn();
     const centerOn = vi.fn(() => true);
     const resetView = vi.fn();
     const fetchOlder = vi.fn();
     let keepCenterAt: number | null = 15_000;
     const host: FeedFlushHost = {
       chartId: "c1",
-      view: { setFormat: vi.fn(), setBars: vi.fn(), centerOn, resetView } as never,
+      view: { setFormat: vi.fn(), setBars, setScale, centerOn, resetView } as never,
       document: doc({ timeframe: "15m", keepCenter: true }),
       futureFor: "binance:BTCUSDT:15m",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:1h",
       barsTimeframe: "1h",
       barsInstrument: "binance:BTCUSDT",
@@ -264,7 +263,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -278,7 +276,7 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
     const partialBatch = createPendingFeedBatch();
     partialBatch.replace = true;
     flushFeedBatch(host, partialBatch, null);
-    expect(centerOn).not.toHaveBeenCalled();
+    expect(setBars).toHaveBeenLastCalledWith(feed.bars, feed.boxSize, undefined);
     expect(fetchOlder).not.toHaveBeenCalled();
     expect(keepCenterAt).toBe(15_000);
     expect(host.barsTimeframe).toBe("1h");
@@ -294,11 +292,11 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
     fullBatch.replace = true;
     flushFeedBatch(host, fullBatch, null);
     expect(fetchOlder).toHaveBeenCalledWith({ to: 15_000 });
-    expect(centerOn).not.toHaveBeenCalled();
+    expect(setBars).toHaveBeenLastCalledWith(feed.bars, feed.boxSize, undefined);
     expect(keepCenterAt).toBe(15_000);
     expect(host.barsTimeframe).toBe("15m");
 
-    // Frame 3: backfilled window reaches 10_000..100_000 -> centers on 15_000 and clears keepCenterAt.
+    // Frame 3: backfilled window reaches 10_000..100_000 -> passes centerAt into setBars once and clears keepCenterAt.
     feed.takeBars({
       type: "bars", op: "replace",
       time: [10_000, 15_000, 50_000, 100_000], closeTime: [15_000, 20_000, 55_000, 105_000],
@@ -308,7 +306,9 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
     const backfilledBatch = createPendingFeedBatch();
     backfilledBatch.replace = true;
     flushFeedBatch(host, backfilledBatch, null);
-    expect(centerOn).toHaveBeenCalledWith(15_000, false);
+    expect(setBars).toHaveBeenLastCalledWith(feed.bars, feed.boxSize, { centerAt: 15_000, interactive: false });
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
+    expect(centerOn).not.toHaveBeenCalled();
     expect(keepCenterAt).toBeNull();
   });
 
@@ -338,7 +338,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       view: { setFormat: vi.fn(), setBars: vi.fn(), centerOn: vi.fn(), resetView } as never,
       document: doc({ timeframe: "1s", keepCenter: true }),
       futureFor: "binance:BTCUSDT:1s",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:1d",
       barsTimeframe: "1d",
       barsInstrument: "binance:BTCUSDT",
@@ -353,7 +352,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -399,7 +397,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       get view() { return currentView as never; },
       document: doc({ timeframe: "1s", keepCenter: true }),
       futureFor: "binance:BTCUSDT:1s",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:1d",
       barsTimeframe: "1d",
       barsInstrument: "binance:BTCUSDT",
@@ -415,7 +412,6 @@ describe("timeframeCenter and flushFeedBatch ordering", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),

@@ -185,7 +185,8 @@ def write_atomic(
     """Write ``data`` to a unique sibling temporary file and atomically replace ``path``."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    # Keep the sibling temp filename compact so 64-char content-addressed blobs do not push deep paths past Windows MAX_PATH.
+    temporary = target.with_name(f".{target.name[:24]}.{os.getpid()}.{uuid4().hex[:12]}.tmp")
     replaced = False
     try:
         with open(temporary, "wb") as stream:

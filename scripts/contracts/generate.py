@@ -22,7 +22,6 @@ import re
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -61,20 +60,10 @@ def _untitled(node, names: bool = False):
 
 
 def _node_executable() -> str:
-    candidates: list[Path] = []
-    rel = Path("nodejs_wheel/node.exe") if sys.platform == "win32" else Path("nodejs_wheel/bin/node")
-    purelib = sysconfig.get_path("purelib")
-    if purelib:
-        candidates.append(Path(purelib) / rel)
-    if sys.platform == "win32":
-        candidates.append(Path(sys.prefix) / "Lib/site-packages" / rel)
-    exe = Path(sys.executable)
-    if len(exe.parents) > 1 and sys.platform == "win32":
-        candidates.append(exe.parents[1] / "Lib/site-packages" / rel)
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    return shutil.which("node") or "node"
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("Node.js ('node') was not found on PATH; required to generate TypeScript contract types.")
+    return node
 
 
 def typescript(contract: dict, owner: str, work: Path, manifest: dict) -> str:

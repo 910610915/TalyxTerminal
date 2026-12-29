@@ -32,8 +32,47 @@ export const UNKNOWN_CAPABILITIES: InstrumentCapabilities = {
   supportsFootprint: undefined,
   barTimeframes: [],
   subMinuteTimeframes: [],
+  supportedCapabilities: new Set<string>(),
+  priceBases: new Set<string>(),
   loaded: false,
 };
+
+export interface BuiltinCapabilityRequirement {
+  capabilities?: readonly string[];
+  priceBases?: readonly string[];
+  orderBook?: boolean;
+}
+
+/** Single structured capability-gating table for built-in Chart indicators (zero venue hardcoding). */
+export const BUILTIN_INDICATOR_REQUIREMENTS: Readonly<Record<string, BuiltinCapabilityRequirement>> = {
+  funding_rate: { capabilities: ["funding_rate"] },
+  open_interest: { capabilities: ["open_interest"] },
+  liquidation_flow: { capabilities: ["liquidations"] },
+  realized_liquidations: { capabilities: ["liquidations"] },
+  liquidation_heatmap: { capabilities: ["open_interest"] },
+  derivatives_basis: { priceBases: ["mark", "index"] },
+  long_short_account_ratio: { capabilities: ["long_short_account_ratio"] },
+  top_trader_ratio: { capabilities: ["top_trader_account_ratio", "top_trader_position_ratio"] },
+  taker_buy_sell_ratio: { capabilities: ["taker_volume"] },
+  liquidity_heatmap: { orderBook: true },
+  book_imbalance: { orderBook: true },
+};
+
+/** Return true when a built-in indicator is applicable to the active chart's resolved data capabilities. */
+export function isBuiltinIndicatorSupported(indicatorId: string, caps: InstrumentCapabilities): boolean {
+  const req = BUILTIN_INDICATOR_REQUIREMENTS[indicatorId];
+  if (!req) return true;
+  if (req.orderBook && !caps.orderBook) return false;
+  if (req.capabilities?.length) {
+    const supported = caps.supportedCapabilities;
+    if (!supported || !req.capabilities.every(cap => supported.has(cap))) return false;
+  }
+  if (req.priceBases?.length) {
+    const bases = caps.priceBases;
+    if (!bases || !req.priceBases.every(basis => bases.has(basis))) return false;
+  }
+  return true;
+}
 
 const inflight = new Map<string, Promise<InstrumentCapabilities>>();
 
@@ -58,16 +97,17 @@ function hasAnySourceOrData(
   available: unknown,
 ): { supported: boolean; live: boolean; periodTimeframes: string[]; hasSubMinutePeriod: boolean; hasHistory: boolean } {
   const avail = available && typeof available === "object" ? (available as Record<string, unknown>) : null;
-  const liveStr = avail && typeof avail.live === "string" ? avail.live : null;
-  const live = Boolean(liveStr && liveStr !== "none");
+  const liveRaw = avail ? avail.live : null;
+  const liveStr = typeof liveRaw === "string" ? liveRaw : null;
+  const live = typeof liveRaw === "boolean" ? liveRaw : Boolean(liveStr && liveStr !== "none");
   const periodTimeframes = extractPeriodTimeframes(available);
   const hasPeriods = periodTimeframes.length > 0;
   const hasSubMinutePeriod = periodTimeframes.some(tf => isSubMinuteTimeframe(tf));
   const hasEarliest = Boolean(avail && avail.earliest != null);
   const hasHistory = Boolean(local != null || hasPeriods || hasEarliest);
   const supported = Boolean(hasHistory || source != null || live);
-  // If available.live is explicitly "none", the capability is historical-only (no live stream).
-  const liveCapable = live || (liveStr === null && source != null);
+  // If available.live is explicitly "none" or false, the capability is historical-only (no live stream).
+  const liveCapable = live || (liveRaw == null && source != null);
   return { supported, live: liveCapable, periodTimeframes, hasSubMinutePeriod, hasHistory };
 }
 
@@ -108,6 +148,8 @@ interface ParsedRowCapabilities {
   basisSubMinute: boolean;
   barTimeframes: string[];
   subMinuteTimeframes: string[];
+  supportedCapabilities: Set<string>;
+  priceBases: Set<string>;
 }
 
 function rowSupportsPriceBasis(basisCell: unknown, available: unknown, priceBasis: string): boolean {
@@ -162,6 +204,8 @@ function parseCoverageRows(table: CoverageTable, priceBasis?: string | null): Pa
   let trades = false;
   let orderBook = false;
   let liveOrderBook = false;
+  const supportedCapabilities = new Set<string>();
+  const priceBases = new Set<string>();
   const barsAcc: BarCoverageAccumulator = {
     subMinute: false,
     basisSubMinute: false,
@@ -183,6 +227,7 @@ function parseCoverageRows(table: CoverageTable, priceBasis?: string | null): Pa
       avail,
     );
     if (!supported) continue;
+    if (kind) supportedCapabilities.add(kind);
 
     if (kind === "trades") {
       trades = true;
@@ -193,6 +238,21 @@ function parseCoverageRows(table: CoverageTable, priceBasis?: string | null): Pa
     } else if (kind === "quotes") {
       if (hasHistory) barsAcc.subMinute = true;
     } else if (kind === "bars" || kind === "ohlcv") {
+      let recordedBasis = false;
+      if (typeof basisCell === "string" && basisCell) {
+        priceBases.add(basisCell.toLowerCase());
+        recordedBasis = true;
+      }
+      const availObj = avail && typeof avail === "object" ? (avail as Record<string, unknown>) : null;
+      if (availObj && Array.isArray(availObj.priceBases)) {
+        for (const b of availObj.priceBases) {
+          if (typeof b === "string" && b) {
+            priceBases.add(b.toLowerCase());
+            recordedBasis = true;
+          }
+        }
+      }
+      if (!recordedBasis) priceBases.add("last");
       const matchesBasis = nonLastBasis && rowSupportsPriceBasis(basisCell, avail, priceBasis!);
       recordBarCoverageRow(barsAcc, tf, periodTimeframes, hasSubMinutePeriod, matchesBasis);
     }
@@ -206,6 +266,8 @@ function parseCoverageRows(table: CoverageTable, priceBasis?: string | null): Pa
     basisSubMinute: barsAcc.basisSubMinute,
     barTimeframes: [...barsAcc.barTfSet],
     subMinuteTimeframes: [...barsAcc.subMinTfSet],
+    supportedCapabilities,
+    priceBases,
   };
 }
 
@@ -246,6 +308,8 @@ function mergeCapabilitySummary(
     supportsFootprint,
     barTimeframes,
     subMinuteTimeframes: subMinute ? subMinuteTimeframes : [],
+    supportedCapabilities: rowCaps.supportedCapabilities,
+    priceBases: rowCaps.priceBases,
     loaded: true,
   };
 }
@@ -270,12 +334,24 @@ export function parseCoverageCapabilities(
       supportsFootprint: false,
       barTimeframes: [],
       subMinuteTimeframes: [],
+      supportedCapabilities: new Set<string>(),
+      priceBases: new Set<string>(),
       loaded: true,
     };
   }
   const rowCaps: ParsedRowCapabilities = hasRows && table
     ? parseCoverageRows(table, priceBasis)
-    : { trades: false, orderBook: false, liveOrderBook: false, subMinute: false, basisSubMinute: false, barTimeframes: [], subMinuteTimeframes: [] };
+    : {
+      trades: false,
+      orderBook: false,
+      liveOrderBook: false,
+      subMinute: false,
+      basisSubMinute: false,
+      barTimeframes: [],
+      subMinuteTimeframes: [],
+      supportedCapabilities: new Set<string>(),
+      priceBases: new Set<string>(),
+    };
   return mergeCapabilitySummary(rowCaps, summary, priceBasis);
 }
 

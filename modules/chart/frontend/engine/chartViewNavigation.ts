@@ -136,6 +136,8 @@ export class ChartNavigationController {
       callbacks from Lightweight Charts never echo back to other charts. */
   private syncSuppressed = false;
   private syncSuppressFrame = 0;
+  /** Synchronous mute while mutating whitespace/main before restoring the target logical range. */
+  private rangeEventsMuted = false;
   private userDriven = false;
   /** True while the user actively holds primary pointer/touch on the chart canvas so live 1s shifts never kill drag intent. */
   private pointerDragging = false;
@@ -152,6 +154,9 @@ export class ChartNavigationController {
   /** Target range/spacing accumulated from wheel events in the current animation frame before LWC paints. */
   private pendingWheelRange: WheelRangeState | null = null;
   private wheelFrame = 0;
+  /** Target logical range queued by a programmatic navigation call before LWC's deferred paint applies it. */
+  private pendingLogicalRange: { from: number; to: number } | null = null;
+  private pendingRangeFrame = 0;
   private preFootprintSpacing: number | null = null;
   /** Wheel zoom sensitivity against standard speed (`wheelZoomSensitivity`, default 1.0). */
   private wheelZoom = DEFAULT_WHEEL_ZOOM;
@@ -181,6 +186,7 @@ export class ChartNavigationController {
 
   dispose(): void {
     this.resetPendingWheel();
+    this.clearPendingLogicalRange();
     if (this.placing) cancelAnimationFrame(this.placing.frame);
     if (this.syncSuppressFrame) cancelAnimationFrame(this.syncSuppressFrame);
     const { chart, element } = this.host;
@@ -222,6 +228,26 @@ export class ChartNavigationController {
     }
   }
 
+  private clearPendingLogicalRange(): void {
+    this.pendingLogicalRange = null;
+    if (this.pendingRangeFrame) {
+      cancelAnimationFrame(this.pendingRangeFrame);
+      this.pendingRangeFrame = 0;
+    }
+  }
+
+  private applyLogicalRange(range: { from: number; to: number }): void {
+    this.pendingLogicalRange = { from: range.from, to: range.to };
+    this.host.chart.timeScale().setVisibleLogicalRange(range);
+    if (this.pendingLogicalRange !== null) {
+      if (this.pendingRangeFrame) cancelAnimationFrame(this.pendingRangeFrame);
+      this.pendingRangeFrame = requestAnimationFrame(() => {
+        this.pendingRangeFrame = 0;
+        this.pendingLogicalRange = null;
+      });
+    }
+  }
+
   /** Clear cached log-space price ranges whenever autoScale, mode, side, or bars change. */
   resetPriceWheelCache(): void {
     this.logScaleCache.clear();
@@ -239,6 +265,7 @@ export class ChartNavigationController {
     placing.frame = requestAnimationFrame(() => {
       const interactive = placing.interactive;
       this.placing = null;
+      this.clearPendingLogicalRange();
       const range = this.host.chart.timeScale().getVisibleLogicalRange();
       for (const listener of this.rangeListeners) listener(range, interactive);
     });
@@ -246,6 +273,7 @@ export class ChartNavigationController {
 
   fitSnapshot(): void {
     this.resetPendingWheel();
+    this.clearPendingLogicalRange();
     const count = this.host.getBars().time.length;
     if (count === 0) return;
     const scale = this.host.chart.timeScale();
@@ -254,7 +282,7 @@ export class ChartNavigationController {
   }
 
   isFollowing(): boolean {
-    const range = this.host.chart.timeScale().getVisibleLogicalRange();
+    const range = this.pendingWheelRange ?? this.pendingLogicalRange ?? this.host.chart.timeScale().getVisibleLogicalRange();
     return range !== null && range.to >= this.host.getApplied() - 1;
   }
 
@@ -265,12 +293,31 @@ export class ChartNavigationController {
     return range !== null && range.to < applied - 2;
   }
 
-  shift(bars: number): void {
+  setRangeEventsMuted(muted: boolean): void {
+    this.rangeEventsMuted = muted;
+  }
+
+  logicalRangeForUpdate(): { from: number; to: number } | null {
+    // While setBars() is placing a new window, LWC has not painted the queued ApplyRange yet:
+    // reading getVisibleLogicalRange() would return stale pre-setBars indexes and clobber it.
+    if (this.placing) return null;
+    const base = this.pendingWheelRange ?? this.pendingLogicalRange ?? this.host.chart.timeScale().getVisibleLogicalRange();
+    return base ? { from: base.from, to: base.to } : null;
+  }
+
+  restoreLogicalRange(base: { from: number; to: number }, delta = 0): void {
     const scale = this.host.chart.timeScale();
-    const base = this.pendingWheelRange ?? scale.getVisibleLogicalRange();
-    if (!base) return;
-    const nextFrom = base.from + bars;
-    const nextTo = base.to + bars;
+    if (delta === 0) {
+      // If a wheel or programmatic ApplyRange is already queued for LWC's next paint, keep it intact without
+      // clearing userDriven or cancelling kinetic scroll; otherwise only restore when LWC actually drifted.
+      if (this.pendingWheelRange || this.pendingLogicalRange) return;
+      const current = scale.getVisibleLogicalRange();
+      if (current && Math.abs(current.from - base.from) < 1e-6 && Math.abs(current.to - base.to) < 1e-6) {
+        return;
+      }
+    }
+    const nextFrom = base.from + delta;
+    const nextTo = base.to + delta;
     if (this.pendingWheelRange) {
       this.pendingWheelRange = {
         from: nextFrom,
@@ -282,12 +329,23 @@ export class ChartNavigationController {
     if (base.from < 0 && nextFrom >= 0) {
       scale.applyOptions({ fixLeftEdge: true });
     }
-    scale.setVisibleLogicalRange({ from: nextFrom, to: nextTo });
+    if (this.pendingWheelRange) {
+      scale.setVisibleLogicalRange({ from: nextFrom, to: nextTo });
+    } else {
+      this.applyLogicalRange({ from: nextFrom, to: nextTo });
+    }
+  }
+
+  shift(bars: number): void {
+    const base = this.logicalRangeForUpdate();
+    if (!base) return;
+    this.restoreLogicalRange(base, bars);
   }
 
   /** Resize called by the shared ResizeObserver; does not broadcast range changes to other charts. */
   resize(width: number, height: number): void {
     this.resetPendingWheel();
+    this.clearPendingLogicalRange();
     this.suppressRangeSync();
     this.host.chart.resize(width, height);
   }
@@ -307,6 +365,7 @@ export class ChartNavigationController {
 
   private readonly onPointerInteraction = () => {
     this.resetPendingWheel();
+    this.clearPendingLogicalRange();
     this.resetPriceWheelCache();
     this.markUserDriven();
   };
@@ -426,10 +485,31 @@ export class ChartNavigationController {
         : this.host.getTimeMap().toLogical(keep.from);
     if (from === null) return;
     this.suppressRangeSync();
-    this.host.chart.timeScale().setVisibleLogicalRange({ from, to: from + keep.width });
+    this.applyLogicalRange({ from, to: from + keep.width });
   }
 
   barSpacing(): number { return this.host.chart.timeScale().options().barSpacing; }
+
+  /** Bar spacing used when anchoring to latest bars (restores pre-short spacing if temporarily stretched on a tiny page). */
+  anchorBaseSpacing(): number {
+    return this.preShortSpacing ?? (this.host.chart.timeScale().options().barSpacing || DEFAULT_BAR_SPACING);
+  }
+
+  /** Apply a precomputed centered logical range during `ChartView.setBars` without recomputing from stale scale state. */
+  applyCenteredRange(target: { from: number; to: number }, interactive = false): void {
+    this.resetPendingWheel();
+    this.anchoredShort = false;
+    this.preShortSpacing = null;
+    if (interactive) {
+      this.markUserDriven();
+      if (this.placing) this.placing.interactive = true;
+    } else {
+      if (this.placing) this.placing.interactive = false;
+      this.suppressRangeSync();
+    }
+    this.host.chart.timeScale().applyOptions({ fixLeftEdge: target.from >= 0 });
+    this.applyLogicalRange(target);
+  }
 
   hasUserInteracted(): boolean { return this.userDriven; }
 
@@ -465,7 +545,7 @@ export class ChartNavigationController {
       this.suppressRangeSync();
     }
     scale.applyOptions({ fixLeftEdge: anchored.from >= 0, rightOffset: anchored.rightMargin });
-    scale.setVisibleLogicalRange({ from: anchored.from, to: anchored.to });
+    this.applyLogicalRange({ from: anchored.from, to: anchored.to });
   }
 
   ensureMinBarSpacing(minSpacing: number): void {
@@ -510,7 +590,7 @@ export class ChartNavigationController {
     const from = Math.max(0, center - span / 2);
     this.suppressRangeSync();
     scale.applyOptions({ rightOffset: RIGHT_MARGIN });
-    scale.setVisibleLogicalRange({ from, to: from + span });
+    this.applyLogicalRange({ from, to: from + span });
   }
 
   /** TradingView's Reset chart view: newest bars at the default spacing (preserving footprint width when active), price scale back on auto. */
@@ -707,6 +787,7 @@ export class ChartNavigationController {
       }
       return;
     }
+    this.clearPendingLogicalRange();
     this.pendingWheelRange = next;
     time.setVisibleLogicalRange({ from: next.from, to: next.to });
     // Schedule AFTER setVisibleLogicalRange so FIFO rAF ordering guarantees LWC paints first.
@@ -735,7 +816,8 @@ export class ChartNavigationController {
   };
 
   private readonly range = (range: LogicalRange | null) => {
-    if (this.placing) return;
+    if (this.placing || this.rangeEventsMuted) return;
+    this.clearPendingLogicalRange();
     const interactive = this.userDriven && !this.syncSuppressed;
     for (const listener of this.rangeListeners) listener(range, interactive);
   };
@@ -828,7 +910,7 @@ export class ChartNavigationController {
     this.resetPendingWheel();
     this.markUserDriven();
     if (this.placing) this.placing.interactive = true;
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: start, to: end + 2 });
+    this.applyLogicalRange({ from: start, to: end + 2 });
   }
 
   /** Sync exact visible date range across multi-chart panes without extra padding drift or echo bounce. */
@@ -840,7 +922,7 @@ export class ChartNavigationController {
     this.suppressRangeSync();
     const cur = this.host.chart.timeScale().getVisibleLogicalRange();
     if (cur && Math.abs(cur.from - start) < 1e-4 && Math.abs(cur.to - end) < 1e-4) return;
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: start, to: end });
+    this.applyLogicalRange({ from: start, to: end });
   }
 
   /** Puts a time in the middle of the view, keeping how many bars are shown (clamped to available history); returns
@@ -849,16 +931,6 @@ export class ChartNavigationController {
   centerOn(time: number, interactive = true): boolean {
     const at = this.host.getTimeMap().toLogical(time), range = this.host.chart.timeScale().getVisibleLogicalRange();
     if (at === null || !range) return false;
-    this.resetPendingWheel();
-    this.anchoredShort = false;
-    this.preShortSpacing = null;
-    if (interactive) {
-      this.markUserDriven();
-      if (this.placing) this.placing.interactive = true;
-    } else {
-      if (this.placing) this.placing.interactive = false;
-      this.suppressRangeSync();
-    }
     const applied = this.host.getApplied();
     const target = centeredRange(at, range, applied);
     if (this.placing) {
@@ -869,7 +941,7 @@ export class ChartNavigationController {
         from: this.host.getTimeMap().toTime(target.from),
       };
     }
-    this.host.chart.timeScale().setVisibleLogicalRange(target);
+    this.applyCenteredRange(target, interactive);
     return true;
   }
 
@@ -893,7 +965,7 @@ export class ChartNavigationController {
       };
     }
     if (Math.abs((range.from + range.to) / 2 - (target.from + target.to) / 2) < 1e-4) return true;
-    this.host.chart.timeScale().setVisibleLogicalRange(target);
+    this.applyLogicalRange(target);
     return true;
   }
 }

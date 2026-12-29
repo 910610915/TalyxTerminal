@@ -22,6 +22,7 @@ from vocabulary.trading_day import trading_day
 from ..native import allocation_run as AR
 from ..native import allocation_work as W
 from ..native.allocation_calendar import close_stamps, primary_dates
+from ..native.allocation_holdings import is_perpetual_instrument
 from ..native.allocation_limits import method_fields
 from ..native.allocation_prices import align_auxiliary
 from ..native.allocation_shock import shock_row
@@ -365,6 +366,9 @@ def _read_allocation_material(store, fid, strategy_returns=None, strategy_calend
                         "currency": P.money(item["instrument"].get("currency") or item["instrument"].get("quote")),
                     }
                 frames.append(align_auxiliary(decisions, part))
+        funding_extra = store.read_extra(fid, "funding")
+        if funding_extra and isinstance(funding_extra, dict):
+            info["funding"] = funding_extra.get("byInstrument") or {}
     return pd.concat(frames, ignore_index=True), info
 
 
@@ -400,10 +404,45 @@ def _reconcile_pool_rows_with_bars(pool_rows, bars, info):
         group = row.get("group")
         if not group:
             group = P.GROUP_BY_CLASS.get(inst.get("assetClass"), group or "Other")
-        out.append({**row, "ticker": ticker, "instrumentId": iid, "group": group,
-                    "name": row.get("name") or inst.get("name") or ticker,
-                    "currency": inst.get("currency") or inst.get("quote") or row.get("currency")})
+        out.append({
+            **row,
+            "ticker": ticker,
+            "instrumentId": iid,
+            "group": group,
+            "name": row.get("name") or inst.get("name") or ticker,
+            "currency": inst.get("currency") or inst.get("quote") or row.get("currency"),
+            **({"marketType": inst["marketType"]} if inst.get("marketType") else {}),
+            **({"assetClass": inst["assetClass"]} if inst.get("assetClass") else {}),
+        })
     return out
+
+
+def _pool_has_perpetual(pool_rows, raw_symbols, normalized_symbols, list_members=None) -> bool:
+    for row in pool_rows or ():
+        if isinstance(row, dict) and not _is_strategy_row(row):
+            sym = str(row.get("ticker") or row.get("symbol") or row.get("instrumentId") or "")
+            if is_perpetual_instrument(sym, row):
+                return True
+    for item in raw_symbols or ():
+        if isinstance(item, dict):
+            inst = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
+            sym = str(inst.get("displaySymbol") or inst.get("symbol") or inst.get("instrumentId") or "")
+            if is_perpetual_instrument(sym, inst):
+                return True
+        elif isinstance(item, str) and is_perpetual_instrument(item):
+            return True
+    for sym in normalized_symbols or ():
+        if isinstance(sym, str) and is_perpetual_instrument(sym):
+            return True
+    for item in list_members or ():
+        if isinstance(item, dict):
+            inst = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
+            sym = str(inst.get("displaySymbol") or inst.get("symbol") or inst.get("instrumentId") or "")
+            if is_perpetual_instrument(sym, inst):
+                return True
+        elif isinstance(item, str) and is_perpetual_instrument(item):
+            return True
+    return False
 
 
 async def _freeze_for_allocation(
@@ -424,7 +463,8 @@ async def _freeze_for_allocation(
     benchmark = P.resolved_benchmark(params)
     allocation = {"base": base, "currencies": sorted({P.money(r.get("currency") or r.get("quote")) for r in pool_rows}),
                   "benchmark": [symbol for symbol, _ in benchmark["parts"]],
-                  "irx": sweep_rates or params.get("risk_free") == "tbill"}
+                  "irx": sweep_rates or params.get("risk_free") == "tbill",
+                  "includeFunding": bool(params.get("include_funding", True))}
     selection = universe_request(data)
     list_id = selection["list_id"]
     index = selection["index"]
@@ -454,6 +494,11 @@ async def _freeze_for_allocation(
                 for extra_name in ("shares", "st", "fx"):
                     if extra_name not in req_extras:
                         req_extras.append(extra_name)
+            include_funding = bool(params.get("include_funding", True))
+            if include_funding and "funding" not in req_extras:
+                list_members = services.lists.read(list_id)["members"] if list_id else None
+                if _pool_has_perpetual(pool_rows, data.get("symbols"), symbols, list_members):
+                    req_extras.append("funding")
             result = await services.freeze.freeze_bars(
                 symbols=symbols or None, list_id=list_id, index=index, timeframe=data.get("timeframe", "1d"),
                 start=start or "2020-01-01", end=end, extras=req_extras or None,
@@ -546,7 +591,9 @@ def sweep_axes(axes, settings, pool, directory=None, entry=None):
         allowed = {"lookback", "frequency", "align"} | {
             d["name"] for d in definitions if d["type"] in {"choice", "int", "float", "bool"}}
     else:
-        allowed = method_fields(params.get("objective", "min_risk")) - {"capital", "pool", "currency", "benchmark", "costs", "budget"}
+        allowed = method_fields(params.get("objective", "min_risk")) - {
+            "capital", "pool", "currency", "benchmark", "costs", "budget", "include_funding",
+        }
         if "group_limits" in allowed:
             allowed.remove("group_limits")
             allowed.update(GROUP_CAP + row["group"] for row in pool if row.get("group"))
@@ -554,6 +601,12 @@ def sweep_axes(axes, settings, pool, directory=None, entry=None):
             allowed.discard("ew_half_life")
         if params.get("risk_free") != "fixed":
             allowed.discard("risk_free_pct")
+        if not params.get("short_cap"):
+            allowed.discard("borrow_pct")
+        long_cap_s = float(params["long_cap"]) if params.get("long_cap") not in (None, "") else 100.0
+        net_s = float(params["net"]) if params.get("net") not in (None, "") else 100.0
+        if not (long_cap_s > 100.0 or net_s > 100.0):
+            allowed.discard("margin_interest_pct")
         if not params.get("risk_cap"):
             allowed.discard("risk_cap_measure")
         if not ({params.get("risk_measure"), params.get("risk_cap_measure") if params.get("risk_cap") else None} & {"cvar", "cdar"}):
@@ -629,11 +682,23 @@ async def compute_allocation(record, args, services, *, check=False):
         mask = membership(services.root, times, list(names.values()))
         return dict(zip(names, mask.T, strict=True))
 
+    funding_events = None
+    if "funding" in info and isinstance(info.get("funding"), dict):
+        raw_funding = info["funding"]
+        funding_events = {}
+        for inst in info.get("instruments") or ():
+            col = inst.get("column")
+            iid = inst.get("instrumentId")
+            rows = raw_funding.get(iid) or raw_funding.get(col) or raw_funding.get(inst.get("symbol"))
+            if col and rows:
+                funding_events[col] = list(rows)
+
     material = dict(bars=bars, zones=zones, calendars={**mkt_calendars, **strat_calendars},
                     strategy_returns=strat_returns, strategy_known=strat_known, roots=(services.source, services.common),
                     sessions=info["calendars"], code_source=source, delisted_dates=delisted_dates,
                     membership=selected if (services.root / "membership.npz").is_file() else None,
-                    since=data.get("start") or data.get("since"), until=record["resolvedUntil"])
+                    since=data.get("start") or data.get("since"), until=record["resolvedUntil"],
+                    funding_events=funding_events, instruments=info.get("instruments"))
 
     def execute(changes, target):
         editable = {**params, **group_caps(params, changes)}

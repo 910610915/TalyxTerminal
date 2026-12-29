@@ -12,12 +12,13 @@ from .project_paths import MODULE, local_path
 class SourceLanguage:
     """Provides Python 3.13 interpreter and ``talyx_quant`` / common-code paths for Quant folders."""
 
-    def __init__(self, ctx, records, store, common, packages):
+    def __init__(self, ctx, records, store, common, packages, ml_extras=None):
         self.ctx = ctx
         self.records = records
         self.store = store
         self.common = common
         self.packages = packages
+        self.ml_extras = ml_extras
 
     def owns_folder(self, root: Path) -> bool:
         resolved = root.resolve()
@@ -53,6 +54,9 @@ class SourceLanguage:
             {"kind": "python-path", "path": str(MODULE)},
             {"kind": "python-path", "path": str(self.common.root)},
         ]
+        if self.ml_extras is not None:
+            for extra_path in self.ml_extras.installed_site_packages():
+                materials.append({"kind": "python-path", "path": str(extra_path)})
         project_id = project.get("projectId") or (document.get("context") or {}).get("projectId")
         if not project_id:
             return {"languageMaterials": materials}
@@ -73,6 +77,6 @@ class SourceLanguage:
         return None
 
 
-def install(ctx, records, store, common, packages):
+def install(ctx, records, store, common, packages, ml_extras=None):
     """Install Quant's ``developer.development_support:source_language`` provider."""
-    return SourceLanguage(ctx, records, store, common, packages)
+    return SourceLanguage(ctx, records, store, common, packages, ml_extras=ml_extras)

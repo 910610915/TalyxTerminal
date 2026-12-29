@@ -8,10 +8,10 @@ nothing of what the environment is for: the support names it.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import shutil
-import sys
 import uuid
 from pathlib import Path
 
@@ -24,20 +24,53 @@ from ..projects.service import canonical_uri, file_path
 from .environment import environment_key, language_spec, packages_stamp
 from .server import Connection, LanguageServer
 
-ENVIRONMENT_VARIABLES = ("SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH")
+ENVIRONMENT_VARIABLES = (
+    "SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH",
+    "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "HOMEDRIVE", "HOMEPATH",
+    "TALYX_NODE_EXECUTABLE", "TALYX_NODE_RUN_AS_NODE", "ELECTRON_RUN_AS_NODE",
+    "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "DYLD_FALLBACK_LIBRARY_PATH", "TALYX_LIBOMP_PATH",
+)
 NONE = {"session": None}
 
 
+def _langserver_entry() -> Path:
+    spec = importlib.util.find_spec("basedpyright")
+    locations = spec.submodule_search_locations if spec is not None else None
+    if locations:
+        for location in locations:
+            candidate = Path(location) / "langserver.index.js"
+            if candidate.is_file():
+                return candidate
+    raise ContractError("unavailable", t("The Python language service (basedpyright) is not installed."))
+
+
 def server_command() -> list[str]:
-    program = Path(sys.executable).parent / ("basedpyright-langserver.exe" if os.name == "nt" else "basedpyright-langserver")
-    if not program.is_file():
-        raise ContractError("unavailable", t("The Python language service (basedpyright) is not installed."))
-    return [str(program), "--stdio"]
+    entry = _langserver_entry()
+    configured = os.environ.get("TALYX_NODE_EXECUTABLE", "").strip()
+    if configured:
+        node = Path(configured)
+        if not node.is_file():
+            raise ContractError("unavailable", t("The Python language service runtime (Node.js) could not be found."))
+        return [str(node), str(entry), "--stdio"]
+    node_path = shutil.which("node")
+    if not node_path:
+        raise ContractError("unavailable", t("The Python language service runtime (Node.js) could not be found."))
+    return [node_path, str(entry), "--stdio"]
 
 
 def server_environment() -> dict[str, str]:
     """No inherited Python settings: the server learns its Python from the support, not from this process."""
-    return {**{name: os.environ[name] for name in ENVIRONMENT_VARIABLES if name in os.environ}, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {
+        **{name: os.environ[name] for name in ENVIRONMENT_VARIABLES if name in os.environ},
+        "PYTHONUTF8": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if os.environ.get("TALYX_NODE_EXECUTABLE", "").strip() and os.environ.get("TALYX_NODE_RUN_AS_NODE") == "1":
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    return env
 
 
 class LanguageService:

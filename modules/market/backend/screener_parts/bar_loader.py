@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from talyx_sdk.i18n import t
 
 from .. import bars
-from ..common import DAY_NS, NS, MarketError
+from ..common import DAY_NS, NS, MarketError, default_session_scope_for
 from ..financials_eval import evaluate_screener_fundamentals
 from ..public_identity import instant
 from ..screener_formula import _sql_quote_path
@@ -91,7 +91,7 @@ def load_intraday_bars(
     last_times = np.zeros(n, dtype=np.int64)
     last_close_times = np.zeros(n, dtype=np.int64)
     for i, rec in enumerate(records):
-        session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+        session_scope = default_session_scope_for(rec)
         key = SeriesKey(rec["instrumentId"], "ohlcv", "last", session_scope, timeframe)
         inst_as_of = as_of_by_idx[i] if as_of_by_idx is not None else as_of_ns
         cols = screener.market.store.last_rows(key, inst_as_of + 1, lookback_bars)

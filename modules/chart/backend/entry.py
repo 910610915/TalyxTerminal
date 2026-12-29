@@ -18,6 +18,7 @@ from . import (
     actions,
     authoring,
     changes,
+    community_import,
     exports,
     migration,
     object_actions,
@@ -440,3 +441,15 @@ async def retry_alert_save(input: w.Empty, call: Call) -> w.Empty:
     """Retry pending alert saves from the storage status item."""
     app.alerts.retry_saves(actions.workspace_of(call))
     return {}
+
+
+@module.action(effects=["read"], callers=["user"], errors=["invalid_input"])
+async def check_community_conflict(input: m.CommunityCheckConflictInput, call: Call) -> m.CommunityCheckConflictOutput:
+    """Check whether importing a community indicator conflicts with an existing local user indicator or unsaved edits."""
+    return await community_import.check_community_conflict(app, _value(input))
+
+
+@module.action(effects=["write"], callers=["user"], errors=["invalid_input", "conflict"])
+async def import_community(input: m.CommunityImportInput, call: Call) -> m.CommunityImportOutput:
+    """Import a verified community indicator into the local My indicators directory without executing smoke runs."""
+    return await community_import.import_community(app, _value(input))

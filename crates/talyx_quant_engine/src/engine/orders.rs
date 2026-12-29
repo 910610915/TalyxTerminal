@@ -657,6 +657,23 @@ impl SimulationCore {
 
     /// Drain due `in_flight_commands` whose `effective_time_ns <= now_ns`.
     pub fn drain_in_flight_commands(&mut self, bar_mode: bool) -> Result<(), String> {
+        self.drain_in_flight_commands_filtered(bar_mode, None)
+    }
+
+    /// Drain due `in_flight_commands` targeting a specific symbol whose `effective_time_ns <= now_ns`.
+    pub fn drain_in_flight_commands_for_symbol(
+        &mut self,
+        sym_idx: usize,
+        bar_mode: bool,
+    ) -> Result<(), String> {
+        self.drain_in_flight_commands_filtered(bar_mode, Some(sym_idx))
+    }
+
+    fn drain_in_flight_commands_filtered(
+        &mut self,
+        bar_mode: bool,
+        sym_filter: Option<usize>,
+    ) -> Result<(), String> {
         let allow_close_queue = self.config.event_mode == crate::types::EventMode::Bars;
         let ledger = &self.ledger;
         let events = self.venue.process_due_in_flight(
@@ -667,6 +684,7 @@ impl SimulationCore {
             &self.live_bids,
             &self.live_asks,
             &ledger.specs,
+            sym_filter,
             |o| Self::resolve_pos_qty_for_order(ledger, o),
         );
         for ev in events {

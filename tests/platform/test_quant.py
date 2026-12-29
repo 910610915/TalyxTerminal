@@ -1,6 +1,6 @@
 """The real Quant on the platform, with the test Market and without Developer: it starts in its own process,
-its 26 public actions reach the AI catalog, its private routes serve the panel, and it keeps answering
-while Market is down."""
+its 27 AI-callable public actions (of 30 total, excluding 3 user-only actions) reach the AI catalog,
+its private routes serve the panel, and it keeps answering while Market is down."""
 
 from __future__ import annotations
 
@@ -20,8 +20,18 @@ def test_quant_runs_without_developer_and_keeps_answering_while_market_is_down(t
             workspace = await platform.workspace()
 
             tools = {tool["name"] for tool in await platform.ai_tools("quant")}
-            assert {"quant." + name for name in CONTRACT["actions"]} <= tools
-            assert len(CONTRACT["actions"]) == 26
+            user_only = {
+                name for name, spec in CONTRACT["actions"].items()
+                if "ai" not in spec.get("callers", ["ai", "user", "module"])
+            }
+            assert user_only == {"optional_packages.install", "optional_packages.uninstall", "import_community"}
+            ai_declared = {"quant." + name for name in CONTRACT["actions"] if name not in user_only}
+            assert len(CONTRACT["actions"]) == 30
+            assert len(ai_declared) == 27
+            assert ai_declared <= tools
+            assert "quant.optional_packages.install" not in tools
+            assert "quant.optional_packages.uninstall" not in tools
+            assert "quant.import_community" not in tools
             assert "quant.navigate_object" not in tools
 
             signal = await platform.host.ai.invoke(

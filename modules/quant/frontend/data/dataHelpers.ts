@@ -5,7 +5,7 @@ import { timeframeDivides } from "@talyx/vocab";
 import { createClient as marketClient } from "../../../market/public/ts/types";
 import { t } from "../i18n";
 import {
-  TIMEFRAMES, monthsBack, symbolEntryId, symbolEntryInstrument,
+  TIMEFRAMES, monthsBack, symbolEntryId,
   type Api, type CoverageItem, type DataSettings, type IndexMaterial, type IndexSelection,
   type Instrument, type Kind, type ResearchList, type ResearchListSummary, type Timeframe, useEvent,
 } from "../objects";
@@ -18,6 +18,7 @@ import {
   type StrategyTimeframe,
 } from "../strategy/capabilities";
 import { isEquityUniverse } from "../shared/FundamentalsControls";
+import { signalUniverseFlags } from "../shared/universeMarkets";
 import { executionModePatch, preferredTickKind } from "../strategy/runSettings";
 
 export type ResearchInstrument = Pick<Instrument, "venueId" | "marketType" | "assetClass" | "identityVersion">
@@ -94,6 +95,7 @@ const SERIES_NAMES: Record<string, string> = {
   top_trader_account_ratio: t("Top trader accounts"),
   top_trader_position_ratio: t("Top trader positions"),
   taker_volume: t("Taker volume"),
+  liquidations: t("Liquidations"),
 };
 
 /** The series beyond prices Market has for this instrument, in words. */
@@ -128,12 +130,13 @@ export function useCapabilities(ctx: ModuleContext, instrument: Instrument | und
   return value !== null && value.key === key ? value : { rows: null, error: null };
 }
 
-export const EXTRA_TOGGLES: { id: string; label: () => string; flag: "openInterest" | "longShortRatios" | "takerVolume" }[] = [
+export const EXTRA_TOGGLES: { id: string; label: () => string; flag: "openInterest" | "longShortRatios" | "takerVolume" | "liquidations" }[] = [
   { id: "open_interest", label: () => t("Open interest"), flag: "openInterest" },
   { id: "long_short_account_ratio", label: () => t("Long/short accounts"), flag: "longShortRatios" },
   { id: "top_trader_account_ratio", label: () => t("Top trader accounts"), flag: "longShortRatios" },
   { id: "top_trader_position_ratio", label: () => t("Top trader positions"), flag: "longShortRatios" },
   { id: "taker_volume", label: () => t("Taker volume"), flag: "takerVolume" },
+  { id: "liquidations", label: () => t("Liquidations"), flag: "liquidations" },
 ];
 
 export function alignRunUpdatesForCapabilities(
@@ -171,11 +174,13 @@ const PERP_ONLY_EXTRAS = new Set([
   "funding_rate",
   "mark",
   "index",
+  "premium",
   "open_interest",
   "long_short_account_ratio",
   "top_trader_account_ratio",
   "top_trader_position_ratio",
   "taker_volume",
+  "liquidations",
 ]);
 
 export function clearStaleUniverseFields(
@@ -201,19 +206,15 @@ export function clearStaleUniverseFields(
         allowedPerpExtras.add("funding_rate");
         allowedPerpExtras.add("mark");
         allowedPerpExtras.add("index");
+        allowedPerpExtras.add("premium");
       }
       const kept = existingExtras.filter(id => !PERP_ONLY_EXTRAS.has(id) || allowedPerpExtras.has(id));
       out.extras = kept.length > 0 ? kept : null;
     } else {
-      const nextSyms = Array.isArray(next.symbols) ? next.symbols : [];
-      const allPerp = nextSyms.length > 0 && nextSyms.every(s => {
-        const inst = symbolEntryInstrument(s);
-        return inst ? inst.marketType === "swap" : symbolEntryId(s).toUpperCase().includes("SWAP");
-      });
-      if (!allPerp) {
-        const kept = existingExtras.filter(id => !PERP_ONLY_EXTRAS.has(id));
-        out.extras = kept.length > 0 ? kept : null;
-      }
+      const kept = signalUniverseFlags(next).hasPerp
+        ? existingExtras
+        : existingExtras.filter(id => !PERP_ONLY_EXTRAS.has(id));
+      out.extras = kept.length > 0 ? kept : null;
     }
   }
   const existingDerived = Array.isArray(out.derivedSeries) ? out.derivedSeries : Array.isArray(prevRec.derivedSeries) ? prevRec.derivedSeries : null;

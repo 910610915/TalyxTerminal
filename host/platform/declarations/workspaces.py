@@ -410,7 +410,7 @@ async def workspace_delete_preview(input: WorkspaceInput, call) -> list[str]:
 @module.action("workspace.delete", effects=["delete"], examples=[{"snapshotId": "saved-research"}])
 async def workspace_delete(input: DeleteInput, call) -> Empty:
     """Delete a saved workspace (with the revision read, so a newer save is not lost).
-    What the modules keep for it is deleted; the folder TALYX made for it goes to the Recycle Bin, one the user bound
+    What the modules keep for it is deleted; the folder TALYX made for it goes to the system trash, one the user bound
     stays."""
     await s.HOST.workspaces.delete(input.snapshotId, input.expectedRevision, s.HOST.delete_workspace_contents)
     return {}

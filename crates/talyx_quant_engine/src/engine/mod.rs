@@ -17,8 +17,8 @@ use crate::streaming::{
     BarAggregator, QuotePriceBasis, RollingHistoryBuffer, StreamingIndicatorEngine,
 };
 use crate::types::{
-    CapitalModel, EngineConfigRs, FillRs, InstrumentSpecRs, LedgerEntryRs, MarketKind, OrderRs,
-    PositionRs, TickAuxData, TradeRecordRs, TriggerBasis, WarningRs,
+    CapitalModel, EngineConfigRs, FillRs, InstrumentSpecRs, LedgerEntryRs,
+    MarketKind, OrderRs, PositionRs, TickAuxData, TradeRecordRs, TriggerBasis, WarningRs,
 };
 use crate::venue::{SimulatedVenue, VenueWarmupStash};
 
@@ -125,6 +125,7 @@ pub struct SimulationCore {
     pub visible_bar: i64,
     pub event_ns: i64,
     pub warmup_mode: bool,
+    pub in_coarse_ohlc: bool,
     pub event_quotes: Vec<QuoteVal>,
     pub live_bids: Vec<f64>,
     pub live_asks: Vec<f64>,
@@ -288,8 +289,9 @@ impl SimulationCore {
             .map(|s| {
                 let m = norm_ccy(&s.cfd_currency_margin);
                 let b = norm_ccy(&s.cfd_currency_base);
+                let p = norm_ccy(&s.currency);
                 let a = norm_ccy(&config.currency);
-                !m.is_empty() && m != a && !b.is_empty() && m == b
+                !m.is_empty() && m != a && m != p && !b.is_empty() && m == b
             })
             .collect();
         let has_explicit_margin_fx = vec![false; n_syms];
@@ -305,6 +307,7 @@ impl SimulationCore {
             visible_bar: -1,
             event_ns: 0,
             warmup_mode: false,
+            in_coarse_ohlc: false,
             event_quotes: vec![QuoteVal::from_single(0.0); n_syms],
             live_bids: vec![f64::NAN; n_syms],
             live_asks: vec![f64::NAN; n_syms],

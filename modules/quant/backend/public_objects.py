@@ -14,6 +14,7 @@ from . import ai_views, code_universe, edit_files, public_pages
 from .data_formats import legacy_archive_info
 from .domain_registry import OBJECT_KINDS
 from .public_settings import summarize_object
+from .runtime import finalize_task_activity
 
 
 def register_object_actions(ctx, services) -> None:
@@ -219,6 +220,7 @@ def register_object_actions(ctx, services) -> None:
 
         cache_only = bool(args.get("cacheOnly", False))
         req_extras = list(args.get("extras") or [])
+        derived_series = args.get("derivedSeries")
         if not cache_only and ("financials" in req_extras or "shares" in req_extras or args.get("rawFinancials")):
             index_arg = args.get("index")
             syms = await resolve_universe_symbols(
@@ -239,6 +241,7 @@ def register_object_actions(ctx, services) -> None:
                     "extras": req_extras,
                     "filingDateMode": args.get("filingDateMode", "strict"),
                     "rawFinancials": args.get("rawFinancials"),
+                    **({"derivedSeries": derived_series} if derived_series else {}),
                     **({"index": index_arg} if index_arg else {}),
                 }
                 await market_precheck.precheck_market_fetch(
@@ -258,6 +261,8 @@ def register_object_actions(ctx, services) -> None:
             fin_kwargs["filing_date_mode"] = args["filingDateMode"]
         if args.get("rawFinancials") is not None:
             fin_kwargs["raw_financials"] = args["rawFinancials"]
+        if derived_series is not None:
+            fin_kwargs["derived_series"] = derived_series
         return await services.freeze.freeze_bars(
             symbols=args.get("symbols"),
             list_id=args.get("list"),
@@ -312,10 +317,26 @@ def register_object_actions(ctx, services) -> None:
             call=call,
         )
 
+    async def optional_packages_status(args: dict[str, Any], call) -> dict[str, Any]:
+        return services.ml_extras.status()
+
+    async def optional_packages_install(args: dict[str, Any], call) -> dict[str, Any]:
+        result = await services.ml_extras.install(args["package"], call=call)
+        finalize_task_activity(result)
+        return result
+
+    async def optional_packages_uninstall(args: dict[str, Any], call) -> dict[str, Any]:
+        return await services.ml_extras.uninstall(args["package"])
+
     async def evaluate_formulas(args: dict[str, Any], call) -> dict[str, Any]:
         from .formula_screen import handle_evaluate_formulas
 
         return await handle_evaluate_formulas(args, services, call)
+
+    async def import_community(args: dict[str, Any], call) -> dict[str, Any]:
+        from .community_import import import_community as run_import
+
+        return await run_import(ctx, services, args)
 
     ctx.handlers.update({
         "list_objects": list_objects,
@@ -332,5 +353,9 @@ def register_object_actions(ctx, services) -> None:
         "manage_folders": manage_folders,
         "read_resources": read_resources,
         "install_packages": install_packages,
+        "optional_packages.status": optional_packages_status,
+        "optional_packages.install": optional_packages_install,
+        "optional_packages.uninstall": optional_packages_uninstall,
         "evaluate_formulas": evaluate_formulas,
+        "import_community": import_community,
     })

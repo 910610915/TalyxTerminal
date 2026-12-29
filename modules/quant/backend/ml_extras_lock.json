@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "pythonVersion": "3.13",
+  "builtInAlternatives": [
+    "lightgbm",
+    "linear",
+    "ridge",
+    "lasso"
+  ],
+  "packages": {
+    "xgboost": {
+      "id": "xgboost",
+      "displayName": "XGBoost",
+      "version": "3.4.1",
+      "importName": "xgboost",
+      "verifyImports": [
+        "xgboost"
+      ],
+      "algorithms": [
+        "xgboost"
+      ],
+      "platforms": {
+        "win_amd64": {
+          "wheels": [
+            {
+              "name": "xgboost",
+              "version": "3.4.1",
+              "filename": "xgboost-3.4.1-py3-none-win_amd64.whl",
+              "url": "https://files.pythonhosted.org/packages/2f/3c/925394671f6a1668e2a71886de66e80be694eaf37f615cec74eefaf43107/xgboost-3.4.1-py3-none-win_amd64.whl",
+              "size": 48942686,
+              "sha256": "2d30fa513673101f542fdcbd18f30c8f96c064046f798635ac08663e9969f81b"
+            }
+          ]
+        },
+        "macosx_arm64": {
+          "wheels": [
+            {
+              "name": "xgboost",
+              "version": "3.4.1",
+              "filename": "xgboost-3.4.1-py3-none-macosx_12_0_arm64.whl",
+              "url": "https://files.pythonhosted.org/packages/f7/94/e5c37a8972ad780edc1d8459d1931356344ca133f7f99ba9cfda516b5bba/xgboost-3.4.1-py3-none-macosx_12_0_arm64.whl",
+              "size": 2365501,
+              "sha256": "a7afd7dbace0951c93aa85ffe046e54bc40893f5b51cd3e7991eb157bf9c7c7c"
+            }
+          ]
+        }
+      }
+    },
+    "catboost": {
+      "id": "catboost",
+      "displayName": "CatBoost",
+      "version": "1.2.10",
+      "importName": "catboost",
+      "verifyImports": [
+        "catboost",
+        "graphviz"
+      ],
+      "algorithms": [
+        "catboost"
+      ],
+      "platforms": {
+        "win_amd64": {
+          "wheels": [
+            {
+              "name": "catboost",
+              "version": "1.2.10",
+              "filename": "catboost-1.2.10-cp313-cp313-win_amd64.whl",
+              "url": "https://files.pythonhosted.org/packages/69/71/a9e9a06418832fbea9d7cefda585d53395358d498537b6bdd3cf7364cd29/catboost-1.2.10-cp313-cp313-win_amd64.whl",
+              "size": 100201430,
+              "sha256": "5ede858e634d6d0f521bf6dd6fad9374f23d37049ee48e0779ccd2a372632cb1"
+            },
+            {
+              "name": "graphviz",
+              "version": "0.21",
+              "filename": "graphviz-0.21-py3-none-any.whl",
+              "url": "https://files.pythonhosted.org/packages/91/4c/e0ce1ef95d4000ebc1c11801f9b944fa5910ecc15b5e351865763d8657f8/graphviz-0.21-py3-none-any.whl",
+              "size": 47300,
+              "sha256": "54f33de9f4f911d7e84e4191749cac8cc5653f815b06738c54db9a15ab8b1e42"
+            }
+          ]
+        },
+        "macosx_arm64": {
+          "wheels": [
+            {
+              "name": "catboost",
+              "version": "1.2.10",
+              "filename": "catboost-1.2.10-cp313-cp313-macosx_11_0_universal2.whl",
+              "url": "https://files.pythonhosted.org/packages/2d/02/3c5f08a7c7969eaa2509d804461db26752fe1c7ecb8ad8510cab51a95fd2/catboost-1.2.10-cp313-cp313-macosx_11_0_universal2.whl",
+              "size": 28829400,
+              "sha256": "bd3d3b344894f61b5f70124658f302148bb9a51c41d0d5b6c453a72e9dfefc49"
+            },
+            {
+              "name": "graphviz",
+              "version": "0.21",
+              "filename": "graphviz-0.21-py3-none-any.whl",
+              "url": "https://files.pythonhosted.org/packages/91/4c/e0ce1ef95d4000ebc1c11801f9b944fa5910ecc15b5e351865763d8657f8/graphviz-0.21-py3-none-any.whl",
+              "size": 47300,
+              "sha256": "54f33de9f4f911d7e84e4191749cac8cc5653f815b06738c54db9a15ab8b1e42"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -322,6 +322,55 @@ impl SimulatedVenue {
         }
     }
 
+    pub fn mark_order_rested_trade_through(
+        &mut self,
+        order_id: u64,
+        ref_price: f64,
+        lightweight: bool,
+    ) {
+        let snap = if let Some(o) = self.open_orders.iter_mut().find(|o| o.order_id == order_id) {
+            o.rested_on_book = true;
+            o.requires_trade_through = true;
+            o.trade_through_ref_px = if ref_price.is_finite() && ref_price > 0.0 {
+                match o.side {
+                    OrderSide::Buy => o.limit_price.min(ref_price),
+                    OrderSide::Sell => o.limit_price.max(ref_price),
+                }
+            } else {
+                o.limit_price
+            };
+            Some(o.clone())
+        } else {
+            None
+        };
+        if let Some(s) = snap {
+            self.sync_archive(&s, lightweight, false);
+        }
+    }
+
+    pub fn has_order_with_basis(&self, sym_idx: usize, basis: TriggerBasis) -> bool {
+        let matches = |o: &OrderRs| -> bool {
+            if o.symbol_idx != sym_idx || o.status.is_terminal() {
+                return false;
+            }
+            if o.trigger_basis == basis {
+                return true;
+            }
+            let has_bracket = o.stop_loss > 0.0
+                || o.take_profit > 0.0
+                || o.trail_offset > 0.0
+                || o.trail_pct > 0.0;
+            has_bracket && o.stop_trigger_basis == basis
+        };
+        if self.open_orders.iter().any(matches) {
+            return true;
+        }
+        self.in_flight_commands.iter().any(|cmd| match cmd {
+            VenueCommand::Submit { order, .. } => matches(order),
+            _ => false,
+        })
+    }
+
     pub fn stash_for_warmup(&mut self) -> VenueWarmupStash {
         let stash = VenueWarmupStash {
             open_orders: std::mem::take(&mut self.open_orders),
@@ -645,6 +694,8 @@ impl SimulatedVenue {
                 o.status = OrderStatus::Triggered;
                 o.converted_from_stop_limit = true;
                 o.rested_on_book = false;
+                o.requires_trade_through = false;
+                o.trade_through_ref_px = 0.0;
                 Some(o.clone())
             } else {
                 None
@@ -864,6 +915,9 @@ impl SimulatedVenue {
             }
             if o.limit_price > 0.0 {
                 o.limit_price = adj_px(o.limit_price);
+            }
+            if o.trade_through_ref_px > 0.0 {
+                o.trade_through_ref_px = adj_px(o.trade_through_ref_px);
             }
             if o.trigger_price > 0.0 {
                 o.trigger_price = adj_px(o.trigger_price);
@@ -1598,8 +1652,12 @@ impl SimulatedVenue {
                                 if limit_price.is_some() {
                                     if crosses {
                                         cand.rested_on_book = false;
+                                        cand.requires_trade_through = false;
+                                        cand.trade_through_ref_px = 0.0;
                                     } else if has_quote {
                                         cand.rested_on_book = true;
+                                        cand.requires_trade_through = false;
+                                        cand.trade_through_ref_px = 0.0;
                                     }
                                 }
                                 bucket[pos] = cand.clone();
@@ -1983,7 +2041,7 @@ impl SimulatedVenue {
         events
     }
 
-    /// Process all `in_flight_commands` whose `effective_time_ns <= now_ns`.
+    /// Process all `in_flight_commands` whose `effective_time_ns <= now_ns` (optionally scoped to one symbol).
     #[allow(clippy::too_many_arguments)]
     pub fn process_due_in_flight(
         &mut self,
@@ -1994,15 +2052,42 @@ impl SimulatedVenue {
         live_bids: &[f64],
         live_asks: &[f64],
         specs: &[InstrumentSpecRs],
+        sym_filter: Option<usize>,
         pos_qty_for_order: impl Fn(&OrderRs) -> f64,
     ) -> Vec<VenueEvent> {
         if self.in_flight_commands.is_empty() {
             return Vec::new();
         }
+        let mut sym_by_id: HashMap<u64, usize> = HashMap::new();
+        if sym_filter.is_some() {
+            for o in self
+                .open_orders
+                .iter()
+                .chain(self.queued_open_orders.iter())
+                .chain(self.queued_close_orders.iter())
+            {
+                sym_by_id.insert(o.order_id, o.symbol_idx);
+            }
+            for cmd in &self.in_flight_commands {
+                if let VenueCommand::Submit { order, .. } = cmd {
+                    sym_by_id.insert(order.order_id, order.symbol_idx);
+                }
+            }
+        }
         let mut due = Vec::new();
         let mut later = Vec::new();
         for cmd in self.in_flight_commands.drain(..) {
-            if cmd.effective_time_ns() <= now_ns {
+            let matches_sym = match sym_filter {
+                None => true,
+                Some(target_s) => match &cmd {
+                    VenueCommand::Submit { order, .. } => order.symbol_idx == target_s,
+                    VenueCommand::Cancel { order_id, .. }
+                    | VenueCommand::Modify { order_id, .. } => {
+                        sym_by_id.get(order_id).copied() == Some(target_s)
+                    }
+                },
+            };
+            if matches_sym && cmd.effective_time_ns() <= now_ns {
                 due.push(cmd);
             } else {
                 later.push(cmd);
@@ -2142,6 +2227,8 @@ impl SimulatedVenue {
             converted_from_stop_limit: false,
             accepted_notified: false,
             rested_on_book: false,
+            requires_trade_through: false,
+            trade_through_ref_px: 0.0,
         }
     }
 }

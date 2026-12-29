@@ -152,7 +152,7 @@ function sourceFiles(dir) {
 }
 
 export function collect(root) {
-  const files = ["web/src", "sdk/ui", "modules", "examples"].flatMap(dir => sourceFiles(resolve(root, dir)));
+  const files = ["desktop/src", "web/src", "sdk/ui", "modules", "examples"].flatMap(dir => sourceFiles(resolve(root, dir)));
   const violations = [];
   for (const file of files) {
     const rel = relative(root, file).replaceAll("\\", "/");

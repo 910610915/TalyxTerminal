@@ -162,6 +162,7 @@ def test_a_price_alert_fires_once_on_real_time_bars_and_is_logged(tmp_path):
         while len(items) < 6:
             items.append(await asyncio.wait_for(anext(stream), 5))
         assert [item["type"] for item in items].count("fired") == 2  # the fire, then what was delivered
+        await settle(lambda: session.closed)
         assert session.closed  # a triggered alert watches nothing
         await app.close()
     asyncio.run(main())

@@ -15,7 +15,7 @@ import { DataGetTab } from "./DataGetTab";
 import { DataLibraryTab } from "./DataLibraryTab";
 import { DataSourcesTab } from "./DataSourcesTab";
 import type { InitialDownloadSymbol, LiveSourceRow, RecordingRow } from "./dataPanelShared";
-import type { DataView, Go, Keys } from "./nav";
+import type { DataView, GetTab, Go, Keys } from "./nav";
 import { useBoardPoll, useContainerWidth } from "./polling";
 import { hasBrokenEnabledSource } from "./sourceHealth";
 
@@ -44,10 +44,11 @@ export function dataTabVisibility(visited: VisitedDataTabs, view: DataView, tab:
 }
 
 export function LiveDataPanel({
-  view, go, keys, onBack, initialSourceId, onFailedChange,
+  view, getTab, go, keys, onBack, initialSourceId, onFailedChange,
   initialDownloadSymbol, onConsumeInitialDownloadSymbol,
 }: {
   view: DataView;
+  getTab?: GetTab;
   go: Go;
   keys: Keys;
   onBack: () => void;
@@ -279,6 +280,8 @@ export function LiveDataPanel({
             sources={sources}
             jobs={jobs}
             active={dataTabVisibility(visited, view, "get").active}
+            initialMode={getTab === "live" ? "record" : "history"}
+            onModeChange={nextMode => go({ getTab: nextMode === "record" ? "live" : "history" })}
             initialDownloadSymbol={initialDownloadSymbol}
             onConsumeInitialDownloadSymbol={onConsumeInitialDownloadSymbol}
             onViewLibrary={() => go({ area: "data", data: "library" })}

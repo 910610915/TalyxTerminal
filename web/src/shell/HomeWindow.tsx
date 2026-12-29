@@ -1,14 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { intlLocale, language, TxIcon, useTxToast } from "@talyx/sdk";
+import { intlLocale, language, TxIcon, useTxToast, type CommunityOpenTarget } from "@talyx/sdk";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
 import { HomeStone } from "./HomeStone";
 import { ModuleIcon } from "./ModuleIcon";
 import { ShellHomeBar, type HomeBarTarget } from "./ShellTopBar";
+import { SynthesizedWorkspacePreview } from "./SynthesizedWorkspacePreview";
 import { MigrationReportModal } from "./MigrationReportDialog";
 import { useShellAlerts, type ShellAttention } from "./shellChrome";
 import { SavedWorkspaceDialogs, useSavedWorkspaces, type SavedWorkspace } from "./savedWorkspaces";
 import { workspaceWindowCommand } from "./workspaceWindows";
-import { moduleLine, moduleName, savedWhen, type LayoutTile } from "./workspaceSummary";
+import { moduleLine, moduleName, savedWhen } from "./workspaceSummary";
 import { freshPanel } from "./workspacePersistence";
 import type { WorkspaceState } from "./workspaceChanges";
 import { platformRuntime } from "../kernel/runtime";
@@ -20,27 +21,11 @@ const CommunityScreen = lazy(() => import("./CommunityScreen"));
 
 type Screen = "home" | "manager" | "community";
 
-/** The modules on this computer that offer a panel to open: Community's plane and its count. */
+/** Enabled modules on this computer that offer a launcher panel: Community's plane and its count. */
 function moduleTiles(): { id: string; name: string }[] {
   return [...platformRuntime().kernel.definitions.values()]
-    .filter(item => item.id !== "platform" && Object.values(item.manifest.panels ?? {}).some(panel => panel.launcher))
+    .filter(item => item.id !== "platform" && item.enabled && Object.values(item.manifest.panels ?? {}).some(panel => panel.launcher))
     .map(item => ({ id: item.id, name: moduleName(item.id) })).sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/** The saved layout drawn the way a workspace looks: 1px lines between panels, a tab with each panel's module. */
-function Miniature({ tiles }: { tiles: LayoutTile[] | null }) {
-  return <span className="talyx-home-mini" aria-hidden="true">
-    {tiles?.map((tile, index) => {
-      const left = tile.x > 0 ? 1 : 0, top = tile.y > 0 ? 1 : 0;
-      return <span className="talyx-home-mini-panel" key={index} style={{
-        left: `calc(${tile.x * 100}% + ${left}px)`, top: `calc(${tile.y * 100}% + ${top}px)`,
-        width: `calc(${tile.w * 100}% - ${left}px)`, height: `calc(${tile.h * 100}% - ${top}px)`,
-      }}>
-        <span className="talyx-home-mini-tab"><span><ModuleIcon module={tile.module} />{moduleName(tile.module)}</span></span>
-        <span className="talyx-home-mini-body"><ModuleIcon module={tile.module} /></span>
-      </span>;
-    })}
-  </span>;
 }
 
 const cities = () => [[t("New York"), "America/New_York"], [t("London"), "Europe/London"], [t("Frankfurt"), "Europe/Berlin"],
@@ -124,15 +109,15 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
     <HomeStone />
     <Clock />
     <div className="talyx-home-cards">
-      <section className="talyx-home-card" aria-label={recent ? t("Recent workspace") : t("Workspaces")}>
+      <section className={`talyx-home-card${recent && saved ? " talyx-home-ws-hero" : ""}`} aria-label={recent ? t("Recent workspace") : t("Workspaces")}>
         <button type="button" className="talyx-home-head" onClick={onOpenLayouts}>
           <span className="talyx-home-head-title">{recent ? t("Recent workspace") : t("Workspaces")}</span>
           <span className="talyx-home-all">{t("All workspaces")}<TxIcon name="chevron" /></span>
         </button>
         {recent && saved
-          ? <button type="button" className="talyx-home-body" aria-label={t("Open {name}", { name: recent.name })} onClick={onOpenRecent}>
-            <Miniature tiles={tiles} />
-            <span>
+          ? <button type="button" className="talyx-home-ws-stage" aria-label={t("Open {name}", { name: recent.name })} onClick={onOpenRecent}>
+            <SynthesizedWorkspacePreview tiles={tiles} mode="hero" />
+            <span className="talyx-home-glass-foot">
               <span className="talyx-home-foot"><span className="talyx-home-name">{recent.name}</span><span className="talyx-home-saved" title={saved.full}>{saved.label}</span></span>
               <span className="talyx-home-modules">{tiles ? moduleLine(tiles) : ""}</span>
             </span>
@@ -144,14 +129,15 @@ function HomeScreen({ recent, onOpenRecent, onNew, onOpenLayouts, onOpenCommunit
             </span>
           </button>}
       </section>
-      <button type="button" className="talyx-home-card talyx-home-community" aria-label={t("Open Community")} onClick={onOpenCommunity}>
+      <button type="button" className="talyx-home-card talyx-home-community talyx-home-community-glass" aria-label={t("Open Community")} onClick={onOpenCommunity}>
+        <span className="talyx-home-ember-wash" aria-hidden="true" />
         <span className="talyx-home-plane-clip" aria-hidden="true"><span className="talyx-home-plane">
           {modules.length > 0 && Array.from({ length: 80 }, (_, index) =>
             <span className="talyx-home-tile" key={index}><ModuleIcon module={modules[(index * 3 + Math.floor(index / 10)) % modules.length].id} /></span>)}
         </span></span>
-        <span className="talyx-home-community-text">
-          <span className="talyx-home-community-title">{t("Community")}<TxIcon name="arrow-up-right" /></span>
-          <span className="talyx-home-community-sub">{t("Discover modules · {count} installed", { count: modules.length })}</span>
+        <span className="talyx-home-glass-foot talyx-home-cm-foot">
+          <span className="talyx-home-community-title">{t("Community")}</span>
+          <span className="talyx-home-community-sub">{t("Scripts · Models · Open modules")}</span>
         </span>
       </button>
     </div>
@@ -184,14 +170,17 @@ export function HomeWindow() {
 
   const goHome = useCallback(() => setScreen("home"), []);
   const goManager = useCallback(() => { setScreen("manager"); void catalog.refresh(); }, [catalog.refresh]);
-  const [communityFocus, setCommunityFocus] = useState<string | null>(null);
-  const openCommunity = useCallback((id: string | null) => { setCommunityFocus(id); setScreen("community"); }, []);
+  const [communityNav, setCommunityNav] = useState<{ seq: number; target: CommunityOpenTarget }>({ seq: 0, target: null });
+  const openCommunity = useCallback((target: CommunityOpenTarget = null) => {
+    setCommunityNav(prev => ({ seq: prev.seq + 1, target }));
+    setScreen("community");
+  }, []);
   const goCommunity = () => openCommunity(null);
   useEffect(() => {
     document.title = "TALYX";
     // Leaving the last workspace lands on Workspaces; a workspace's TALYX menu leads to Home or Community.
     window.addEventListener("talyx:workspace-manager", goManager);
-    const community = (event: Event) => openCommunity((event as CustomEvent<string | null>).detail);
+    const community = (event: Event) => openCommunity((event as CustomEvent<CommunityOpenTarget>).detail ?? null);
     window.addEventListener("talyx:shell-community", community);
     window.addEventListener("talyx:shell-home", goHome);
     return () => {
@@ -243,7 +232,7 @@ export function HomeWindow() {
           </Suspense>}
         </section>
         <section className={`screen${screen === "community" ? " is-active" : ""}`}>
-          {screen === "community" && <Suspense fallback={null}><CommunityScreen key={communityFocus} initialFocus={communityFocus} onOpenModule={openModule} /></Suspense>}
+          {screen === "community" && <Suspense fallback={null}><CommunityScreen initialTarget={communityNav.target} navSeq={communityNav.seq} onOpenModule={openModule} /></Suspense>}
         </section>
       </main>
     </div>

@@ -83,7 +83,17 @@ export function ItemVersions({
                   data-selected={ver.versionId === current.versionId}
                   onClick={() => onSelect(ver.versionId)}
                 >
-                  <TxTd className="lb-num lb-strong">{`v${ver.version}`}</TxTd>
+                  <TxTd className="lb-num lb-strong">
+                    {`v${ver.version}`}
+                    {ver.legacyCalc && (
+                      <span
+                        className="lb-t3 lb-legacy-note"
+                        title={t("Produced by an earlier calculation engine; recompute to refresh.")}
+                      >
+                        {t("Legacy")}
+                      </span>
+                    )}
+                  </TxTd>
                   <TxTd className="lb-t2">{mdy(ver.createdAt)}</TxTd>
                   <TxTd className="lb-t3">{sourceKindLabel(ver.sourceKind)}</TxTd>
                   <TxTd align="right" className="lb-num">

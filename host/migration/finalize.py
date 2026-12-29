@@ -6,13 +6,20 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from talyx_sdk import upgrade, wire
 from talyx_sdk.i18n import t
-from talyx_sdk.migration import PostImportContext, is_symlink_or_junction
+from talyx_sdk.migration import (
+    PostImportContext,
+    is_symlink_or_junction,
+    is_windows_style_path,
+    normalize_path_slash,
+)
 
 from ..supervisor import wait_process_ready
 from .export import MODULE_HOOK_TIMEOUT, now_iso
@@ -25,6 +32,27 @@ log = logging.getLogger("talyx.migration")
 
 CORE_READY_TIMEOUT = 60.0
 THIRD_PARTY_READY_TIMEOUT = 90.0
+
+
+def _join_source_posix(base: str, *parts: str) -> str:
+    """Join legacy source path segments using forward-slash normalization, independent of target OS Path rules."""
+    norm = normalize_path_slash(base)
+    if not norm:
+        return ""
+    tail = "/".join(p.strip("/") for p in parts if p)
+    return f"{norm}/{tail}" if tail else norm
+
+
+def _incompatible_platforms_for_manifest(manifest: dict[str, Any], target_platform: str | None = None) -> list[str] | None:
+    """Return declared platforms list when ``manifest`` restricts OS platforms and excludes ``target_platform``."""
+    raw = manifest.get("platforms")
+    if not isinstance(raw, list) or not raw:
+        return None
+    declared = [str(p).strip() for p in raw if isinstance(p, str) and str(p).strip()]
+    if not declared:
+        return None
+    current = target_platform or sys.platform
+    return declared if current not in declared else None
 
 
 async def _start_core_modules(service: MigrationService, pending: dict[str, Any]) -> bool:
@@ -79,6 +107,26 @@ async def _start_third_party_modules(
         third_party_map[mid] for mid in topological_order(list(third_party_map), host.catalog)
     ]
     for item in third_party_items:
+        incompatible_platforms = _incompatible_platforms_for_manifest(item.manifest)
+        if incompatible_platforms is not None:
+            log.warning(
+                "Third-party module %s targets %s (current platform: %s); disabling it without rollback",
+                item.id,
+                incompatible_platforms,
+                sys.platform,
+            )
+            item.enabled = False
+            host.catalog.disabled.add(item.id)
+            host.catalog.save_state()
+            warnings.append(
+                t(
+                    "Third-party module {name} is not compatible with this operating system ({platform}) and was disabled.",
+                    name=item.manifest["name"],
+                    platform=sys.platform,
+                )
+            )
+            continue
+
         failed_reason: str | None = None
         proc = None
         try:
@@ -158,15 +206,17 @@ async def _remap_workspace_folders(
         else:
             resolved_ext: Path | None = None
             if isinstance(raw_old, str) and raw_old:
-                raw_candidate = Path(raw_old)
-                if raw_candidate.is_absolute() and raw_candidate.is_dir():
-                    with contextlib.suppress(OSError):
-                        candidate_resolved = raw_candidate.resolve(strict=True)
-                        if not any(
-                            candidate_resolved.is_relative_to(root) or root.is_relative_to(candidate_resolved)
-                            for root in forbidden_roots
-                        ):
-                            resolved_ext = candidate_resolved
+                norm_old = normalize_path_slash(raw_old)
+                if norm_old and is_windows_style_path(norm_old) == (os.name == "nt"):
+                    raw_candidate = Path(raw_old)
+                    if raw_candidate.is_absolute() and raw_candidate.is_dir():
+                        with contextlib.suppress(OSError):
+                            candidate_resolved = raw_candidate.resolve(strict=True)
+                            if not any(
+                                candidate_resolved.is_relative_to(root) or root.is_relative_to(candidate_resolved)
+                                for root in forbidden_roots
+                            ):
+                                resolved_ext = candidate_resolved
             if resolved_ext is not None:
                 resolved_str = str(resolved_ext)
                 if raw_old != resolved_str:
@@ -217,6 +267,7 @@ async def _run_module_post_imports(
         and proc.state == "ready"
         and proc.endpoint is not None
     ]
+    source_platform = str(profile.get("sourcePlatform") or "win32")
     source_data_dir = str(source_paths.get("dataDir") or "")
     source_user_dir = str(source_paths.get("userDir") or "")
     source_ws_folders: dict[str, str] = dict(source_paths.get("workspaceFolders") or {})
@@ -229,11 +280,12 @@ async def _run_module_post_imports(
             continue
         ctx_payload = PostImportContext(
             schemaVersion=int(profile.get("schemaVersion", 1)),
+            sourcePlatform=source_platform,
             sourceAppVersion=str(profile.get("appVersion") or ""),
             sourceDataDir=source_data_dir,
             sourceUserDir=source_user_dir,
-            sourceModuleDataDir=str(Path(source_data_dir) / "modules" / mid) if source_data_dir else "",
-            sourceModuleUserDir=str(Path(source_user_dir) / "module-files" / mid) if source_user_dir else "",
+            sourceModuleDataDir=_join_source_posix(source_data_dir, "modules", mid),
+            sourceModuleUserDir=_join_source_posix(source_user_dir, "module-files", mid),
             sourceWorkspaceFolders=source_ws_folders,
             targetWorkspaceFolders=target_ws_folders,
             includedExtras=list(archive_meta.get("includedExtras") or []),

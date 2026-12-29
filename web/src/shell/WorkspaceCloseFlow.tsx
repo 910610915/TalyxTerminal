@@ -3,7 +3,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useSta
 import { platformRuntime } from "../kernel/runtime";
 import { WorkspaceCloseDialog } from "./WorkspaceDialogs";
 import type { WorkspaceActivities } from "./workspaceActivityData";
-import type {} from "../../../host/desktop/preload";
+import type {} from "../kernel/desktop";
 
 /* Closing a workspace (0083) or exiting the desktop app: when something would stop or any workspace has unsaved
    changes, a dialog lists what would be affected before it proceeds; confirmed, it saves/flushes and stops cleanly. */

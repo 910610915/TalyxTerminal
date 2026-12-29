@@ -292,10 +292,16 @@ class FakeFutu:
     def request_history_kline(self, code, start, end, ktype, autype, max_count, page_req_key):
         if "ZZZZQ" in code:
             return -1, "Unknown stock ZZZZQ", None
-        opens, _closes = calendars.bar_grid("XNYS", "1m", ns_of_date(start), ns_of_date(end) + DAY_NS)
+        if code.startswith("HK."):
+            cal, tz = "XHKG", "Asia/Hong_Kong"
+        elif code.startswith(("SH.", "SZ.")):
+            cal, tz = "XSHG", "Asia/Shanghai"
+        else:
+            cal, tz = "XNYS", "America/New_York"
+        opens, _closes = calendars.bar_grid(cal, "1m", ns_of_date(start), ns_of_date(end) + DAY_NS)
         ends = [moment + 60 * NS for moment in opens.tolist() if moment + 60 * NS <= now_ns()]
         local = pd.DatetimeIndex(np.asarray(ends, dtype="datetime64[ns]")).tz_localize("UTC") \
-            .tz_convert("America/New_York").strftime("%Y-%m-%d %H:%M:%S")
+            .tz_convert(tz).strftime("%Y-%m-%d %H:%M:%S")
         frame = pd.DataFrame({"code": code, "name": "APPLE", "time_key": list(local),
                               "open": 190.0, "close": 190.1, "high": 190.3, "low": 189.9, "pe_ratio": 30.0,
                               "turnover_rate": 0.0001, "volume": 1000, "turnover": 190000.0,

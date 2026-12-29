@@ -25,7 +25,7 @@ def ownership(path: str) -> tuple[int, str | None]:
         return 1, None
     if parts[0] in {"modules", "examples"} and len(parts) > 1:
         return 3, parts[1]
-    if path.startswith("web/src/") and (parts[2] == "shell" or parts[2] == "main.tsx"):
+    if parts[0] == "desktop" or (path.startswith("web/src/") and (parts[2] == "shell" or parts[2] == "main.tsx")):
         return 4, None
     return 2, None
 

@@ -11,6 +11,8 @@
     {"topic": "mql5", "title": "Bring over an MQL5 indicator (.mq5): how to rewrite it as a Chart indicator", "file": "backend/mql5.md"}
   ]},
   "description": "Charts, indicators, drawings and alerts. Charts by TradingView Lightweight Charts™ (Apache-2.0), https://www.tradingview.com/",
+  "preview": "frontend/preview.webp",
+  "previewLight": "frontend/preview-light.webp",
   "entries": {
     "backend": "backend.entry",
     "frontend": "frontend/module.tsx"
@@ -111,6 +113,22 @@
               }
             }
           ]
+        }
+      }
+    ],
+    "platform.community_content": [
+      {
+        "id": "indicator",
+        "descriptor": {
+          "category": "indicator",
+          "label": "Indicators",
+          "scope": "global",
+          "hasImage": true,
+          "importAction": "chart.import_community",
+          "checkConflictAction": "chart.check_community_conflict",
+          "primaryLabel": "Add to My indicators",
+          "openInWorkspaceLabel": "Open in chart…",
+          "order": 10
         }
       }
     ],

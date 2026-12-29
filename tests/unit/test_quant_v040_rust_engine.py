@@ -1677,15 +1677,16 @@ def test_phase2_streamed_parquet_14_section_report_parity_pure_tick_and_hybrid(t
     rep_mem = build_strategy_report(res_mem, tick_md, cfg_mem)
     rep_str = build_strategy_report(res_str, tick_md, cfg_str)
 
-    # All 14 sections must be present and non-empty on the streamed report, matching in-memory 100%!
-    assert len(rep_str["sections"]) == 14
+    # All 13 applicable sections (sectors omitted for non-equity FX/CFD) must match in-memory 100%!
+    assert len(rep_str["sections"]) == 13
+    assert "sectors" not in rep_str["sections"]
+    assert set(rep_str["sections"]) == set(rep_mem["sections"])
     assert rep_str["sections"]["trades"]["count"] > 0
     assert rep_str["sections"]["trades"]["openAtEnd"] == 1
     assert rep_str["sections"]["orders"]["total"] > 0
     assert rep_str["sections"]["orders"]["counts"].get("Rejected", 0) >= 1
     assert len(rep_str["sections"]["instruments"]["rows"]) == 2
-    assert len(rep_str["sections"]["sectors"]["sectors"]) == 2
-    for sec_key in ("longShort", "trades", "orders", "sectors", "instruments", "account", "summary", "costs"):
+    for sec_key in ("longShort", "trades", "orders", "instruments", "account", "summary", "costs"):
         assert rep_str["sections"][sec_key] == rep_mem["sections"][sec_key], f"Mismatch in section {sec_key}"
     assert rep_str["work"]["tradesTotal"] == rep_mem["work"]["tradesTotal"]
     assert rep_str["work"]["ordersTotal"] == rep_mem["work"]["ordersTotal"]
@@ -1731,7 +1732,8 @@ def test_phase2_streamed_parquet_14_section_report_parity_pure_tick_and_hybrid(t
 
     rep_hm = build_strategy_report(res_hm, bar_data, cfg_hm)
     rep_hs = build_strategy_report(res_hs, bar_data, cfg_hs)
-    for sec_key in ("longShort", "trades", "orders", "sectors", "instruments", "account"):
+    assert "sectors" not in rep_hs["sections"]
+    for sec_key in ("longShort", "trades", "orders", "instruments", "account"):
         assert rep_hs["sections"][sec_key] == rep_hm["sections"][sec_key], f"Hybrid mismatch in section {sec_key}"
 
     # 3) Streamed >5,000 trades in trades.parquet: extrema-preserving scatter sampling matches in-memory!

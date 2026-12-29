@@ -22,7 +22,7 @@ import { HkPage } from "./HkPage";
 import { SymbolPicker } from "./LeftColumn";
 import { LiveDataPanel } from "./LiveDataPanel";
 import type {
-  Area, CnPage, DataView, EventsKindFilter, EventsMarketFilter, Keys, MarketTab, Place, ScreenList, ScreenMode,
+  Area, CnPage, DataView, EventsKindFilter, EventsMarketFilter, GetTab, Keys, MarketTab, Place, ScreenList, ScreenMode,
 } from "./nav";
 import { Overview, type OverviewStart } from "./Overview";
 import { Screener } from "./Screener";
@@ -37,6 +37,7 @@ export interface BoardStart extends OverviewStart, CryptoStart {
   list?: ScreenList;
   mode?: ScreenMode;
   data?: DataView;
+  getTab?: GetTab;
   search?: string;
   watchlistId?: string;
   screenId?: string;
@@ -57,8 +58,9 @@ export function boardStart(state: Json): BoardStart {
     list: one("list", ["mine", "limit", "yest", "margin"] as const),
     mode: one("mode", ["conditions", "formula", "script"] as const),
     data: one("data", ["library", "sources", "get"] as const),
-    scope: one("scope", ["spot", "perp"] as const),
-    mapSize: one("mapSize", ["turnover", "cap"] as const),
+    getTab: one("getTab", ["history", "live"] as const),
+    scope: one("scope", ["spot", "perp", "perp:all"] as const),
+    mapSize: one("mapSize", ["oi", "turnover", "cap"] as const),
     pick: text("pick"),
     search: text("search"),
     watchlistId: text("watchlistId"),
@@ -117,11 +119,12 @@ function LiveFound({ query, onPick }: { query: string; onPick: () => void }) {
   </div>;
 }
 
-export function Board({ start, initialRoute = null, registerRoute, onStateChange }: {
+export function Board({ start, initialRoute = null, registerRoute, onStateChange, onScreenerDirtyChange }: {
   start: BoardStart;
   initialRoute?: MarketRoute | null;
   registerRoute?: (handler: (route: MarketRoute) => void) => void;
   onStateChange?: (state: Json, notify: boolean) => void;
+  onScreenerDirtyChange?: (dirty: boolean) => void;
 }) {
   const ctx = useContext(ModuleContextProvider)!;
   const root = useRef<HTMLDivElement>(null);
@@ -135,11 +138,13 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     list: start.list ?? "mine",
     mode: initialRoute?.screenMode ?? start.mode ?? "conditions",
     data: mappedInitial?.data ?? start.data ?? "library",
+    getTab: mappedInitial?.getTab ?? start.getTab ?? "history",
     eventsKind: start.eventsKind ?? "all",
     eventsMarket: start.eventsMarket ?? "all",
   });
   const [selectedWatchlistId, setSelectedWatchlistId] = useState<string | null>(initialRoute?.watchlistId ?? start.watchlistId ?? null);
   const [selectedScreenId, setSelectedScreenId] = useState<string | null>(initialRoute?.screenId ?? start.screenId ?? null);
+  const [screenRefreshSeq, setScreenRefreshSeq] = useState(0);
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(initialRoute?.sourceId ?? start.sourceId ?? null);
   const [sourceFailed, setSourceFailed] = useState(false);
   const [before, setBefore] = useState<Area>(place.area !== "data" ? place.area : "markets");
@@ -164,6 +169,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
       list: place.list,
       mode: place.mode,
       data: place.data,
+      ...(place.getTab ? { getTab: place.getTab } : {}),
     };
     if (selectedWatchlistId) next.watchlistId = selectedWatchlistId;
     if (selectedScreenId) next.screenId = selectedScreenId;
@@ -206,12 +212,16 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     registerRoute(route => {
       const next = routeToBoardPlace(route);
       if (route.watchlistId !== undefined) setSelectedWatchlistId(route.watchlistId ?? null);
-      if (route.screenId !== undefined) setSelectedScreenId(route.screenId ?? null);
+      if (route.screenId !== undefined) {
+        setSelectedScreenId(route.screenId ?? null);
+        setScreenRefreshSeq(seq => seq + 1);
+      }
       if (route.sourceId !== undefined) setSelectedSourceId(route.sourceId ?? null);
       setPlace(p => ({
         ...p,
         area: next.area,
         data: next.data ?? p.data,
+        ...(next.getTab ? { getTab: next.getTab } : {}),
         ...(route.screenMode ? { mode: route.screenMode } : {}),
       }));
       setOpening(false);
@@ -328,7 +338,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
   let content = null;
   if (width > 0) {
     if (area === "watchlists") content = <Watchlists width={width} keys={keys} selectedId={selectedWatchlistId} onSelectList={setSelectedWatchlistId} />;
-    else if (area === "screener") content = <Screener key={`${place.list}/${place.mode}/${selectedScreenId ?? ""}`} list={place.list} mode={place.mode} keys={keys} selectedId={selectedScreenId} />;
+    else if (area === "screener") content = <Screener key={`${place.list}/${place.mode}`} list={place.list} mode={place.mode} keys={keys} selectedId={selectedScreenId} refreshSeq={screenRefreshSeq} onDirtyChange={onScreenerDirtyChange} />;
     else if (area === "events") content = <Events keys={keys} initialKind={place.eventsKind} initialMarket={place.eventsMarket} />;
     else if (market === "global") content = <GlobalPage width={width} keys={keys} editing={editingGlobal} editRef={globalEditRef} onCancelEdit={() => setEditingGlobal(false)} />;
     else if (market === "us") content = <UsPage keys={keys} go={go} start={begin} onSelectScreen={openSelectedScreen} onSelectWatchlist={id => { setSelectedWatchlistId(id); go({ area: "watchlists" }); }} />;
@@ -348,7 +358,7 @@ export function Board({ start, initialRoute = null, registerRoute, onStateChange
     <div className="mkb" ref={root} tabIndex={-1} onKeyDown={onKeyDown} data-tx-density="standard" data-narrow={width > 0 && width <= 1149 ? "" : undefined}>
       <style>{boardStyles + "\n" + marketPanelStyles}</style>
       {area === "data" ? (
-        <LiveDataPanel view={place.data} go={go} keys={keys} initialSourceId={selectedSourceId}
+        <LiveDataPanel view={place.data} getTab={place.getTab} go={go} keys={keys} initialSourceId={selectedSourceId}
           initialDownloadSymbol={downloadTarget} onConsumeInitialDownloadSymbol={clearDownloadTarget}
           onBack={() => go({ area: before })} onFailedChange={setSourceFailed} />
       ) : <>

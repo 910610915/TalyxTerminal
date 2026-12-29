@@ -45,6 +45,10 @@ SUPPORTED_MARKET_EXTRAS: tuple[str, ...] = (
     "top_trader_account_ratio",
     "top_trader_position_ratio",
     "taker_volume",
+    "liquidations",
+    "mark",
+    "index",
+    "premium",
     "derived_value",
 )
 
@@ -425,6 +429,10 @@ def build_strategy_capabilities(
         "openInterest": has_crypto_perp,
         "longShortRatios": has_crypto_perp,
         "takerVolume": has_crypto_perp,
+        "liquidations": has_crypto_perp,
+        "mark": has_crypto_perp,
+        "index": has_crypto_perp,
+        "premium": has_crypto_perp,
         "derivedValue": True,
         "fields": list(SUPPORTED_MARKET_EXTRAS),
     }
@@ -695,10 +703,53 @@ async def _lookup_universe_instrument_dicts(
     return [item for item in resolved_slots if item is not None]
 
 
-async def resolve_object_instruments(obj: dict[str, Any], services: Any) -> list[dict[str, Any]]:
-    """Resolve an object's universe instruments from freeze metadata, explicit symbols, or a research list."""
+def resolve_index_market_instrument(
+    index_spec: Any,
+    *,
+    default_us: bool = True,
+) -> dict[str, Any] | None:
+    """Map an index universe selector into a synthetic market-classified constituent equity instrument."""
+    if not index_spec:
+        return None
+    if isinstance(index_spec, dict) and isinstance(index_spec.get("instrument"), dict):
+        idx_inst = index_spec["instrument"]
+    elif isinstance(index_spec, dict):
+        idx_inst = index_spec
+    else:
+        idx_inst = {"symbol": str(index_spec)}
+    idx_sym = str(idx_inst.get("symbol") or idx_inst.get("displaySymbol") or "").strip().upper()
+    idx_venue = str(idx_inst.get("venueId") or "").strip().upper()
+    # Strip leading "^" so CAP.classify_instrument classifies the constituent equity market (not INDEX).
+    safe_sym = idx_sym.lstrip("^")
+    if (
+        idx_venue in CAP.CN_VENUES
+        or idx_sym.endswith((".SH", ".SS", ".SZ", ".BJ"))
+        or idx_sym.startswith(("XSHG:", "XSHE:", "CN:"))
+        or idx_sym in ("000300.SH", "000905.SH", "000852.SH")
+    ):
+        return {"symbol": safe_sym or "CN_INDEX", "venueId": "CN", "assetClass": "equity", "marketType": "spot"}
+    if idx_venue in CAP.HK_VENUES or idx_sym.endswith(".HK") or idx_sym in ("^HSI", "^HSCE", "^HSTECH"):
+        return {"symbol": safe_sym or "HK_INDEX", "venueId": "HK", "assetClass": "equity", "marketType": "spot"}
+    if idx_venue in CAP.TW_VENUES or idx_sym.endswith((".TW", ".TWO")) or idx_sym == "^TWII":
+        return {"symbol": safe_sym or "TW_INDEX", "venueId": "TW", "assetClass": "equity", "marketType": "spot"}
+    if idx_venue in CAP.US_VENUES or idx_sym in ("^GSPC", "^NDX", "^IXIC", "^DJI", "^RUT"):
+        return {"symbol": safe_sym or "US_INDEX", "venueId": "US", "assetClass": "equity", "marketType": "spot"}
+    if default_us and safe_sym:
+        return {"symbol": safe_sym, "venueId": idx_venue or "US", "assetClass": "equity", "marketType": "spot"}
+    return None
+
+
+async def resolve_object_instruments(
+    obj: dict[str, Any] | None,
+    services: Any,
+    *,
+    include_index_fallback: bool = False,
+) -> list[dict[str, Any]]:
+    """Resolve an object's universe instruments from freeze metadata, explicit symbols, research lists, or index."""
     from .data_freeze import universe_request
 
+    if not isinstance(obj, dict):
+        return []
     data = (obj.get("settings") or {}).get("data") or {}
     if not isinstance(data, dict):
         return []
@@ -724,7 +775,13 @@ async def resolve_object_instruments(obj: dict[str, Any], services: Any) -> list
             raw_entries = list(lists_svc.read(selector["list_id"]).get("members") or [])
         except ContractError:
             raw_entries = []
-    return await _lookup_universe_instrument_dicts(raw_entries, eff_data, services) if raw_entries else []
+    if raw_entries:
+        return await _lookup_universe_instrument_dicts(raw_entries, eff_data, services)
+    if include_index_fallback and isinstance(eff_data, dict) and eff_data.get("index"):
+        idx_inst = resolve_index_market_instrument(eff_data["index"])
+        if idx_inst is not None:
+            return [idx_inst]
+    return []
 
 
 async def signal_timeframe_capabilities(obj: dict[str, Any], services: Any) -> list[dict[str, Any]]:

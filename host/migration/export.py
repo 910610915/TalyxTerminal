@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,12 @@ from talyx_sdk.migration import (
 
 from ..module_packages import rmtree_with_retry
 from ..updates import current_version
-from .archive import SCHEMA_VERSION, build_archive_zip, matches_workspace_light_path
+from .archive import (
+    SCHEMA_VERSION,
+    build_archive_zip,
+    is_secret_vault_filename,
+    matches_workspace_light_path,
+)
 
 if TYPE_CHECKING:
     from .service import MigrationService
@@ -255,6 +261,8 @@ async def build_backup_or_export_zip(
             p_stage = stage_dir / "platform"
             p_stage.mkdir(parents=True, exist_ok=True)
             for rel in ("settings.json", "modules.json", "module-sources.json"):
+                if is_secret_vault_filename(rel):
+                    continue
                 src = service._platform_dir / rel
                 if src.is_file():
                     copy_safe_file(src, p_stage / rel)
@@ -325,6 +333,7 @@ async def build_backup_or_export_zip(
         exported_at = now_iso()
         profile = {
             "schemaVersion": SCHEMA_VERSION,
+            "sourcePlatform": sys.platform,
             "appVersion": current_version(),
             "exportedAt": exported_at,
             "platformFormatVersion": service._platform_format_version(),

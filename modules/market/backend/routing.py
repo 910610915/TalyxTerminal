@@ -55,7 +55,7 @@ class BillingPolicy:
 
 FREE_BILLING = BillingPolicy("free")
 PAID_BILLING = BillingPolicy("paid")
-LIVE_KINDS = {"quotes", "trades", "order_book"}
+LIVE_KINDS = {"quotes", "trades", "order_book", "liquidations"}
 _STREAMABLE_KINDS = frozenset({
     "bars",
     "quotes",
@@ -83,6 +83,7 @@ _HISTORY_PERIOD_KINDS = frozenset({
     "top_trader_position_ratio",
     "taker_volume",
     "option_metrics",
+    "liquidations",
 })
 # A request or live stream that did not get through (the source down, refusing, or the network gone); rate limits, rejected
 # keys and plans have their own states, and an answer that a symbol or kind is not there is an answer.
@@ -108,7 +109,7 @@ class Gate:
         self.sent: list[float] = []
         self.cool_until = 0  # ns
         self.cool_reason: str | None = None
-        self._waiting: list[tuple[int, int, asyncio.Future]] = []
+        self._waiting: list[tuple[int, int, int, asyncio.Future, list[int]]] = []
         self._seq = itertools.count()
         self._wake: asyncio.TimerHandle | None = None
 
@@ -116,15 +117,23 @@ class Gate:
         self.concurrency, self.rpm = max(1, concurrency), rpm
         self._pump()
 
-    async def acquire(self, priority: int) -> None:
+    async def acquire(self, priority: int, cost: int = 1) -> None:
+        req_cost = max(1, int(cost))
         future = asyncio.get_running_loop().create_future()
-        heapq.heappush(self._waiting, (priority, next(self._seq), future))
+        granted: list[int] = [0]
+        heapq.heappush(self._waiting, (priority, next(self._seq), req_cost, future, granted))
         self._pump()
         try:
             await future
         except asyncio.CancelledError:
             if future.done() and not future.cancelled():
+                if self.rpm and granted[0] > 0:
+                    del self.sent[-min(granted[0], len(self.sent)):]
                 self.release()
+            else:
+                if not future.done():
+                    future.cancel()
+                self._pump()
             raise
 
     def release(self) -> None:
@@ -141,18 +150,25 @@ class Gate:
         if self.rpm:
             self.sent = [t for t in self.sent if t > now - 60]
         while self._waiting and self.active < self.concurrency:
+            if self._waiting[0][3].cancelled():
+                heapq.heappop(self._waiting)
+                continue
             if now_ns() < self.cool_until:
                 self._schedule((self.cool_until - now_ns()) / 1e9)
                 return
-            if self.rpm and len(self.sent) >= self.rpm:
-                self._schedule(self.sent[0] + 60 - now)
+            _priority, _seq, req_cost, _future, _granted = self._waiting[0]
+            eff_cost = min(req_cost, self.rpm) if self.rpm else 1
+            if self.rpm and len(self.sent) + eff_cost > self.rpm:
+                needed = len(self.sent) + eff_cost - self.rpm
+                self._schedule(self.sent[needed - 1] + 60 - now)
                 return
-            _priority, _seq, future = heapq.heappop(self._waiting)
+            _priority, _seq, _req_cost, future, granted = heapq.heappop(self._waiting)
             if future.cancelled():
                 continue
             self.active += 1
             if self.rpm:
-                self.sent.append(now)
+                self.sent.extend([now] * eff_cost)
+                granted[0] = eff_cost
             future.set_result(None)
 
     def _schedule(self, delay: float) -> None:
@@ -162,7 +178,7 @@ class Gate:
 
     @property
     def waiting(self) -> int:
-        return sum(1 for item in self._waiting if not item[2].done())
+        return sum(1 for item in self._waiting if not item[3].done())
 
 
 def depth_start(depth: str, now: int) -> int:
@@ -342,8 +358,8 @@ class Registry:
         target_role = self.default_role(entry) if value else "disabled"
         self.set_role(source_id, target_role, call)
 
-    def set_settings(self, source_id: str, values: dict, call=None) -> None:
-        self.preferences.write(source_id, "settings", values.keys(), values, call)
+    def set_settings(self, source_id: str, values: dict, call=None, *, fields=None) -> None:
+        self.preferences.write(source_id, "settings", values.keys() if fields is None else fields, values, call)
 
     def set_rejected(self, source_id: str, reason: str | None, problem: dict | None = None) -> None:
         """Set or clear a source's auth/plan rejection and persist it keyed by the current secret digest."""
@@ -474,7 +490,8 @@ class Registry:
 
     def rank(self, instrument: dict, kind: str, timeframe: str | None = None, *, history: bool = True,
              include_unusable: bool = False, provider: str | None = None, key: str | None = None,
-             pit_mode: str | None = None) -> list[tuple[str, dict]]:
+             pit_mode: str | None = None, price_basis: str | None = None,
+             granularity: Literal["tick", "periodic", "any"] | None = None) -> list[tuple[str, dict]]:
         """Sources able to serve this instrument and kind, best first, with the matching coverage row."""
         if kind == "derived_value":
             if not provider or not key:
@@ -488,6 +505,7 @@ class Registry:
         any_intraday = timeframe == "intraday"
         daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
         target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
+        want_basis = price_basis.lower() if isinstance(price_basis, str) and price_basis else None
         candidates = []
         now = now_ns()
         for source_id, entry in self.entries.items():
@@ -500,8 +518,14 @@ class Registry:
             for item in (coverage.get("rows") or ()):
                 if item["kind"] != kind or not _in_scope(item.get("scope") or {}, instrument):
                     continue
+                if not _matches_granularity(item, kind, timeframe, history=history, granularity=granularity):
+                    continue
                 if isinstance(entry.source, Source) and not entry.source.covers_instrument(source_id, instrument, kind):
                     continue
+                if want_basis is not None:
+                    row_bases = [b.lower() for b in (item.get("priceBases") or ("last",)) if isinstance(b, str)]
+                    if want_basis not in row_bases:
+                        continue
                 if kind == "financials":
                     is_pit = bool(item.get("pointInTime"))
                     is_stat = bool(item.get("statutoryLag"))
@@ -530,7 +554,20 @@ class Registry:
                 if any_intraday:
                     periods = [p for p in item_periods if _intraday(p["timeframe"])]
                 elif daily:
-                    periods = [p for p in item_periods if timeframe is None or not _intraday(p["timeframe"])]
+                    if kind == "liquidations" and timeframe is not None:
+                        day_target_ns = timeframe_nanoseconds(timeframe)
+                        periods = [
+                            p for p in item_periods
+                            if not _intraday(p["timeframe"])
+                            or (
+                                day_target_ns is not None
+                                and (p_ns := timeframe_nanoseconds(p["timeframe"])) is not None
+                                and 0 < p_ns <= day_target_ns
+                                and day_target_ns % p_ns == 0
+                            )
+                        ]
+                    else:
+                        periods = [p for p in item_periods if timeframe is None or not _intraday(p["timeframe"])]
                 else:
                     periods = [
                         p for p in item_periods
@@ -542,7 +579,7 @@ class Registry:
                     continue
                 if kind in entry.denied_kinds:
                     continue
-                first = min((period_start(p, "last", now) for p in periods), default=now)
+                first = min((period_start(p, want_basis or "last", now) for p in periods), default=now)
                 live = {"realtime": 2, "delayed": 1, "none": 0}.get(item.get("live", "none"), 0)
                 role = self.role(source_id)
                 role_rank = 1 if role == "supplement" else 0
@@ -582,22 +619,120 @@ class Registry:
         candidates.sort(key=lambda value: value[0])
         return [(source_id, item) for _key, source_id, item in candidates]
 
-    def periods(self, source_id: str, instrument: dict, kind: str = "bars") -> list[dict]:
+    def periods(
+        self,
+        source_id: str,
+        instrument: dict,
+        kind: str = "bars",
+        *,
+        granularity: Literal["tick", "periodic", "any"] | None = None,
+    ) -> list[dict]:
         """Every period the source declares for this kind and instrument (a source may declare daily and intraday
         periods in separate rows, e.g. with different publish delays)."""
         entry = self.entry(source_id)
-        return [period for item in ((entry.coverage or {}).get("rows") or ())
-                if item["kind"] == kind and _in_scope(item.get("scope") or {}, instrument)
-                for period in (item.get("periods") or ())]
+        return [
+            period
+            for item in ((entry.coverage or {}).get("rows") or ())
+            if item["kind"] == kind
+            and _in_scope(item.get("scope") or {}, instrument)
+            and (granularity is None or _matches_granularity(item, kind, None, history=True, granularity=granularity))
+            for period in (item.get("periods") or ())
+        ]
 
-    def row(self, source_id: str, instrument: dict, kind: str, timeframe: str | None = None) -> dict | None:
+    def row(
+        self,
+        source_id: str,
+        instrument: dict,
+        kind: str,
+        timeframe: str | None = None,
+        *,
+        granularity: Literal["tick", "periodic", "any"] | None = None,
+    ) -> dict | None:
         """The coverage row declaring this kind for the instrument; with ``timeframe``, the row declaring that period."""
         entry = self.entry(source_id)
         for item in ((entry.coverage or {}).get("rows") or ()):
-            if item["kind"] == kind and _in_scope(item.get("scope") or {}, instrument) and (
-                    timeframe is None or any(p["timeframe"] == timeframe for p in (item.get("periods") or ()))):
+            if (
+                item["kind"] == kind
+                and _in_scope(item.get("scope") or {}, instrument)
+                and (
+                    granularity is None
+                    or _matches_granularity(item, kind, timeframe, history=True, granularity=granularity)
+                )
+                and (timeframe is None or any(p["timeframe"] == timeframe for p in (item.get("periods") or ())))
+            ):
                 return item
         return None
+
+    def price_bases(
+        self,
+        instrument: dict,
+        kind: str = "bars",
+        timeframe: str | None = None,
+        *,
+        source_id: str | None = None,
+        history: bool = True,
+        include_unusable: bool = False,
+        explicit_only: bool = False,
+        exact_timeframe: bool = False,
+    ) -> list[str]:
+        """Deduplicated price bases across ALL matching coverage rows (avoids first-row shadowing on multi-row venues)."""
+        any_intraday = timeframe == "intraday"
+        daily = not any_intraday and (timeframe is None or not _intraday(timeframe))
+        target_ns = None if (daily or any_intraday or timeframe is None) else timeframe_nanoseconds(timeframe)
+        if source_id is not None:
+            entry = self.entries.get(source_id)
+            targets = [(source_id, entry)] if entry is not None else []
+        else:
+            targets = list(self.entries.items())
+        found: list[str] = []
+        has_explicit = False
+        for sid, entry in targets:
+            if not self.usable(entry) and not include_unusable:
+                continue
+            if kind in entry.denied_kinds:
+                continue
+            coverage = entry.coverage if entry.coverage is not None else (entry.descriptor.get("withKey") or None)
+            if coverage is None:
+                continue
+            for item in (coverage.get("rows") or ()):
+                if item["kind"] != kind or not _in_scope(item.get("scope") or {}, instrument):
+                    continue
+                if isinstance(entry.source, Source) and not entry.source.covers_instrument(sid, instrument, kind):
+                    continue
+                if not history and kind in _STREAMABLE_KINDS and item.get("live", "none") == "none":
+                    continue
+                item_periods = item.get("periods") or ()
+                if timeframe is None:
+                    periods = list(item_periods)
+                elif exact_timeframe:
+                    periods = [p for p in item_periods if p.get("timeframe") == timeframe]
+                elif any_intraday:
+                    periods = [p for p in item_periods if _intraday(p["timeframe"])]
+                elif daily:
+                    periods = [p for p in item_periods if not _intraday(p["timeframe"])]
+                else:
+                    periods = [
+                        p for p in item_periods
+                        if _intraday(p["timeframe"]) and _divides_intraday(p["timeframe"], target_ns)
+                    ]
+                if (history and kind in _HISTORY_PERIOD_KINDS and not periods) or (timeframe is not None and not periods):
+                    continue
+                if instrument.get("delistedAt") and kind in ("bars", "actions") and not item.get("delisted"):
+                    continue
+                raw_bases = item.get("priceBases")
+                if raw_bases:
+                    has_explicit = True
+                    row_bases = raw_bases
+                else:
+                    row_bases = () if explicit_only else ("last",)
+                for basis in row_bases:
+                    if isinstance(basis, str) and basis:
+                        norm = basis.lower()
+                        if norm not in found:
+                            found.append(norm)
+        if explicit_only and not has_explicit:
+            return []
+        return found
 
     async def call(
         self,
@@ -666,6 +801,30 @@ class Registry:
             rest_queue.PRIORITY.reset(token)
         self.reached(source_id)
         return answer
+
+
+def _matches_granularity(
+    item: dict,
+    kind: str,
+    timeframe: str | None,
+    *,
+    history: bool,
+    granularity: str | None,
+) -> bool:
+    if kind != "liquidations" or granularity == "any":
+        return True
+    row_gran = item.get("granularity")
+    want = granularity
+    if want is None:
+        if history:
+            want = "tick" if timeframe is None else "periodic"
+        else:
+            return True if timeframe is None else row_gran != "tick"
+    if want == "tick":
+        return row_gran != "periodic"
+    if want == "periodic":
+        return row_gran == "periodic"
+    return True
 
 
 def _intraday(timeframe: str) -> bool:

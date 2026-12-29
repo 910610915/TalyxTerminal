@@ -778,7 +778,14 @@ class ArchiveFetcher:
                     instrument_id, columns, environment=plan.key.environment, trades_key=plan.key
                 )
         if bars.length(columns) and plan.instrument["identityVersion"] == 2 and plan.kind == "bars":
-            if await in_worker(identity.observe_first_bar, instrument_id, int(columns["time"][0])):
+            first_bar_ns = int(columns["time"][0])
+            source_listed_ns = history.extra.get("firstTradeDate") if isinstance(history.extra, dict) else None
+            if await in_worker(
+                identity.observe_first_bar,
+                instrument_id,
+                first_bar_ns,
+                listed_from=source_listed_ns,
+            ):
                 self.market.instrument_changed(instrument_id)
 
     def _repaired_bars(self, columns: bars.Columns) -> tuple[bars.Columns, list[dict]]:

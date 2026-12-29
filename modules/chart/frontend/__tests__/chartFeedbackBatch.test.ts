@@ -294,12 +294,14 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
     });
 
     const setBars = vi.fn();
+    const setScale = vi.fn();
     const clearKeepCenter = vi.fn();
     const host: FeedFlushHost = {
       chartId: "c1",
       view: {
         setFormat: vi.fn(),
         setBars,
+        setScale,
         centerOn: vi.fn(() => false),
         resetView: vi.fn(),
       } as unknown as FeedFlushHost["view"],
@@ -313,7 +315,6 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
         comparisons: [],
       } as unknown as ChartDocument,
       futureFor: "s1",
-      calendarAnchoredAt: null,
       barsSeries: "s1",
       barsTimeframe: "1h",
       barsInstrument: "okx:BTC/USDT",
@@ -332,7 +333,6 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ minMove: 0.01, precision: 2, unit: "price" as never }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -356,6 +356,60 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
     recordFeedEvent(prependBatch, { kind: "bars", replace: true, replay: true });
     flushFeedBatch(host, prependBatch, null);
     expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, undefined);
+
+    // Heikin Ashi / brick chart replay step (`op="splice"` rewriting prior bar) emits `replayStep: true`
+    // -> MUST NOT force `{ anchorLatest: true }` (preserves user viewport & zoom) while still updating replayLastBar!
+    const spliceEvents: Parameters<typeof recordFeedEvent>[1][] = [];
+    const unlisten = feed.listen(ev => spliceEvents.push(ev));
+    feed.takeBars({
+      type: "bars",
+      op: "splice",
+      replay: true,
+      start: 1,
+      time: [2000, 3000, 4000],
+      closeTime: [3000, 4000, 5000],
+      open: [11, 12, 13],
+      high: [13, 14, 15],
+      low: [10, 11, 12],
+      close: [12, 13, 14],
+      volume: [1, 1, 1],
+    });
+    unlisten();
+    expect(spliceEvents).toEqual([{ kind: "bars", replace: true, replay: true, replayStep: true }]);
+    setBars.mockClear();
+    const spliceBatch = createPendingFeedBatch();
+    for (const ev of spliceEvents) recordFeedEvent(spliceBatch, ev);
+    flushFeedBatch(host, spliceBatch, null);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, undefined);
+    expect(host.replayLastBar).toBe(4000);
+
+    // Backend cap-trim replace (`op="replace", replay=true, replayStep=true`) also preserves viewport & zoom!
+    const capEvents: Parameters<typeof recordFeedEvent>[1][] = [];
+    const unlistenCap = feed.listen(ev => capEvents.push(ev));
+    feed.takeBars({
+      type: "bars",
+      op: "replace",
+      replay: true,
+      replayStep: true,
+      time: [2000, 3000, 4000, 5000],
+      closeTime: [3000, 4000, 5000, 6000],
+      open: [11, 12, 13, 14],
+      high: [13, 14, 15, 16],
+      low: [10, 11, 12, 13],
+      close: [12, 13, 14, 15],
+      volume: [1, 1, 1, 1],
+      priceFormat: { precision: 2, minMove: 0.01 },
+      hasMoreBefore: true,
+      hasMoreAfter: true,
+    });
+    unlistenCap();
+    expect(capEvents).toEqual([{ kind: "bars", replace: true, replay: true, replayStep: true }]);
+    setBars.mockClear();
+    const capBatch = createPendingFeedBatch();
+    for (const ev of capEvents) recordFeedEvent(capBatch, ev);
+    flushFeedBatch(host, capBatch, null);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, undefined);
+    expect(host.replayLastBar).toBe(5000);
   });
 
   it("blocks backfillChartForward and forward fetchOlderHistory while replay is active", () => {
@@ -483,7 +537,7 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
     });
     const host: FeedFlushHost = {
       chartId: "c1",
-      view: { setFormat: vi.fn(), setBars: vi.fn(), centerOn: vi.fn(), resetView: vi.fn() } as unknown as FeedFlushHost["view"],
+      view: { setFormat: vi.fn(), setBars: vi.fn(), setScale: vi.fn(), centerOn: vi.fn(), resetView: vi.fn() } as unknown as FeedFlushHost["view"],
       document: {
         instrument: { instrumentId: "okx:BTC/USDT", calendarId: "24_7" },
         series: { seriesId: "s1", instrumentId: "okx:BTC/USDT", timeframe: "1h" },
@@ -494,7 +548,6 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
         comparisons: [],
       } as unknown as ChartDocument,
       futureFor: "s1",
-      calendarAnchoredAt: null,
       barsSeries: "s-old",
       barsTimeframe: "1d",
       barsInstrument: "okx:BTC/USDT",
@@ -513,7 +566,6 @@ describe("F4A & F4B frontend: replay anchor, forward backfill block, incremental
       scaleStale: () => true,
       build: vi.fn(),
       format: () => ({ minMove: 0.01, precision: 2 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -792,6 +844,8 @@ describe("Bar replay re-selection without exiting replay", () => {
       },
     });
 
+    const setBars = vi.fn();
+    const setScale = vi.fn();
     const centerOn = vi.fn(() => true);
     const resetView = vi.fn();
     const updateAwayFromLatest = vi.fn();
@@ -800,7 +854,8 @@ describe("Bar replay re-selection without exiting replay", () => {
       chartId: "c1",
       view: {
         setFormat: vi.fn(),
-        setBars: vi.fn(),
+        setBars,
+        setScale,
         centerOn,
         resetView,
         visibleRange: () => (visibleCenter === null ? null : { from: 0, to: 2 }),
@@ -816,7 +871,6 @@ describe("Bar replay re-selection without exiting replay", () => {
         comparisons: [],
       } as unknown as ChartDocument,
       futureFor: "s1",
-      calendarAnchoredAt: null,
       barsSeries: "s1",
       barsTimeframe: "1h",
       barsInstrument: "okx:BTC/USDT",
@@ -835,7 +889,6 @@ describe("Bar replay re-selection without exiting replay", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ minMove: 0.01, precision: 2 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -846,32 +899,34 @@ describe("Bar replay re-selection without exiting replay", () => {
       updateAwayFromLatest,
     };
 
-    // 1. Exiting replay while viewing historical center 2_000 (<= replayLastBar 3_000) keeps center at 2_000.
+    // 1. Exiting replay while viewing historical center 2_000 (<= replayLastBar 3_000) passes centerAt=2_000 into setBars and syncs autoScale.
     const exitBatch = createPendingFeedBatch();
     recordFeedEvent(exitBatch, { kind: "bars", replace: true, replay: false });
     flushFeedBatch(host, exitBatch, null);
     expect(host.replayLastBar).toBeNull();
-    expect(centerOn).toHaveBeenCalledWith(2_000, false);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, { centerAt: 2_000, interactive: false });
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
+    expect(centerOn).not.toHaveBeenCalled();
     expect(resetView).not.toHaveBeenCalled();
     expect(updateAwayFromLatest).toHaveBeenCalled();
 
     // 2. When visibleCenter extrapolates into future whitespace (> replayLastBar), clamps to replayLastBar.
-    centerOn.mockClear();
+    setBars.mockClear();
     host.replayLastBar = 3_000;
     visibleCenter = 5_000;
     const clampedBatch = createPendingFeedBatch();
     recordFeedEvent(clampedBatch, { kind: "bars", replace: true, replay: false });
     flushFeedBatch(host, clampedBatch, null);
-    expect(centerOn).toHaveBeenCalledWith(3_000, false);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, { centerAt: 3_000, interactive: false });
 
     // 3. When exiting replay at the latest live bar (6_000), clamps cleanly to latest (6_000).
-    centerOn.mockClear();
+    setBars.mockClear();
     host.replayLastBar = 6_000;
     visibleCenter = null;
     const atLatestBatch = createPendingFeedBatch();
     recordFeedEvent(atLatestBatch, { kind: "bars", replace: true, replay: false });
     flushFeedBatch(host, atLatestBatch, null);
-    expect(centerOn).toHaveBeenCalledWith(6_000, false);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, { centerAt: 6_000, interactive: false });
 
     // 4. Stepping forward during replay updates host.replayLastBar via incremental bars flush so
     //    exiting replay afterward stays at the stepped position instead of jumping back to initial start,
@@ -957,12 +1012,12 @@ describe("Bar replay re-selection without exiting replay", () => {
     store.setState({
       charts: { c1: { chart: null, feed: stepFeed, replay: null } as unknown as ChartEntry },
     });
-    centerOn.mockClear();
+    setBarsSpy.mockClear();
     visibleCenter = 3_500;
     const exitAfterStep = createPendingFeedBatch();
     recordFeedEvent(exitAfterStep, { kind: "bars", replace: true, replay: false });
     flushFeedBatch(host, exitAfterStep, null);
-    expect(centerOn).toHaveBeenCalledWith(3_500, false);
+    expect(setBarsSpy).toHaveBeenCalledWith(stepFeed.bars, stepFeed.boxSize, { centerAt: 3_500, interactive: false });
     expect(host.replayLastBar).toBeNull();
   });
 
@@ -1362,7 +1417,7 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
     await page.close();
   }, 30_000);
 
-  it("renders ReplayBar at top-center in armed mode, drags & clamps inside cell, opens ReplayDateDialog, and renders distinct Long/Short icons", async () => {
+  it("renders ReplayBar at bottom-center with unified icons, drag threshold >= 5px, per-chart normalized resize positioning, double-click reset, and ReplayDateDialog", async () => {
     const page = await context.newPage();
     const pageErrors: string[] = [];
     page.on("pageerror", err => pageErrors.push(`pageerror: ${String(err)}`));
@@ -1380,12 +1435,24 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
     expect(longHtml).toContain("fill-opacity");
     expect(shortHtml).toContain("fill-opacity");
 
-    // 2. Default ReplayBar placement is upper-center: below the OHLC legend row and well above the bottom time axis.
+    // 1b. All icon SVGs inside ReplayBar share the exact same unified visual box size.
+    const iconSizes = await toolbar.locator("button svg").evaluateAll(els =>
+      els.map(el => {
+        const rect = el.getBoundingClientRect();
+        return { w: Math.round(rect.width), h: Math.round(rect.height) };
+      }),
+    );
+    expect(iconSizes.length).toBeGreaterThanOrEqual(5);
+    for (const sz of iconSizes) {
+      expect(sz).toEqual(iconSizes[0]);
+    }
+
+    // 2. Default ReplayBar placement is bottom-center with clean clearance (~36px) above the time axis.
     const cellBox = (await page.locator("#cell-host").boundingBox())!;
     const defaultBarBox = (await toolbar.boundingBox())!;
-    expect(defaultBarBox.y - cellBox.y).toBeGreaterThanOrEqual(32);
-    expect(defaultBarBox.y - cellBox.y).toBeLessThan(64);
-    expect(defaultBarBox.y + defaultBarBox.height).toBeLessThan(cellBox.y + cellBox.height - 40);
+    const bottomClearance = (cellBox.y + cellBox.height) - (defaultBarBox.y + defaultBarBox.height);
+    expect(bottomClearance).toBeGreaterThanOrEqual(30);
+    expect(bottomClearance).toBeLessThanOrEqual(44);
     expect(Math.abs((defaultBarBox.x + defaultBarBox.width / 2) - (cellBox.x + cellBox.width / 2))).toBeLessThan(4);
 
     // 2b. Selecting an item from the portalled Replay speed TxMenu updates speed without triggering floating-bar drag.
@@ -1398,7 +1465,7 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
     await page.mouse.move(speedItemBox.x + speedItemBox.width / 2 + 10, speedItemBox.y + speedItemBox.height / 2 + 10);
     await page.mouse.up();
     expect(await toolbar.getByRole("button", { name: "Replay speed", exact: true }).textContent()).toBe("5×");
-    expect(await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPos ?? null)).toBeNull();
+    expect(await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPosByChart?.c1 ?? null)).toBeNull();
 
     // 2c. Opening ReplayDateDialog via ChartMenu while playing pauses ReplayBar playback.
     await toolbar.getByRole("button", { name: "Play", exact: true }).click();
@@ -1413,9 +1480,52 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
     await menuDateDialog.waitFor({ state: "detached", timeout: 3_000 });
     await toolbar.getByRole("button", { name: "Play", exact: true }).waitFor({ timeout: 3_000 });
 
-    // 3. Drag ReplayBar by its grip handle far past bottom-right corner -> clamps strictly inside #cell-host and persists replayBarPos.
-    const handleBox = (await toolbar.locator(".chart-ft-handle").boundingBox())!;
-    await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+    // 3a. Micro-jitter (< 5px) on the grip handle does NOT enter drag mode or commit replayBarPosByChart.
+    const handle = toolbar.locator(".chart-replay-handle");
+    const handleBox0 = (await handle.boundingBox())!;
+    await page.mouse.move(handleBox0.x + handleBox0.width / 2, handleBox0.y + handleBox0.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(handleBox0.x + handleBox0.width / 2 + 3, handleBox0.y + handleBox0.height / 2 + 2);
+    await page.mouse.up();
+    expect(await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPosByChart?.c1 ?? null)).toBeNull();
+
+    // 3b. Drag ReplayBar by its grip handle to bottom-center shifted slightly up, verify per-chart normalized persistence,
+    //     and verify narrowing #cell-host keeps it centered proportionally (NEVER pinning to top-right!).
+    await page.mouse.move(handleBox0.x + handleBox0.width / 2, handleBox0.y + handleBox0.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(handleBox0.x + handleBox0.width / 2, handleBox0.y + handleBox0.height / 2 - 40, { steps: 5 });
+    await page.mouse.up();
+    const savedPos = await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPosByChart ?? {});
+    expect(savedPos.c1).toBeDefined();
+    expect(savedPos.c2).toBeUndefined();
+    expect(savedPos.c1.rx).toBeGreaterThan(0.4);
+    expect(savedPos.c1.rx).toBeLessThan(0.6);
+
+    // Shrink #cell-host width from 600px to 380px -> ReplayBar stays centered instead of slamming into right edge!
+    await page.evaluate(() => {
+      const host = document.getElementById("cell-host")!;
+      host.style.width = "380px";
+    });
+    await page.waitForTimeout(80);
+    const narrowedCell = (await page.locator("#cell-host").boundingBox())!;
+    const narrowedBar = (await toolbar.boundingBox())!;
+    expect(narrowedBar.x).toBeGreaterThanOrEqual(narrowedCell.x - 1);
+    expect(narrowedBar.x + narrowedBar.width).toBeLessThanOrEqual(narrowedCell.x + narrowedCell.width + 1);
+    expect(Math.abs((narrowedBar.x + narrowedBar.width / 2) - (narrowedCell.x + narrowedCell.width / 2))).toBeLessThan(8);
+
+    // Restore #cell-host width and double-click handle -> resets back to default bottom-center!
+    await page.evaluate(() => {
+      document.getElementById("cell-host")!.style.width = "600px";
+    });
+    await page.waitForTimeout(80);
+    await handle.dblclick();
+    expect(await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPosByChart?.c1 ?? null)).toBeNull();
+    const resetBarBox = (await toolbar.boundingBox())!;
+    expect(Math.abs(resetBarBox.y - defaultBarBox.y)).toBeLessThan(2);
+
+    // 3c. Drag far past bottom-right corner -> clamps strictly inside #cell-host.
+    const resetHandleBox = (await handle.boundingBox())!;
+    await page.mouse.move(resetHandleBox.x + resetHandleBox.width / 2, resetHandleBox.y + resetHandleBox.height / 2);
     await page.mouse.down();
     await page.mouse.move(cellBox.x + cellBox.width + 200, cellBox.y + cellBox.height + 200, { steps: 5 });
     await page.mouse.up();
@@ -1424,10 +1534,6 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
     expect(clampedBarBox.y).toBeGreaterThanOrEqual(cellBox.y - 1);
     expect(clampedBarBox.x + clampedBarBox.width).toBeLessThanOrEqual(cellBox.x + cellBox.width + 1);
     expect(clampedBarBox.y + clampedBarBox.height).toBeLessThanOrEqual(cellBox.y + cellBox.height + 1);
-    const savedPos = await page.evaluate(() => (window as unknown as { __replayStore: typeof store }).__replayStore.getState().ui.p1?.replayBarPos ?? null);
-    expect(savedPos).not.toBeNull();
-    expect(savedPos!.x).toBeGreaterThan(0);
-    expect(savedPos!.y).toBeGreaterThan(0);
 
     // 4. Switch to NOT replaying, click TopBar "Replay" -> ReplayBar renders in armed state with Play/Forward disabled,
     //    Select bar pressed, and Exit replay clears replayPick with ZERO /replay/stop request.
@@ -1437,7 +1543,7 @@ describe("Bar replay re-selection real Chromium DOM behavior", () => {
       calls.length = 0;
       s.setState(state => ({
         charts: { ...state.charts, c1: { ...state.charts.c1, replay: null } },
-        ui: { ...state.ui, p1: { ...state.ui.p1, replayPick: null, replayBarPos: null } },
+        ui: { ...state.ui, p1: { ...state.ui.p1, replayPick: null, replayBarPosByChart: {} } },
       }));
     });
     expect(await toolbar.count()).toBe(0);

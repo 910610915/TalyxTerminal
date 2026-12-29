@@ -3,7 +3,7 @@ import { useHistory } from "../shared/history";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  TxButton, TxDialog, TxFailure, TxIcon, TxInput, TxSkeleton,
+  formatShortcut, TxButton, TxDialog, TxFailure, TxIcon, TxInput, TxSkeleton,
   type ModuleContext, type TxMenuItem,
 } from "@talyx/sdk";
 import { TxRunProgress } from "../ui";
@@ -19,9 +19,17 @@ import { FirstRun, NoResultsYet, type FirstLine } from "../shared/FirstRun";
 import { restoreNotice } from "../shared/restored";
 import { elapsed, nf, pc, pct, sgn, toneClass } from "../shared/format";
 import {
-  dataReady, openCommonCode, runStageText, universeText,
+  dataReady, openCommonCode, runStageText, universeText, useEvent,
   type Api, type ObjectDetail,
 } from "../objects";
+import {
+  fetchOptionalPackages,
+  indexOptionalPackages,
+  isOptionalPackageId,
+  parseOptionalPackageMissing,
+  type OptionalPackageId,
+  type OptionalPackagesMap,
+} from "../optionalPackages";
 import type { ShellState } from "../QuantShell";
 import {
   defaultSignalTab,
@@ -43,7 +51,8 @@ import {
   type SignalTabId,
 } from "./api";
 import { SignalFormulaBar } from "./SignalFormulaBar";
-import { SignalSetup, ALGO_LABELS, FEATURE_SETS } from "./SignalSetup";
+import { SignalSetup, ALGO_LABELS, FEATURE_SETS, signalUniverseFlags } from "./SignalSetup";
+import { OptionalPackageInstallDialog, type OptionalPackagePromptTarget } from "./OptionalPackageInstallDialog";
 import { SplitPreview } from "./SplitPreview";
 import { SignalWork } from "./SignalWork";
 import { SignalResults } from "./SignalResults";
@@ -73,6 +82,15 @@ const SIGNAL_RUN_COLUMNS: RunsDockColumn<SignalRunRow>[] = [
     render: row => (row.metrics?.turnover != null ? pct(row.metrics.turnover, 0) : "—"),
   },
 ];
+
+export function applySignalDataPatch<T extends { freezeId?: string | null }>(data: T, patch: Partial<T>): T {
+  const clearsFreeze =
+    "filingDateMode" in patch
+    || "rawFinancials" in patch
+    || "derivedSeries" in patch
+    || "extras" in patch;
+  return { ...data, ...patch, ...(clearsFreeze ? { freezeId: null } : {}) };
+}
 
 export function SignalPage({
   ctx,
@@ -119,16 +137,73 @@ export function SignalPage({
   } = rt;
 
   // ── Options (47 operators, fields, algorithms, code parameters, backend timeframe capabilities) ──
-  const [options, setOptions] = useState<SignalOptions | null>(null);
+  const [optionsState, setOptionsState] = useState<{ objectId: string; version: number; value: SignalOptions } | null>(null);
+  const options = optionsState?.objectId === detail.id ? optionsState.value : null;
+  const freshOptions = optionsState?.objectId === detail.id && optionsState.version === detail.version ? optionsState.value : null;
   const optionsSeq = useRef(0);
   const loadOptions = useCallback(() => {
     const seq = ++optionsSeq.current;
-    void sapi.readOptions(detail.id).then(
-      res => { if (seq === optionsSeq.current) setOptions(res); },
+    const reqObjectId = detail.id;
+    const reqVersion = detail.version;
+    void sapi.readOptions(reqObjectId).then(
+      res => { if (seq === optionsSeq.current) setOptionsState({ objectId: reqObjectId, version: reqVersion, value: res }); },
       reason => { if (seq === optionsSeq.current) fail(reason); },
     );
-  }, [sapi, detail.id, fail]);
-  useEffect(() => { loadOptions(); }, [loadOptions, detail.version, mode]);
+  }, [sapi, detail.id, detail.version, fail]);
+  useEffect(() => { loadOptions(); }, [loadOptions, mode]);
+
+  // ── Optional ML packages status (XGBoost / CatBoost) ──
+  const [optionalPackages, setOptionalPackages] = useState<OptionalPackagesMap | null>(null);
+  const [installDialog, setInstallDialog] = useState<{
+    target: OptionalPackagePromptTarget;
+    resumeOverrides?: RunPrecheckOverrides;
+  } | null>(null);
+  const optPkgSeq = useRef(0);
+  const loadOptionalPackages = useCallback(() => {
+    const seq = ++optPkgSeq.current;
+    void fetchOptionalPackages(ctx).then(
+      res => {
+        if (seq === optPkgSeq.current) setOptionalPackages(indexOptionalPackages(res));
+      },
+      reason => {
+        console.warn("Reading optional ML packages status failed:", reason);
+      },
+    );
+  }, [ctx]);
+  useEffect(() => {
+    if (mode === "tabular_ml") loadOptionalPackages();
+  }, [mode, loadOptionalPackages]);
+  useEvent(ctx, "quant.optional_packages_changed", () => {
+    if (mode === "tabular_ml") loadOptionalPackages();
+  });
+
+  const openOptionalInstall = useCallback(
+    (pkgId: OptionalPackageId, resume?: { overrides?: RunPrecheckOverrides }) => {
+      const info = optionalPackages?.[pkgId];
+      const alreadyInstalling = info?.status === "installing";
+      setInstallDialog({
+        target: {
+          id: pkgId,
+          displayName: info?.displayName ?? ALGO_LABELS[pkgId] ?? pkgId,
+          version: info?.version,
+          estimatedDownloadMb: info?.estimatedDownloadMb ?? (pkgId === "catboost" ? 95.6 : 46.7),
+          autoResume: Boolean(resume),
+          alreadyInstalling,
+          existingTaskId: alreadyInstalling ? (info?.taskId ?? null) : null,
+          initialProgress: alreadyInstalling && info?.progress
+            ? {
+                stage: info.progress.stage ?? undefined,
+                progress: info.progress.progress ?? undefined,
+                pct: info.progress.progress ?? null,
+                message: info.progress.message ?? undefined,
+              }
+            : null,
+        },
+        resumeOverrides: resume?.overrides,
+      });
+    },
+    [optionalPackages],
+  );
 
   // ── Local draft state for formula, params, run, libraryInputs ──
   const [formula, setFormula] = useState<string>(detail.settings.formula ?? "");
@@ -187,9 +262,33 @@ export function SignalPage({
     scheduleSave({ formula: next });
   };
 
+  const savedDataKey = JSON.stringify(detail.settings.data);
+  const resolvedMarkets = !draft.dirty || dataKey === savedDataKey ? freshOptions?.markets : undefined;
+  const activeUniverseFlags = useMemo(() => signalUniverseFlags(data, resolvedMarkets), [data, resolvedMarkets]);
+  const optionsForSetup = useMemo(
+    () => (options?.mode === mode ? { ...options, markets: resolvedMarkets } : null),
+    [options, mode, resolvedMarkets],
+  );
+
+  const handleSaveDataSettings = async (next: typeof data) => {
+    const curNeutralize = String(runCfg.neutralize ?? "none");
+    const nextFlags = signalUniverseFlags(next);
+    if (curNeutralize !== "none" && nextFlags.resolved && !nextFlags.hasEquity) {
+      saved(await draft.save({ data: next, run: { ...runCfg, neutralize: "none" } }));
+      return;
+    }
+    const updated = await draft.save({ data: next });
+    saved(updated);
+    if (curNeutralize !== "none" && !nextFlags.resolved) {
+      const opts = await sapi.readOptions(updated.id);
+      if (!signalUniverseFlags(next, opts.markets).hasEquity) {
+        saved(await draft.save({ run: { ...runCfg, neutralize: "none" } }));
+      }
+    }
+  };
+
   const handleDataPatch = (patch: Partial<typeof data>) => {
-    const clearsFreeze = "filingDateMode" in patch || "rawFinancials" in patch;
-    const next = { ...data, ...patch, ...(clearsFreeze ? { freezeId: null } : {}) };
+    const next = applySignalDataPatch(data, patch);
     setEditedData(next);
     scheduleSave({ data: next });
   };
@@ -320,12 +419,23 @@ export function SignalPage({
     fail,
   });
 
-  const startSignalRun = async (overrides?: RunPrecheckOverrides) => {
-    if (isRunning || pageView !== "work") return;
+  const startSignalRun = async (overrides?: RunPrecheckOverrides, justInstalledPkg?: OptionalPackageId) => {
+    if (isRunning) return;
     if (!dataReady(data)) { setDataOpen("symbols"); return; }
     if (mode === "formula" && (formulaErr !== null || !formula.trim())) {
       setError(formulaErr?.message ?? t("Enter a valid formula first"));
       return;
+    }
+    if (mode === "tabular_ml") {
+      const algo = String(params.algorithm ?? "");
+      if (isOptionalPackageId(algo) && algo !== justInstalledPkg) {
+        const optPkg = optionalPackages?.[algo];
+        if (optPkg?.status === "not_installed" || optPkg?.status === "installing") {
+          clearError();
+          openOptionalInstall(algo, { overrides });
+          return;
+        }
+      }
     }
     setError(null);
     const launchedFromRunId = state.runId;
@@ -357,7 +467,35 @@ export function SignalPage({
       if (runId) notifyOrOpen(runId, runNumber, launchedFromRunId);
     } catch (reason) {
       setActiveTask(null);
-      if (precheck.interceptError(reason, retry => void startSignalRun(retry))) {
+      const missingOpt = parseOptionalPackageMissing(reason);
+      if (missingOpt) {
+        clearError();
+        const known = optionalPackages?.[missingOpt.package];
+        const alreadyInstalling = known?.status === "installing";
+        setInstallDialog({
+          target: {
+            id: missingOpt.package,
+            displayName: missingOpt.displayName,
+            version: known?.version,
+            estimatedDownloadMb: missingOpt.estimatedDownloadMb,
+            autoResume: true,
+            alreadyInstalling,
+            existingTaskId: alreadyInstalling ? (known?.taskId ?? null) : null,
+            initialProgress: alreadyInstalling && known?.progress
+              ? {
+                  stage: known.progress.stage ?? undefined,
+                  progress: known.progress.progress ?? undefined,
+                  pct: known.progress.progress ?? null,
+                  message: known.progress.message ?? undefined,
+                }
+              : null,
+          },
+          resumeOverrides: overrides,
+        });
+        await loadRuns();
+        return;
+      }
+      if (precheck.interceptError(reason, retry => void startSignalRunRef.current(retry))) {
         await loadRuns();
         return;
       }
@@ -367,6 +505,8 @@ export function SignalPage({
       setActiveTask(null);
     }
   };
+  const startSignalRunRef = useRef(startSignalRun);
+  startSignalRunRef.current = startSignalRun;
 
   // ── Apply run & Publish snapshot ──
   const handleApplyRun = (target: SignalRunRow) => confirmRestore(reviewName(detail.name, target.number), async () => {
@@ -468,7 +608,7 @@ export function SignalPage({
             onStop={stopActive}
           />}
           run={
-            <TxButton variant="primary" disabled={runBlocked !== null} title={runBlocked ?? t("Run signal (Ctrl+Enter)")} onClick={() => void startSignalRun()}>
+            <TxButton variant="primary" disabled={runBlocked !== null} title={runBlocked ?? t("Run signal ({shortcut})", { shortcut: formatShortcut("Ctrl+Enter") })} onClick={() => void startSignalRun()}>
               <TxIcon name="play" />{t("Run signal")}
             </TxButton>
           }
@@ -484,10 +624,11 @@ export function SignalPage({
             defaults={null}
             defaultsError={null}
             boundary={null}
-            timeframeOptions={options?.timeframes ?? null}
+            timeframeOptions={freshOptions?.timeframes ?? null}
+            resolvedMarkets={resolvedMarkets}
             open={dataOpen}
             onOpenChange={setDataOpen}
-            onSave={async next => saved(await draft.save({ data: next }))}
+            onSave={handleSaveDataSettings}
           />
         </WorkbenchHead>
       }
@@ -500,9 +641,10 @@ export function SignalPage({
       setupLabel={t("Signal setup")}
       setup={
         <SignalSetup
+          ctx={ctx}
           mode={mode}
           data={data}
-          options={options?.mode === mode ? options : null}
+          options={optionsForSetup}
           params={params}
           runCfg={runCfg}
           libraryInputs={libraryInputs}
@@ -514,6 +656,8 @@ export function SignalPage({
           preflight={preflight}
           preflightBusy={preflightBusy}
           checkingLookahead={checkingLookaheadId !== null}
+          optionalPackages={optionalPackages}
+          onInstallOptionalPackage={pkgId => openOptionalInstall(pkgId)}
           onDataChange={handleDataPatch}
           onParamsChange={handleParamsChange}
           onRunChange={handleRunCfgChange}
@@ -544,7 +688,9 @@ export function SignalPage({
               validating={validatingFormula}
               operators={options?.operatorSpecs ?? []}
               fields={options?.fields ?? []}
-              fieldSpecs={options?.fieldSpecs}
+              fieldSpecs={freshOptions?.fieldSpecs ?? options?.fieldSpecs}
+              universeFlags={activeUniverseFlags}
+              derivedSeries={data.derivedSeries}
               libraryKeys={Object.entries(libraryInputs).filter(([, v]) => Boolean(v)).map(([k]) => k)}
               onChange={handleFormulaChange}
               onRun={() => void startSignalRun()}
@@ -593,6 +739,9 @@ export function SignalPage({
                 compareNumber={compareRow?.number}
                 activeTab={activeTab}
                 onTab={next => update({ tab: next })}
+                legacyCalc={Boolean(finished?.legacyCalc ?? selected.legacyCalc)}
+                onRerun={(finished?.runKind ?? selected.runKind) === "single" && finished != null && finished.editableObjectId !== null ? () => void startSignalRun() : undefined}
+                rerunning={isRunning}
               />
             ) : (
               <div className="sg-pad"><TxSkeleton width="60%" /></div>
@@ -739,6 +888,22 @@ export function SignalPage({
             onPaymentFailed={precheck.onPaymentFailed}
             onResolveDepthConflict={(choice, item) => void precheck.onResolveDepthConflict(choice, item)}
             onConfirmAutoFillFinancials={precheck.onConfirmAutoFillFinancials}
+          />
+          <OptionalPackageInstallDialog
+            ctx={ctx}
+            target={installDialog?.target ?? null}
+            onClose={() => setInstallDialog(null)}
+            onInstalled={item => {
+              const pending = installDialog;
+              setInstallDialog(null);
+              setOptionalPackages(prev => ({ ...(prev ?? {}), [item.id]: item }));
+              loadOptionalPackages();
+              if (pending?.target.autoResume) {
+                void startSignalRunRef.current(pending.resumeOverrides, item.id);
+              } else {
+                toast({ title: t("Installed {name}", { name: item.displayName }), tone: "info" });
+              }
+            }}
           />
         </>
       }

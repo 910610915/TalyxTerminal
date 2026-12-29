@@ -325,6 +325,7 @@
 
 .sg-inline-note {
   margin: var(--tx-space-1-half) 0 0;
+  padding: 0 var(--tx-space-3);
   font-size: var(--tx-size-xs);
 }
 

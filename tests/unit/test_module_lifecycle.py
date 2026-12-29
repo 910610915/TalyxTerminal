@@ -15,7 +15,6 @@ from talyx_sdk.errors import ContractError
 
 from host.app import Host, HostConfig
 from host.catalog import Catalog
-from host.desktop.picker import normalize_pick_options
 from host.module_packages import (
     ALLOWED_GITHUB_HOSTS,
     MAX_UNZIPPED_BYTES,
@@ -353,18 +352,6 @@ def test_crash_recovery_restores_backup_and_cleans_stage_before_discover(tmp_pat
     assert (installed / "sample_ext").is_dir()
     assert "sample_ext" in catalog.modules
     assert catalog.skipped == {}
-
-
-def test_desktop_picker_options_validation():
-    opts = normalize_pick_options({
-        "mode": "save_file",
-        "title": "Export module",
-        "filters": [{"name": "ZIP", "extensions": ["zip"]}],
-        "defaultName": "my_mod-1.0.0.zip",
-    })
-    assert opts.mode == "save_file" and opts.default_extension == "zip" and opts.filters == (("ZIP", "*.zip"),)
-    with pytest.raises(ValueError):
-        normalize_pick_options({"mode": "invalid"})
 
 
 # ── End-to-end Host lifecycle tests (real contract generation, upgrade, rollback, logs, trust) ──

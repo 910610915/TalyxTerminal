@@ -564,8 +564,14 @@ def build_feature_matrix(
                     region = np.s_[lo:hi, j:j+1]
                     price = p[region] / p[start, j]
                     volume = v[start, j] / v[region]
-                    values = compute_alpha158(*(panel.fields[f][region] * price for f in fields[:4]),
-                                              panel.fields["volume"][region] * volume, only=only_columns)
+                    values = compute_alpha158(
+                        panel.fields["open"][region] * price,
+                        panel.fields["high"][region] * price,
+                        panel.fields["low"][region] * price,
+                        panel.fields["close"][region] * price,
+                        panel.fields["volume"][region] * volume,
+                        only=only_columns,
+                    )
                     for name, array in values.items():
                         a158[name][start:hi, j] = array[start-lo:, 0]
         for k, v in a158.items():
@@ -639,7 +645,8 @@ def generate_tabular_ml(
     fitted_windows = 0
     owner = np.full(t_len, -1)
     def stamp(i):
-        return panel.dates[i].isoformat() if panel.info.get("timeframe", "1d") != "1d" else str(panel.dates[i].date())
+        ts = pd.Timestamp(panel.dates[i])
+        return ts.isoformat() if panel.info.get("timeframe", "1d") != "1d" else str(ts.date())
 
     for w_idx, spec in enumerate(splits):
         tr_mask, va_mask, te_mask = labelled[spec.train_bars], labelled[spec.val_bars], eligible[spec.test_bars]
@@ -742,6 +749,12 @@ class SignalCodeData:
         self.timeframe = panel.info.get("timeframe", "1d")
         self.annualization = panel.annualization
 
+    def _field_frame(self, key: str) -> pd.DataFrame:
+        arr = self._panel.fields.get(key)
+        if arr is None:
+            return self._panel.frame(np.full(self._panel.shape, np.nan, dtype=np.float64))
+        return self._panel.frame(arr)
+
     @property
     def open(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields["open"])
     @property
@@ -753,11 +766,99 @@ class SignalCodeData:
     @property
     def volume(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields["volume"])
     @property
+    def raw_open(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("raw_open", self._panel.fields["open"]))
+    @property
+    def raw_high(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("raw_high", self._panel.fields["high"]))
+    @property
+    def raw_low(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("raw_low", self._panel.fields["low"]))
+    @property
     def raw_close(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("raw_close", self._panel.fields["close"]))
     @property
     def raw_volume(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("raw_volume", self._panel.fields["volume"]))
     @property
-    def turnover(self) -> pd.DataFrame: return self._panel.frame(self._panel.fields.get("turnover", np.full(self._panel.shape, np.nan)))
+    def turnover(self) -> pd.DataFrame: return self._field_frame("turnover")
+    @property
+    def buy_volume(self) -> pd.DataFrame: return self._field_frame("buy_volume")
+    @property
+    def sell_volume(self) -> pd.DataFrame: return self._field_frame("sell_volume")
+    @property
+    def delta(self) -> pd.DataFrame: return self._field_frame("delta")
+    @property
+    def spread(self) -> pd.DataFrame: return self._field_frame("spread")
+    @property
+    def open_interest(self) -> pd.DataFrame: return self._field_frame("open_interest")
+    @property
+    def open_interest_value(self) -> pd.DataFrame: return self._field_frame("open_interest_value")
+    @property
+    def taker_volume(self) -> pd.DataFrame: return self._field_frame("taker_volume")
+    @property
+    def long_short_account_ratio(self) -> pd.DataFrame: return self._field_frame("long_short_account_ratio")
+    @property
+    def long_account_ratio(self) -> pd.DataFrame: return self._field_frame("long_account_ratio")
+    @property
+    def short_account_ratio(self) -> pd.DataFrame: return self._field_frame("short_account_ratio")
+    @property
+    def top_trader_account_ratio(self) -> pd.DataFrame: return self._field_frame("top_trader_account_ratio")
+    @property
+    def top_trader_long_account(self) -> pd.DataFrame: return self._field_frame("top_trader_long_account")
+    @property
+    def top_trader_short_account(self) -> pd.DataFrame: return self._field_frame("top_trader_short_account")
+    @property
+    def top_trader_position_ratio(self) -> pd.DataFrame: return self._field_frame("top_trader_position_ratio")
+    @property
+    def top_trader_long_position(self) -> pd.DataFrame: return self._field_frame("top_trader_long_position")
+    @property
+    def top_trader_short_position(self) -> pd.DataFrame: return self._field_frame("top_trader_short_position")
+    @property
+    def liq_long(self) -> pd.DataFrame: return self._field_frame("liq_long")
+    @property
+    def liq_short(self) -> pd.DataFrame: return self._field_frame("liq_short")
+    @property
+    def liq_total(self) -> pd.DataFrame: return self._field_frame("liq_total")
+    @property
+    def liq_net(self) -> pd.DataFrame: return self._field_frame("liq_net")
+    @property
+    def liq_count(self) -> pd.DataFrame: return self._field_frame("liq_count")
+    @property
+    def funding_rate(self) -> pd.DataFrame: return self._field_frame("funding_rate")
+    @property
+    def mark_open(self) -> pd.DataFrame: return self._field_frame("mark_open")
+    @property
+    def mark_high(self) -> pd.DataFrame: return self._field_frame("mark_high")
+    @property
+    def mark_low(self) -> pd.DataFrame: return self._field_frame("mark_low")
+    @property
+    def mark_close(self) -> pd.DataFrame: return self._field_frame("mark_close")
+    @property
+    def index_open(self) -> pd.DataFrame: return self._field_frame("index_open")
+    @property
+    def index_high(self) -> pd.DataFrame: return self._field_frame("index_high")
+    @property
+    def index_low(self) -> pd.DataFrame: return self._field_frame("index_low")
+    @property
+    def index_close(self) -> pd.DataFrame: return self._field_frame("index_close")
+    @property
+    def premium(self) -> pd.DataFrame: return self._field_frame("premium")
+    @property
+    def premium_open(self) -> pd.DataFrame: return self._field_frame("premium_open")
+    @property
+    def premium_high(self) -> pd.DataFrame: return self._field_frame("premium_high")
+    @property
+    def premium_low(self) -> pd.DataFrame: return self._field_frame("premium_low")
+    @property
+    def premium_close(self) -> pd.DataFrame: return self._field_frame("premium_close")
+    @property
+    def is_st(self) -> pd.DataFrame: return self._field_frame("is_st")
+    @property
+    def margin_balance(self) -> pd.DataFrame: return self._field_frame("margin_balance")
+    @property
+    def margin_buy(self) -> pd.DataFrame: return self._field_frame("margin_buy")
+    @property
+    def margin_net_buy(self) -> pd.DataFrame: return self._field_frame("margin_net_buy")
+    @property
+    def short_balance(self) -> pd.DataFrame: return self._field_frame("short_balance")
+    @property
+    def margin_total(self) -> pd.DataFrame: return self._field_frame("margin_total")
     @property
     def vwap(self) -> pd.DataFrame: return self._panel.frame(self._panel.derived("vwap"))
     @property
@@ -768,6 +869,37 @@ class SignalCodeData:
     def shares(self) -> pd.DataFrame: return self._panel.frame(self._panel.derived("shares"))
     @property
     def industry(self) -> pd.DataFrame | None: return self._panel.industry
+
+    def extra(self, name: str) -> Any:
+        """Return aligned DataFrame for any panel extra field, or the raw frozen extra dict for container names."""
+        from .panel import ALIGNED_EXTRA_FIELDS
+
+        key = name[1:] if name.startswith("$") else name
+        if key in self._panel.fields:
+            return self._panel.frame(self._panel.fields[key])
+        if key in self._panel.raw_extras:
+            return self._panel.raw_extras[key]
+        if key in ALIGNED_EXTRA_FIELDS or key.startswith("derived."):
+            return self._field_frame(key)
+        return None
+
+    def derived(self, provider: str, key: str) -> pd.DataFrame:
+        """Return causally aligned DataFrame for a configured ``derived.<provider>.<key>`` series."""
+        direct = f"derived.{provider}.{key}"
+        if direct in self._panel.fields:
+            return self._panel.frame(self._panel.fields[direct])
+        alt = f"derived.{provider}:{key}"
+        if alt in self._panel.fields:
+            return self._panel.frame(self._panel.fields[alt])
+        raw_derived = self._panel.raw_extras.get("derived_value")
+        by_alias = raw_derived.get("byInstrument") if isinstance(raw_derived, dict) else None
+        if isinstance(by_alias, dict):
+            for alias, spec in by_alias.items():
+                if isinstance(spec, dict) and spec.get("provider") == provider and spec.get("key") == key:
+                    field_key = f"derived.{alias}"
+                    if field_key in self._panel.fields:
+                        return self._panel.frame(self._panel.fields[field_key])
+        return self._field_frame(direct)
 
     @property
     def fundamentals(self) -> dict[str, pd.DataFrame]:

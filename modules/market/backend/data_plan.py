@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 from talyx_sdk.i18n import t
 
-from vocabulary.identity import is_sub_minute_timeframe, timeframe_nanoseconds
+from vocabulary.identity import is_sub_minute_timeframe, timeframe_divides, timeframe_nanoseconds
 from vocabulary.instruments import MarketSeries
 
 from . import bars, calendars, derived
@@ -29,6 +29,7 @@ PRICE_KINDS = {"ohlcv": "bars"}
 SERIES_CAPABILITIES = {
     "funding_rate",
     "open_interest",
+    "liquidations",
     "long_short_account_ratio",
     "top_trader_account_ratio",
     "top_trader_position_ratio",
@@ -89,6 +90,7 @@ def _default_timeframe(series: MarketSeries) -> str:
     return {
         "open_interest": "5m",
         "funding_rate": "8h",
+        "liquidations": "1h",
         "taker_volume": "5m",
         "long_short_account_ratio": "5m",
         "top_trader_account_ratio": "5m",
@@ -101,6 +103,8 @@ def _columns_for(series: MarketSeries) -> tuple[str, ...]:
         return bars.BAR_COLUMNS
     if series.capability == "derived_value":
         return bars.DERIVED_VALUE_COLUMNS
+    if series.capability == "liquidations":
+        return bars.LIQUIDATION_TICK_COLUMNS if series.timeframe is None else bars.LIQUIDATION_SYNTH_COLUMNS
     return ("time",)
 
 
@@ -204,13 +208,28 @@ class Planner:
         if source_id not in self.registry.entries:
             return None
         if kind != "bars":
-            periods = self.registry.periods(source_id, instrument, kind)
+            gran = ("tick" if target_tf is None else "periodic") if kind == "liquidations" else None
+            periods = self.registry.periods(source_id, instrument, kind, granularity=gran)
             if not periods:
                 return None
             if target_tf is not None:
                 exact = next((p for p in periods if p.get("timeframe") == target_tf), None)
                 if exact is not None:
                     return exact
+                if kind == "liquidations":
+                    target_ns = timeframe_nanoseconds(target_tf)
+                    dividing = [
+                        p for p in periods
+                        if p.get("timeframe")
+                        and (p_ns := timeframe_nanoseconds(p["timeframe"])) is not None
+                        and target_ns is not None
+                        and p_ns <= target_ns
+                        and target_ns % p_ns == 0
+                    ]
+                    if not dividing:
+                        return None
+                    dividing.sort(key=lambda p: timeframe_nanoseconds(p["timeframe"]) or 0, reverse=True)
+                    return dividing[0]
             return periods[0]
         if target_tf is not None and not bars.is_intraday(target_tf):
             return self.period_of(source_id, instrument, "1d")
@@ -383,7 +402,8 @@ class Planner:
 
     def source_for(self, instrument: dict, kind: str, timeframe: str | None, key: SeriesKey | None) -> str | None:
         """The series keeps the source holding its rows (unless disabled: offline read-only); else best ranked."""
-        ranked = self.registry.rank(instrument, kind, timeframe)
+        gran = ("tick" if timeframe is None else "periodic") if kind == "liquidations" else None
+        ranked = self.registry.rank(instrument, kind, timeframe, granularity=gran)
         best = ranked[0][0] if ranked else None
         if key is not None:
             pointer = self.store.pointer(key)
@@ -524,7 +544,7 @@ class Planner:
         if kind != "bars":
             eff_tf = None if kind in ("trades", "quotes") else target_tf
             period = self._best_period_for(source_override, instrument, kind, eff_tf, series.priceBasis, start, now)
-            if period is None and kind in ("quotes", "trades", "order_book", "funding_rate", "open_interest"):
+            if period is None and kind in ("quotes", "trades", "order_book", "funding_rate", "open_interest", "liquidations"):
                 raise MarketError(
                     "unsupported",
                     t(
@@ -535,9 +555,10 @@ class Planner:
                     ),
                     source_id=source_override,
                 )
-            key = self._key(instrument, series, eff_tf, environment)
+            store_tf = (period.get("timeframe") if period else eff_tf) if (kind == "liquidations" and eff_tf is not None) else eff_tf
+            key = self._key(instrument, series, store_tf, environment)
             rep = self._resolve_override_replace(key, source_override, replace_source)
-            base = eff_tf or (period.get("timeframe") if period else None)
+            base = None if (kind == "liquidations" and eff_tf is None) else (store_tf or (period.get("timeframe") if period else None))
             return self._make_plan(instrument, series, kind, key, base, source_override, period, replace_source=rep)
         period = self._best_period_for(source_override, instrument, "bars", target_tf, series.priceBasis, start, now)
         if period is None:
@@ -572,9 +593,10 @@ class Planner:
     ) -> FetchPlan:
         if kind in ("trades", "quotes"):
             target_tf = None
+        gran = ("tick" if target_tf is None else "periodic") if kind == "liquidations" else None
         key = self._key(instrument, series, target_tf, environment)
         pointer = self.store.pointer(key)
-        ranked = self.registry.rank(instrument, kind, target_tf)
+        ranked = self.registry.rank(instrument, kind, target_tf, granularity=gran)
         if pointer and pointer.get("source") and pointer["parts"] and not replace_source:
             ptr_src = pointer["source"]
             if self.is_disabled_source(ptr_src):
@@ -585,17 +607,27 @@ class Planner:
                 )
                 if upgrade is not None:
                     up_sid, up_period = upgrade
-                    base = target_tf or up_period.get("timeframe")
-                    return self._make_plan(instrument, series, kind, key, base, up_sid, up_period, replace_source=ptr_src)
+                    up_tf = up_period.get("timeframe") if up_period else target_tf
+                    base = (
+                        None
+                        if (kind == "liquidations" and target_tf is None)
+                        else (up_tf if (kind == "liquidations" and target_tf is not None and up_tf) else (target_tf or up_tf))
+                    )
+                    up_key = self._key(instrument, series, base, environment) if (kind == "liquidations" and target_tf is not None) else key
+                    return self._make_plan(instrument, series, kind, up_key, base, up_sid, up_period, replace_source=ptr_src)
             period = self._best_period_for(ptr_src, instrument, kind, target_tf, series.priceBasis, start, now)
-            base = target_tf or (period.get("timeframe") if period else None)
+            base = None if (kind == "liquidations" and target_tf is None) else (target_tf or (period.get("timeframe") if period else None))
             return self._make_plan(instrument, series, kind, key, base, ptr_src, period)
         source, period, conflict, reason = self._resolve_fresh_source(
             instrument, kind, target_tf, series.priceBasis, start, ranked, now, conflict_policy=conflict_policy
         )
         if source is None:
             source = self.source_for(instrument, kind, target_tf, key)
-        base = target_tf or (period.get("timeframe") if period else None)
+        store_tf = (period.get("timeframe") if period else target_tf) if (kind == "liquidations" and target_tf is not None) else target_tf
+        if store_tf != target_tf:
+            key = self._key(instrument, series, store_tf, environment)
+            pointer = self.store.pointer(key)
+        base = None if (kind == "liquidations" and target_tf is None) else (store_tf or (period.get("timeframe") if period else None))
         old_src = pointer.get("source") if (replace_source and pointer and pointer.get("parts")) else None
         rep = old_src if (old_src and old_src != source) else None
         return self._make_plan(
@@ -748,6 +780,63 @@ class Planner:
             start, ranked, environment, now, replace_source=replace_source,
         )
 
+    def _has_stored_data(self, key: SeriesKey) -> bool:
+        pointer = self.store.pointer(key)
+        return bool(pointer and (pointer.get("parts") or pointer.get("rows")))
+
+    def _plan_import(
+        self,
+        instrument: dict,
+        series: MarketSeries,
+        kind: str,
+        target_tf: str | None,
+        environment: str,
+    ) -> FetchPlan:
+        source_id = f"import:{series.importId}"
+        scopes = (series.sessionScope, "regular") if series.sessionScope == "continuous" else (series.sessionScope,)
+        for scope in scopes:
+            exact_key = SeriesKey(
+                instrument["instrumentId"],
+                series.capability,
+                series.priceBasis,
+                scope,
+                target_tf,
+                series.importId,
+                environment,
+            )
+            if self._has_stored_data(exact_key):
+                return self._make_plan(instrument, series, kind, exact_key, target_tf, source_id, None)
+
+        if kind == "bars":
+            bar_target = target_tf or "1d"
+            all_keys = self.store.keys(instrument["instrumentId"], environment=environment)
+            for scope in scopes:
+                dividing = [
+                    k
+                    for k in all_keys
+                    if k.capability == series.capability
+                    and k.price_basis == series.priceBasis
+                    and k.session_scope == scope
+                    and k.import_id == series.importId
+                    and k.timeframe is not None
+                    and timeframe_divides(k.timeframe, bar_target, continuous=True)
+                    and self._has_stored_data(k)
+                ]
+                if dividing:
+                    best = max(dividing, key=lambda k: timeframe_nanoseconds(k.timeframe) or 0)
+                    return self._make_plan(instrument, series, kind, best, best.timeframe, source_id, None)
+
+        default_key = SeriesKey(
+            instrument["instrumentId"],
+            series.capability,
+            series.priceBasis,
+            series.sessionScope,
+            target_tf,
+            series.importId,
+            environment,
+        )
+        return self._make_plan(instrument, series, kind, default_key, target_tf, source_id, None)
+
     def plan(
         self,
         instrument: dict,
@@ -763,11 +852,7 @@ class Planner:
         kind = kind_of(series.capability)
         target_tf = series.timeframe
         if series.importId:
-            key = SeriesKey(
-                instrument["instrumentId"], series.capability, series.priceBasis,
-                series.sessionScope, target_tf, series.importId, environment,
-            )
-            return self._make_plan(instrument, series, kind, key, target_tf, f"import:{series.importId}", None)
+            return self._plan_import(instrument, series, kind, target_tf, environment)
         if kind == "derived_value":
             return self._plan_derived(instrument, series, environment)
         if source_override is not None and not local_only:
@@ -827,7 +912,8 @@ class Planner:
         now: int,
     ) -> FetchPlan | None:
         eff_tf = None if current.kind in ("trades", "quotes") else series.timeframe
-        ranked = self.registry.rank(instrument, current.kind, eff_tf, history=True)
+        gran = ("tick" if eff_tf is None else "periodic") if current.kind == "liquidations" else None
+        ranked = self.registry.rank(instrument, current.kind, eff_tf, history=True, granularity=gran)
         for sid, _row in ranked:
             if sid in tried_sources or self.is_unkeyed_paid(sid):
                 continue
@@ -835,10 +921,11 @@ class Planner:
             if entry is None or self.registry.is_usage_billed(entry):
                 continue
             period = self._best_period_for(sid, instrument, current.kind, eff_tf, series.priceBasis, start, now)
-            if period is None and current.kind in ("quotes", "trades", "order_book", "funding_rate", "open_interest"):
+            if period is None and current.kind in ("quotes", "trades", "order_book", "funding_rate", "open_interest", "liquidations"):
                 continue
-            base = eff_tf or (period.get("timeframe") if period else None)
-            key = self._key(instrument, series, eff_tf, current.key.environment)
+            store_tf = (period.get("timeframe") if period else eff_tf) if (current.kind == "liquidations" and eff_tf is not None) else eff_tf
+            base = None if (current.kind == "liquidations" and eff_tf is None) else (store_tf or (period.get("timeframe") if period else None))
+            key = self._key(instrument, series, store_tf, current.key.environment)
             return self._make_plan(instrument, series, current.kind, key, base, sid, period)
         return None
 
@@ -900,17 +987,15 @@ class Planner:
         """Single source of truth for bar-timeframe capability probing (mirrors ``plan()``)."""
         intraday = bars.is_intraday(timeframe)
         if not intraday:
-            for sid, cov_row in self.registry.rank(instrument, "bars", "1d", history=True):
-                if price_basis not in (cov_row.get("priceBases") or ["last"]):
-                    continue
+            for sid, cov_row in self.registry.rank(instrument, "bars", "1d", history=True, price_basis=price_basis):
                 period = self.period_of(sid, instrument, "1d")
                 if period is not None:
                     return sid, period, cov_row
             if calendars.canonical(calendar_id) != calendars.CONTINUOUS:
                 return None
-        for sid, cov_row in self.registry.rank(instrument, "bars", timeframe if intraday else "1m", history=True):
-            if price_basis not in (cov_row.get("priceBases") or ["last"]):
-                continue
+        for sid, cov_row in self.registry.rank(
+            instrument, "bars", timeframe if intraday else "1m", history=True, price_basis=price_basis,
+        ):
             dividing = [
                 p
                 for p in self.registry.periods(sid, instrument, "bars")
@@ -975,7 +1060,8 @@ class Planner:
     ) -> list[tuple[str, dict[str, Any]]]:
         if lookup != "bars":
             eff_tf = None if lookup in ("trades", "quotes") else timeframe
-            return list(self.registry.rank(sample_record, lookup, eff_tf, history=True))
+            gran = ("tick" if eff_tf is None else "periodic") if lookup == "liquidations" else None
+            return list(self.registry.rank(sample_record, lookup, eff_tf, history=True, granularity=gran))
         target_tf = timeframe or "1d"
         if bars.is_intraday(target_tf):
             return list(self.registry.rank(sample_record, "bars", target_tf, history=True))
@@ -996,7 +1082,10 @@ class Planner:
     ) -> bool:
         if lookup == "bars":
             target_tf = timeframe or "1d"
-            if price_basis not in (cov_row.get("priceBases") or ["last"]):
+            bases = self.registry.price_bases(
+                sample_record, "bars", target_tf, source_id=sid, history=True,
+            ) or [b.lower() for b in (cov_row.get("priceBases") or ["last"]) if isinstance(b, str)]
+            if price_basis.lower() not in bases:
                 return False
             return any(
                 bars.divides(p["timeframe"], target_tf, cal_id)
@@ -1095,7 +1184,8 @@ class Planner:
     def publish_delay(self, source_id: str | None, instrument: dict, kind: str, timeframe: str | None) -> int:
         if source_id is None or source_id not in self.registry.entries:
             return 0
-        row = self.registry.row(source_id, instrument, kind, timeframe)
+        gran = ("tick" if timeframe is None else "periodic") if kind == "liquidations" else None
+        row = self.registry.row(source_id, instrument, kind, timeframe, granularity=gran)
         return duration_ns(row.get("publishDelay")) if row else 0
 
     def published_through(self, plan: FetchPlan, now: int) -> int:
@@ -1130,14 +1220,21 @@ class Planner:
         entry = self.registry.entries.get(plan.source_id)
         pieces = (entry.coverage.get("concurrency") or 1) if entry is not None and entry.coverage else 1
         is_tick = plan.kind in ("trades", "quotes")
-        tick_scale = 60 if is_tick else 1
+        is_liq_tick = plan.kind == "liquidations" and plan.key.timeframe is None
+        if is_liq_tick:
+            # Liquidations are sparse events (not 60/min dense trade streams); estimate ~1 event/hour
+            # so a 7-day OKX REST tick liquidation read does not trip READ_REQUEST_LIMIT as fill_too_large.
+            row_estimator = lambda a, b: max(1, (b - a) // (3600 * NS))
+        else:
+            tick_scale = 60 if is_tick else 1
+            row_estimator = lambda a, b: self.bars_between(plan.instrument, plan.base or "1d", a, b, plan.key.session_scope) * tick_scale
         return Layers(
             plan.period,
             plan.key.price_basis,
             now,
             pieces,
-            lambda a, b: self.bars_between(plan.instrument, plan.base or "1d", a, b, plan.key.session_scope) * tick_scale,
-            step if (continuous and not is_tick) else None,
+            row_estimator,
+            step if (continuous and not is_tick and not is_liq_tick) else None,
         )
 
     @staticmethod
@@ -1183,6 +1280,8 @@ class Planner:
         *,
         now: int | None = None,
     ) -> list[tuple[int, int]]:
+        if plan.key.import_id is not None or (plan.source_id is not None and plan.source_id.startswith("import:")):
+            return []
         pointer = self.store.pointer(plan.key)
         now_val = self.now() if now is None else now
         if plan.replace_source is not None:

@@ -4,11 +4,10 @@ import {
   TxAlert, TxButton, TxIcon, TxIconButton, TxMenu, TxRoot, TxSearch, TxSegmented, TxSkeleton, TxToastProvider, TxTooltipProvider,
   useTxToast, type TxMenuItem,
 } from "@talyx/sdk";
-import type { TalyxDesktop } from "../../../host/desktop/preload";
 import { platformRuntime } from "../kernel/runtime";
-import { openWorkspaceFolder } from "./shellChrome";
+import { openWorkspaceFolder, useDesktop } from "./shellChrome";
 import type { CatalogPhase, SavedWorkspace } from "./savedWorkspaces";
-import { ModuleIcon } from "./ModuleIcon";
+import { SynthesizedWorkspacePreview } from "./SynthesizedWorkspacePreview";
 import { moduleLine, savedWhen, type LayoutTile } from "./workspaceSummary";
 import { workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace } from "./workspaceWindows";
 import "./ManagerScreen.css";
@@ -28,16 +27,9 @@ interface Row {
   openId: string | null;
 }
 
-const percent = (value: number) => `${value * 100}%`;
-
 function Sketch({ tiles }: { tiles: LayoutTile[] | null }) {
   return <span className="ws-sketch" aria-hidden="true">
-    <span className="ws-sketch-area">
-      {tiles?.map((tile, index) => <span key={index} className="ws-tile"
-        style={{ left: percent(tile.x), top: percent(tile.y), width: percent(tile.w), height: percent(tile.h) }}>
-        <span><ModuleIcon module={tile.module} /></span>
-      </span>)}
-    </span>
+    <SynthesizedWorkspacePreview tiles={tiles} mode="thumb" />
   </span>;
 }
 
@@ -63,7 +55,7 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<Sort>("modified");
   const [open, setOpen] = useState<OpenWorkspace[]>([]);
-  const [desktop, setDesktop] = useState<TalyxDesktop | undefined>();
+  const desktop = useDesktop();
 
   // Which saved workspaces are open: the home window lists them, and says again whenever the list changes.
   useEffect(() => {
@@ -75,13 +67,6 @@ function WorkspacePage({ saved, phase, error, onOpen, onCreate, onRetry, onRenam
     };
     window.addEventListener("message", receive);
     return () => { live = false; window.removeEventListener("message", receive); };
-  }, []);
-  useEffect(() => {
-    const host = window.top!;
-    const ready = () => setDesktop(host.talyxDesktop);
-    host.addEventListener("talyx-desktop-ready", ready);
-    ready();
-    return () => host.removeEventListener("talyx-desktop-ready", ready);
   }, []);
 
   const unsavedOpen = useMemo(() => open.filter(record => record.snapshotId === null), [open]);

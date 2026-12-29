@@ -73,13 +73,29 @@ it("only a capture the user can fix is reported unavailable; any other capture f
   vi.spyOn(runtime.kernel.panels, "get").mockReturnValue({ ref: { panelId: "p1" } } as never);
   const capture = vi.fn();
   vi.stubGlobal("window", { top: { talyxDesktop: { capturePanel: capture } } });
-  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const offScreen = Object.assign(new Error("Open the panel in the workspace window to capture it"), { name: "PanelNotCapturable" });
   capture.mockRejectedValueOnce(offScreen);
   await expect(runtime.bridge.windowActions.capture_panel({ panelId: "p1" }, { workspaceId: "W" } as never)).rejects.toMatchObject({ code: "unavailable" });
-  capture.mockRejectedValueOnce(new TypeError("pythonnet: object has no attribute"));
+  // Cross-realm errors thrown from `window.top.talyxDesktop` fail `instanceof Error` in a workspace iframe.
+  const crossRealmOffScreen = { name: "PanelNotCapturable", message: "The panel is hidden behind another tab" };
+  expect(crossRealmOffScreen instanceof Error).toBe(false);
+  capture.mockRejectedValueOnce(crossRealmOffScreen);
+  await expect(runtime.bridge.windowActions.capture_panel({ panelId: "p1" }, { workspaceId: "W" } as never)).rejects.toMatchObject({
+    code: "unavailable",
+    message: "The panel is hidden behind another tab",
+  });
+  // Electron contextBridge clones rejected Errors with `name: "Error"`; the structured prefix is stripped cleanly.
+  const contextBridgeCloned = new Error("PanelNotCapturable: The window changed size during capture");
+  expect(contextBridgeCloned.name).toBe("Error");
+  capture.mockRejectedValueOnce(contextBridgeCloned);
+  await expect(runtime.bridge.windowActions.capture_panel({ panelId: "p1" }, { workspaceId: "W" } as never)).rejects.toMatchObject({
+    code: "unavailable",
+    message: "The window changed size during capture",
+  });
+  capture.mockRejectedValueOnce(new TypeError("desktop bridge internal fault"));
   await expect(runtime.bridge.windowActions.capture_panel({ panelId: "p1" }, { workspaceId: "W" } as never)).rejects.toBeInstanceOf(TypeError);
-  expect(console.error).toHaveBeenCalledOnce();
+  expect(errorLog).toHaveBeenCalledOnce();
 });
 it("acknowledges a module stop only after the workspace's input guard completes", async () => {
   const runtime = new PlatformRuntime();

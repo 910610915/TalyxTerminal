@@ -25,6 +25,7 @@ PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 OUTPUT = ROOT / "output"
 
 _PLATFORM_PREFIXES = (
+    "desktop/",
     "host/",
     "kernel/",
     "sdk/",
@@ -182,6 +183,17 @@ def map_python_tests(files: list[str], root: Path = ROOT) -> list[str]:
                 targets.add(gov)
 
     for rel in files:
+        if rel.startswith("desktop/"):
+            for cand_rel in (
+                "tests/platform/test_desktop.py",
+                "tests/unit/platform/test_desktop_lifecycle.py",
+                "tests/unit/platform/test_desktop_channel.py",
+                "tests/unit/platform/test_updates.py",
+                "tests/unit/test_updates.py",
+            ):
+                if (root / cand_rel).is_file():
+                    targets.add(cand_rel)
+            continue
         if not rel.endswith(".py"):
             continue
         p = Path(rel)
@@ -236,14 +248,6 @@ def map_python_tests(files: list[str], root: Path = ROOT) -> list[str]:
                 ):
                     if (root / cand_rel).is_file():
                         hits.add(cand_rel)
-            if rel.startswith("host/desktop/"):
-                for cand_rel in (
-                    "tests/unit/platform/test_updates.py",
-                    "tests/unit/test_updates.py",
-                    "tests/platform/test_desktop.py",
-                ):
-                    if (root / cand_rel).is_file():
-                        hits.add(cand_rel)
             if not hits:
                 if plat_unit.is_dir():
                     hits.add("tests/unit/platform")
@@ -259,7 +263,7 @@ def map_python_tests(files: list[str], root: Path = ROOT) -> list[str]:
 def map_vitest_targets(files: list[str], root: Path = ROOT) -> list[str]:
     targets: set[str] = set()
     for rel in files:
-        if not rel.endswith((".ts", ".tsx")):
+        if rel.startswith("desktop/") or not rel.endswith((".ts", ".tsx")):
             continue
         p = root / rel
         if p.name.endswith((".test.ts", ".test.tsx")):
@@ -343,7 +347,7 @@ def main() -> int:
     prod_files = [
         f
         for f in files
-        if f.startswith(("host/", "kernel/", "sdk/", "modules/", "vocabulary/", "contracts/", "examples/", "web/src/"))
+        if f.startswith(("desktop/src/", "host/", "kernel/", "sdk/", "modules/", "vocabulary/", "contracts/", "examples/", "web/src/"))
         and f.endswith((".py", ".ts", ".tsx"))
     ]
     if prod_files or any(f.endswith("talyx.module.json") for f in files):
@@ -359,12 +363,15 @@ def main() -> int:
         ratchet_cmd.extend(prod_files)
         passed, _ = _run_step(f"check_ratchet ({len(prod_files)} file(s))", ratchet_cmd, show_warnings=True)
         ok = ok and passed
-        if any(f.endswith((".ts", ".tsx")) for f in prod_files):
+        if any(not f.startswith("desktop/") and f.endswith((".ts", ".tsx")) for f in prod_files):
             ts_cache = str(OUTPUT / "tmp" / "web-typecheck.tsbuildinfo")
             passed, _ = _run_step("web typecheck (incremental)", ["node", "web/scripts/typecheck.mjs", "--incremental", ts_cache])
             ok = ok and passed
 
-    if any("/locales/" in f or f.endswith(".tsx") for f in files):
+    if any(
+        "/locales/" in f or f.endswith(".tsx") or (f.startswith("desktop/src/") and f.endswith(".ts"))
+        for f in files
+    ):
         i18n_cmd = [py_exe, "-B", "scripts/checks/check_i18n.py", "--strict"]
         if args.modules:
             valid_owners = [
@@ -375,6 +382,14 @@ def main() -> int:
             for owner in valid_owners:
                 i18n_cmd.extend(["--owner", owner])
         passed, _ = _run_step("check_i18n", i18n_cmd)
+        ok = ok and passed
+
+    desktop_changed = any(f.startswith("desktop/") or f == "web/src/kernel/desktop.d.ts" for f in files)
+    if desktop_changed and (ROOT / "desktop" / "package.json").is_file():
+        npm = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
+        passed, _ = _run_step("desktop typecheck", [npm, "run", "typecheck"], cwd=ROOT / "desktop")
+        ok = ok and passed
+        passed, _ = _run_step("desktop test", [npm, "test"], cwd=ROOT / "desktop")
         ok = ok and passed
 
     rust_crates = map_rust_crates(files)

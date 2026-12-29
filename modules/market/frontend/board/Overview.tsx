@@ -198,10 +198,15 @@ export function Overview({ start, keys, go, refreshNonce = 0, onSelectScreen, on
     });
   };
 
-  const poolTab = (rows: CnPoolRow[], label: string) => ({
+  const openPreset = (presetId: string, fallbackList?: "limit" | "yest" | "margin" | "mine") => {
+    if (onSelectScreen) onSelectScreen(presetId);
+    else go({ area: "screener", ...(fallbackList ? { list: fallbackList } : {}) });
+  };
+  const poolTab = (rows: CnPoolRow[], label: string, presetId: string, fallbackList: "limit" | "yest" = "limit") => ({
     label,
     count: rows.length,
     head: [[t("Boards"), true], [t("Name")], [t("Industry")], [t("Sealed"), true]] as [string, boolean?][],
+    more: () => openPreset(presetId, fallbackList),
     rows: rows.slice(0, 8).map(r => ({
       key: r.code,
       name: r.name,
@@ -221,29 +226,29 @@ export function Overview({ start, keys, go, refreshNonce = 0, onSelectScreen, on
     {
       section: t("Lists"),
       label: t("Limit pools"),
-      more: () => go({ area: "screener", list: "limit" }),
+      more: () => openPreset("preset:cn_limit_up", "limit"),
       tabs: [
-        poolTab(pools?.limit_up ?? [], t("Limit up")),
-        poolTab(pools?.broken ?? [], t("Broken")),
-        poolTab(pools?.limit_down ?? [], t("Limit dn")),
-        poolTab(pools?.yesterday_limit_up ?? [], t("Yest. up")),
+        poolTab(pools?.limit_up ?? [], t("Limit up"), "preset:cn_limit_up", "limit"),
+        poolTab(pools?.broken ?? [], t("Broken"), "preset:cn_broken_limit", "limit"),
+        poolTab(pools?.limit_down ?? [], t("Limit dn"), "preset:cn_limit_down", "limit"),
+        poolTab(pools?.yesterday_limit_up ?? [], t("Yest. up"), "preset:cn_yesterday_limit_up", "yest"),
       ],
     },
     {
       section: t("Lists"),
       label: t("Movers"),
-      more: () => go({ area: "screener", list: "mine" }),
+      more: () => openPreset("preset:cn_gainers", "mine"),
       tabs: [
-        { label: t("Gainers"), head: quoteHead, rows: (data?.movers.gainers ?? []).slice(0, 8).map(r => quoteRow(r)) },
-        { label: t("Losers"), head: quoteHead, rows: (data?.movers.losers ?? []).slice(0, 8).map(r => quoteRow(r)) },
-        { label: t("Most active"), head: [...quoteHead, [t("Turnover"), true]], rows: (data?.movers.active ?? []).slice(0, 8).map(r => quoteRow(r, true)) },
+        { label: t("Gainers"), head: quoteHead, rows: (data?.movers.gainers ?? []).slice(0, 8).map(r => quoteRow(r)), more: () => openPreset("preset:cn_gainers", "mine") },
+        { label: t("Losers"), head: quoteHead, rows: (data?.movers.losers ?? []).slice(0, 8).map(r => quoteRow(r)), more: () => openPreset("preset:cn_losers", "mine") },
+        { label: t("Most active"), head: [...quoteHead, [t("Turnover"), true]], rows: (data?.movers.active ?? []).slice(0, 8).map(r => quoteRow(r, true)), more: () => openPreset("preset:cn_top_turnover", "mine") },
       ],
     },
     {
       id: "preset:cn_margin_net_buy",
       section: t("Lists"),
       label: t("Net financing bought"),
-      more: () => go({ area: "screener", list: "margin" }),
+      more: () => openPreset("preset:cn_margin_net_buy", "margin"),
       tabs: [{ head: [...quoteHead, [t("Net"), true]], rows: (data?.marginTop ?? []).slice(0, 8).map(marginRow) }],
     },
   ];

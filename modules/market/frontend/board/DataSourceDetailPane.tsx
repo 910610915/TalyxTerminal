@@ -7,20 +7,23 @@ import { effectiveSourceRole, type LiveSourceRow } from "./dataPanelShared";
 import { DataSourceMt5Section } from "./DataSourceMt5Section";
 import { DataSourceNetworkSection } from "./DataSourceNetworkSection";
 import { DataSourceSettingsForm } from "./DataSourceSettingsForm";
-import { buildSourceGivesRows, shouldShowUsagePriority, terminalStatusOf } from "./dataSourcesModel";
+import { buildSourceGivesRows, shouldShowUsagePriority, sourceDetailNote, terminalStatusOf } from "./dataSourcesModel";
 import { num } from "./format";
 import { isSourceBroken, sourceErrorHint } from "./sourceHealth";
 
 export interface DataSourceDetailPaneProps {
   source: LiveSourceRow | null;
+  problem?: string | null;
   inplaceDetail: boolean;
   busy: boolean;
   launchingSourceId: string | null;
+  installingMt5Bridge?: boolean;
   onCloseInplace: () => void;
   onTest: (sourceId: string) => void;
   onToggleEnabled: (sourceId: string, next: boolean) => void;
   onChangeRole: (sourceId: string, role: "preferred" | "supplement") => void;
   onLaunch: (sourceId: string) => void;
+  onInstallMt5Bridge?: (terminalPath?: string | null) => void;
   onConfigureMt5: (sourceId: string, settings: Record<string, string | number | boolean | null>) => Promise<boolean>;
   onSaveSettings: (settings: Record<string, string | number | boolean | null>) => Promise<boolean>;
   onClearSecret: (fieldName: string) => Promise<void>;
@@ -30,14 +33,17 @@ export interface DataSourceDetailPaneProps {
 
 export function DataSourceDetailPane({
   source,
+  problem = null,
   inplaceDetail,
   busy,
   launchingSourceId,
+  installingMt5Bridge = false,
   onCloseInplace,
   onTest,
   onToggleEnabled,
   onChangeRole,
   onLaunch,
+  onInstallMt5Bridge,
   onConfigureMt5,
   onSaveSettings,
   onClearSecret,
@@ -62,6 +68,7 @@ export function DataSourceDetailPane({
             <span>{t("Test")}</span>
           </TxButton>
         </div>
+        {problem && <div className="mkb-fail"><span className="mkb-fixing">{problem}</span></div>}
         <div className="mkb-f-body">
           <div className="mkb-f-sec">
             <div className="mkb-dp-cfg-row">
@@ -82,6 +89,10 @@ export function DataSourceDetailPane({
                 {t("Usage-billed source · confirms live cost before each fetch")}
               </span>
             )}
+            {(() => {
+              const note = sourceDetailNote(source);
+              return note ? <span className="mkb-dp-role-note">{note}</span> : null;
+            })()}
           </div>
           {showPriority && (
             <div className="mkb-f-sec">
@@ -127,7 +138,10 @@ export function DataSourceDetailPane({
             autoLaunchOnStartup={autoLaunchOnStartup}
             busy={busy}
             launching={launchingSourceId === source.source.sourceId}
+            installingBridge={installingMt5Bridge}
             onLaunch={() => onLaunch(source.source.sourceId)}
+            onInstallBridge={onInstallMt5Bridge ? () => onInstallMt5Bridge(terminalDetail.selectedPath ?? terminalDetail.path) : undefined}
+            onRecheckBridge={() => onTest(source.source.sourceId)}
             onConfigure={settings => onConfigureMt5(source.source.sourceId, settings)}
           />}
           <DataSourceSettingsForm

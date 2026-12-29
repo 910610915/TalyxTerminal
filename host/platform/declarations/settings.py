@@ -100,21 +100,40 @@ module.setting("inAppModules", dict[str, bool], {}, title="Per-module in-app ban
 module.setting("signalWebhookPort", Annotated[int, Field(ge=1024, le=65535)], 8752,
                title="Webhook port", global_only=True, group="Signals",
                description="Dedicated local loopback port (127.0.0.1) for inbound external signal webhooks.")
+module.setting("pinnedModules", Annotated[list[str], Field(max_length=10)] | None, None,
+               title="Pinned modules", global_only=True, group="Community",
+               description="Modules shown first in empty workspaces and the Add module menu (up to 10).")
 
 
 @module.action("settings.read", effects=["read"], examples=[{"module": "platform", "workspaceId": "global", "keys": ["upColor"]}])
 async def settings_read(input: SettingsRead, call) -> SettingsValues:
     """Settings as they apply in a workspace (its own value, else the global one, else the default), or the global
     ones with workspaceId "global"."""
-    return s.HOST.settings.read(input.module, input.workspaceId, input.keys)
+    result = s.HOST.settings.read(input.module, input.workspaceId, input.keys)
+    if input.module == "platform" and "pinnedModules" in result["values"]:
+        entry = result["values"]["pinnedModules"]
+        if isinstance(entry["value"], list):
+            result = {
+                **result,
+                "values": {
+                    **result["values"],
+                    "pinnedModules": {**entry, "value": s.HOST.sanitize_pinned_modules(entry["value"])},
+                },
+            }
+    return result
 
 
 @module.action("settings.write", effects=["write"], examples=[{"module": "platform", "workspaceId": "global", "values": {"upColor": "green-up"}}])
 async def settings_write(input: SettingsWrite, call) -> SettingsValues:
     """Set settings globally or for one workspace only. Global-only settings cannot be set for a workspace."""
     s.HOST.authorize_settings_write(call.caller, input.module, input.workspaceId)
-    result = await s.HOST.settings.write(input.module, input.workspaceId, input.values)
-    if input.module == "platform" and input.workspaceId == "global" and "signalWebhookPort" in input.values:
+    values = input.values
+    if input.module == "platform" and input.workspaceId == "global" and "pinnedModules" in values:
+        raw_pinned = values["pinnedModules"]
+        if isinstance(raw_pinned, list) and all(isinstance(mid, str) for mid in raw_pinned):
+            values = {**values, "pinnedModules": list(dict.fromkeys(raw_pinned))}
+    result = await s.HOST.settings.write(input.module, input.workspaceId, values)
+    if input.module == "platform" and input.workspaceId == "global" and "signalWebhookPort" in values:
         await s.HOST.rebind_signal_server()
     return result
 
@@ -133,9 +152,16 @@ class Release(Model):
     url: str = Field(description="The release page, with the installer")
     notes: str = Field(description="What changed, as the release says (Markdown)")
     publishedAt: str | None
-    installer: bool = Field(description="Whether the release has a Windows installer with a published SHA-256, so TALYX can download and install it itself")
+    installer: bool = Field(description="Whether the release has an installer for this platform with a published SHA-256, so TALYX can download and install it itself")
     size: int | None = Field(description="How many bytes updating downloads: the update package (the program alone) when the "
                                          "dependencies installed here are the ones it was built for, else the full installer; null without one")
+    installMode: Literal["in_app", "command", "manual"] = Field(
+        description="How this release is installed on this platform: in_app (download and install inside TALYX), command (verified terminal command), or manual (open the release page)",
+    )
+    installCommand: str | None = Field(
+        default=None,
+        description="Verified terminal command to install or update this release when installMode is command, or null",
+    )
 
 
 class UpdateDownload(Model):

@@ -1,15 +1,30 @@
 """Signal UI field catalog with localized labels and help text (kept in backend adapters, out of native/)."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from talyx_sdk.i18n import t
 
 from ...native.fundamentals.catalog import METRIC_CATALOG, RAW_FIN_ALIAS_RE, RAW_FIN_FIELD_PREFIX
 
+_EQUITY_MARKETS = frozenset({"CN", "US", "HK", "TW"})
+_EQUITY_ONLY_MARKET_FIELDS = frozenset({"$shares", "$industry"})
 
-def signal_field_specs(raw_specs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Structured field catalog for Signal UI ``Fields`` popover (Market & derivatives vs Fundamentals PIT)."""
+
+def signal_field_specs(
+    raw_specs: list[dict[str, Any]] | None = None,
+    *,
+    derived_series: list[dict[str, Any]] | None = None,
+    markets: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Structured field catalog for Signal UI ``Fields`` popover (filtered by active universe markets when known)."""
+    norm_markets = {str(m).strip().upper() for m in (markets or ()) if str(m).strip()}
+    known_markets = bool(norm_markets)
+    include_equity = not known_markets or bool(norm_markets & _EQUITY_MARKETS)
+    include_perp = not known_markets or ("CRYPTO_PERP" in norm_markets)
+    include_cn = not known_markets or ("CN" in norm_markets)
+
     market_specs: list[dict[str, Any]] = [
         {"name": "$open", "group": "market", "label": t("Open"), "cadence": "Bar", "help": t("Opening price (adjusted by run setting)")},
         {"name": "$high", "group": "market", "label": t("High"), "cadence": "Bar", "help": t("High price (adjusted by run setting)")},
@@ -26,12 +41,62 @@ def signal_field_specs(raw_specs: list[dict[str, Any]] | None = None) -> list[di
         {"name": "$sell_volume", "group": "market", "label": t("Sell volume"), "cadence": "Bar", "help": t("Taker sell volume (when provided by Market)")},
         {"name": "$delta", "group": "market", "label": t("Volume delta"), "cadence": "Bar", "help": t("Buy minus sell volume (when provided by Market)")},
         {"name": "$spread", "group": "market", "label": t("Spread"), "cadence": "Bar", "help": t("Bid-ask spread on bar (when provided by Market)")},
-        {"name": "$open_interest", "group": "market", "label": t("Open interest"), "cadence": "Bar", "help": t("Derivatives open interest (point-in-time)")},
-        {"name": "$long_short_account_ratio", "group": "market", "label": t("Long/short account ratio"), "cadence": "Bar", "help": t("Global long/short account ratio (point-in-time)")},
-        {"name": "$top_trader_account_ratio", "group": "market", "label": t("Top trader account ratio"), "cadence": "Bar", "help": t("Top-trader long/short account ratio (point-in-time)")},
-        {"name": "$top_trader_position_ratio", "group": "market", "label": t("Top trader position ratio"), "cadence": "Bar", "help": t("Top-trader long/short position ratio (point-in-time)")},
-        {"name": "$taker_volume", "group": "market", "label": t("Taker buy/sell ratio"), "cadence": "Bar", "help": t("Taker buy/sell volume ratio (point-in-time)")},
     ]
+
+    perp_specs: list[dict[str, Any]] = [
+        {"name": "$funding_rate", "group": "perpetual", "label": t("Funding rate"), "cadence": "PIT", "help": t("Latest settled perpetual funding rate (causal)")},
+        {"name": "$mark_close", "group": "perpetual", "label": t("Mark close"), "cadence": "Bar", "help": t("Perpetual mark price close (causal)")},
+        {"name": "$index_close", "group": "perpetual", "label": t("Index close"), "cadence": "Bar", "help": t("Perpetual spot index price close (causal)")},
+        {"name": "$premium", "group": "perpetual", "label": t("Premium index"), "cadence": "Bar", "help": t("Perpetual premium index close, native or (mark - index) / index")},
+        {"name": "$open_interest", "group": "perpetual", "label": t("Open interest"), "cadence": "Bar", "help": t("Derivatives open interest (point-in-time)")},
+        {"name": "$open_interest_value", "group": "perpetual", "label": t("Open interest value"), "cadence": "Bar", "help": t("Derivatives open interest notional value in quote currency (point-in-time)")},
+        {"name": "$taker_volume", "group": "perpetual", "label": t("Taker buy/sell ratio"), "cadence": "Bar", "help": t("Taker buy/sell volume ratio (point-in-time)")},
+        {"name": "$long_short_account_ratio", "group": "perpetual", "label": t("Long/short account ratio"), "cadence": "Bar", "help": t("Global long/short account ratio (point-in-time)")},
+        {"name": "$long_account_ratio", "group": "perpetual", "label": t("Long account ratio"), "cadence": "Bar", "help": t("Global long account share (point-in-time)")},
+        {"name": "$short_account_ratio", "group": "perpetual", "label": t("Short account ratio"), "cadence": "Bar", "help": t("Global short account share (point-in-time)")},
+        {"name": "$top_trader_account_ratio", "group": "perpetual", "label": t("Top trader account ratio"), "cadence": "Bar", "help": t("Top-trader long/short account ratio (point-in-time)")},
+        {"name": "$top_trader_long_account", "group": "perpetual", "label": t("Top trader long account"), "cadence": "Bar", "help": t("Top-trader long account share (point-in-time)")},
+        {"name": "$top_trader_short_account", "group": "perpetual", "label": t("Top trader short account"), "cadence": "Bar", "help": t("Top-trader short account share (point-in-time)")},
+        {"name": "$top_trader_position_ratio", "group": "perpetual", "label": t("Top trader position ratio"), "cadence": "Bar", "help": t("Top-trader long/short position ratio (point-in-time)")},
+        {"name": "$top_trader_long_position", "group": "perpetual", "label": t("Top trader long position"), "cadence": "Bar", "help": t("Top-trader long position share (point-in-time)")},
+        {"name": "$top_trader_short_position", "group": "perpetual", "label": t("Top trader short position"), "cadence": "Bar", "help": t("Top-trader short position share (point-in-time)")},
+        {"name": "$liq_long", "group": "perpetual", "label": t("Long liquidations (USD)"), "cadence": "Bar", "help": t("Long position liquidations in USD within the bar (0 when covered and quiet, NaN when uncovered)")},
+        {"name": "$liq_short", "group": "perpetual", "label": t("Short liquidations (USD)"), "cadence": "Bar", "help": t("Short position liquidations in USD within the bar (0 when covered and quiet, NaN when uncovered)")},
+        {"name": "$liq_total", "group": "perpetual", "label": t("Total liquidations (USD)"), "cadence": "Bar", "help": t("Total liquidations in USD (long + short) within the bar")},
+        {"name": "$liq_net", "group": "perpetual", "label": t("Net liquidations (USD)"), "cadence": "Bar", "help": t("Net liquidation flow in USD (short - long) within the bar")},
+        {"name": "$liq_count", "group": "perpetual", "label": t("Liquidation count"), "cadence": "Bar", "help": t("Liquidation event count on tick-covered bars (NaN for periodic aggregators)")},
+    ]
+
+    cn_specs: list[dict[str, Any]] = [
+        {"name": "$is_st", "group": "cn_equity", "label": t("ST status"), "cadence": "PIT", "help": t("China A-share ST / *ST flag (1 = ST, 0 = normal, NaN non-CN)")},
+        {"name": "$margin_balance", "group": "cn_equity", "label": t("Margin balance"), "cadence": "T+1", "help": t("China A-share margin financing balance (causal T+1 15:00 CST)")},
+        {"name": "$margin_buy", "group": "cn_equity", "label": t("Margin buy"), "cadence": "T+1", "help": t("China A-share margin financing buy amount (causal T+1 15:00 CST)")},
+        {"name": "$margin_net_buy", "group": "cn_equity", "label": t("Margin net buy"), "cadence": "T+1", "help": t("China A-share margin financing net buy amount (causal T+1 15:00 CST)")},
+        {"name": "$short_balance", "group": "cn_equity", "label": t("Short lending balance"), "cadence": "T+1", "help": t("China A-share securities lending balance (causal T+1 15:00 CST)")},
+        {"name": "$margin_total", "group": "cn_equity", "label": t("Total margin balance"), "cadence": "T+1", "help": t("China A-share total margin and securities lending balance (causal T+1 15:00 CST)")},
+    ]
+
+    derived_specs: list[dict[str, Any]] = []
+    seen_derived: set[str] = set()
+    for item in derived_series or ():
+        if not isinstance(item, dict):
+            continue
+        provider = str(item.get("provider") or "").strip()
+        key = str(item.get("key") or "").strip()
+        if not provider or not key:
+            continue
+        alias = str(item.get("alias") or f"{provider}.{key}").strip()
+        name = f"$derived.{alias}"
+        if name in seen_derived:
+            continue
+        seen_derived.add(name)
+        derived_specs.append({
+            "name": name,
+            "group": "derived",
+            "label": f"{provider}:{key}",
+            "cadence": str(item.get("timeframe") or "PIT"),
+            "help": t("Configured derived series {provider}:{key}", provider=provider, key=key),
+        })
 
     fin_labels_help: dict[str, tuple[str, str]] = {
         "revenue_ttm": (t("Revenue (TTM)"), t("Trailing 12-month operating revenue (PIT)")),
@@ -98,4 +163,15 @@ def signal_field_specs(raw_specs: list[dict[str, Any]] | None = None) -> list[di
                     "help": t("Raw financial field mapped to {metric}", metric=metric or alias),
                 })
 
-    return [*market_specs, *fin_specs]
+    if not include_equity:
+        market_specs = [spec for spec in market_specs if spec["name"] not in _EQUITY_ONLY_MARKET_FIELDS]
+
+    out: list[dict[str, Any]] = [*market_specs]
+    if include_perp:
+        out.extend(perp_specs)
+    if include_cn:
+        out.extend(cn_specs)
+    out.extend(derived_specs)
+    if include_equity:
+        out.extend(fin_specs)
+    return out

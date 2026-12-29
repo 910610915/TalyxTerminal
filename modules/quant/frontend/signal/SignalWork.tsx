@@ -31,6 +31,24 @@ export function signalKeyNumbers(
   onTab?: (tab: string) => void,
 ): TxKeyNumber[] {
   const d = (text: string) => (compared && compareNumber != null ? txDelta(text, `#${compareNumber}`) : undefined);
+  const isLongOnly = metrics?.effectivePortfolioMode === "long_only";
+  const returnItem: TxKeyNumber = isLongOnly
+    ? {
+        label: t("Top group net"),
+        value: metrics?.topGroupNet != null ? pc(metrics.topGroupNet, 2) : "—",
+        unit: metrics?.excessReturn != null ? t("excess {val}", { val: pc(metrics.excessReturn, 2) }) : t("a year"),
+        tone: metrics?.topGroupNet == null ? undefined : metrics.topGroupNet > 0 ? "up" : metrics.topGroupNet < 0 ? "down" : undefined,
+        delta: metrics?.topGroupNet != null && compared?.topGroupNet != null ? d(pp(metrics.topGroupNet - compared.topGroupNet, 2)) : undefined,
+        onClick: onTab ? () => onTab("returns") : undefined,
+      }
+    : {
+        label: t("Long-short net"),
+        value: metrics?.longShortNet != null ? pc(metrics.longShortNet, 2) : "—",
+        unit: t("a year"),
+        tone: metrics?.longShortNet == null ? undefined : metrics.longShortNet > 0 ? "up" : metrics.longShortNet < 0 ? "down" : undefined,
+        delta: metrics?.longShortNet != null && compared?.longShortNet != null ? d(pp(metrics.longShortNet - compared.longShortNet, 2)) : undefined,
+        onClick: onTab ? () => onTab("returns") : undefined,
+      };
   const items: TxKeyNumber[] = [
     {
       label: t("Rank IC"),
@@ -45,14 +63,7 @@ export function signalKeyNumbers(
       delta: metrics?.icir != null && compared?.icir != null ? d(sgn(metrics.icir - compared.icir, 2)) : undefined,
       onClick: onTab ? () => onTab("ic") : undefined,
     },
-    {
-      label: t("Long-short net"),
-      value: metrics?.longShortNet != null ? pc(metrics.longShortNet, 2) : "—",
-      unit: t("a year"),
-      tone: metrics?.longShortNet == null ? undefined : metrics.longShortNet > 0 ? "up" : metrics.longShortNet < 0 ? "down" : undefined,
-      delta: metrics?.longShortNet != null && compared?.longShortNet != null ? d(pp(metrics.longShortNet - compared.longShortNet, 2)) : undefined,
-      onClick: onTab ? () => onTab("returns") : undefined,
-    },
+    returnItem,
     {
       label: t("Turnover"),
       value: metrics?.turnover != null ? pct(metrics.turnover, 0) : "—",
@@ -178,9 +189,15 @@ export function SignalWork({
             )}
           </div>
 
-          {(constantNotice || warnings.length > 0) && (
+          {(constantNotice || returnsTab?.fundingMarkFallbackNotice || returnsTab?.premiumDerivedNotice || warnings.length > 0) && (
             <div className="sg-notices" role="status">
               {constantNotice && <span>{constantNotice}</span>}
+              {returnsTab?.fundingMarkFallbackNotice && !warnings.some(w => w.kind === "funding_mark_fallback") && (
+                <span>{returnsTab.fundingMarkFallbackNotice}</span>
+              )}
+              {returnsTab?.premiumDerivedNotice && !warnings.some(w => w.kind === "premium_derived") && (
+                <span>{returnsTab.premiumDerivedNotice}</span>
+              )}
               {warnings
                 .filter(w => w.kind !== "constant_predictions")
                 .map((w, idx) => (

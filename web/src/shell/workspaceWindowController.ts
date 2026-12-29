@@ -1,8 +1,16 @@
 import { t } from "./i18n";
 import { platformRuntime } from "../kernel/runtime";
 import type { Subscription } from "@talyx/sdk";
-import { workspaceWindowChannel as channel, type Command, type FrameRequest, type OpenWorkspace, type PanelNavigation } from "./workspaceWindows";
-import type {} from "../../../host/desktop/preload";
+import {
+  workspaceWindowChannel as channel,
+  type Command,
+  type FrameRequest,
+  type OpenWorkspace,
+  type PanelNavigation,
+  type WorkspaceOpenTarget,
+  type WorkspaceToastNotice,
+} from "./workspaceWindows";
+import type {} from "../kernel/desktop";
 
 import { stashUnsaved, unsaved, type WorkspaceState } from "./workspaceChanges";
 
@@ -10,7 +18,7 @@ interface View { opened: OpenWorkspace[]; owned: string[]; active: string | null
 interface FrameWaiter { resolve: () => void; reject: (error: Error) => void }
 export interface ControllerTimeouts { readyMs?: number; replyMs?: number; saveMs?: number; remoteMs?: number }
 
-const DEFAULT_TIMEOUTS = { readyMs: 5000, replyMs: 10000, saveMs: 60000, remoteMs: 2500 };
+const DEFAULT_TIMEOUTS = { readyMs: 15000, replyMs: 15000, saveMs: 60000, remoteMs: 15000 };
 
 /** The home window's side of its workspace frames: which open workspaces it holds (a workspace is held by one window
     at a time: a Web Lock per workspace), which one shows, the frames' commands, and requests to a frame (save before
@@ -196,6 +204,10 @@ export class WorkspaceWindowController {
     } else if (command.kind === "select") await this.claim(command.id);
     else if (command.kind === "reorder") {
       await platform["workspace.reorder"]({ workspaceIds: command.workspaceIds });
+    } else if (command.kind === "open-target") {
+      await this.openTarget(command.workspaceId, command.target, command.notice ?? undefined);
+    } else if (command.kind === "show-toast") {
+      await this.showToast(command.workspaceId, command.toast);
     } else if (command.kind === "detach") {
       await this.removeFrame(command.id);
       return this.view.opened;
@@ -323,7 +335,7 @@ export class WorkspaceWindowController {
   /** Asks a workspace's frame, here or in the tab that holds it. */
   async request(id: string, request: FrameRequest, options?: { claimIfUnowned?: boolean }): Promise<boolean> {
     if (this.releases.has(id)) {
-      if (request.notificationNavigation) this.select(id);
+      if (request.notificationNavigation || request.openTarget || request.showToast) this.select(id);
       return this.reveal(id, request);
     }
     if (await this.lockedElsewhere(id)) return this.broadcastRequest(id, request);
@@ -403,6 +415,41 @@ export class WorkspaceWindowController {
     await this.request(target.workspaceId, { notificationNavigation: target });
     if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(target.workspaceId);
   }
+
+  /** Open or focus a workspace (locally, in another browser tab, or in another Electron window),
+      wait for its frame to be ready, and dispatch a generic panel target (plus optional toast notice). */
+  async openTarget(workspaceId: string, target: WorkspaceOpenTarget, notice?: WorkspaceToastNotice): Promise<void> {
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+    const opened = await this.refresh();
+    if (!opened.some(record => record.workspaceId === workspaceId)) {
+      await platformRuntime().platform["workspace.open"]({ workspaceId, show: false });
+      await this.refresh();
+    }
+    const req: FrameRequest = { openTarget: target, ...(notice ? { showToast: notice } : {}) };
+    if (!this.releases.has(workspaceId) && await this.lockedElsewhere(workspaceId)) {
+      if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(workspaceId);
+      await this.broadcastRequest(workspaceId, req);
+      return;
+    }
+    await this.request(workspaceId, req);
+    if (window.talyxDesktop && !this.releases.has(workspaceId)) {
+      await window.talyxDesktop.openWorkspaceWindow(workspaceId);
+    }
+  }
+
+  /** Show a generic toast notice inside the visible target workspace frame (works across windows and tabs). */
+  async showToast(workspaceId: string, toastNotice: WorkspaceToastNotice): Promise<void> {
+    const req: FrameRequest = { showToast: toastNotice };
+    if (!this.releases.has(workspaceId) && await this.lockedElsewhere(workspaceId)) {
+      if (window.talyxDesktop) await window.talyxDesktop.openWorkspaceWindow(workspaceId);
+      await this.broadcastRequest(workspaceId, req);
+      return;
+    }
+    await this.request(workspaceId, req);
+    if (window.talyxDesktop && !this.releases.has(workspaceId)) {
+      await window.talyxDesktop.openWorkspaceWindow(workspaceId);
+    }
+  }
   /** The Host restarted, or the language changed: each frame keeps its unsaved changes in this tab, then the page
       reloads and every open workspace comes back as it was (WorkspaceFrame takes the stash back as unsaved). */
   async reloadKeepingUnsaved(): Promise<void> {
@@ -476,7 +523,7 @@ export class WorkspaceWindowController {
       }
       const { id, request, requestId } = data;
       if (!id || !request || !requestId || !this.releases.has(id)) return;
-      if (request.notificationNavigation) this.select(id);
+      if (request.notificationNavigation || request.openTarget || request.showToast) this.select(id);
       void this.reveal(id, request).then(unsaved => this.navigation.postMessage({ requestId, unsaved }), reason => this.navigation.postMessage({ requestId, error: String(reason) }));
     };
     const receive = (event: MessageEvent) => {
@@ -499,12 +546,18 @@ export class WorkspaceWindowController {
       }
       this.tail = this.tail.then(async () => {
         try { this.post(event.source as Window, { requestId, opened: await this.execute(command) }); }
-        catch (reason) { this.fail(reason); this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) }); }
+        catch (reason) {
+          if (command.kind !== "open-target" && command.kind !== "show-toast") this.fail(reason);
+          this.post(event.source as Window, { requestId, error: reason instanceof Error ? reason.message : String(reason) });
+        }
       });
     };
     window.addEventListener("message", receive);
     let releaseDesktop: (() => void) | undefined;
-    const desktopReady = () => { releaseDesktop = window.talyxDesktop?.onWorkspaceRequested(id => { void this.claim(id).catch(reason => this.fail(reason)); }); };
+    const desktopReady = () => {
+      releaseDesktop?.();
+      releaseDesktop = window.talyxDesktop?.onWorkspaceRequested(id => { void this.claim(id).catch(reason => this.fail(reason)); });
+    };
     window.addEventListener("talyx-desktop-ready", desktopReady);
     desktopReady();
     const subscriptions: Promise<Subscription>[] = [];

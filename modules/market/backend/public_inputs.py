@@ -111,7 +111,7 @@ class ReadData(Targets, Window, Page):
     """Rows per symbol without start (default 24); with start, at most this many rows in the page."""
     data: str = "bars"
     """bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,
-    long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades."""
+    liquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades."""
     provider: m.DerivedIdentifier | None = None
     """derived_value only: provider id supplying the custom numeric series (^[a-z][a-z0-9_-]{0,63}$)."""
     key: m.DerivedIdentifier | None = None
@@ -318,6 +318,11 @@ class LaunchSource(Model):
     """Source id of a local program to start (e.g. mt5)."""
     terminalPath: Annotated[str | None, Field(min_length=1, max_length=1024)] = None
     """Optional discovered terminal executable path for sources that support multiple installations."""
+
+
+class InstallMt5Bridge(Model):
+    terminalPath: Annotated[str | None, Field(min_length=1, max_length=1024)] = None
+    """Optional discovered MetaTrader 5 terminal path (.app bundle or terminal64.exe)."""
 
 
 class ReadFootprint(Window):
@@ -550,6 +555,10 @@ class ScreenSave(Model):
     timeframe: m.Timeframe = "1d"
     conditions: list[dict] | None = None
     formula: str | None = None
+    sortBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    sortDir: Literal["asc", "desc"] | None = None
+    groupBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    columns: Annotated[list[Annotated[str, Field(min_length=1, max_length=64)]] | None, Field(max_length=50)] = None
     draftNote: str | None = None
     legacyConditions: list[str] | None = None
 
@@ -562,6 +571,10 @@ class ScreenSaveScript(Model):
     scope: ScreenScopeInput
     timeframe: m.Timeframe = "1d"
     script: Annotated[str, Field(min_length=1, max_length=500_000)]
+    sortBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    sortDir: Literal["asc", "desc"] | None = None
+    groupBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    columns: Annotated[list[Annotated[str, Field(min_length=1, max_length=64)]] | None, Field(max_length=50)] = None
 
 
 class ScreenMigrateRecord(Model):
@@ -574,6 +587,10 @@ class ScreenMigrateRecord(Model):
     conditions: list[dict] | None = None
     formula: str | None = None
     script: str | None = None
+    sortBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    sortDir: Literal["asc", "desc"] | None = None
+    groupBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    columns: Annotated[list[Annotated[str, Field(min_length=1, max_length=64)]] | None, Field(max_length=50)] = None
     draftNote: str | None = None
     legacyConditions: list[str] | None = None
     updatedAt: int | None = None
@@ -592,6 +609,44 @@ class ScreenMigrate(Model):
 class ScreenDelete(Model):
     op: Literal["delete"]
     screenId: Annotated[str, Field(min_length=1)]
+
+
+class ReadCryptoDerivativesAggregate(Model):
+    coins: Annotated[list[Annotated[str, Field(min_length=1, max_length=32)]] | None, Field(max_length=100)] = None
+    marginScope: Literal["all_perp", "linear_only", "inverse_only"] = "all_perp"
+    sortBy: Literal["oi", "funding", "funding_spread", "liq_24h", "oi_turnover", "oi_change_24h"] = "oi"
+    includeVenues: bool = False
+    limit: Annotated[int, Field(ge=1, le=50)] = 50
+    cursor: str | None = None
+
+
+class ReadCryptoAggregateSeries(Model):
+    coin: Annotated[str | None, Field(min_length=1, max_length=32)] = None
+    instrumentId: Annotated[str | None, Field(min_length=1, max_length=128)] = None
+    metric: Literal["open_interest", "liquidations", "funding_rate"]
+    timeframe: m.Timeframe
+    start: m.TimestampNs | None = None
+    end: m.TimestampNs | None = None
+    marginScope: Literal["all_perp", "linear_only", "inverse_only"] = "all_perp"
+    fill: Literal["await", "none"] = "await"
+    limit: Annotated[int | None, Field(ge=1, le=5000)] = None
+
+    @model_validator(mode="after")
+    def _require_coin_or_instrument(self) -> Self:
+        if not self.coin and not self.instrumentId:
+            raise ValueError(t("Specify coin or instrumentId"))
+        return self
+
+
+class CommunityImportInput(Model):
+    itemId: Annotated[str, Field(min_length=1, max_length=64)]
+    category: Annotated[str, Field(min_length=1, max_length=64)]
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    payload: dict = Field(default_factory=dict)
+    files: dict[str, str] = Field(default_factory=dict)
+    extraPackages: list[str] = Field(default_factory=list)
+    conflictResolution: Literal["ask", "overwrite", "copy"] = "ask"
+    openInWorkspace: bool = False
 
 
 class WriteScreen(Model):

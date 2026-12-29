@@ -91,7 +91,9 @@ TalyxTerminal — это не одно большое приложение, а �
 ```powershell
 uv sync --python 3.13 --locked
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
 Сейчас поддерживается Windows x64. Подробная настройка из исходного кода — в [docs/development.md](../development.md), разработка сторонних модулей — в [docs/developer-guide.md](../developer-guide.md) (на английском).

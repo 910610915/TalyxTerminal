@@ -220,6 +220,12 @@ class LaunchSourceResult(Model):
     message: str
 
 
+class InstallMt5BridgeResult(Model):
+    installedPath: str
+    protocolVersion: int
+    alreadyUpToDate: bool
+
+
 class FootprintLevel(Model):
     price: float
     buyVolume: float
@@ -370,11 +376,42 @@ class SavedScreenSummary(Model):
     scope: dict[str, Any]
     timeframe: str
     formula: str | None = None
+    sortBy: str | None = None
+    sortDir: Literal["asc", "desc"] | None = None
+    groupBy: str | None = None
+    columns: list[str] | None = None
     scriptPath: str | None = None
     scriptMeta: dict[str, Any] | None = None
     draftNote: str | None = None
     migrationNote: str | None = None
     updatedAt: int | None = None
+
+
+class CommunityPanelTarget(Model):
+    module: str
+    panelType: str
+    objectId: str
+
+
+class CommunityConflictInfo(Model):
+    existingName: str
+    hasUnsavedEdits: bool = False
+    message: str
+
+
+class CommunityNoticeInfo(Model):
+    message: str
+    actionLabel: str | None = None
+    actionTarget: CommunityPanelTarget | None = None
+
+
+class CommunityImportResult(Model):
+    status: Literal["imported", "conflict"]
+    conflict: CommunityConflictInfo | None = None
+    importedName: str | None = None
+    openTarget: CommunityPanelTarget | None = None
+    missingPackages: list[str] = Field(default_factory=list)
+    notice: CommunityNoticeInfo | None = None
 
 
 class SavedScreenRecord(SavedScreenSummary):
@@ -418,6 +455,7 @@ class ScreenResult(TablePage):
     conditionCounts: list[int] = Field(default_factory=list)
     groupBy: str | None = None
     missingHistory: ScreenMissingHistory | None = None
+    warnings: list[str] | None = None
 
 
 class ScreenFileResult(TableFile):
@@ -425,6 +463,7 @@ class ScreenFileResult(TableFile):
     elapsedMs: float
     conditionCounts: list[int] = Field(default_factory=list)
     missingHistory: ScreenMissingHistory | None = None
+    warnings: list[str] | None = None
 
 
 class EventItem(Model):
@@ -488,3 +527,59 @@ class DerivedCatalog(Model):
     items: list[DerivedCatalogItem]
     total: int
     nextCursor: str | None = None
+
+
+class CryptoAggregateVenueBreakdown(Model):
+    venueId: str
+    venueName: str
+    instrumentId: str | None = None
+    symbol: str | None = None
+    oiUsd: float | None = None
+    oiShare: float | None = None
+    funding8h: float | None = None
+    basisPct: float | None = None
+    lsRatio: float | None = None
+    liq24hUsd: float | None = None
+
+
+class CryptoAggregateCoinRow(Model):
+    coin: str
+    refPrice: float
+    change24hPct: float | None = None
+    oiUsd: float
+    oiCoin: float
+    oiChange24hPct: float | None = None
+    turnover24hUsd: float
+    marketCapUsd: float | None = None
+    oiToTurnover: float | None = None
+    oiToMarketCap: float | None = None
+    funding8h: float | None = None
+    fundingAnnual: float | None = None
+    fundingSpread8h: float | None = None
+    liqLong24hUsd: float | None = None
+    liqShort24hUsd: float | None = None
+    liqTotal24hUsd: float | None = None
+    liqCoveredVenues: list[str] = Field(default_factory=list)
+    defaultInstrumentId: str | None = None
+    venues: list[CryptoAggregateVenueBreakdown] | None = None
+
+
+class CryptoAggregateCollision(Model):
+    coin: str
+    venueId: str
+    unitPrice: float
+    refPrice: float | None = None
+    reason: Literal["ticker_collision", "ticker_collision_no_reference"]
+
+
+class CryptoDerivativesAggregateOutput(Model):
+    asOf: m.TimestampNs
+    marginScope: Literal["all_perp", "linear_only", "inverse_only"]
+    oiCoverage: dict[str, Literal["full", "top_n"]]
+    nextCursor: str | None = None
+    rows: list[CryptoAggregateCoinRow]
+    collisions: list[CryptoAggregateCollision]
+
+
+class CryptoAggregateSeriesOutput(m.CryptoAggregateSeriesPage):
+    pass

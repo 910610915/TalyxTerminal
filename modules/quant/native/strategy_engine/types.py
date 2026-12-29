@@ -76,6 +76,63 @@ _HEDGED_MARGIN_ALIASES: dict[str, str] = {
     "both_legs": "gross",
 }
 
+_EQUITY_CALENDAR_TRADING_MINUTES: dict[str, float] = {
+    "US": 390.0,
+    "NYSE": 390.0,
+    "NASDAQ": 390.0,
+    "XNYS": 390.0,
+    "XNAS": 390.0,
+    "ARCX": 390.0,
+    "US_EQUITY": 390.0,
+    "CN": 240.0,
+    "SSE": 240.0,
+    "SZSE": 240.0,
+    "BSE": 240.0,
+    "XSHG": 240.0,
+    "XSHE": 240.0,
+    "CN_A": 240.0,
+    "HK": 330.0,
+    "HKEX": 330.0,
+    "XHKG": 330.0,
+    "HK_EQUITY": 330.0,
+    "TW": 270.0,
+    "TWSE": 270.0,
+    "TPEX": 270.0,
+    "XTAI": 270.0,
+    "TW_EQUITY": 270.0,
+}
+
+_MARKET_TRADING_MINUTES: dict[str, float] = {
+    "US": 390.0,
+    "CN": 240.0,
+    "HK": 330.0,
+    "TW": 270.0,
+    "CRYPTO_SPOT": 1440.0,
+    "CRYPTO_PERP": 1440.0,
+    "FX": 1440.0,
+    "MT5_CFD": 1440.0,
+}
+
+
+def trading_day_ns_for_specs(specs: Any = None, *, annualization: int = 252) -> int:
+    """Return active trading session duration per trading day in nanoseconds.
+
+    Derives from asset calendar/market trading minutes (US 390m, CN 240m, HK 330m, TW 270m,
+    FX/Crypto/MT5 1440m) instead of hardcoding 24-hour ``DAY_NS``.
+    """
+    mins_list: list[float] = []
+    for sp in (specs or ()):
+        cal = str(getattr(sp, "calendar_id", "") or "").strip().upper()
+        mkt = str(getattr(sp, "market", "") or "").strip().upper()
+        if cal in _EQUITY_CALENDAR_TRADING_MINUTES:
+            mins_list.append(_EQUITY_CALENDAR_TRADING_MINUTES[cal])
+        elif mkt in _MARKET_TRADING_MINUTES:
+            mins_list.append(_MARKET_TRADING_MINUTES[mkt])
+        elif cal in ("24_7", "24_5", "CRYPTO", "FX", "MT5", "UTC"):
+            mins_list.append(1440.0)
+    day_mins = max(mins_list) if mins_list else 1440.0
+    return int(round(day_mins * 60.0)) * 1_000_000_000
+
 
 def _normalize_optional_timeframe(value: str | None) -> str | None:
     if value is None:
@@ -486,6 +543,10 @@ class BarView:
         "index_high",
         "index_low",
         "index_close",
+        "premium_open",
+        "premium_high",
+        "premium_low",
+        "premium_close",
         "is_valid",
     )
 
@@ -518,6 +579,10 @@ class BarView:
         self.index_high = float("nan")
         self.index_low = float("nan")
         self.index_close = float("nan")
+        self.premium_open = float("nan")
+        self.premium_high = float("nan")
+        self.premium_low = float("nan")
+        self.premium_close = float("nan")
         self.is_valid = False
 
     @property
@@ -603,6 +668,7 @@ class BarsSlice:
         sess_r = data.session_ids[t]
         has_mark = data.mark_close is not None
         has_index = data.index_close is not None
+        has_premium = data.premium_close is not None
         has_buy_vol = data.buy_volume is not None
         has_sell_vol = data.sell_volume is not None
         has_delta = data.delta is not None
@@ -646,6 +712,11 @@ class BarsSlice:
                     bv.index_high = float(data.index_high[t, s])
                     bv.index_low = float(data.index_low[t, s])
                     bv.index_close = float(data.index_close[t, s])
+                if has_premium:
+                    bv.premium_open = float(data.premium_open[t, s])
+                    bv.premium_high = float(data.premium_high[t, s])
+                    bv.premium_low = float(data.premium_low[t, s])
+                    bv.premium_close = float(data.premium_close[t, s])
                 valid_syms.append(bv.symbol)
             else:
                 bv.is_valid = False

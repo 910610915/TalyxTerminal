@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
@@ -314,7 +315,15 @@ class Charts:
                 panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
                 saved_layers = [await self.prepare_layer(layer, instrument, pin_into=pinned) for layer in layers]
                 normalized_basis = normalize_price_basis(instrument, price_basis)
-                effective_adjustment = layers[0].adjustment if layers else adjustment
+                effective_adjustment = (
+                    layers[0].adjustment
+                    if layers
+                    else (
+                        adjustment
+                        if adjustment is not None
+                        else ("raw" if import_id and instrument.get("adjustmentEligible") else None)
+                    )
+                )
                 effective_timeframe = timeframe or "1d"
                 effective_chart_type = chart_type or "candles"
                 if effective_chart_type == "footprint" and not supports_footprint_timeframe(effective_timeframe):
@@ -422,8 +431,15 @@ class Charts:
         selected_series: dict,
     ) -> tuple[dict, dict, dict]:
         instrument = selected_instrument
-        if command.instrumentId and command.instrumentId != instrument["instrumentId"]:
-            instrument = (await self.market.instrument(command.instrumentId))[0]
+        next_instrument_id = (
+            command.instrumentId
+            if command.instrumentId and command.instrumentId != instrument["instrumentId"]
+            else None
+        )
+        instrument_changed = next_instrument_id is not None
+        choice: dict[str, Any]
+        if next_instrument_id is not None:
+            instrument = (await self.market.instrument(next_instrument_id))[0]
             # Back on a research layer's instrument, the chart takes the layer's adjustment so the layer shows.
             choice = next(({"adjustment": layer.adjustment} for layer in document.layers
                            if layer.instrumentId == instrument["instrumentId"]), {})
@@ -431,9 +447,31 @@ class Charts:
             choice = {"price_basis": selected_series["priceBasis"], "adjustment": selected_series["adjustment"],
                       "adjustment_anchor": selected_series.get("adjustmentAnchor"),
                       "import_id": selected_series.get("importId")}
+        import_specified = "importId" in command.model_fields_set
+        if import_specified:
+            if command.importId:
+                choice["import_id"] = command.importId
+            else:
+                choice.pop("import_id", None)
+                # Switching from imported data back to live on the same instrument: restore Market's default
+                # adjustment (or matching research layer) unless an explicit adjustment was provided.
+                if not instrument_changed and selected_series.get("importId") and command.adjustment is None:
+                    choice.pop("adjustment", None)
+                    choice.pop("adjustment_anchor", None)
+                    layer_adj = next(
+                        (layer.adjustment for layer in document.layers
+                         if layer.instrumentId == instrument["instrumentId"]),
+                        None,
+                    )
+                    if layer_adj is not None:
+                        choice["adjustment"] = layer_adj
         choice.update({key: val for key, val in (
             ("price_basis", command.priceBasis), ("adjustment", command.adjustment),
-            ("adjustment_anchor", command.adjustmentAnchor), ("import_id", command.importId)) if val is not None})
+            ("adjustment_anchor", command.adjustmentAnchor)) if val is not None})
+        if choice.get("import_id") and command.adjustment is None and instrument.get("adjustmentEligible"):
+            if instrument_changed or (import_specified and command.importId != selected_series.get("importId")):
+                choice["adjustment"] = "raw"
+                choice.pop("adjustment_anchor", None)
         if "price_basis" in choice:
             choice["price_basis"] = normalize_price_basis(instrument, choice["price_basis"])
         if choice.get("adjustment_anchor") == "latest":

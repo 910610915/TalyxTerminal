@@ -58,6 +58,22 @@ class PlatformClient:
         """Restore the objects changed by one of your calls to their state before the call (undo) or after it (redo). Returns the result."""
         return await self.ctx.call("platform.changes.revert", input, workspace=workspace)
 
+    async def community_catalog(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Fetch the Community Discover catalog index and installed content categories (with ETag and offline cache). Returns the result."""
+        return await self.ctx.call("platform.community.catalog", input, workspace=workspace)
+
+    async def community_check_conflict(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Check whether importing a community item would conflict with an existing local item or unsaved editor buffer. Returns the result."""
+        return await self.ctx.call("platform.community.check_conflict", input, workspace=workspace)
+
+    async def community_detail(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read and SHA-256-verify a community item's metadata, README, and source files (supports offline cached reads). Returns the result."""
+        return await self.ctx.call("platform.community.detail", input, workspace=workspace)
+
+    async def community_import(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Import a verified community item into the declaring module (globally or into an open workspace). Returns the result."""
+        return await self.ctx.call("platform.community.import", input, workspace=workspace)
+
     async def migration_acknowledge_report(self, input: dict, *, workspace: str | None = None) -> Any:
         """Mark the latest post-import checklist report as acknowledged so it does not auto-open again. Returns the result."""
         return await self.ctx.call("platform.migration.acknowledge_report", input, workspace=workspace)
@@ -151,7 +167,7 @@ class PlatformClient:
         return await self.ctx.call("platform.network.pac_problem", input, workspace=workspace)
 
     async def network_proxy_configure(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Save the platform's global outbound proxy settings, store optional password in Credential Manager, Returns the result."""
+        """Save the platform's global outbound proxy settings, store optional password in the system credential store, Returns the result."""
         return await self.ctx.call("platform.network.proxy_configure", input, workspace=workspace)
 
     async def network_proxy_read(self, input: dict, *, workspace: str | None = None) -> Any:
@@ -183,7 +199,7 @@ class PlatformClient:
         return await self.ctx.call("platform.notifications.test", input, workspace=workspace)
 
     async def notifications_toast(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Show a Windows toast and, when enabled, an in-app notification banner. Returns the result."""
+        """Show a desktop notification and, when enabled, an in-app notification banner. Returns the result."""
         return await self.ctx.call("platform.notifications.toast", input, workspace=workspace)
 
     async def panels_activate(self, input: dict, *, workspace: str | None = None) -> Any:

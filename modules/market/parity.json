@@ -1,5 +1,7 @@
 {
   "market.export": {"actions":["market.export"]},
+  "market.import_community": {"userOnly":"Imports a user-reviewed Community screener into the current workspace; requires explicit user confirmation in Community."},
+  "market.install_mt5_bridge": {"userOnly":"Installs or updates the MetaTrader 5 bridge service (TALYXBridge.ex5) into the local terminal's MQL5/Services directory; only the user may trigger it manually."},
   "market.launch_source": {"userOnly":"Launches a local external terminal application (such as MT5); only the user may trigger it manually."},
   "panel:ack_startup_launch_failure": {"userOnly":"Acknowledges this boot cycle's local terminal auto-launch failure notice so it does not repeat."},
   "panel:auto_update": {"userOnly":"The Data panel reads the autoUpdate setting to decide whether to show the manual backfill button."},
@@ -36,7 +38,7 @@
   "panel:selections": {"actions":["market.instruments.get","market.read_coverage"]},
   "panel:sources": {"actions":["market.read_source"]},
   "panel:split_fetch": {"actions":["market.fetch","market.instruments.get"]},
-  "panel:start_recording": {"userOnly":"Starts background live recording (order book snapshots and trade ticks) continuously writing to local disk; only started by the user in the Data panel."},
+  "panel:start_recording": {"userOnly":"Starts background live recording (order book snapshots, trade ticks, or exchange/contract liquidations) continuously writing to local disk; only started by the user in the Data panel."},
   "panel:stop_recording": {"userOnly":"Stops a background live recording task; only controlled by the user in the Data panel."},
   "panel:updates": {"actions":["market.read_coverage","market.fetch"]}
 }

@@ -1,4 +1,4 @@
-"""Notebook kernel protocol primitives: Windows interrupt events, panel queues, and message builders."""
+"""Notebook kernel protocol primitives: cross-platform interrupts, panel queues, and message builders."""
 from __future__ import annotations
 
 import ast
@@ -6,6 +6,10 @@ import asyncio
 import ctypes
 import inspect
 import json
+import os
+import signal
+import sys
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
@@ -17,24 +21,55 @@ PROCESS_FREE = ("MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NU
 
 
 class InterruptEvent:
-    """Named Windows event opened by ``kernel_launch.py`` to interrupt the running cell immediately."""
+    """Cross-platform kernel interrupt handle: Windows named event or POSIX ``SIGINT``."""
 
-    def __init__(self) -> None:
-        self.name = "Local\\talyx-kernel-" + uuid4().hex
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateEventW.restype = ctypes.c_void_p
-        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
-        kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        self.handle = kernel32.CreateEventW(None, True, False, self.name)
-        if not self.handle:
-            raise ctypes.WinError()
+    def __init__(
+        self,
+        *,
+        pid: int | None = None,
+        platform: str | None = None,
+        killer: Callable[[int, int], None] | None = None,
+    ) -> None:
+        self._platform = platform or sys.platform
+        self._killer = killer or os.kill
+        self.pid: int | None = pid
+        self.name: str | None = None
+        self.handle: int | None = None
+        if self._platform == "win32":
+            self.name = "Local\\talyx-kernel-" + uuid4().hex
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateEventW.restype = ctypes.c_void_p
+            kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.SetEvent.argtypes = kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            self.handle = kernel32.CreateEventW(None, True, False, self.name)
+            if not self.handle:
+                raise ctypes.WinError()
+
+    def attach_pid(self, pid: int) -> None:
+        """Bind the launched kernel PID (used on POSIX/macOS to send ``signal.SIGINT``)."""
+        self.pid = int(pid)
 
     def set(self) -> None:
-        if not ctypes.windll.kernel32.SetEvent(self.handle):
-            raise ctypes.WinError()
+        if self._platform == "win32":
+            if not self.handle:
+                return
+            if not ctypes.windll.kernel32.SetEvent(self.handle):
+                raise ctypes.WinError()
+            return
+        if self.pid is None:
+            raise RuntimeError("Kernel process PID is not attached for POSIX interrupt")
+        try:
+            self._killer(self.pid, signal.SIGINT)
+        except ProcessLookupError:
+            return
 
     def close(self) -> None:
-        ctypes.windll.kernel32.CloseHandle(self.handle)
+        if self._platform == "win32":
+            handle, self.handle = self.handle, None
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        else:
+            self.pid = None
 
 
 def stream_output(content: dict[str, Any]) -> dict[str, Any]:

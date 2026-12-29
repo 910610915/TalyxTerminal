@@ -18,7 +18,7 @@ import numpy as np
 from .. import formula as F
 from .. import metrics as M
 from ..i18n import t
-from .evaluator import MIN_NAMES, _daily
+from .evaluator import MIN_NAMES, _daily, _equal_weight_benchmark
 from .generators import MAD_SCALE, factor_correlation_matrix, preprocess_cross_section
 from .panel import (
     DEFAULT_ILLIQUID_PERCENTILE,
@@ -52,6 +52,10 @@ class _BatchConfig:
     n_groups: int
     cost_bps: float
     borrow_pct: float
+    portfolio_mode: str
+    include_funding: bool
+    include_stamp_duty: bool
+    enforce_price_limits: bool
     neutralize: str
     winsorize: float | None
     extremes: str | None
@@ -112,6 +116,10 @@ def _build_config(
     n_groups: int,
     cost_bps: float | None,
     borrow_pct: float | None,
+    portfolio_mode: str,
+    include_funding: bool,
+    include_stamp_duty: bool,
+    enforce_price_limits: bool,
     neutralize: str,
     winsorize: float | None,
     standardize: bool,
@@ -128,6 +136,8 @@ def _build_config(
         raise ValueError("delay must be >= 0.")
     if int(n_groups) < 2:
         raise ValueError("n_groups must be >= 2.")
+    if portfolio_mode not in ("auto", "long_short", "long_only"):
+        raise ValueError(f"Unsupported portfolio_mode: {portfolio_mode!r}.")
     if sort_by not in SORT_BY_OPTIONS:
         raise ValueError(f"Unsupported sort_by: {sort_by!r}; choose one of {', '.join(SORT_BY_OPTIONS)}.")
     if int(top_k) < 1:
@@ -151,6 +161,10 @@ def _build_config(
         n_groups=int(n_groups),
         cost_bps=M.DEFAULT_TRADE_BPS if cost_bps is None else float(cost_bps),
         borrow_pct=M.DEFAULT_BORROW_PCT if borrow_pct is None else float(borrow_pct),
+        portfolio_mode=portfolio_mode,
+        include_funding=bool(include_funding),
+        include_stamp_duty=bool(include_stamp_duty),
+        enforce_price_limits=bool(enforce_price_limits),
         neutralize=neutralize,
         winsorize=None if winsorize is None else float(winsorize),
         extremes=extremes,
@@ -269,13 +283,27 @@ def _portfolio_summary(
     ctx: _BatchContext,
     sig: np.ndarray,
     has_pairs: bool,
-) -> tuple[float | None, float | None, float | None]:
+) -> dict[str, Any]:
+    eff_mode = (
+        ("long_only" if ctx.panel.is_short_restricted_market() else "long_short")
+        if ctx.cfg.portfolio_mode == "auto"
+        else ctx.cfg.portfolio_mode
+    )
+    empty: dict[str, Any] = {
+        "effectivePortfolioMode": eff_mode,
+        "longShortGross": None,
+        "longShortNet": None,
+        "topGroupNet": None,
+        "excessReturn": None,
+        "informationRatio": None,
+        "turnover": None,
+    }
     if not has_pairs:
-        return None, None, None
+        return empty
     cfg = ctx.cfg
     groups = groups_for(sig, cfg.n_groups)
     if not (groups >= 0).any():
-        return None, None, None
+        return empty
     port = simulate(
         ctx.panel,
         groups,
@@ -285,12 +313,31 @@ def _portfolio_summary(
         return_clock=cfg.return_clock,
         cost_bps=cfg.cost_bps,
         borrow_pct=cfg.borrow_pct,
+        include_funding=cfg.include_funding,
+        include_stamp_duty=cfg.include_stamp_duty,
+        enforce_price_limits=cfg.enforce_price_limits,
+        portfolio_mode=cfg.portfolio_mode,
     )
-    ls_gross_ann = M.annual_mean(_daily(port["longShortGross"], ctx.panel), cfg.annual)
-    ls_net_ann = M.annual_mean(_daily(port["longShortNet"], ctx.panel), cfg.annual)
-    mean_to = M.mean(_daily(port["dailyTurnover"], ctx.panel, compound=False))
+    ls_gross_ann = M.cagr(_daily(port["longShortGross"], ctx.panel), cfg.annual)
+    ls_net_ann = M.cagr(_daily(port["longShortNet"], ctx.panel), cfg.annual)
+    top_net = port["topGroupNet"]
+    top_net_ann = M.cagr(_daily(top_net, ctx.panel), cfg.annual)
+    ew_bench = _equal_weight_benchmark(ctx.panel, cfg.return_clock, np.isfinite(top_net))
+    excess_ret = np.where(np.isfinite(top_net) & np.isfinite(ew_bench), top_net - ew_bench, np.nan)
+    excess_ann = M.cagr(_daily(excess_ret, ctx.panel), cfg.annual)
+    info_ratio = M.sharpe(_daily(excess_ret, ctx.panel), cfg.annual)
+    to_series = port["topGroupTurnover"] if eff_mode == "long_only" else port["dailyTurnover"]
+    mean_to = M.mean(_daily(to_series, ctx.panel, compound=False))
     ann_to = M.finite(mean_to * cfg.annual) if mean_to is not None else None
-    return ls_gross_ann, ls_net_ann, ann_to
+    return {
+        "effectivePortfolioMode": eff_mode,
+        "longShortGross": ls_gross_ann,
+        "longShortNet": ls_net_ann,
+        "topGroupNet": top_net_ann,
+        "excessReturn": excess_ann,
+        "informationRatio": info_ratio,
+        "turnover": ann_to,
+    }
 
 
 def _fail_row(name: str, formula_text: str, message: str) -> dict[str, Any]:
@@ -313,17 +360,49 @@ def _ic_summary(ctx: _BatchContext, sig: np.ndarray, sig_basis: M.RankBasis) -> 
     return {
         "rankIc": mean_ic,
         "icir": icir,
-        "nwT": M.newey_west_t(daily_ic, max(ctx.cfg.holding - 1, 0)),
+        "nwT": M.newey_west_t(daily_ic, M.newey_west_lags(len(ic_finite), ctx.cfg.holding)),
         "icPosRate": float((ic_finite > 0.0).mean()) if len(ic_finite) else None,
         "validIcDays": int(len(ic_finite)),
     }
+
+
+def _apply_bh_fdr(
+    evaluated_items: list[tuple[int, dict[str, Any], float | None, np.ndarray | None, float | None]],
+    *,
+    alpha: float = 0.05,
+) -> None:
+    """Apply Benjamini-Hochberg step-up FDR correction across all evaluated hypotheses."""
+    valid_p: list[tuple[int, float]] = []
+    for pos, (_, row, _, _, raw_nw_t) in enumerate(evaluated_items):
+        if not row.get("ok"):
+            continue
+        if raw_nw_t is not None and math.isfinite(raw_nw_t):
+            p_val = math.erfc(abs(raw_nw_t) / math.sqrt(2.0))
+            valid_p.append((pos, p_val))
+        else:
+            row["fdrQValue"] = None
+            row["passesFdr"] = False
+
+    m = len(valid_p)
+    if m == 0:
+        return
+    ranked = sorted(valid_p, key=lambda entry: entry[1])
+    running_min = 1.0
+    for rank_1based in range(m, 0, -1):
+        pos, p_val = ranked[rank_1based - 1]
+        raw_q = (p_val * float(m)) / float(rank_1based)
+        running_min = min(running_min, raw_q, 1.0)
+        q_val = max(0.0, running_min)
+        row = evaluated_items[pos][1]
+        row["fdrQValue"] = _round_finite(q_val, 6)
+        row["passesFdr"] = bool(q_val <= alpha)
 
 
 def _evaluate_one_formula(
     ctx: _BatchContext,
     name: str,
     formula_text: str,
-) -> tuple[dict[str, Any], float | None, np.ndarray | None]:
+) -> tuple[dict[str, Any], float | None, np.ndarray | None, float | None]:
     cfg = ctx.cfg
     try:
         raw = ctx.panel.formula(formula_text)
@@ -337,23 +416,27 @@ def _evaluate_one_formula(
             panel=ctx.panel,
         )
     except _FORMULA_EVAL_ERRORS as exc:
-        return _fail_row(name, formula_text, str(exc)), None, None
+        return _fail_row(name, formula_text, str(exc)), None, None, None
 
     sig_finite = np.isfinite(sig)
     if not sig_finite.any():
-        return _fail_row(name, formula_text, t("No usable scores. Check the data, filters and lookback.")), None, None
+        return _fail_row(name, formula_text, t("No usable scores. Check the data, filters and lookback.")), None, None, None
 
     sig_basis = M.RankBasis(sig)
     ic_stats = _ic_summary(ctx, sig, sig_basis)
     has_pairs = bool((sig_finite & ctx.fwd_finite).any())
-    ls_gross_ann, ls_net_ann, ann_to = _portfolio_summary(ctx, sig, has_pairs)
+    port_stats = _portfolio_summary(ctx, sig, has_pairs)
+    ls_gross_ann = port_stats["longShortGross"]
+    ls_net_ann = port_stats["longShortNet"]
+    ann_to = port_stats["turnover"]
+    eff_mode = port_stats["effectivePortfolioMode"]
     max_lib_corr, most_corr_lib = _max_library_correlation(sig, sig_basis, ctx.lib_bases)
     redundant = bool(max_lib_corr is not None and abs(max_lib_corr) >= cfg.correlation_threshold)
     raw_metrics = {
         "rankIc": ic_stats["rankIc"],
         "icir": ic_stats["icir"],
         "nwT": ic_stats["nwT"],
-        "longShortNet": ls_net_ann,
+        "longShortNet": port_stats["topGroupNet"] if eff_mode == "long_only" else ls_net_ann,
     }
     row = {
         "name": name,
@@ -363,6 +446,7 @@ def _evaluate_one_formula(
         "icir": _round_finite(ic_stats["icir"], 4),
         "nwT": _round_finite(ic_stats["nwT"], 4),
         "icPosRate": _round_finite(ic_stats["icPosRate"], 4),
+        "effectivePortfolioMode": eff_mode,
         "longShortGross": _round_finite(ls_gross_ann, 4),
         "longShortNet": _round_finite(ls_net_ann, 4),
         "turnover": _round_finite(ann_to, 4),
@@ -373,16 +457,20 @@ def _evaluate_one_formula(
         "mostCorrelatedLibrary": most_corr_lib,
         "redundant": redundant,
     }
-    return row, _sort_score_for(cfg.sort_by, raw_metrics), sig
+    if eff_mode == "long_only":
+        row["topGroupNet"] = _round_finite(port_stats["topGroupNet"], 4)
+        row["excessReturn"] = _round_finite(port_stats["excessReturn"], 4)
+        row["informationRatio"] = _round_finite(port_stats["informationRatio"], 4)
+    return row, _sort_score_for(cfg.sort_by, raw_metrics), sig, ic_stats["nwT"]
 
 
 def _build_pairwise_correlation(
-    kept: list[tuple[int, dict[str, Any], float | None, np.ndarray | None]],
+    kept: list[tuple[int, dict[str, Any], float | None, np.ndarray | None, float | None]],
     eligible: np.ndarray,
     top_k: int,
 ) -> dict[str, Any] | None:
     pw_limit = min(top_k, MAX_PAIRWISE_SIGNALS)
-    top_signals = {row["name"]: sig for _, row, _, sig in kept if row["ok"] and sig is not None}
+    top_signals = {row["name"]: sig for _, row, _, sig, _ in kept if row["ok"] and sig is not None}
     if len(top_signals) > pw_limit:
         top_signals = dict(list(top_signals.items())[:pw_limit])
     if len(top_signals) < 2:
@@ -489,12 +577,14 @@ def _prepare_context(
     *,
     library_signals: dict[str, np.ndarray] | None,
     filter_halted: bool,
+    exclude_st: bool,
     new_listing_days: int,
     illiquid_percentile: float,
 ) -> _BatchContext:
     min_keep = max(cfg.n_groups, MIN_NAMES)
     eligible, _ = panel.filter_mask(
         filter_halted=filter_halted,
+        exclude_st=exclude_st,
         new_listing_days=int(new_listing_days),
         illiquid_percentile=float(illiquid_percentile),
         min_keep=min_keep,
@@ -526,6 +616,10 @@ def evaluate_formula_batch(
     n_groups: int = 5,
     cost_bps: float | None = None,
     borrow_pct: float | None = None,
+    portfolio_mode: str = "auto",
+    include_funding: bool = True,
+    include_stamp_duty: bool = True,
+    enforce_price_limits: bool = True,
     neutralize: str = "none",
     winsorize: float | None = None,
     standardize: bool = False,
@@ -537,6 +631,7 @@ def evaluate_formula_batch(
     extremes: str | None = None,
     scale: str | None = None,
     filter_halted: bool = True,
+    exclude_st: bool = True,
     new_listing_days: int = DEFAULT_NEW_LISTING_DAYS,
     illiquid_percentile: float = DEFAULT_ILLIQUID_PERCENTILE,
 ) -> dict[str, Any]:
@@ -550,6 +645,10 @@ def evaluate_formula_batch(
         n_groups=n_groups,
         cost_bps=cost_bps,
         borrow_pct=borrow_pct,
+        portfolio_mode=portfolio_mode,
+        include_funding=include_funding,
+        include_stamp_duty=include_stamp_duty,
+        enforce_price_limits=enforce_price_limits,
         neutralize=neutralize,
         winsorize=winsorize,
         standardize=standardize,
@@ -564,19 +663,22 @@ def evaluate_formula_batch(
         cfg,
         library_signals=library_signals,
         filter_halted=filter_halted,
+        exclude_st=exclude_st,
         new_listing_days=new_listing_days,
         illiquid_percentile=illiquid_percentile,
     )
-    evaluated_items: list[tuple[int, dict[str, Any], float | None, np.ndarray | None]] = []
+    evaluated_items: list[tuple[int, dict[str, Any], float | None, np.ndarray | None, float | None]] = []
     prev_eligible = panel.eligible
     panel.eligible = ctx.eligible
     try:
         for idx, (name, raw_expr) in enumerate(zip(resolved_names, formulas, strict=True)):
             expr = raw_expr if isinstance(raw_expr, str) else ""
-            row, score, sig = _evaluate_one_formula(ctx, name, expr)
-            evaluated_items.append((idx, row, score, sig))
+            row, score, sig, raw_nw_t = _evaluate_one_formula(ctx, name, expr)
+            evaluated_items.append((idx, row, score, sig, raw_nw_t))
     finally:
         panel.eligible = prev_eligible
+
+    _apply_bh_fdr(evaluated_items, alpha=0.05)
 
     evaluated_items.sort(
         key=lambda item: (
@@ -587,8 +689,8 @@ def evaluate_formula_batch(
         )
     )
     kept = evaluated_items[: cfg.top_k]
-    ok_count = sum(1 for _, row, _, _ in evaluated_items if row["ok"])
-    redundant_count = sum(1 for _, row, _, _ in evaluated_items if row.get("redundant"))
+    ok_count = sum(1 for _, row, _, _, _ in evaluated_items if row["ok"])
+    redundant_count = sum(1 for _, row, _, _, _ in evaluated_items if row.get("redundant"))
     pairwise = (
         _build_pairwise_correlation(kept, ctx.eligible, cfg.top_k)
         if include_pairwise_correlation
@@ -604,7 +706,7 @@ def evaluate_formula_batch(
         "sortBy": cfg.sort_by,
         "topK": cfg.top_k,
         "correlationThreshold": cfg.correlation_threshold,
-        "results": [row for _, row, _, _ in kept],
+        "results": [row for _, row, _, _, _ in kept],
         "pairwiseCorrelation": pairwise,
     }
     return fit_response_budget(payload)

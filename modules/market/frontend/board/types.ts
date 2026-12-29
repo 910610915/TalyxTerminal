@@ -35,6 +35,9 @@ export interface BoardInstrument {
   market: MarketCode;
   venue?: string;
   kind?: InstrumentKind;
+  marketType?: string | null;
+  assetClass?: string | null;
+  supportsPriceBasis?: boolean;
   ccy?: string;
   last: number | null;
   pct: number | null;
@@ -85,6 +88,33 @@ export interface BoardInstrument {
   nextFunding?: string;
   oi?: number | null;
   oiUsd?: boolean;
+  basisPct?: number | null;
+  lsRatio?: number | null;
+  ratios?: {
+    longShortAccountRatio?: number;
+    topTraderAccountRatio?: number;
+    topTraderPositionRatio?: number;
+    takerVolumeRatio?: number;
+  } | null;
+  longShortAccountRatio?: number | null;
+  topTraderAccountRatio?: number | null;
+  topTraderPositionRatio?: number | null;
+  takerVolumeRatio?: number | null;
+  liq24hUsd?: number | null;
+  liqLong24hUsd?: number | null;
+  liqShort24hUsd?: number | null;
+  liqPartialHours?: number | null;
+  liqPartialUsd?: number | null;
+  liqPartialLongUsd?: number | null;
+  liqPartialShortUsd?: number | null;
+  globalOiShare?: {
+    coin: string;
+    venueOiUsd: number;
+    globalOiUsd: number;
+    share: number;
+    sharePct: number;
+    venueCount: number;
+  } | null;
   financingNetBuy?: number | null;
   financingBalance?: number | null;
   closed?: boolean;
@@ -221,6 +251,61 @@ export interface CryptoGlobalStats {
   ethDominance: number | null;
   marketCapChange24h: number | null;
   attribution?: string | null;
+}
+
+export interface CryptoAggregateVenueRow {
+  venueId: string;
+  venueName?: string | null;
+  instrumentId?: string | null;
+  symbol?: string | null;
+  oiUsd?: number | null;
+  oiShare?: number | null;
+  funding8h?: number | null;
+  basisPct?: number | null;
+  lsRatio?: number | null;
+  liq24hUsd?: number | null;
+}
+
+export interface CryptoAggregateRow {
+  coin: string;
+  refPrice: number | null;
+  change24hPct?: number | null;
+  oiUsd: number | null;
+  oiCoin?: number | null;
+  oiChange24hPct?: number | null;
+  turnover24hUsd?: number | null;
+  marketCapUsd?: number | null;
+  oiToTurnover?: number | null;
+  oiToMarketCap?: number | null;
+  funding8h?: number | null;
+  fundingAnnual?: number | null;
+  fundingSpread8h?: number | null;
+  liqLong24hUsd?: number | null;
+  liqShort24hUsd?: number | null;
+  liqTotal24hUsd?: number | null;
+  liqCoveredVenues?: string[];
+  defaultInstrumentId?: string | null;
+  venues?: CryptoAggregateVenueRow[];
+}
+
+export interface CryptoAggregateLists {
+  topOi?: CryptoAggregateRow[];
+  fundingArb?: CryptoAggregateRow[];
+  crowdedLeverage?: CryptoAggregateRow[];
+  topLiquidations?: CryptoAggregateRow[];
+}
+
+export interface CryptoCollisionRow {
+  coin: string;
+  venueId: string;
+  unitPrice?: number | null;
+  refPrice?: number | null;
+  reason?: string;
+}
+
+export interface CryptoLsRatiosLeaderboard {
+  crowdedLongs: BoardInstrument[];
+  crowdedShorts: BoardInstrument[];
 }
 
 export interface PerformanceFillState {

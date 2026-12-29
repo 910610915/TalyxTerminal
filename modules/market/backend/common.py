@@ -9,8 +9,18 @@ from typing import Any
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from vocabulary.instruments import SessionScope
+
 NS = 1_000_000_000
 DAY_NS = 86_400 * NS
+
+
+def default_session_scope_for(record: dict[str, Any]) -> SessionScope:
+    """Canonical bar sessionScope aligned with ``vocabulary.instruments.default_session_scope``."""
+    cal = record.get("calendarId")
+    if isinstance(cal, str) and cal.strip():
+        return "continuous" if cal.strip().upper() in ("24_7", "FX_24_5") else "regular"
+    return "continuous" if record.get("identityVersion") == 1 else "regular"
 
 # execution / effects per code (overview: one error format).
 _NOT_STARTED = {"invalid_input", "not_found", "ambiguous", "unsupported", "fill_too_large", "invalid_file",

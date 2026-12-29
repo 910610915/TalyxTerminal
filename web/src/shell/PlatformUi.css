@@ -512,6 +512,23 @@ button.talyx-banner-body:focus-visible {
 .talyx-update-notes :is(p, ul, ol) { margin: 0 0 var(--tx-space-2); }
 .talyx-update-notes :is(ul, ol) { padding-left: var(--tx-space-5); }
 .talyx-update-notes code { font-family: var(--tx-font-mono); }
+.talyx-update-command {
+  margin: 0 0 var(--tx-space-3);
+  padding: var(--tx-space-2-half) var(--tx-space-3);
+  border: var(--tx-hairline) solid var(--tx-line-2);
+  border-radius: var(--tx-radius-sm);
+  background: var(--tx-field-fill);
+}
+.talyx-update-command-code {
+  margin: 0;
+  color: var(--tx-text);
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  line-height: var(--tx-leading-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .talyx-update-progress { margin-top: var(--tx-space-3); }
 
 /* Configuration migration dialogs & post-import checklist. */

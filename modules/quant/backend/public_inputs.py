@@ -1,4 +1,4 @@
-"""Pydantic input models for all 26 Quant public actions (strictly aligned with contracts.md)."""
+"""Pydantic input models for all 29 Quant public actions (strictly aligned with contracts.md)."""
 from __future__ import annotations
 
 from typing import Any, Literal
@@ -602,6 +602,7 @@ class FreezeResearchBars(_Input):
     cacheOnly: bool = False
     filingDateMode: FilingDateMode = "strict"
     rawFinancials: list[RawFinancialSpec] | None = None
+    derivedSeries: list[dict[str, Any]] | None = None
     extras: list[
         Literal[
             "industry",
@@ -609,16 +610,19 @@ class FreezeResearchBars(_Input):
             "corporate_actions",
             "financials",
             "st",
+            "margin",
             "limits",
             "funding",
             "mark",
             "index",
+            "premium",
             "fx",
             "open_interest",
             "long_short_account_ratio",
             "top_trader_account_ratio",
             "top_trader_position_ratio",
             "taker_volume",
+            "liquidations",
             "derived_value",
         ]
     ] | None = None
@@ -688,6 +692,17 @@ class InstallPackages(_Input):
     requirements: list[str] | None = None
 
 
+OptionalPackageId = Literal["xgboost", "catboost"]
+
+
+class OptionalPackagesStatus(_Input):
+    pass
+
+
+class OptionalPackageAction(_Input):
+    package: OptionalPackageId
+
+
 class FormulaCandidate(_Input):
     formula: str = Field(min_length=1)
     name: str | None = None
@@ -707,6 +722,10 @@ class EvaluateFormulas(_Input):
     nGroups: int = Field(default=5, ge=2, le=20)
     costBps: float | None = Field(default=None, ge=0.0, le=500.0)
     borrowPct: float | None = Field(default=None, ge=0.0, le=200.0)
+    portfolioMode: Literal["auto", "long_short", "long_only"] = "auto"
+    includeFunding: bool = True
+    includeStampDuty: bool = True
+    enforcePriceLimits: bool = True
     neutralize: Literal["none", "industry", "size", "industry+size"] = "none"
     winsorize: float | None = Field(default=None, ge=0.0, le=20.0)
     standardize: bool = False
@@ -728,3 +747,14 @@ class EvaluateFormulas(_Input):
     def _check_raw_aliases(self) -> EvaluateFormulas:
         _validate_unique_raw_aliases(self.rawFinancials)
         return self
+
+
+class CommunityImportInput(_Input):
+    itemId: str = Field(min_length=1, max_length=64)
+    category: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    files: dict[str, str] = Field(default_factory=dict)
+    extraPackages: list[str] = Field(default_factory=list)
+    conflictResolution: Literal["ask", "overwrite", "copy"] = "ask"
+    openInWorkspace: bool = False

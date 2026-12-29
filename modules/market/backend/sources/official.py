@@ -11,6 +11,7 @@ from talyx_sdk.i18n import t
 
 from .. import bars
 from ..common import MarketError, time_range
+from . import crypto_live
 from .base import Target
 
 
@@ -44,6 +45,18 @@ def to_wire_event(event: dict) -> dict:
         if "closed" in event and event["closed"] is not None:
             item["closed"] = bool(event["closed"])
         return item
+    if kind == "liquidation":
+        item = {
+            "type": "liquidation",
+            "time": str(event["time"]),
+            "price": crypto_live.text(event["price"]) or str(event["price"]),
+            "size": crypto_live.text(event["size"]) or str(event["size"]),
+            "notionalUsd": crypto_live.text(event["notionalUsd"]) or str(event["notionalUsd"]),
+            "side": str(event["side"]),
+        }
+        if event.get("eventId") is not None:
+            item["eventId"] = str(event["eventId"])
+        return item
     return event
 
 
@@ -69,6 +82,18 @@ def from_wire_event(item: dict) -> dict | None:
                 "amount": size,
                 "side": item.get("side"),
                 "id": item.get("id"),
+            }],
+        }
+    if kind == "liquidation":
+        return {
+            "type": "liquidations",
+            "rows": [{
+                "time": str(item["time"]),
+                "price": item["price"],
+                "size": item["size"],
+                "notionalUsd": item["notionalUsd"],
+                "side": item["side"],
+                "eventId": item.get("eventId"),
             }],
         }
     if kind == "book":
@@ -173,6 +198,9 @@ def handlers(source) -> dict:
                         "side": row.get("side"),
                         "id": row.get("id"),
                     }
+            elif event["type"] == "liquidations":
+                for row in event.get("rows") or ():
+                    yield to_wire_event({"type": "liquidation", **row})
             elif (
                 event["type"] == "observation"
                 and params["kind"] == "order_book"

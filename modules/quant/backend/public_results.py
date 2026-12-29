@@ -1,4 +1,4 @@
-"""Pydantic output models for all 26 Quant public actions.
+"""Pydantic output models for all 29 Quant public actions.
 
 Key invariants:
 - ``start_run`` (``RunSummary``), ``analyze_run`` (``AnalyzeRunResult``), ``read_run``
@@ -123,6 +123,8 @@ class RunSummary(_Out):
     publishedVersions: list[dict[str, Any]] = []
     reportBuilt: bool = True
     engineBuildId: str | None = None
+    calcEpoch: int | None = None
+    legacyCalc: bool = False
     summary: Summary | None = None
 
 
@@ -145,6 +147,8 @@ class RunListItem(_Out):
     note: str | None = None
     starred: bool = False
     publishedVersions: list[dict[str, Any]] = []
+    calcEpoch: int | None = None
+    legacyCalc: bool = False
 
 
 class RunsPage(_Out):
@@ -366,6 +370,39 @@ class PackagesStatusResult(_Out):
     installing: bool = False
 
 
+OptionalPackageId = Literal["xgboost", "catboost"]
+OptionalPackageState = Literal["not_installed", "installing", "installed", "user_overlay"]
+OptionalPackageSource = Literal["ml_extras", "user_overlay", "environment", "missing"]
+
+
+class OptionalPackageProgress(_Out):
+    stage: str | None = None
+    progress: float | None = None
+    message: str | None = None
+
+
+class OptionalPackageItem(_Out):
+    id: OptionalPackageId
+    displayName: str
+    version: str
+    status: OptionalPackageState
+    source: OptionalPackageSource
+    canUninstall: bool = False
+    estimatedDownloadMb: float
+    installedBytes: int | None = None
+    taskId: str | None = None
+    progress: OptionalPackageProgress | None = None
+    error: str | None = None
+    algorithms: list[str] = []
+
+
+class OptionalPackagesStatusResult(_Out):
+    platform: str
+    pythonVersion: str
+    builtInAlternatives: list[str] = []
+    packages: list[OptionalPackageItem] = []
+
+
 class EvaluateFormulasResult(_Out):
     freezeId: str
     symbols: int
@@ -388,3 +425,30 @@ class EvaluateFormulasResult(_Out):
     libraryComparedCount: int = 0
     libraryTruncated: bool = False
     libraryComparedTruncated: bool = False
+
+
+class CommunityPanelTarget(_Out):
+    module: str
+    panelType: str
+    objectId: str
+
+
+class CommunityConflictInfo(_Out):
+    existingName: str
+    hasUnsavedEdits: bool = False
+    message: str
+
+
+class CommunityNoticeInfo(_Out):
+    message: str
+    actionLabel: str | None = None
+    actionTarget: CommunityPanelTarget | None = None
+
+
+class CommunityImportResult(_Out):
+    status: Literal["imported", "conflict"]
+    conflict: CommunityConflictInfo | None = None
+    importedName: str | None = None
+    openTarget: CommunityPanelTarget | None = None
+    missingPackages: list[str] = []
+    notice: CommunityNoticeInfo | None = None

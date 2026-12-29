@@ -34,7 +34,14 @@ from .marketdata import Market, now_ms
 from .wire import DEFAULT_WINDOW
 
 # suffix: (Market capability, value column, whether the live observation shows on the forming bar)
-SUFFIXES = {"_OI": ("open_interest", "value", True), "_FR": ("funding_rate", "rate", False)}
+SUFFIXES = {
+    "_OI": ("open_interest", "value", True),
+    "_FR": ("funding_rate", "rate", False),
+    "_LSAR": ("long_short_account_ratio", "ratio", False),
+    "_TTAR": ("top_trader_account_ratio", "ratio", False),
+    "_TTPR": ("top_trader_position_ratio", "ratio", False),
+    "_TVR": ("taker_volume", "ratio", False),
+}
 PRICE_SUFFIXES = {"_MARK": "mark", "_INDEX": "index"}  # suffix: the bars' price basis
 DAY = 86_400_000
 MAX_POINT_PAGES = 10  # backfill up to 10 pages (~100k points) for coarse timeframes
@@ -67,13 +74,30 @@ def parse_derived_id(value: str) -> tuple[str, str] | None:
 
 
 def _capability_label(capability: str, *, provider: str | None = None, key: str | None = None) -> str:
-    if capability == "open_interest":
-        return t("open interest")
-    if capability == "funding_rate":
-        return t("funding rate")
+    labels = {
+        "open_interest": t("open interest"),
+        "funding_rate": t("funding rate"),
+        "long_short_account_ratio": t("long/short account ratio"),
+        "top_trader_account_ratio": t("top trader account ratio"),
+        "top_trader_position_ratio": t("top trader position ratio"),
+        "taker_volume": t("taker buy/sell volume ratio"),
+    }
+    if capability in labels:
+        return labels[capability]
     if capability == "derived_value" and provider and key:
         return f"{provider}:{key}"
     return capability
+
+
+def suffix_label(suffix: str) -> str:
+    """Human-readable label for a built-in derived suffix (``_OI``, ``_FR``, ``_MARK``, ``_INDEX``, ``_LSAR``, ...)."""
+    if suffix == "_MARK":
+        return t("mark price")
+    if suffix == "_INDEX":
+        return t("index price")
+    if suffix in SUFFIXES:
+        return _capability_label(SUFFIXES[suffix][0])
+    return suffix
 
 
 def derived_of(symbol: str) -> tuple[str, str] | None:

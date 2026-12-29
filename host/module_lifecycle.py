@@ -590,6 +590,7 @@ async def install_module(
                     host.module_sources.set(module_id, _source_record_for_local(manifest))
                     created_env = None  # env is now owned by the installed module
                     await host.start_module(item)
+                    await host.maybe_pin_installed_module(item)
                     host.modules_changed()
                     return host.module_state(item)
                 except BaseException:
@@ -631,6 +632,7 @@ async def install_module(
                 host.module_sources.set(module_id, pkg.source_record)
                 created_env = None  # env is now owned by the installed module
                 await host.start_module(item)
+                await host.maybe_pin_installed_module(item)
                 host.modules_changed()
                 return host.module_state(item)
             except BaseException:

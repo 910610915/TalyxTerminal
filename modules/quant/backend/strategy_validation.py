@@ -46,10 +46,10 @@ from .public_runs import build_run_summary_card
 
 
 def _slice_magnifier_bars(
-    mag_bars: list[list[tuple[int, int, float, float, float, float, float]]] | None,
+    mag_bars: list[list[tuple[Any, ...]]] | None,
     start_ns: int,
     end_ns: int,
-) -> list[list[tuple[int, int, float, float, float, float, float]]] | None:
+) -> list[list[tuple[Any, ...]]] | None:
     if mag_bars is None:
         return None
     return [
@@ -773,10 +773,23 @@ def _tick_wf_by_year(
         yr_borrow = sum(-float(row.amount) for row in oos_res.ledger if yr_start_ns <= row.time_ns <= yr_end_ns and row.kind in ("borrow", "margin_interest"))
         yr_total_costs = yr_fees + yr_tax + yr_spread + yr_impact + yr_funding + yr_swap + yr_borrow
         yr_net = float(seg_eq[-1] - seg_eq[0]) if len(seg_eq) >= 2 else 0.0
+        rf_raw = cfg.risk_free_per_day
+        if isinstance(rf_raw, (int, float)):
+            yr_rf: Any = float(rf_raw)
+        elif rf_raw is not None:
+            rf_arr = np.asarray(rf_raw, dtype=np.float64)
+            if len(rf_arr) == len(oos_res.daily_session_ids):
+                yr_rf = rf_arr[i0 : i1 + 1]
+            elif rf_arr.size > 0 and np.isfinite(rf_arr).any():
+                yr_rf = float(np.nanmean(rf_arr))
+            else:
+                yr_rf = 0.0
+        else:
+            yr_rf = 0.0
         st = M.run_statistics(
             seg_eq,
             cfg.annualization,
-            cfg.risk_free_per_day if isinstance(cfg.risk_free_per_day, (int, float)) else 0.0,
+            yr_rf,
             pnls=yr_pnls,
             trades=max(yr_trades, len(yr_pnls)),
             costs=yr_total_costs,
@@ -918,7 +931,14 @@ async def analyze_tick_strategy_run(
     if not run_cfg.get("eventMode"):
         run_cfg["eventMode"] = event_mode
     limits_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "limits")
+    ca_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "corporate_actions")
     freeze_row = await asyncio.to_thread(services.freeze_store.get, freeze_id)
+    if isinstance(freeze_row, dict):
+        strategy_inputs.require_corporate_actions_for_freeze(
+            freeze_row.get("meta"),
+            ca_extra=ca_extra,
+            freeze_id=str(freeze_id),
+        )
     freeze_instruments = ((freeze_row or {}).get("meta") or {}).get("instruments") or []
     terms_by_id = await strategy_specs.hydrate_terms_by_id(
         getattr(services, "ctx", None),

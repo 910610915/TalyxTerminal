@@ -184,6 +184,14 @@ fetch: {
 input: Fetch
 output: FetchOutput
 }
+import_community: {
+input: CommunityImportInput
+output: CommunityImportResult
+}
+install_mt5_bridge: {
+input: InstallMt5Bridge
+output: InstallMt5BridgeResult
+}
 "instruments.get": {
 input: Get
 output: Matches
@@ -203,6 +211,14 @@ output: LaunchSourceResult
 read_coverage: {
 input: Coverage
 output: CoverageResult
+}
+read_crypto_aggregate_series: {
+input: ReadCryptoAggregateSeries
+output: CryptoAggregateSeriesOutput
+}
+read_crypto_derivatives_aggregate: {
+input: ReadCryptoDerivativesAggregate
+output: CryptoDerivativesAggregateOutput
 }
 read_data: {
 input: ReadData
@@ -275,6 +291,10 @@ output: WriteSourceOutput
 write_watchlist: {
 input: WriteWatchlist
 output: WriteWatchlist1
+}
+"stream:aggregate_session": {
+params: AggregateSessionParams
+item: (AggregateSessionItem1 | AggregateSessionItem2 | AggregateSessionItem3 | AggregateSessionItem4)
 }
 "stream:footprint_session": {
 params: FootprintSessionParams
@@ -574,7 +594,7 @@ series: SeriesId
 }
 export interface DataKindRef {
 /**
- * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
+ * bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, liquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
  */
 kind: string
 /**
@@ -864,6 +884,54 @@ failureCounts: {
 [k: string]: FailureCountsAdditionalProperty
 }
 state?: (("completed" | "interrupted" | "cancelled") | null)
+}
+export interface CommunityImportInput {
+itemId: string
+category: string
+title: string
+payload?: {
+[k: string]: unknown
+}
+files?: {
+[k: string]: string
+}
+extraPackages?: string[]
+conflictResolution?: ("ask" | "overwrite" | "copy")
+openInWorkspace?: boolean
+}
+export interface CommunityImportResult {
+status: ("imported" | "conflict")
+conflict?: (CommunityConflictInfo | null)
+importedName?: (string | null)
+openTarget?: (CommunityPanelTarget | null)
+missingPackages?: string[]
+notice?: (CommunityNoticeInfo | null)
+}
+export interface CommunityConflictInfo {
+existingName: string
+hasUnsavedEdits?: boolean
+message: string
+}
+export interface CommunityPanelTarget {
+module: string
+panelType: string
+objectId: string
+}
+export interface CommunityNoticeInfo {
+message: string
+actionLabel?: (string | null)
+actionTarget?: (CommunityPanelTarget | null)
+}
+export interface InstallMt5Bridge {
+/**
+ * Optional discovered MetaTrader 5 terminal path (.app bundle or terminal64.exe).
+ */
+terminalPath?: (string | null)
+}
+export interface InstallMt5BridgeResult {
+installedPath: string
+protocolVersion: number
+alreadyUpToDate: boolean
 }
 export interface Get {
 limit?: number
@@ -1238,6 +1306,107 @@ supportsFootprint: boolean
 barTimeframes: string[]
 subMinuteTimeframes: string[]
 }
+export interface ReadCryptoAggregateSeries {
+coin?: (string | null)
+instrumentId?: (string | null)
+metric: ("open_interest" | "liquidations" | "funding_rate")
+timeframe: Timeframe
+start?: (TimestampNs | null)
+end?: (TimestampNs | null)
+marginScope?: ("all_perp" | "linear_only" | "inverse_only")
+fill?: ("await" | "none")
+limit?: (number | null)
+}
+export interface CryptoAggregateSeriesOutput {
+coin: string
+metric: ("open_interest" | "liquidations" | "funding_rate")
+timeframe: Timeframe
+mode: ("provider_aggregate" | "local_sum")
+source: string
+sourceLabel: string
+includedVenues: string[]
+includedVenueNames: string[]
+excludedVenues: CryptoAggregateExcludedVenue[]
+warnings: string[]
+statusText?: (string | null)
+statusDetail?: (string | null)
+remedy?: (Remedy | null)
+coveredSpans: TimeRange[]
+nextBefore?: (TimestampNs | null)
+columns: CryptoAggregateColumns
+}
+export interface CryptoAggregateExcludedVenue {
+venueId: string
+venueName: string
+reason: string
+reasonLabel: string
+}
+export interface CryptoAggregateColumns {
+time: TimestampNs[]
+oiUsd?: ((number | null)[] | null)
+oiCoin?: ((number | null)[] | null)
+longUsd?: ((number | null)[] | null)
+shortUsd?: ((number | null)[] | null)
+rate8h?: ((number | null)[] | null)
+}
+export interface ReadCryptoDerivativesAggregate {
+coins?: (string[] | null)
+marginScope?: ("all_perp" | "linear_only" | "inverse_only")
+sortBy?: ("oi" | "funding" | "funding_spread" | "liq_24h" | "oi_turnover" | "oi_change_24h")
+includeVenues?: boolean
+limit?: number
+cursor?: (string | null)
+}
+export interface CryptoDerivativesAggregateOutput {
+asOf: TimestampNs
+marginScope: ("all_perp" | "linear_only" | "inverse_only")
+oiCoverage: {
+[k: string]: ("full" | "top_n")
+}
+nextCursor?: (string | null)
+rows: CryptoAggregateCoinRow[]
+collisions: CryptoAggregateCollision[]
+}
+export interface CryptoAggregateCoinRow {
+coin: string
+refPrice: number
+change24hPct?: (number | null)
+oiUsd: number
+oiCoin: number
+oiChange24hPct?: (number | null)
+turnover24hUsd: number
+marketCapUsd?: (number | null)
+oiToTurnover?: (number | null)
+oiToMarketCap?: (number | null)
+funding8h?: (number | null)
+fundingAnnual?: (number | null)
+fundingSpread8h?: (number | null)
+liqLong24hUsd?: (number | null)
+liqShort24hUsd?: (number | null)
+liqTotal24hUsd?: (number | null)
+liqCoveredVenues?: string[]
+defaultInstrumentId?: (string | null)
+venues?: (CryptoAggregateVenueBreakdown[] | null)
+}
+export interface CryptoAggregateVenueBreakdown {
+venueId: string
+venueName: string
+instrumentId?: (string | null)
+symbol?: (string | null)
+oiUsd?: (number | null)
+oiShare?: (number | null)
+funding8h?: (number | null)
+basisPct?: (number | null)
+lsRatio?: (number | null)
+liq24hUsd?: (number | null)
+}
+export interface CryptoAggregateCollision {
+coin: string
+venueId: string
+unitPrice: number
+refPrice?: (number | null)
+reason: ("ticker_collision" | "ticker_collision_no_reference")
+}
 export interface ReadData {
 /**
  * Rows per symbol without start (default 24); with start, at most this many rows in the page.
@@ -1262,7 +1431,7 @@ symbols?: ([Symbol, ...(Symbol)[]] | null)
 index?: (Index | null)
 /**
  * bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,
- * long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.
+ * liquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.
  */
 data?: string
 /**
@@ -1733,6 +1902,10 @@ scope: {
 }
 timeframe: string
 formula?: (string | null)
+sortBy?: (string | null)
+sortDir?: (("asc" | "desc") | null)
+groupBy?: (string | null)
+columns?: (string[] | null)
 scriptPath?: (string | null)
 scriptMeta?: ({
 [k: string]: unknown
@@ -1755,6 +1928,10 @@ scope: {
 }
 timeframe: string
 formula?: (string | null)
+sortBy?: (string | null)
+sortDir?: (("asc" | "desc") | null)
+groupBy?: (string | null)
+columns?: (string[] | null)
 scriptPath?: (string | null)
 scriptMeta?: ({
 [k: string]: unknown
@@ -1813,6 +1990,10 @@ fill: Fill
  * Changes whenever stored rows or adjustment factors of this series change.
  */
 revision: number
+coveredSpans?: (TimeRange[] | null)
+tickCoveredSpans?: (TimeRange[] | null)
+mixedSources?: (boolean | null)
+sourceSegments?: (SourceSegment[] | null)
 }
 export interface BarColumns {
 /**
@@ -1838,6 +2019,19 @@ export interface Fill {
  */
 state: ("not_needed" | "skipped" | "filling" | "done" | "partial" | "failed")
 problem: (Problem | null)
+}
+export interface SourceSegment {
+/**
+ * Unix epoch nanoseconds as a decimal string
+ */
+start: string
+/**
+ * Unix epoch nanoseconds as a decimal string
+ */
+end: string
+sourceId: string
+granularity: ("tick" | "periodic")
+sourceTimeframe?: (Timeframe | null)
 }
 export interface ReadSourceInput1 {
 view: "list"
@@ -1914,6 +2108,7 @@ wouldUse: WouldUseItem[]
  * @maxItems 40
  */
 adds: Add[]
+mt5?: (Mt5StatusDetail | null)
 }
 export interface SourceCoverage {
 rows: Row[]
@@ -1971,6 +2166,10 @@ priceBases?: (("last" | "mark" | "index" | "premium")[] | null)
  * derived_value only: metrics offered by this provider under this coverage row.
  */
 metrics?: (DerivedMetric[] | null)
+/**
+ * Dual-granularity capabilities (e.g. liquidations): 'tick' for raw event streams/history, 'periodic' for bucketed history.
+ */
+granularity?: (("tick" | "periodic") | null)
 }
 export interface SourceScope {
 markets?: (string[] | null)
@@ -2124,6 +2323,41 @@ export interface WouldUseItem {
 market: string
 kind: string
 reason: string
+}
+export interface Mt5StatusDetail {
+terminals: Mt5TerminalStatus[]
+path?: (string | null)
+selectedPath?: (string | null)
+running: boolean
+server?: (string | null)
+account?: (string | null)
+maxbars: number
+earliest1mMonth?: (string | null)
+timezoneRule: string
+inferredTimezoneRule?: (string | null)
+effectiveTimezoneRule?: (string | null)
+timezoneInferred: boolean
+timezoneLabel?: (string | null)
+needsTimezoneSelection: boolean
+observedAt?: (string | null)
+bridge: Mt5BridgeStatus
+}
+export interface Mt5TerminalStatus {
+label: string
+folder?: (string | null)
+path: string
+running: boolean
+server?: (string | null)
+account?: (string | null)
+}
+export interface Mt5BridgeStatus {
+mode: ("native" | "service")
+installed: boolean
+running: boolean
+protocolVersion?: (number | null)
+expectedProtocolVersion: number
+needsUpdate: boolean
+servicePath?: (string | null)
 }
 export interface ReadWatchlist {
 view?: ("list" | "one")
@@ -2305,6 +2539,7 @@ elapsedMs: number
 conditionCounts?: number[]
 groupBy?: (string | null)
 missingHistory?: (ScreenMissingHistory | null)
+warnings?: (string[] | null)
 }
 export interface ScreenMissingHistory {
 needed: number
@@ -2325,6 +2560,7 @@ scanned: number
 elapsedMs: number
 conditionCounts?: number[]
 missingHistory?: (ScreenMissingHistory | null)
+warnings?: (string[] | null)
 }
 export interface WriteData {
 operation: (Operation | ImportFolder | DeleteData)
@@ -2406,6 +2642,10 @@ conditions?: ({
 [k: string]: unknown
 }[] | null)
 formula?: (string | null)
+sortBy?: (string | null)
+sortDir?: (("asc" | "desc") | null)
+groupBy?: (string | null)
+columns?: (string[] | null)
 draftNote?: (string | null)
 legacyConditions?: (string[] | null)
 }
@@ -2420,6 +2660,10 @@ scope: ScreenScopeInput
  */
 timeframe?: string
 script: string
+sortBy?: (string | null)
+sortDir?: (("asc" | "desc") | null)
+groupBy?: (string | null)
+columns?: (string[] | null)
 }
 export interface ScreenMigrate {
 op: "migrate"
@@ -2446,6 +2690,10 @@ conditions?: ({
 }[] | null)
 formula?: (string | null)
 script?: (string | null)
+sortBy?: (string | null)
+sortDir?: (("asc" | "desc") | null)
+groupBy?: (string | null)
+columns?: (string[] | null)
 draftNote?: (string | null)
 legacyConditions?: (string[] | null)
 updatedAt?: (number | null)
@@ -2572,6 +2820,68 @@ watchlist?: (WatchlistSummary | null)
 migrated?: (number | null)
 skipped?: (number | null)
 }
+export interface AggregateSessionParams {
+coin?: (string | null)
+instrumentId?: (string | null)
+metric: ("open_interest" | "liquidations" | "funding_rate")
+timeframe: Timeframe
+marginScope?: ("all_perp" | "linear_only" | "inverse_only")
+}
+export interface AggregateSessionItem1 {
+type: "replace"
+page: CryptoAggregateSeriesPage
+}
+export interface CryptoAggregateSeriesPage {
+coin: string
+metric: ("open_interest" | "liquidations" | "funding_rate")
+timeframe: Timeframe
+mode: ("provider_aggregate" | "local_sum")
+source: string
+sourceLabel: string
+includedVenues: string[]
+includedVenueNames: string[]
+excludedVenues: CryptoAggregateExcludedVenue[]
+warnings: string[]
+statusText?: (string | null)
+statusDetail?: (string | null)
+remedy?: (Remedy | null)
+coveredSpans: TimeRange[]
+nextBefore?: (TimestampNs | null)
+columns: CryptoAggregateColumns
+}
+export interface AggregateSessionItem2 {
+type: "append"
+columns: CryptoAggregateColumns
+revision?: number
+}
+export interface AggregateSessionItem3 {
+type: "update"
+row: CryptoAggregateRow
+/**
+ * Unix epoch nanoseconds as a decimal string
+ */
+receivedAt: string
+}
+export interface CryptoAggregateRow {
+time: TimestampNs
+oiUsd?: (number | null)
+oiCoin?: (number | null)
+longUsd?: (number | null)
+shortUsd?: (number | null)
+rate8h?: (number | null)
+}
+export interface AggregateSessionItem4 {
+type: "status"
+state: ("connecting" | "live" | "delayed" | "history_only" | "market_closed" | "recovering" | "failed")
+problem?: (Problem | null)
+statusText?: (string | null)
+statusDetail?: (string | null)
+delayMinutes?: (number | null)
+/**
+ * Unix epoch nanoseconds as a decimal string
+ */
+since: string
+}
 export interface FootprintSessionParams {
 instrument: Instrument
 /**
@@ -2694,6 +3004,10 @@ fill: Fill
  * Changes whenever stored rows or adjustment factors of this series change.
  */
 revision: number
+coveredSpans?: (TimeRange[] | null)
+tickCoveredSpans?: (TimeRange[] | null)
+mixedSources?: (boolean | null)
+sourceSegments?: (SourceSegment[] | null)
 }
 export interface SessionItem2 {
 type: "append"
@@ -2769,6 +3083,10 @@ usageBilled?: boolean
  */
 defaultRole?: (("preferred" | "supplement") | null)
 /**
+ * Optional declarative UX category grouping for the Sources settings view.
+ */
+category?: (("equities" | "crypto" | "fx_local" | "paid" | "reference") | null)
+/**
  * Fields shown in the Market panel; secret fields are entered only there. Usage-billed sources declare their scope here (e.g. which Databento datasets may be used).
  */
 settings?: ([]|[Setting]|[Setting, Setting]|[Setting, Setting, Setting]|[Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting]|[Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting, Setting] | null)
@@ -2793,7 +3111,7 @@ default?: (string | number | boolean | null)
 }
 
 export const MODULE = "market";
-export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
+export const ACTIONS = ["calendar.bar_times", "calendar.sessions", "downloads", "estimate_fetch", "export", "fetch", "import_community", "install_mt5_bridge", "instruments.get", "instruments.search", "instruments.terms", "launch_source", "read_coverage", "read_crypto_aggregate_series", "read_crypto_derivatives_aggregate", "read_data", "read_derived_catalog", "read_event_body", "read_events", "read_footprint", "read_option_chain", "read_quotes", "read_research", "read_screen", "read_series", "read_source", "read_watchlist", "scan_import", "screen", "write_data", "write_screen", "write_source", "write_watchlist"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["export", "fetch", "write_data", "write_source"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

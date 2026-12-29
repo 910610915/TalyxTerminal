@@ -9,6 +9,7 @@ import type { FutureBars } from "../engine/timeMap";
 import {
   bucketEventsToBars,
   EventMarksPrimitive,
+  isEquityEventsAssetClass,
   isMacroEventsEnabled,
   type ChartEventItem,
   type EventBadgeHit,
@@ -38,6 +39,7 @@ export function computeEventQueryWindow(
   nowMs = Date.now(),
   cutoffMs: number | null = null,
   hasMoreAfter = false,
+  isImported = false,
 ): EventQueryWindow {
   const daily = isDailyOrLonger(timeframe);
   const firstMs = bars?.time[0];
@@ -52,9 +54,9 @@ export function computeEventQueryWindow(
       : start;
     return { daily, start, macroStart, end };
   }
-  if (hasMoreAfter && lastMs !== undefined) {
-    // Historical sliding window: cap event query end at the active window end so the 5,000-item
-    // pagination quota is not wasted on recent years outside the viewed period.
+  if ((hasMoreAfter || isImported) && lastMs !== undefined) {
+    // Historical sliding window or imported offline dataset: cap event query end at the dataset's
+    // last bar so recent-year macro events never bleed onto historical charts.
     const end = new Date(lastMs + 86_400_000).toISOString().slice(0, 10);
     const macroStart = daily
       ? new Date((lastStart ?? lastMs) - 86_400_000).toISOString().slice(0, 10)
@@ -179,11 +181,12 @@ export class BindingEventsManager {
     const bars = entry?.feed.bars;
     const cutoffMs = effectiveCutoff(entry);
     const { daily, start, macroStart, end } = computeEventQueryWindow(
-      bars, document.series.timeframe ?? "1d", Date.now(), cutoffMs, Boolean(entry?.feed.hasMoreAfter),
+      bars, document.series.timeframe ?? "1d", Date.now(), cutoffMs, Boolean(entry?.feed.hasMoreAfter), Boolean(document.series.importId),
     );
     const evCfg = document.display.events;
-    const wantCorp = evCfg?.corporate !== false;
-    const wantEarn = evCfg?.earnings !== false;
+    const isEquity = isEquityEventsAssetClass(document.instrument.assetClass);
+    const wantCorp = isEquity && evCfg?.corporate !== false;
+    const wantEarn = isEquity && evCfg?.earnings !== false;
     const wantMacro = isMacroEventsEnabled(evCfg, document.instrument.assetClass);
     const uiLang = language();
     const key = JSON.stringify([document.instrument.instrumentId, uiLang, daily, start, macroStart, end, wantCorp, wantEarn, wantMacro]);

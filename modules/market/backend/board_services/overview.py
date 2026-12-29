@@ -47,9 +47,24 @@ class BoardOverviewService:
         live_tc, live_tc_min, live_tw_mis, cg_bundle = await self._refresh_overview_sources(
             market, bench_defs, crypto_venue, crypto_mtype, force=force
         )
+        perp_all_data: dict[str, Any] | None = None
+        if market == "crypto" and crypto_venue == "all" and crypto_mtype == "swap":
+            # _refresh_overview_sources already refreshed perp:all when force=True; avoid double full-exchange fetch!
+            perp_all_data = await b._crypto.perp_all_overview(force=False)
+        elif market == "crypto" and crypto_mtype == "swap" and crypto_venue != "all":
+            await b._crypto.refresh_active_ls_ratios(crypto_venue, wait=False, force=False)
         return await in_worker(
             self._build_overview_payload,
-            market, workspace_id, bench_defs, live_tc, live_tc_min, live_tw_mis, cg_bundle, crypto_venue, crypto_mtype,
+            market,
+            workspace_id,
+            bench_defs,
+            live_tc,
+            live_tc_min,
+            live_tw_mis,
+            cg_bundle,
+            crypto_venue,
+            crypto_mtype,
+            perp_all_data,
         )
 
     async def _refresh_overview_sources(
@@ -126,8 +141,10 @@ class BoardOverviewService:
                 mis_idx = len(tasks)
                 tasks.append(b._tw.fetch_mis_quotes_safe(tw_syms))
             res = await asyncio.gather(*tasks, return_exceptions=True)
-            if mis_idx is not None and isinstance(res[mis_idx], dict):
-                live_tw_mis = res[mis_idx]
+            if mis_idx is not None:
+                mis_val = res[mis_idx]
+                if isinstance(mis_val, dict):
+                    live_tw_mis = mis_val
         elif market == "crypto":
             spark_pairs = [(s.partition(":")[0], s.partition(":")[2]) for x in bench_defs if ":" in str(x.get("symbol") or "") for s in (str(x["symbol"]),)]
             await asyncio.gather(
@@ -162,18 +179,28 @@ class BoardOverviewService:
         cg_bundle: dict[str, Any],
         crypto_venue: str,
         crypto_mtype: str,
+        perp_all_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         b = self.board
         benchmarks = self._build_benchmarks(
             market, bench_defs, live_tc, live_tc_min, live_tw_mis, crypto_venue, crypto_mtype
         )
-        items, mover_pool, map_groups, cap_map_groups, pcts, total_to = self._build_market_items(
+        items, mover_pool, map_groups, cap_map_groups, oi_map_groups, pcts, total_to = self._build_market_items(
             market, bench_defs, cg_bundle, crypto_venue, crypto_mtype
         )
         breadth = compute_breadth_buckets(pcts, ten_pct_limits=(market in ("a-shares", "tw")))
         breadth["turnover"] = total_to if (total_to is not None and total_to > 0) else None
-        extra, errors = self._build_market_extra(market, items, cap_map_groups, cg_bundle, crypto_venue, crypto_mtype)
-        available_lists = self._build_available_lists(market, workspace_id)
+        extra, errors = self._build_market_extra(
+            market,
+            items,
+            cap_map_groups,
+            oi_map_groups,
+            cg_bundle,
+            crypto_venue,
+            crypto_mtype,
+            perp_all_data=perp_all_data,
+        )
+        available_lists = self._build_available_lists(market, workspace_id, crypto_mtype=crypto_mtype)
 
         with_px = [it for it in mover_pool if it.get("last") is not None]
         gainers = sorted([x for x in with_px if (x.get("pct") or 0.0) > 0], key=lambda x: -(x.get("pct") or -9999))[:12]
@@ -342,13 +369,21 @@ class BoardOverviewService:
         cg_bundle: dict[str, Any],
         crypto_venue: str,
         crypto_mtype: str,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[float], float | None]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[float],
+        float | None,
+    ]:
         b = self.board
         if market == "hk" and b._hk_snapshot["rows"]:
             items = b._hk_snapshot["rows"]
             mover_pool = filter_liquid_hk_movers(items) or items
             pcts = [r["pct"] for r in items if r.get("pct") is not None]
-            return items, mover_pool, b._hk_snapshot["mapGroups"], [], pcts, sum(r.get("turnover") or 0.0 for r in items)
+            return items, mover_pool, b._hk_snapshot["mapGroups"], [], [], pcts, sum(r.get("turnover") or 0.0 for r in items)
         if market == "tw" and b._tw_snapshot["rows"]:
             items = b._tw_snapshot["rows"]
             mover_pool = filter_liquid_tw_movers(items) or items
@@ -360,18 +395,22 @@ class BoardOverviewService:
                 {**g, "name": t(g["name"]) if g.get("name") else g.get("name")}
                 for g in b._tw_snapshot["mapGroups"]
             ]
-            return items, mover_pool, map_groups, [], pcts, total_to
+            return items, mover_pool, map_groups, [], [], pcts, total_to
         if market == "a-shares" and b._cn_csi300_snapshot:
             items = [{**r, "instrumentId": r.get("instrumentId") or b.market.identity.find_code("CN", r["code"])} for r in b._cn_csi300_snapshot]
             map_groups = _build_map_groups(items, weight_key="turnover", market=market, is_crypto=False)
             breadth_src = b._cn_all_snapshot or items
             pcts = [r["pct"] for r in breadth_src if r.get("pct") is not None]
-            return items, items, map_groups, [], pcts, sum(r.get("turnover") or 0.0 for r in breadth_src)
+            return items, items, map_groups, [], [], pcts, sum(r.get("turnover") or 0.0 for r in breadth_src)
         if market == "us" and (b._us_all_snapshot or b._us_top_snapshot):
-            return self._build_us_live_items()
+            us_items, us_pool, us_map, us_cap, us_pcts, us_to = self._build_us_live_items()
+            return us_items, us_pool, us_map, us_cap, [], us_pcts, us_to
         if market == "crypto" and b._crypto_snapshots.get((crypto_venue, crypto_mtype)):
             return self._build_crypto_live_items(cg_bundle, crypto_venue, crypto_mtype)
-        return self._build_local_fallback_items(market, bench_defs, cg_bundle, crypto_venue, crypto_mtype)
+        fb_items, fb_pool, fb_map, fb_cap, fb_pcts, fb_to = self._build_local_fallback_items(
+            market, bench_defs, cg_bundle, crypto_venue, crypto_mtype
+        )
+        return fb_items, fb_pool, fb_map, fb_cap, [], fb_pcts, fb_to
 
     def _build_us_live_items(
         self,
@@ -405,26 +444,43 @@ class BoardOverviewService:
 
     def _build_crypto_live_items(
         self, cg_bundle: dict[str, Any], crypto_venue: str, crypto_mtype: str
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[float], float | None]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[float],
+        float | None,
+    ]:
         b = self.board
         cg_by_sym = cg_bundle["bySymbol"]
         us_tickers = b._known_us_tickers()
+        min_to = 0.0 if (crypto_venue == "all" and crypto_mtype == "swap") else None
         enriched: list[dict[str, Any]] = []
         for row_c in b._crypto_snapshots[(crypto_venue, crypto_mtype)]:
             base = str(row_c.get("base") or "").upper()
             cg_coin = cg_by_sym.get(base)
-            mcap = cg_coin.get("marketCap") if cg_coin else None
+            mcap = row_c.get("marketCap") if row_c.get("marketCap") is not None else (cg_coin.get("marketCap") if cg_coin else None)
             enriched.append({
                 **row_c,
                 "cap": mcap if (mcap and mcap > 0) else None,
                 "marketCap": mcap,
-                "fdv": cg_coin.get("fdv") if cg_coin else None,
+                "fdv": row_c.get("fdv") if row_c.get("fdv") is not None else (cg_coin.get("fdv") if cg_coin else None),
             })
-        cleaned = clean_crypto_rows(enriched, known_us_tickers=us_tickers)
-        map_groups = build_crypto_map_groups(cleaned, weight_key="turnover", known_us_tickers=us_tickers)
-        cap_map_groups = build_crypto_map_groups(cleaned, weight_key="cap", known_us_tickers=us_tickers)
+        clean_kwargs: dict[str, Any] = {"known_us_tickers": us_tickers}
+        if min_to is not None:
+            clean_kwargs["min_turnover"] = min_to
+        cleaned = clean_crypto_rows(enriched, **clean_kwargs)
+        map_groups = build_crypto_map_groups(cleaned, weight_key="turnover", **clean_kwargs)
+        cap_map_groups = build_crypto_map_groups(cleaned, weight_key="cap", **clean_kwargs)
+        oi_map_groups = (
+            build_crypto_map_groups(cleaned, weight_key="oi", **clean_kwargs)
+            if crypto_mtype == "swap"
+            else []
+        )
         pcts = [r["pct"] for r in cleaned if r.get("pct") is not None]
-        return cleaned, cleaned, map_groups, cap_map_groups, pcts, sum(r.get("turnover") or 0.0 for r in cleaned)
+        return cleaned, cleaned, map_groups, cap_map_groups, oi_map_groups, pcts, sum(r.get("turnover") or 0.0 for r in cleaned)
 
     def _build_local_fallback_items(
         self,
@@ -546,23 +602,35 @@ class BoardOverviewService:
                 f8 = round(rate * (8.0 / max(iv, 1.0)) * 100.0, 4)
                 it["funding8h"] = f8
                 it["fundingAnnual"] = round(f8 * 3.0 * 365.0, 2)
-        oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", None), None, 1)
-        if oi_cols:
+        best_t = -1
+        best_oi: float | None = None
+        for tf in ("5m", "1h", "1d", None):
+            oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", tf), None, 1)
+            if not oi_cols or not len(oi_cols.get("time", ())):
+                continue
+            ts_cur = int(oi_cols["time"][-1])
+            if ts_cur < best_t:
+                continue
             vq, vv = oi_cols.get("valueQuote"), oi_cols.get("value")
             if vq is not None and len(vq) and np.isfinite(vq[-1]) and float(vq[-1]) > 0:
-                it["oi"] = float(vq[-1])
+                best_t, best_oi = ts_cur, float(vq[-1])
             elif vv is not None and len(vv) and np.isfinite(vv[-1]):
                 raw_oi = float(vv[-1])
-                it["oi"] = raw_oi * it["last"] if (it.get("last") and it["last"] > 0) else raw_oi
+                best_t, best_oi = ts_cur, (raw_oi * it["last"] if (it.get("last") and it["last"] > 0) else raw_oi)
+        if best_oi is not None:
+            it["oi"] = best_oi
 
     def _build_market_extra(
         self,
         market: str,
         items: list[dict[str, Any]],
         cap_map_groups: list[dict[str, Any]],
+        oi_map_groups: list[dict[str, Any]],
         cg_bundle: dict[str, Any],
         crypto_venue: str,
         crypto_mtype: str,
+        *,
+        perp_all_data: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, str]]:
         b = self.board
         extra: dict[str, Any] = {}
@@ -600,21 +668,32 @@ class BoardOverviewService:
                     errors[k_err] = msg
         elif market == "crypto":
             extra["scopes"] = b._crypto_scopes()
-            extra["activeScope"] = f"{'perp' if crypto_mtype == 'swap' else 'spot'}:{crypto_venue}"
+            extra["activeScope"] = "perp:all" if (crypto_venue == "all" and crypto_mtype == "swap") else f"{'perp' if crypto_mtype == 'swap' else 'spot'}:{crypto_venue}"
             extra["capMapGroups"] = cap_map_groups
+            if oi_map_groups:
+                extra["oiMapGroups"] = oi_map_groups
             extra["categories"] = cg_bundle["categories"]
             extra["globalStats"] = cg_bundle["global"]
             extra["attribution"] = cg_bundle["attribution"]
             extra["funding"] = sorted([it for it in items if it.get("funding8h") is not None], key=lambda x: -(x.get("funding8h") or -9999.0))[:12]
             extra["openInterest"] = sorted([it for it in items if x_val(it.get("oi")) > 0], key=lambda x: -(x.get("oi") or 0.0))[:12]
             extra["news"] = b._crypto_news_rows(limit=8)
+            if crypto_venue == "all" and crypto_mtype == "swap" and perp_all_data is not None:
+                extra["aggregateRows"] = perp_all_data.get("rows") or []
+                extra["aggregateLists"] = perp_all_data.get("lists") or {}
+                extra["collisions"] = perp_all_data.get("collisions") or []
+                extra["oiCoverage"] = perp_all_data.get("oiCoverage") or {}
+            elif crypto_mtype == "swap" and crypto_venue != "all":
+                extra["lsRatios"] = b._crypto.active_ls_ratio_leaderboard(crypto_venue, limit=12)
             if (msg_cr := b._localized_error(f"crypto:{crypto_venue}:{crypto_mtype}")):
                 errors["crypto"] = msg_cr
             if (msg_cg := b._localized_error("coingecko")):
                 errors["coingecko"] = msg_cg
         return extra, errors
 
-    def _build_available_lists(self, market: str, workspace_id: str | None) -> list[dict[str, Any]]:
+    def _build_available_lists(
+        self, market: str, workspace_id: str | None, *, crypto_mtype: str = "spot"
+    ) -> list[dict[str, Any]]:
         b = self.board
         mkt_tag = (
             "CN" if market == "a-shares"
@@ -623,7 +702,17 @@ class BoardOverviewService:
             else "TW" if market == "tw"
             else "crypto"
         )
-        presets = [{"id": p["id"], "name": t(p["name"]), "section": t("Lists")} for p in OFFICIAL_PRESETS if p["market"] == mkt_tag]
+        presets: list[dict[str, Any]] = []
+        for p in OFFICIAL_PRESETS:
+            if p["market"] != mkt_tag:
+                continue
+            if mkt_tag == "crypto":
+                preset_mtype = str((p.get("scope") or {}).get("marketType") or "").lower()
+                if crypto_mtype == "spot" and preset_mtype in ("swap", "perpetual", "perp"):
+                    continue
+                if crypto_mtype == "swap" and preset_mtype == "spot":
+                    continue
+            presets.append({"id": p["id"], "name": t(p["name"]), "section": t("Lists")})
         user_screens = [{"id": sc["id"], "name": sc["name"], "section": t("My screens")} for sc in (b.market.screens.all(workspace_id) if workspace_id else [])]
         user_watchlists = [{"id": wl["id"], "name": wl["name"], "section": t("My watchlists")} for wl in b.market.watchlists.all()]
         return [*presets, *user_screens, *user_watchlists]

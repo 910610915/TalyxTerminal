@@ -43,6 +43,80 @@ function usePortalTarget(): HTMLElement | undefined {
   return useOverlayContainer() ?? undefined;
 }
 
+const SCROLLABLE_OVERFLOW = new Set(["auto", "scroll", "overlay"]);
+
+function canPopupScrollInDirection(container: HTMLElement, target: EventTarget | null, deltaX: number, deltaY: number): boolean {
+  const vertical = Math.abs(deltaY) >= Math.abs(deltaX);
+  const delta = vertical ? deltaY : deltaX;
+  if (delta === 0) return false;
+  let current: HTMLElement | null = target instanceof HTMLElement
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : container;
+  while (current) {
+    const style = window.getComputedStyle(current);
+    const overflow = vertical ? style.overflowY : style.overflowX;
+    if (SCROLLABLE_OVERFLOW.has(overflow)) {
+      if (vertical) {
+        if (delta > 0 && current.scrollTop + current.clientHeight < current.scrollHeight - 0.5) return true;
+        if (delta < 0 && current.scrollTop > 0.5) return true;
+      } else {
+        if (delta > 0 && current.scrollLeft + current.clientWidth < current.scrollWidth - 0.5) return true;
+        if (delta < 0 && current.scrollLeft > 0.5) return true;
+      }
+    }
+    if (current === container) break;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+/** Allow scrollable portalled popovers/menus to scroll natively while a modal TxDialog/TxSheet is open.
+    Radix Dialog scopes react-remove-scroll to DialogContent only, cancelling wheel/touchmove on portalled siblings
+    at document unless propagation stops here when the popup itself can scroll in that direction. */
+function usePopupScrollInsideModal<T extends HTMLElement>(externalRef?: { current: T | null }) {
+  const cleanupRef = useRef<(() => void) | null>(null);
+  return useCallback((node: T | null) => {
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+    if (externalRef) externalRef.current = node;
+    if (!node) return;
+    let lastTouchX = 0;
+    let lastTouchY = 0;
+    const onWheel = (event: WheelEvent) => {
+      if (canPopupScrollInDirection(node, event.target, event.deltaX, event.deltaY)) {
+        event.stopPropagation();
+      }
+    };
+    const onTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      lastTouchX = touch.clientX;
+      lastTouchY = touch.clientY;
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      const dx = lastTouchX - touch.clientX;
+      const dy = lastTouchY - touch.clientY;
+      lastTouchX = touch.clientX;
+      lastTouchY = touch.clientY;
+      if (canPopupScrollInDirection(node, event.target, dx, dy)) {
+        event.stopPropagation();
+      }
+    };
+    node.addEventListener("wheel", onWheel, { passive: true });
+    node.addEventListener("touchstart", onTouchStart, { passive: true });
+    node.addEventListener("touchmove", onTouchMove, { passive: true });
+    cleanupRef.current = () => {
+      node.removeEventListener("wheel", onWheel);
+      node.removeEventListener("touchstart", onTouchStart);
+      node.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [externalRef]);
+}
+
 /* ── Buttons ─────────────────────────────────────────────────── */
 
 /** Sizes for a container and everything in it: compact for toolbars and dense tables,
@@ -253,6 +327,7 @@ const floatGap = () => gap ??= parseFloat(tokenValue("--tx-space-1-half"));
 export function TxColorInput({ value, onValueChange, "aria-label": label, disabled, size = "sm", className }: TxColorInputProps) {
   const container = usePortalTarget();
   const content = useRef<HTMLDivElement>(null);
+  const contentRef = usePopupScrollInsideModal(content);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(value);
   const valid = /^#(?:[a-fA-F\d]{3}|[a-fA-F\d]{4}|[a-fA-F\d]{6}|[a-fA-F\d]{8})$/.test(draft);
@@ -261,7 +336,7 @@ export function TxColorInput({ value, onValueChange, "aria-label": label, disabl
     <PopoverPrimitive.Trigger asChild><TxButton disabled={disabled} size={size} className={join("tx-color-trigger", className)} aria-label={label} title={`${label}: ${value}`}>
       <span className="tx-color-swatch" style={{ "--tx-user-color": value } as CSSProperties} /><TxIcon name="chevron" />
     </TxButton></PopoverPrimitive.Trigger>
-    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content ref={content} className="tx-root tx-color-picker tx-glass" align="start" sideOffset={4} aria-label={label}
+    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content ref={contentRef} className="tx-root tx-color-picker tx-glass" align="start" sideOffset={4} aria-label={label}
       onOpenAutoFocus={event => { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>("button[aria-pressed='true'],button")?.focus(); }}>
       <div className="tx-color-palette" role="group" aria-label={t("{label} palette", { label })}>{colorPalette.map(color => <TxButton key={color} aria-label={t("Choose {color}", { color })} aria-pressed={value.toUpperCase() === color} className="tx-color-choice" title={color}
         onClick={() => { onValueChange(color); setDraft(color); }}><span className="tx-color-swatch" style={{ "--tx-user-color": color } as CSSProperties} /></TxButton>)}</div>
@@ -305,12 +380,13 @@ export interface TxPopoverProps {
 /** An interactive picker, including search and per-choice actions. Radix owns dismissal and portal placement. */
 export function TxPopover({ open, onOpenChange, trigger, anchor, children, label, side = "bottom", align = "start", className, size, flush = false }: TxPopoverProps) {
   const container = usePortalTarget();
-  const focus = useDialogFocus();
+  const { ref: focusRef, ...focusProps } = useDialogFocus();
+  const contentRef = usePopupScrollInsideModal(focusRef);
   return <PopoverPrimitive.Root open={open} onOpenChange={onOpenChange}>
     {anchor ? <PopoverPrimitive.Anchor virtualRef={{ current: anchor }} /> : <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>}
-    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content {...focus} className={join("tx-root tx-popover tx-glass", className)}
+    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content {...focusProps} ref={contentRef} className={join("tx-root tx-popover tx-glass", className)}
       aria-label={label} data-size={size} data-flush={flush ? "" : undefined} side={side} align={align} sideOffset={4} collisionPadding={8} tabIndex={-1}
-      onCloseAutoFocus={event => { if (anchor) { event.preventDefault(); anchor.focus(); } else focus.onCloseAutoFocus?.(event); }}>{children}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
+      onCloseAutoFocus={event => { if (anchor) { event.preventDefault(); anchor.focus(); } else focusProps.onCloseAutoFocus?.(event); }}>{children}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
 }
 
@@ -643,6 +719,7 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
 }) {
   const container = usePortalTarget();
   const content = useRef<HTMLDivElement>(null);
+  const contentRef = usePopupScrollInsideModal(content);
   const opener = useRef<HTMLButtonElement>(null);
   const openedByKeyboard = useRef(false);
   const [open, setOpen] = useState(false);
@@ -674,7 +751,7 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
       onClick={event => { if (open && !pinned.current) { event.preventDefault(); pinned.current = true; } }}
       onKeyDown={event => { if (["Enter", " ", "ArrowDown", "ArrowUp"].includes(event.key)) { cancelClose(); openedByKeyboard.current = true; pinned.current = true; if (event.key.startsWith("Arrow")) { event.preventDefault(); setOpen(true); if (open) menuRows(content.current)[event.key === "ArrowUp" ? menuRows(content.current).length - 1 : 0]?.focus(); } } }}
     >{trigger}</PopoverPrimitive.Trigger>
-    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content ref={content} role="menu" className="tx-root tx-menu tx-glass" align={align} aria-label={label}
+    <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content ref={contentRef} role="menu" className="tx-root tx-menu tx-glass" align={align} aria-label={label}
       sideOffset={floatGap()} onPointerEnter={cancelClose} onPointerLeave={closeLater}
       onOpenAutoFocus={event => { event.preventDefault(); if (openedByKeyboard.current) menuRows(content.current)[0]?.focus(); }}
       onCloseAutoFocus={event => { if (!pinned.current && !openedByKeyboard.current) event.preventDefault(); }}
@@ -699,7 +776,7 @@ export function TxMenu({ label, trigger, items, align = "start", preview = false
     >{trigger}</DropdownMenuPrimitive.Trigger>
     <DropdownMenuPrimitive.Portal container={container}>
       <DropdownMenuPrimitive.Content
-        ref={content} className="tx-root tx-menu tx-glass" align={align} sideOffset={floatGap()} aria-label={label} aria-labelledby={undefined}
+        ref={contentRef} className="tx-root tx-menu tx-glass" align={align} sideOffset={floatGap()} aria-label={label} aria-labelledby={undefined}
         onPointerEnter={cancelClose}
         onPointerLeave={closeLater}
         onPointerMove={() => { openedByKeyboard.current = false; }}
@@ -772,6 +849,7 @@ export function TxContextMenu({ open, onOpenChange, point, label, items }: TxCon
     ?? globalThis.document?.body;
   const anchor = useRef<HTMLSpanElement | null>(null);
   const content = useRef<HTMLDivElement>(null);
+  const contentRef = usePopupScrollInsideModal(content);
   const opener = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
   if (open && !wasOpen.current) {
@@ -788,7 +866,7 @@ export function TxContextMenu({ open, onOpenChange, point, label, items }: TxCon
     <MenuCatcher open={open} container={container} />
     {anchorTarget ? createPortal(trigger, anchorTarget) : trigger}
     <DropdownMenuPrimitive.Portal container={container}>
-      <DropdownMenuPrimitive.Content ref={content} className="tx-root tx-menu tx-glass"
+      <DropdownMenuPrimitive.Content ref={contentRef} className="tx-root tx-menu tx-glass"
         aria-label={label} aria-labelledby={undefined} align="start" sideOffset={0}
         onFocus={event => {
           // Keep focus on the menu container on open and when Radix's

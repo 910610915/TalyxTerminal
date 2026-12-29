@@ -27,6 +27,25 @@
     "invalid_input"
    ]
   },
+  "check_community_conflict": {
+   "description": "Check whether importing a community indicator conflicts with an existing local user indicator or unsaved edits.",
+   "effects": [
+    "read"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityCheckConflictInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityCheckConflictOutput"
+   },
+   "errors": [
+    "invalid_input"
+   ]
+  },
   "export_chart": {
    "description": "Export all closed bars and computed indicator columns of the open chart window to CSV, JSON or Parquet.\nReturns filename, mediaType, rows and file {path, sha256, bytes}. Chart keeps the file for 24 hours.",
    "effects": [
@@ -48,6 +67,26 @@
    "errors": [
     "not_found",
     "unavailable"
+   ]
+  },
+  "import_community": {
+   "description": "Import a verified community indicator into the local My indicators directory without executing smoke runs.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityImportOutput"
+   },
+   "errors": [
+    "invalid_input",
+    "conflict"
    ]
   },
   "manage_panel": {
@@ -2451,6 +2490,310 @@
    "minLength": 1,
    "title": "ColumnName",
    "type": "string"
+  },
+  "CommunityCheckConflictInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "category": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Category",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "payload": {
+     "additionalProperties": true,
+     "title": "Payload",
+     "type": "object"
+    },
+    "files": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "title": "Files",
+     "type": "object"
+    }
+   },
+   "required": [
+    "itemId",
+    "category",
+    "title"
+   ],
+   "title": "CommunityCheckConflictInput",
+   "type": "object"
+  },
+  "CommunityCheckConflictOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "hasConflict": {
+     "title": "Hasconflict",
+     "type": "boolean"
+    },
+    "existingName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Existingname"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Message"
+    }
+   },
+   "required": [
+    "hasConflict"
+   ],
+   "title": "CommunityCheckConflictOutput",
+   "type": "object"
+  },
+  "CommunityConflictInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "existingName": {
+     "title": "Existingname",
+     "type": "string"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "existingName",
+    "message"
+   ],
+   "title": "CommunityConflictInfo",
+   "type": "object"
+  },
+  "CommunityImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "category": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Category",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "payload": {
+     "additionalProperties": true,
+     "title": "Payload",
+     "type": "object"
+    },
+    "files": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "title": "Files",
+     "type": "object"
+    },
+    "extraPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Extrapackages",
+     "type": "array"
+    },
+    "conflictResolution": {
+     "default": "ask",
+     "enum": [
+      "ask",
+      "overwrite",
+      "copy"
+     ],
+     "title": "Conflictresolution",
+     "type": "string"
+    },
+    "openInWorkspace": {
+     "default": false,
+     "title": "Openinworkspace",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "itemId",
+    "category",
+    "title"
+   ],
+   "title": "CommunityImportInput",
+   "type": "object"
+  },
+  "CommunityImportOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "imported",
+      "conflict"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "conflict": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityConflictInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "importedName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Importedname"
+    },
+    "openTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "missingPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Missingpackages",
+     "type": "array"
+    },
+    "notice": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityNoticeInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "status"
+   ],
+   "title": "CommunityImportOutput",
+   "type": "object"
+  },
+  "CommunityNoticeInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "actionLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Actionlabel"
+    },
+    "actionTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "title": "CommunityNoticeInfo",
+   "type": "object"
+  },
+  "CommunityPanelTarget": {
+   "additionalProperties": false,
+   "properties": {
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "panelType": {
+     "title": "Paneltype",
+     "type": "string"
+    },
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "module",
+    "panelType",
+    "objectId"
+   ],
+   "title": "CommunityPanelTarget",
+   "type": "object"
   },
   "ComparisonId": {
    "minLength": 1,

@@ -6,14 +6,14 @@ import { t } from "../i18n";
 import type { DataSettings, FilingDateMode, RawFinancialSpec } from "../objects";
 import { TxParamRow } from "../ui";
 import { PropertyInput, PropertySelect } from "./PropertyField";
+import { isEquityUniverse } from "./universeMarkets";
+
+export { isEquityUniverse };
 
 const RAW_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_RAW_FINANCIALS = 20;
 const formatRawFieldToken = (alias: string, context: "signal" | "strategy" = "signal") =>
   context === "strategy" ? `ctx.fundamentals.raw(symbol, "${alias}")` : "$raw_fin." + alias;
-const EQUITY_MARKETS = new Set(["CN", "US", "HK", "TW"]);
-const NON_EQUITY_ASSET_CLASSES = new Set(["crypto", "fx", "forex", "metal", "precious_metal", "cfd", "future", "option", "index", "rate", "rates"]);
-const NON_EQUITY_VENUES = new Set(["FX", "MT5", "BINANCE", "OKX", "BYBIT", "COINBASE", "KRAKEN", "BITGET", "GATE", "HUOBI", "HTX", "KUCOIN", "DERIBIT", "CRYPTO"]);
 
 export function formatSourceDisplayName(sourceId: string): string {
   const raw = String(sourceId ?? "").trim();
@@ -22,10 +22,27 @@ export function formatSourceDisplayName(sourceId: string): string {
   return raw;
 }
 
-export function filingDateTooltip(): string {
+export function filingDateTooltip(markets?: readonly string[]): string {
+  const norm = new Set((markets ?? []).map(m => String(m ?? "").trim().toUpperCase()).filter(Boolean));
+  if (norm.size === 1 && norm.has("CN")) {
+    return t(
+      "Actual filing date only enforces real announcement timestamps. Statutory deadline mode fills missing announcement dates with China A-share statutory deadlines (Q1 Apr 30, H1 Aug 31, Q3 Oct 31, FY Apr 30), may reflect post-filing restatements, and excludes delisted stocks.",
+    );
+  }
   return t(
-    "Actual filing date only enforces real announcement timestamps. Statutory deadline mode fills missing announcement dates with statutory reporting deadlines (CN: Q1 Apr 30, H1 Aug 31, Q3 Oct 31, FY Apr 30), may reflect post-filing restatements, and excludes delisted stocks.",
+    "Actual filing date only enforces real announcement timestamps. Statutory deadline mode fills missing announcement dates with each market's statutory reporting deadline, may reflect post-filing restatements, and excludes delisted stocks.",
   );
+}
+
+export function rawMetricPlaceholder(markets?: readonly string[]): string {
+  const norm = new Set((markets ?? []).map(m => String(m ?? "").trim().toUpperCase()).filter(Boolean));
+  if (norm.size === 1 && norm.has("US")) {
+    return t("Market metric (e.g. raw:sec:us-gaap:DeferredRevenue)");
+  }
+  if (norm.size === 1 && norm.has("CN")) {
+    return t("Market metric (e.g. raw:cn:net_profit)");
+  }
+  return t("Market raw financial metric name (e.g. raw:...)");
 }
 
 export interface FundamentalsNotice {
@@ -43,44 +60,6 @@ export interface FundamentalsMeta {
   missingReportingFx?: string[];
   rawAliases?: string[];
   footnotes?: string[];
-}
-
-/** Return true only when the universe can contain equities (hidden on pure crypto / FX / CFD universes). */
-export function isEquityUniverse(data: DataSettings | undefined, markets?: string[]): boolean {
-  if (Array.isArray(markets) && markets.length > 0) {
-    return markets.some(m => EQUITY_MARKETS.has(String(m).toUpperCase()));
-  }
-  if (!data) return false;
-  if (data.index || data.list || data.listId) return true;
-  const scope = data.universe === "code" ? data.candidates : data;
-  if (!scope) return false;
-  if (scope.index || scope.list) return true;
-  const syms: readonly unknown[] = Array.isArray(scope.symbols) ? scope.symbols : [];
-  if (syms.length === 0) return false;
-  return syms.some(entry => {
-    if (typeof entry === "string") {
-      const upper = entry.trim().toUpperCase();
-      if (!upper) return false;
-      const prefix = upper.includes(":") ? upper.split(":", 1)[0] : "";
-      if (prefix && EQUITY_MARKETS.has(prefix)) return true;
-      if (prefix && (NON_EQUITY_VENUES.has(prefix) || prefix.startsWith("MT5"))) return false;
-      if (upper.includes("/") || upper.endsWith("=X") || upper.endsWith("=F") || upper.startsWith("^")) return false;
-      return true;
-    }
-    const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined;
-    const inst = (rec && typeof rec.instrument === "object" && rec.instrument !== null
-      ? rec.instrument
-      : rec) as Record<string, unknown> | undefined;
-    if (!inst) return false;
-    const ac = String(inst.assetClass ?? "").toLowerCase();
-    const mt = String(inst.marketType ?? "").toLowerCase();
-    const venue = String(inst.venueId ?? "").toUpperCase();
-    if (NON_EQUITY_ASSET_CLASSES.has(ac) || mt === "swap" || mt === "cfd" || mt === "future" || mt === "option") {
-      return false;
-    }
-    if (NON_EQUITY_VENUES.has(venue) || venue.startsWith("MT5")) return false;
-    return true;
-  });
 }
 
 /** Plain borderless `.fx-attn` single-line notice shown ONLY when statutory_lag financial data was actually consumed. */
@@ -182,10 +161,12 @@ export function FundamentalsControls({
   data,
   onDataChange,
   context = "signal",
+  markets,
 }: {
   data: DataSettings;
   onDataChange(patch: Partial<DataSettings>): void;
   context?: "signal" | "strategy";
+  markets?: readonly string[];
 }) {
   const [rawOpen, setRawOpen] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
@@ -194,7 +175,7 @@ export function FundamentalsControls({
 
   const filingMode: FilingDateMode = data.filingDateMode === "statutory_lag" ? "statutory_lag" : "strict";
   const rawList: RawFinancialSpec[] = Array.isArray(data.rawFinancials) ? data.rawFinancials : [];
-  const tooltip = filingDateTooltip();
+  const tooltip = filingDateTooltip(markets);
 
   const handleAddRaw = () => {
     const alias = aliasDraft.trim();
@@ -283,7 +264,7 @@ export function FundamentalsControls({
                 />
                 <PropertyInput
                   aria-label={t("Raw metric name")}
-                  placeholder={t("Market metric (e.g. raw:sec:us-gaap:DeferredRevenue)")}
+                  placeholder={rawMetricPlaceholder(markets)}
                   value={metricDraft}
                   onChange={event => { setMetricDraft(event.target.value); setRawError(null); }}
                 />

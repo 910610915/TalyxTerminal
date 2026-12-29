@@ -203,7 +203,17 @@ class OkxFiles:
                 row(other, "trades", [("1m", "P30D", 100)], live="realtime"),
                 row(swap, "funding_rate", [("8h", "P90D", 100, {"archives": [archive("month", SWAP_START, "P15D",
                                                                                      day_zone=ZONE)]})],
-                    live="realtime")]
+                    live="realtime"),
+                row({**scope, "marketTypes": ["swap", "future"]}, "liquidations", [("1m", "P7D", 100)],
+                    live="realtime", granularity="tick"),
+                row({**scope, "marketTypes": ["swap", "future"]}, "long_short_account_ratio",
+                    [("5m", "P5D", 100), ("1h", "P60D", 100), ("1d", "P1040D", 100)], live="delayed"),
+                row({**scope, "marketTypes": ["swap", "future"]}, "top_trader_account_ratio",
+                    [("5m", "P5D", 100), ("1h", "P60D", 100), ("1d", "P1040D", 100)], live="delayed"),
+                row({**scope, "marketTypes": ["swap", "future"]}, "top_trader_position_ratio",
+                    [("5m", "P5D", 100), ("1h", "P60D", 100), ("1d", "P1040D", 100)], live="delayed"),
+                row({**scope, "marketTypes": ["swap", "future"]}, "taker_volume",
+                    [("5m", "P5D", 100), ("1h", "P60D", 100), ("1d", "P1040D", 100)], live="delayed")]
 
     async def _history_1s(self, target, basis: str, start: int, end: int, file: tuple[str, int] | None) -> History:
         if file is None:

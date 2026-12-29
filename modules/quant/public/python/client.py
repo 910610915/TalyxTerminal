@@ -38,6 +38,10 @@ class QuantClient:
         """Freeze raw unadjusted OHLCV bars, real turnover, exact adjustment multipliers (mp/mv), and optional extras into the global read-only freeze layer. Returns a task id."""
         return await self.ctx.call("quant.freeze_research_bars", input, workspace=workspace)
 
+    async def import_community(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Import a verified community strategy, signal, or allocation into the active workspace. Returns the result."""
+        return await self.ctx.call("quant.import_community", input, workspace=workspace)
+
     async def install_packages(self, input: dict, *, workspace: str | None = None) -> Any:
         """Install extra Python 3.13 packages into an isolated ctx.environments overlay without modifying the host .venv. Returns a task id."""
         return await self.ctx.call("quant.install_packages", input, workspace=workspace)
@@ -61,6 +65,18 @@ class QuantClient:
     async def manage_run(self, input: dict, *, workspace: str | None = None) -> Any:
         """Cancel, annotate, apply, save a shock scenario or delete a run. For apply, send expectedVersion and expectedProjectDigest Returns the result."""
         return await self.ctx.call("quant.manage_run", input, workspace=workspace)
+
+    async def optional_packages_install(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Download, hash-verify, and install one optional tabular ML package (xgboost or catboost) into Quant's isolated ml-extras store. Returns a task id."""
+        return await self.ctx.call("quant.optional_packages.install", input, workspace=workspace)
+
+    async def optional_packages_status(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Read availability, version, download size, disk usage, and install progress of optional tabular ML packages (XGBoost and CatBoost). Returns the result."""
+        return await self.ctx.call("quant.optional_packages.status", input, workspace=workspace)
+
+    async def optional_packages_uninstall(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Remove an installed optional tabular ML package (xgboost or catboost) from Quant's isolated ml-extras store. Returns the result."""
+        return await self.ctx.call("quant.optional_packages.uninstall", input, workspace=workspace)
 
     async def preview_snapshot_import(self, input: dict, *, workspace: str | None = None) -> Any:
         """Preview a workspace-local CSV or Parquet signal/strategy-returns file with point-in-time symbol mapping and market session timing validation. Returns a task id."""

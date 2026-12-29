@@ -9,6 +9,8 @@ import {
 } from "./objects";
 import type { CapabilityOption } from "./shared/CapabilityOptionList";
 import { useProjection } from "./shared/projection";
+import { isEquityUniverse } from "./shared/FundamentalsControls";
+import { signalUniverseFlags } from "./shared/universeMarkets";
 import type { EventMode, IntrabarMode } from "./strategy/capabilities";
 import {
   alignRunUpdatesForCapabilities,
@@ -84,6 +86,7 @@ interface ChipProps extends EditorProps {
   defaultsError: string | null;
   boundary: HistoryBoundary | null;
   timeframeOptions?: CapabilityOption[] | null;
+  resolvedMarkets?: readonly string[];
   open: DataPanel | false;
   onOpenChange(open: DataPanel | false): void;
   onSave(data: DataSettings, runUpdates?: Record<string, unknown>): Promise<void>;
@@ -95,9 +98,29 @@ interface ChipProps extends EditorProps {
 
 export function DataSettingsChip(props: ChipProps) {
   const {
-    objectId, draft, ctx, api, kind, data, defaults, defaultsError, boundary, timeframeOptions,
+    objectId, draft, ctx, api, kind, data, defaults, defaultsError, boundary, timeframeOptions, resolvedMarkets,
     open, onOpenChange, onSave, alsoBuilt, strategyCapabilities, eventMode = "bars", intrabar = "ohlc", onEventMode,
   } = props;
+  const effectiveMarkets = (resolvedMarkets && resolvedMarkets.length > 0)
+    ? resolvedMarkets
+    : (strategyCapabilities?.markets && strategyCapabilities.markets.length > 0 ? strategyCapabilities.markets : undefined);
+  const candidatesRec = data.candidates as Record<string, unknown> | undefined;
+  const hasExplicitUniverse = Boolean(
+    (effectiveMarkets && effectiveMarkets.length > 0)
+    || data.symbols?.length
+    || data.index
+    || data.list
+    || data.listId
+    || data.candidates?.symbols?.length
+    || data.candidates?.index
+    || data.candidates?.list
+    || candidatesRec?.listId,
+  );
+  const showPriceAdjustment = kind !== "allocation"
+    && RESEARCH_KINDS.includes(kind)
+    && (!hasExplicitUniverse || isEquityUniverse(data, effectiveMarkets));
+  const universeFlags = signalUniverseFlags(data, effectiveMarkets);
+  const hasPerpUniverse = universeFlags.resolved && universeFlags.hasPerp;
   const { items: lists, error: listsError } = useResearchLists(ctx, api);
   const indexes = useIndexMaterials(ctx);
   const symbols = data.symbols ?? [];
@@ -191,7 +214,17 @@ export function DataSettingsChip(props: ChipProps) {
       return `${venues} · ${feePart}`;
     }
     if (defaults.market) {
-      return `${defaults.market} · ${defaults.account.currency}${defaults.timezone ? ` · ${defaults.timezone}` : ""}`;
+      const mLabel =
+        defaults.market === "CRYPTO_PERP" ? t("Crypto perpetual")
+          : defaults.market === "CRYPTO_SPOT" ? t("Crypto spot")
+          : defaults.market === "CN" ? t("China A")
+          : defaults.market === "US" ? t("US")
+          : defaults.market === "HK" ? t("Hong Kong")
+          : defaults.market === "TW" ? t("Taiwan")
+          : defaults.market === "FX" ? t("FX")
+          : defaults.market === "MT5_CFD" ? t("MT5 CFD")
+          : defaults.market;
+      return `${mLabel} · ${defaults.account.currency}${defaults.timezone ? ` · ${defaults.timezone}` : ""}`;
     }
     return "—";
   })();
@@ -241,9 +274,11 @@ export function DataSettingsChip(props: ChipProps) {
               data={data}
               ids={ids}
               isStrategy={isStrategy}
+              hasPerpUniverse={hasPerpUniverse}
               strategyCapabilities={strategyCapabilities}
               timeframeOptions={timeframeOptions}
               eventMode={eventMode}
+              intrabar={intrabar}
               busy={busy}
               hasEventModeHandler={Boolean(onEventMode)}
               intervalOptions={intervalOptions}
@@ -277,7 +312,7 @@ export function DataSettingsChip(props: ChipProps) {
           {fault}
         </div>
       </TxPopover>
-      {kind !== "allocation" && RESEARCH_KINDS.includes(kind) && (
+      {showPriceAdjustment && (
         <TxPopover
           flush
           open={open === "adjustment"}

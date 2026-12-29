@@ -129,6 +129,19 @@ export function Report<K extends string>({items, section, onSection, header, chi
   </div>;
 }
 
+export function LegacyCalcBar({ onRerun, rerunning }: { onRerun?(): void; rerunning?: boolean }) {
+  return (
+    <div className="qr-legacy-bar" role="status">
+      <span>{t("Earlier calculation version — methodology updated")}</span>
+      {onRerun && (
+        <TxButton size="sm" variant="quiet" disabled={rerunning} onClick={onRerun}>
+          {t("Re-run")}
+        </TxButton>
+      )}
+    </div>
+  );
+}
+
 export function ChapterBody<K extends string>({items, content}: {
   items: Chapter<K>[];
   content: Record<K, ReactNode>;

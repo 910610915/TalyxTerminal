@@ -7,12 +7,13 @@ Two installers come from one build (output/installer):
   dependencies it was built for, whose fingerprint (``dependencies``) it is named by, and replaces the program there.
 
 The dependencies are what the program runs on and does not change from version to version (``DEPENDENCIES``): the
-Python runtime and the environment uv installs from uv.lock (with what this build adds to it, such as uv itself and
-basedpyright's Node). Their
-fingerprint is taken from the files as built, so whatever changes in them changes it; the full installer writes it
-beside the program (``dependencies.json``) and the update package checks it before it changes anything
-(installer/setup.iss). host/updates.py chooses between the two by it.
+Python runtime, the environment uv installs from uv.lock (with uv itself), and the pinned official Electron runtime
+(``electron/``). Their fingerprint is taken from the files as built, so whatever changes in them changes it; the full
+installer writes it beside the program (``dependencies.json``) and the update package checks it before it changes
+anything (installer/setup.iss). host/updates.py chooses between the two by it.
 """
+
+from __future__ import annotations
 
 import fnmatch
 import hashlib
@@ -26,6 +27,7 @@ import tempfile
 import tomllib
 import urllib.request
 import zipfile
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
@@ -33,7 +35,30 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "output/installer"
 INNO_URL = "https://api.nuget.org/v3-flatcontainer/tools.innosetup/6.7.3/tools.innosetup.6.7.3.nupkg"
 INNO_HASH = "f780898e402ff80612cc8d9fcb8c6e02932bd1cb4c900ffdaa31f9341cfb49f4"
-WEBVIEW_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+ELECTRON_VERSION = "35.7.5"
+ELECTRON_ARCHIVE_NAME = f"electron-v{ELECTRON_VERSION}-win32-x64.zip"
+ELECTRON_URL = (
+    f"https://github.com/electron/electron/releases/download/v{ELECTRON_VERSION}/{ELECTRON_ARCHIVE_NAME}"
+)
+# Cross-checked against official Electron v35.7.5 SHASUMS256.txt.
+ELECTRON_HASH = "b87b2d6167845ece1d373eb37f5ce49868a07ec90203de44b6bd415d6c673c6d"
+# Static version-independent Electron app shim so TALYX version bumps keep electron/ and dependencies.json stable.
+ELECTRON_APP_SHIM: dict[str, bytes] = {
+    "package.json": (
+        json.dumps(
+            {
+                "name": "talyx",
+                "productName": "TALYX",
+                "version": "1.0.0",
+                "private": True,
+                "main": "index.cjs",
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8"),
+    "index.cjs": b'require("../../../desktop/dist/main.cjs");\n',
+}
 UV_WHEEL = (
     "https://files.pythonhosted.org/packages/2a/06/bda383b338dd21bcd74c9b4ba47301315573fdb5aba46fe40835f8299482/"
     "uv-0.12.21-py3-none-win_amd64.whl#sha256=8c7c3eb32d84c711906dedd09df7379cf4d9f5bb84b8e58a1244ca0a8a1209d4"
@@ -42,6 +67,7 @@ FULL = "TALYX-Setup-x64.exe"
 UPDATE = "TALYX-Update-x64-{}.exe"   # the first 16 digits of the dependencies' fingerprint (host/updates.py)
 # Tracked paths included in the installed program payload (Rust crate sources stay build-only).
 ARCHIVE_PATHS = (
+    "desktop",
     "host",
     "kernel",
     "modules",
@@ -60,7 +86,7 @@ ARCHIVE_PATHS = (
 )
 # The installed folders the update package leaves as they are. The project itself is installed into the environment
 # too (the talyx wheel, for its entry points): those entries are the program's (`PROJECT`).
-DEPENDENCIES = ("python", ".venv")
+DEPENDENCIES = ("python", ".venv", "electron")
 SITE = ".venv/Lib/site-packages"
 PROJECT = ("host", "talyx_sdk", "talyx-*.dist-info")
 # Written by the installers about the files, differing between two builds of the same dependencies and not read when
@@ -68,13 +94,25 @@ PROJECT = ("host", "talyx_sdk", "talyx-*.dist-info")
 # installed from (the build folder), and the environment's configuration (rewritten by the installer; the runtime's
 # version is in its files).
 UNREAD = ("*.dist-info/RECORD", "*.dist-info/uv_cache.json", "*.dist-info/direct_url.json", ".venv/pyvenv.cfg")
+_DESKTOP_RUNTIME_ENTRIES = frozenset({"dist", "assets"})
 
 
 def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
-def check_hash(path, expected):
+def system_node() -> str:
+    node = shutil.which("node")
+    if not node:
+        raise FileNotFoundError("Node.js ('node') was not found on PATH")
+    return node
+
+
+def npm_executable() -> str:
+    return shutil.which("npm.cmd") or shutil.which("npm") or "npm"
+
+
+def check_hash(path: Path, expected: str) -> None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
             raise ValueError(f"SHA-256 mismatch: {path}")
@@ -108,15 +146,156 @@ def dependencies(app: Path) -> dict:
     # Read side by side: freshly built files are slow to open the first time (the virus scanner reads each one).
     with ThreadPoolExecutor(8) as pool:
         for part in DEPENDENCIES:
-            files = sorted((PurePosixPath(path.relative_to(app).as_posix()) for path in (app / part).rglob("*") if path.is_file()), key=str)
+            files = sorted(
+                (PurePosixPath(path.relative_to(app).as_posix()) for path in (app / part).rglob("*") if path.is_file()),
+                key=str,
+            )
             files = [relative for relative in files if dependency(relative) and counted(relative)]
             digest = hashlib.sha256()
             for relative, found in zip(files, pool.map(file_hash, [app / relative for relative in files])):
                 digest.update(f"{relative}\0{found}\n".encode())
             parts[part] = digest.hexdigest()
-    python = subprocess.check_output([app / "python/python.exe", "-I", "-c", "import platform; print(platform.python_version())"],
-                                     text=True).strip()
-    return {"fingerprint": hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest(), "python": python, "parts": parts}
+    python = subprocess.check_output(
+        [app / "python/python.exe", "-I", "-c", "import platform; print(platform.python_version())"],
+        text=True,
+    ).strip()
+    return {
+        "fingerprint": hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest(),
+        "python": python,
+        "electron": ELECTRON_VERSION,
+        "parts": parts,
+    }
+
+
+def _electron_cache_candidates(cache_dirs: Sequence[Path]) -> list[Path]:
+    dirs: list[Path] = [Path(d) for d in cache_dirs]
+    for env_key in ("electron_config_cache", "ELECTRON_CACHE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            dirs.append(Path(raw))
+    dirs.append(ROOT / "output/electron-cache")
+    dirs.append(ROOT / "output/release-cache/electron")
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        direct = base / ELECTRON_ARCHIVE_NAME
+        if direct.is_file():
+            resolved = direct.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(resolved)
+        for child in sorted(base.iterdir()):
+            if not child.is_dir():
+                continue
+            nested = child / ELECTRON_ARCHIVE_NAME
+            if nested.is_file():
+                resolved = nested.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append(resolved)
+    return candidates
+
+
+def fetch_electron_zip(work: Path, *, cache_dirs: Sequence[Path] = ()) -> Path:
+    """Return a locally cached or freshly downloaded official Electron zip verified against ``ELECTRON_HASH``."""
+    for candidate in _electron_cache_candidates(cache_dirs):
+        if file_hash(candidate) == ELECTRON_HASH:
+            return candidate
+    dest = work / ELECTRON_ARCHIVE_NAME
+    part = dest.with_name(dest.name + ".part")
+    urllib.request.urlretrieve(ELECTRON_URL, part)
+    check_hash(part, ELECTRON_HASH)
+    part.replace(dest)
+    return dest
+
+
+def stage_electron(
+    app: Path,
+    work: Path,
+    *,
+    electron_zip: Path | None = None,
+    cache_dirs: Sequence[Path] = (),
+) -> Path:
+    """Extract the pinned official Electron runtime into ``app/electron`` with ``TALYX.exe`` and the 2-file shim."""
+    archive = electron_zip if electron_zip is not None else fetch_electron_zip(work, cache_dirs=cache_dirs)
+    check_hash(archive, ELECTRON_HASH)
+    electron_dir = app / "electron"
+    if electron_dir.exists():
+        shutil.rmtree(electron_dir)
+    electron_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(electron_dir)
+    raw_exe = electron_dir / "electron.exe"
+    target_exe = electron_dir / "TALYX.exe"
+    if not raw_exe.is_file():
+        raise FileNotFoundError(f"Expected electron.exe inside {archive}")
+    raw_exe.replace(target_exe)
+    (electron_dir / "resources" / "default_app.asar").unlink(missing_ok=True)
+    shim_dir = electron_dir / "resources" / "app"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    for rel_name, content in ELECTRON_APP_SHIM.items():
+        (shim_dir / rel_name).write_bytes(content)
+    return archive
+
+
+def _unlink_dir_or_junction(path: Path) -> None:
+    if not (path.exists() or path.is_symlink()):
+        return
+    if os.name == "nt" and path.is_junction():
+        os.rmdir(path)
+    elif path.is_symlink():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _link_dir(link_path: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        os.symlink(target, link_path, target_is_directory=True)
+
+
+def stage_desktop(
+    app: Path,
+    *,
+    node: str | Path | None = None,
+    prebuilt_node_modules: Path | None = None,
+) -> None:
+    """Compile ``desktop/dist/{main,preload}.cjs`` and strip build-only sources/node_modules from ``app/desktop``."""
+    desktop = app / "desktop"
+    node_cmd = str(node) if node is not None else system_node()
+    staged_nm = desktop / "node_modules"
+    _unlink_dir_or_junction(staged_nm)
+    linked_nm = False
+    try:
+        if prebuilt_node_modules is not None and prebuilt_node_modules.is_dir():
+            _link_dir(staged_nm, prebuilt_node_modules)
+            linked_nm = True
+        else:
+            env = {**os.environ, "ELECTRON_SKIP_BINARY_DOWNLOAD": "1"}
+            run(npm_executable(), "ci", "--no-audit", "--no-fund", cwd=desktop, env=env)
+        run(node_cmd, "scripts/build.mjs", cwd=desktop)
+    finally:
+        if linked_nm or staged_nm.exists() or staged_nm.is_symlink():
+            _unlink_dir_or_junction(staged_nm)
+
+    for required in (desktop / "dist" / "main.cjs", desktop / "dist" / "preload.cjs", desktop / "assets" / "talyx.ico"):
+        if not required.is_file():
+            raise FileNotFoundError(f"Expected built desktop runtime file: {required}")
+
+    for entry in list(desktop.iterdir()):
+        if entry.name not in _DESKTOP_RUNTIME_ENTRIES:
+            _unlink_dir_or_junction(entry)
 
 
 def build_quant_engine(
@@ -177,6 +356,7 @@ def build_quant_engine(
 
 def stage(work: Path) -> Path:
     """The installed program and its dependencies, built from the committed checkout."""
+    work = work.resolve()
     app = work / "app"
     app.mkdir()
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -199,11 +379,13 @@ def stage(work: Path) -> Path:
         app / "python", cwd=app)
     run("uv", "pip", "install", "--no-deps", "--python", python, UV_WHEEL, env=env, cwd=app)
     build_quant_engine(app, python, commit=commit, work=work)
-    # basedpyright's locked runtime already contains Node and its licenses.
-    node = app / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
+    stage_electron(app, work)
+
+    node = system_node()
+    stage_desktop(app, node=node)
 
     web = app / "web"
-    run(shutil.which("npm.cmd"), "ci", "--no-audit", "--no-fund", cwd=web)
+    run(npm_executable(), "ci", "--no-audit", "--no-fund", cwd=web)
     run(node, "scripts/typecheck.mjs", cwd=web)
     shutil.copy2(ROOT / "installer/frontend.mjs", web)
     run(node, "--max-old-space-size=4096", "frontend.mjs", cwd=web)
@@ -230,19 +412,12 @@ def program(app: Path, update: Path) -> None:
 
 
 def tools(work: Path) -> Path:
-    """Inno Setup's compiler, and the WebView2 bootstrapper the full installer runs where WebView2 is missing."""
+    """Inno Setup's compiler, verified by SHA-256."""
     package = work / "inno.zip"
     urllib.request.urlretrieve(INNO_URL, package)
     check_hash(package, INNO_HASH)
     with zipfile.ZipFile(package) as compiler:
         compiler.extractall(work / "inno")
-    bootstrap = work / "MicrosoftEdgeWebview2Setup.exe"
-    urllib.request.urlretrieve(WEBVIEW_URL, bootstrap)
-    run("powershell.exe", "-NoProfile", "-Command",
-        "$s=Get-AuthenticodeSignature -LiteralPath $env:TALYX_WEBVIEW_SETUP; "
-        "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) "
-        "-ne 'Microsoft Corporation') { throw 'Invalid Microsoft WebView2 signature' }",
-        env={**os.environ, "TALYX_WEBVIEW_SETUP": str(bootstrap)})
     return work / "inno/tools/ISCC.exe"
 
 
@@ -272,7 +447,7 @@ def build(work: Path, out: Path) -> dict:
     for installer in installers:
         installer.replace(out / installer.name)
         print(f"{commit}: {out / installer.name} ({(out / installer.name).stat().st_size:,} bytes)", flush=True)
-    print(f"Dependencies {found['fingerprint']} (Python {found['python']})", flush=True)
+    print(f"Dependencies {found['fingerprint']} (Python {found['python']}, Electron {found['electron']})", flush=True)
     return found
 
 
@@ -280,7 +455,15 @@ if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     temp = ROOT / "output/tmp"
     temp.mkdir(exist_ok=True)
-    os.environ.update(TEMP=str(temp), TMP=str(temp), UV_CACHE_DIR=str(ROOT / "output/uv-cache"),
-                      npm_config_cache=str(ROOT / "output/npm-cache"))
+    electron_cache = ROOT / "output/electron-cache"
+    electron_cache.mkdir(exist_ok=True)
+    os.environ.update(
+        TEMP=str(temp),
+        TMP=str(temp),
+        UV_CACHE_DIR=str(ROOT / "output/uv-cache"),
+        npm_config_cache=str(ROOT / "output/npm-cache"),
+        electron_config_cache=str(electron_cache),
+        ELECTRON_CACHE=str(electron_cache),
+    )
     with tempfile.TemporaryDirectory(prefix="build-", dir=OUT) as scratch:
         build(Path(scratch), OUT)

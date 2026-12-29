@@ -5,7 +5,12 @@ import {
   favoriteToolsOf,
   reorderFavorites,
 } from "./FavoriteTools";
-import { clampFloatingBar } from "./floatingBar";
+import {
+  FLOATING_BAR_DRAG_THRESHOLD,
+  clampFloatingBar,
+  fromNormalizedFloatingPosition,
+  toNormalizedFloatingPosition,
+} from "./floatingBar";
 import {
   DEFAULT_FAVORITES,
   DEFAULT_FAVORITE_TOOLS,
@@ -39,6 +44,8 @@ describe("favorite tools & layout normalization", () => {
     expect(normalized.weakRange).toBe(30);
     expect(normalized.strongRange).toBe(120);
     expect(normalized.favoriteTools).toEqual(DEFAULT_FAVORITE_TOOLS);
+    expect(normalized.replayHideFutureDrawings).toBe(true);
+    expect(withLayoutDefaults({ ...normalized, replayHideFutureDrawings: false }).replayHideFutureDrawings).toBe(false);
   });
 
   it("raises strongRange to match weakRange without shrinking weakRange", () => {
@@ -66,6 +73,30 @@ describe("favorite tools & layout normalization", () => {
     });
     expect(favoriteToolsOf(["trendline", "removed_tool", "brush"], { hidden: false })).toEqual(["trendline", "brush"]);
     expect(favoriteToolsOf(["trendline", "brush"], { hidden: true })).toEqual([]);
+  });
+
+  it("enforces drag threshold >= 5px and preserves relative floating-bar position across resize and 1-pane <-> 2-pane split", () => {
+    expect(FLOATING_BAR_DRAG_THRESHOLD).toBeGreaterThanOrEqual(5);
+    const barSize = { width: 240, height: 34 };
+    const widePane = { width: 1200, height: 700 };
+    const splitPane = { width: 560, height: 700 };
+    const narrowPane = { width: 360, height: 320 };
+
+    // Bottom-center in a 1200x700 pane: x = 480 (rx = 0.5), y = 630 (ry ≈ 0.946).
+    const norm = toNormalizedFloatingPosition({ x: 480, y: 630 }, barSize, widePane);
+    expect(norm.rx).toBeCloseTo(0.5, 4);
+    expect(norm.ry).toBeCloseTo(630 / (700 - 34), 4);
+
+    // Splitting to 2 panes (560x700) keeps the bar centered (x = 160), NEVER pinned to top-right (320, 40)!
+    const splitPos = fromNormalizedFloatingPosition(norm, barSize, splitPane);
+    expect(splitPos.x).toBe(160);
+    expect(splitPos.y).toBe(630);
+
+    // Narrowing both width and height stays proportionally bottom-center and strictly within bounds.
+    const narrowPos = fromNormalizedFloatingPosition(norm, barSize, narrowPane);
+    expect(narrowPos.x).toBe(60);
+    expect(narrowPos.y).toBeLessThanOrEqual(narrowPane.height - barSize.height);
+    expect(narrowPos.y).toBeGreaterThan(narrowPane.height * 0.75);
   });
 
   it("syncs kept UI fields into layout without false dirtying on identical values", () => {

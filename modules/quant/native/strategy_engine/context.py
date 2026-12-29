@@ -1464,8 +1464,49 @@ class StrategyContext:
             return None
         for key in ("openInterest", "open_interest", "value", "sumOpenInterest", "oi"):
             if key in row and row[key] is not None:
-                return float(row[key])
+                val = float(row[key])
+                if math.isfinite(val):
+                    return val
         return None
+
+    def open_interest_value(self, symbol: str | None = None) -> float | None:
+        """Return latest causal open interest USD notional (``valueQuote``, knownAt <= now_ns), or None."""
+        row = self._latest_extra_row("open_interest", symbol)
+        if row is None:
+            return None
+        for key in ("valueQuote", "open_interest_value", "openInterestValue", "sumOpenInterestValue"):
+            if key in row and row[key] is not None:
+                val = float(row[key])
+                if math.isfinite(val):
+                    return val
+        return None
+
+    def _reference_close(self, attr: str, extra_name: str, symbol: str | None = None) -> float | None:
+        data = self._engine.data
+        vis = self._engine.visible_bar
+        if data is not None and vis >= 0:
+            arr = getattr(data, attr, None)
+            if arr is not None:
+                s = 0 if symbol is None else self._engine.symbol_to_idx[symbol]
+                val = float(arr[vis, s])
+                return val if math.isfinite(val) else None
+        row = self._latest_extra_row(extra_name, symbol)
+        if row is not None and row.get("close") is not None:
+            val = float(row["close"])
+            return val if math.isfinite(val) else None
+        return None
+
+    def mark_price(self, symbol: str | None = None) -> float | None:
+        """Return latest causal mark close price for ``symbol``, or None if unavailable."""
+        return self._reference_close("mark_close", "mark", symbol)
+
+    def index_price(self, symbol: str | None = None) -> float | None:
+        """Return latest causal index close price for ``symbol``, or None if unavailable."""
+        return self._reference_close("index_close", "index", symbol)
+
+    def premium(self, symbol: str | None = None) -> float | None:
+        """Return latest causal perpetual premium close ratio ``(mark - index) / index``, or None."""
+        return self._reference_close("premium_close", "premium", symbol)
 
     def long_short_ratio(
         self,
@@ -1474,17 +1515,115 @@ class StrategyContext:
         kind: str = "long_short_account_ratio",
     ) -> dict[str, float] | None:
         """Return latest causal long/short ratio observation (account, top-trader account, or top-trader position)."""
+        from .. import capabilities as CAP
+
         row = self._latest_extra_row(kind, symbol)
         if row is None:
             return None
-        return {k: float(v) for k, v in row.items() if k not in ("time_ns", "known_ns") and isinstance(v, (int, float))}
+        out = {
+            k: float(v)
+            for k, v in row.items()
+            if k not in ("time_ns", "known_ns") and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+        }
+        CAP.populate_ratio_shares(kind, out)
+        return out or None
+
+    def long_short_account_ratio(self, symbol: str | None = None) -> dict[str, float] | None:
+        """Return latest causal global long/short account ratio observation (``ratio``, ``longAccount``, ``shortAccount``)."""
+        return self.long_short_ratio(symbol, kind="long_short_account_ratio")
 
     def taker_volume(self, symbol: str | None = None) -> dict[str, float] | None:
-        """Return latest causal taker buy/sell volume observation (knownAt <= now_ns)."""
+        """Return latest causal taker buy/sell volume ratio observation (``ratio``)."""
         row = self._latest_extra_row("taker_volume", symbol)
         if row is None:
             return None
-        return {k: float(v) for k, v in row.items() if k not in ("time_ns", "known_ns") and isinstance(v, (int, float))}
+        out = {
+            k: float(v)
+            for k, v in row.items()
+            if k not in ("time_ns", "known_ns") and isinstance(v, (int, float)) and math.isfinite(float(v))
+        }
+        return out or None
+
+    def liquidations(self, symbol: str | None = None, window: int = 1) -> dict[str, float | int] | None:
+        """Return causal bar-aligned liquidation flow summary over the last ``window`` symbol-valid bars.
+
+        Returns ``{long_usd, short_usd, total_usd, net_usd, count, covered_bars, window_bars}``,
+        or ``None`` if ``liquidations`` extra was not loaded or no bar is visible yet.
+        Strict ``window > 1`` rule: walks backward from ``visible_bar`` collecting the last ``window``
+        rows where ``symbol`` has a finite OHLC bar (skipping non-trading rows from other calendars in
+        multi-calendar universes); if fewer than ``window`` valid bars exist or any of those ``window``
+        bars is uncovered (``NaN``), totals return ``math.nan`` and ``covered_bars < window_bars``
+        (never silently sums a partial window). For ``window == 1``, returns ``NaN`` with
+        ``covered_bars == 0`` if ``symbol`` has no bar on the current row.
+        """
+        w = int(window)
+        if w < 1:
+            raise ValueError(f"window must be >= 1, got {window!r}")
+        data = self._engine.data
+        vis = self._engine.visible_bar
+        if data is None or vis < 0 or data.liq_long is None or data.liq_short is None:
+            return None
+        s = 0 if symbol is None else self._engine.symbol_to_idx[symbol]
+        raw_close = data.raw_close
+        liq_long_arr = data.liq_long
+        liq_short_arr = data.liq_short
+        liq_count_arr = data.liq_count
+        if w == 1:
+            indices = [vis] if math.isfinite(float(raw_close[vis, s])) else []
+        else:
+            indices = []
+            for k in range(vis, -1, -1):
+                if math.isfinite(float(raw_close[k, s])):
+                    indices.append(k)
+                    if len(indices) == w:
+                        break
+        covered_bars = 0
+        count_covered = 0
+        sum_long = 0.0
+        sum_short = 0.0
+        sum_count = 0.0
+        for k in indices:
+            lv = float(liq_long_arr[k, s])
+            sv = float(liq_short_arr[k, s])
+            if math.isfinite(lv) and math.isfinite(sv):
+                covered_bars += 1
+                sum_long += lv
+                sum_short += sv
+            if liq_count_arr is not None:
+                cv = float(liq_count_arr[k, s])
+                if math.isfinite(cv):
+                    count_covered += 1
+                    sum_count += cv
+        if covered_bars == w:
+            long_usd = sum_long
+            short_usd = sum_short
+            total_usd = sum_long + sum_short
+            net_usd = sum_short - sum_long
+        else:
+            long_usd = math.nan
+            short_usd = math.nan
+            total_usd = math.nan
+            net_usd = math.nan
+        count_val = sum_count if count_covered == w else math.nan
+        return {
+            "long_usd": long_usd,
+            "short_usd": short_usd,
+            "total_usd": total_usd,
+            "net_usd": net_usd,
+            "count": count_val,
+            "covered_bars": covered_bars,
+            "window_bars": w,
+        }
+
+    def liq_long(self, symbol: str | None = None, window: int = 1) -> float:
+        """Return causal long liquidation USD over the last ``window`` bars (``NaN`` if uncovered or partial)."""
+        res = self.liquidations(symbol, window=window)
+        return math.nan if res is None else float(res["long_usd"])
+
+    def liq_short(self, symbol: str | None = None, window: int = 1) -> float:
+        """Return causal short liquidation USD over the last ``window`` bars (``NaN`` if uncovered or partial)."""
+        res = self.liquidations(symbol, window=window)
+        return math.nan if res is None else float(res["short_usd"])
 
     def derived(self, provider: str, key: str, symbol: str | None = None) -> float | None:
         """Return latest causal Market derived_value observation for ``(provider, key)``."""

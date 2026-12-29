@@ -360,7 +360,7 @@ export function PackagesPage({
           {rows.length === 0 ? (
             <p className="qx-pk-empty">
               {t(
-                "No extra packages added. The Python 3.13 base environment includes 70 core packages (pandas, numpy, scipy, statsmodels, scikit-learn, lightgbm, xgboost, catboost, skfolio, cvxpy, and more). Extra packages such as torch install into an isolated overlay without modifying host .venv.",
+                "No extra packages added. The Python 3.13 base environment includes core packages (pandas, numpy, scipy, statsmodels, scikit-learn, lightgbm, skfolio, cvxpy, and more). Optional ML models (XGBoost, CatBoost) can be installed in Settings › Quant › Optional packages; extra packages such as torch install into an isolated overlay without modifying host .venv.",
               )}
             </p>
           ) : (

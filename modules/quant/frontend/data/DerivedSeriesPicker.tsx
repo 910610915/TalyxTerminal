@@ -1,12 +1,12 @@
 /* Derived series picker, Date range popover fields, and Interval popover content for DataSettings. */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { TxButton, TxInput, TxSearch, TxSegmented, TxSelect, TxSkeleton, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxInput, TxSearch, TxSegmented, TxSelect, TxSkeleton, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { createClient as marketClient, type DerivedCatalogItem } from "../../../market/public/ts/types";
 import { t } from "../i18n";
 import { lastFullDay, monthsBack, rangeLabel, type DataSettings, type Timeframe } from "../objects";
 import { CapabilityOptionList, type CapabilityOption } from "../shared/CapabilityOptionList";
 import { dayRead } from "../shared/DayInput";
-import type { EventMode, ExtendedDataSettings, StrategyCapabilities } from "../strategy/capabilities";
+import type { EventMode, ExtendedDataSettings, IntrabarMode, StrategyCapabilities } from "../strategy/capabilities";
 import {
   EXTRA_TOGGLES,
   RANGES,
@@ -38,6 +38,14 @@ function bindingLabel(binding: DerivedCatalogItem["binding"]): string {
   return t("Global");
 }
 
+export interface DerivedSeriesSelection {
+  provider: string;
+  key: string;
+  scope?: string | null;
+  timeframe?: string | null;
+  alias?: string | null;
+}
+
 /** Searchable derived series selector backed by `market.read_derived_catalog`, with manual fallback only when catalog is empty/unavailable. */
 export function DerivedSeriesPicker({
   ctx,
@@ -48,9 +56,9 @@ export function DerivedSeriesPicker({
 }: {
   ctx: ModuleContext;
   instrumentId?: string | null;
-  selected: { provider: string; key: string }[];
+  selected: DerivedSeriesSelection[];
   busy: boolean;
-  onChange(next: { provider: string; key: string }[]): void;
+  onChange(next: DerivedSeriesSelection[]): void;
 }) {
   const market = useMemo(() => marketClient(ctx), [ctx]);
   const [query, setQuery] = useState("");
@@ -99,11 +107,19 @@ export function DerivedSeriesPicker({
     );
   }, [items, query]);
 
-  const toggle = (provider: string, key: string) => {
-    const id = `${provider}:${key}`;
-    const next = selectedIds.has(id)
+  const toggle = (item: DerivedCatalogItem) => {
+    const id = `${item.provider}:${item.key}`;
+    const next: DerivedSeriesSelection[] = selectedIds.has(id)
       ? selected.filter(s => `${s.provider}:${s.key}` !== id)
-      : [...selected, { provider, key }];
+      : [
+          ...selected,
+          {
+            provider: item.provider,
+            key: item.key,
+            scope: item.binding === "global" ? "global" : "instrument",
+            ...(item.defaultTimeframe ? { timeframe: item.defaultTimeframe } : {}),
+          },
+        ];
     onChange(next);
   };
 
@@ -127,7 +143,8 @@ export function DerivedSeriesPicker({
           onBlur={() => {
             const parsed = parseDerivedSeriesInput(manualDraft);
             if (formatDerivedSeriesInput(parsed) !== formatDerivedSeriesInput(selected)) {
-              onChange(parsed);
+              const existingById = new Map(selected.map(s => [`${s.provider}:${s.key}`, s]));
+              onChange(parsed.map(item => existingById.get(`${item.provider}:${item.key}`) ?? item));
             }
           }}
         />
@@ -162,7 +179,7 @@ export function DerivedSeriesPicker({
                 disabled={busy}
                 aria-pressed={active}
                 title={item.description ?? code}
-                onClick={() => toggle(item.provider, item.key)}
+                onClick={() => toggle(item)}
               >
                 <span className="qd-derived-main">
                   <span className="qd-opt-label">{item.label}</span>
@@ -281,9 +298,11 @@ export function IntervalPopoverBody({
   data,
   ids,
   isStrategy,
+  hasPerpUniverse = false,
   strategyCapabilities,
   timeframeOptions,
   eventMode,
+  intrabar = "ohlc",
   busy,
   hasEventModeHandler,
   intervalOptions,
@@ -301,9 +320,11 @@ export function IntervalPopoverBody({
   data: DataSettings;
   ids: string[];
   isStrategy: boolean;
+  hasPerpUniverse?: boolean;
   strategyCapabilities?: StrategyCapabilities | null;
   timeframeOptions?: CapabilityOption[] | null;
   eventMode: EventMode;
+  intrabar?: IntrabarMode;
   busy: boolean;
   hasEventModeHandler: boolean;
   intervalOptions: readonly string[];
@@ -385,26 +406,40 @@ export function IntervalPopoverBody({
               <div className="qd-group-title">{t("Extra series")}</div>
               {availableExtras.map(item => {
                 const checked = activeExtras.includes(item.id);
-                return (
-                  <TxButton
+                const tickBlocked = item.id === "liquidations" && (eventMode !== "bars" || intrabar === "tick");
+                const blockedDisabled = tickBlocked && !checked;
+                const tip = tickBlocked ? t("Liquidations extra is only supported in bar mode.") : undefined;
+                const row = (
+                  <div
                     key={item.id}
-                    size="sm"
-                    variant="row"
-                    disabled={busy}
-                    aria-pressed={checked}
-                    onClick={() => {
-                      const nextExtras = checked ? activeExtras.filter(k => k !== item.id) : [...activeExtras, item.id];
-                      void onCommit(
-                        { ...data, extras: nextExtras.length ? nextExtras : null } as unknown as DataSettings,
-                        undefined,
-                        undefined,
-                        { keepOpen: true },
-                      );
-                    }}
+                    className="qd-opt-row"
+                    data-disabled={blockedDisabled ? "true" : undefined}
+                    title={tip}
                   >
-                    {item.label()}
-                  </TxButton>
+                    <TxButton
+                      size="sm"
+                      variant="row"
+                      disabled={busy || blockedDisabled}
+                      title={tip}
+                      aria-pressed={checked}
+                      onClick={() => {
+                        if (blockedDisabled) return;
+                        const nextExtras = checked ? activeExtras.filter(k => k !== item.id) : [...activeExtras, item.id];
+                        void onCommit(
+                          { ...data, extras: nextExtras.length ? nextExtras : null } as unknown as DataSettings,
+                          undefined,
+                          undefined,
+                          { keepOpen: true },
+                        );
+                      }}
+                    >
+                      <span className="qd-opt-label" data-disabled={blockedDisabled ? "true" : undefined}>
+                        {item.label()}
+                      </span>
+                    </TxButton>
+                  </div>
                 );
+                return tip ? <TxTooltip key={item.id} label={tip}>{row}</TxTooltip> : row;
               })}
               {strategyCapabilities?.derivatives?.derivedValue && (
                 <DerivedSeriesPicker
@@ -426,18 +461,65 @@ export function IntervalPopoverBody({
           )}
         </>
       ) : hasBackendTimeframes ? (
-        <div className="qd-group">
-          <CapabilityOptionList
-            options={timeframeOptions!}
-            selectedId={data.timeframe}
-            busy={busy}
-            formatLabel={opt => intervalName(opt.id)}
-            onSelect={opt => {
-              if (opt.id === data.timeframe) { onClose(); return; }
-              void onCommit({ ...data, timeframe: opt.id as Timeframe });
-            }}
-          />
-        </div>
+        <>
+          <div className="qd-group">
+            <CapabilityOptionList
+              options={timeframeOptions!}
+              selectedId={data.timeframe}
+              busy={busy}
+              formatLabel={opt => intervalName(opt.id)}
+              onSelect={opt => {
+                if (opt.id === data.timeframe) { onClose(); return; }
+                void onCommit({ ...data, timeframe: opt.id as Timeframe });
+              }}
+            />
+          </div>
+          {hasPerpUniverse && (
+            <div className="qd-group">
+              <div className="qd-group-title">{t("Extra series")}</div>
+              {EXTRA_TOGGLES.map(item => {
+                const checked = activeExtras.includes(item.id);
+                return (
+                  <TxButton
+                    key={item.id}
+                    size="sm"
+                    variant="row"
+                    disabled={busy}
+                    aria-pressed={checked}
+                    onClick={() => {
+                      const nextExtras = checked ? activeExtras.filter(k => k !== item.id) : [...activeExtras, item.id];
+                      void onCommit(
+                        { ...data, extras: nextExtras.length ? nextExtras : null } as unknown as DataSettings,
+                        undefined,
+                        undefined,
+                        { keepOpen: true },
+                      );
+                    }}
+                  >
+                    {item.label()}
+                  </TxButton>
+                );
+              })}
+            </div>
+          )}
+          <div className="qd-group">
+            <div className="qd-group-title">{t("Derived series")}</div>
+            <DerivedSeriesPicker
+              ctx={ctx}
+              instrumentId={ids.length === 1 ? ids[0] : null}
+              selected={extData.derivedSeries ?? []}
+              busy={busy}
+              onChange={nextList => {
+                void onCommit(
+                  { ...data, derivedSeries: nextList.length ? nextList : null } as unknown as DataSettings,
+                  undefined,
+                  undefined,
+                  { keepOpen: true },
+                );
+              }}
+            />
+          </div>
+        </>
       ) : (
         intervalOptions.map(tf => (
           <TxButton

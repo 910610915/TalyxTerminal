@@ -52,6 +52,7 @@ export function useWorkspaceFrameState(
 ) {
   const kernel = platformRuntime().kernel;
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
+  const [runtimeReady, setRuntimeReady] = useState(false);
   const ref = useRef<WorkspaceState | null>(null);
   const pendingStashClear = useRef(false);
   const rolledBackSaves = useRef(new Set<string>());
@@ -73,6 +74,7 @@ export function useWorkspaceFrameState(
   // Open: what the Host or this tab kept, else the saved state.
   useEffect(() => {
     let disposed = false;
+    setRuntimeReady(false);
     kernel.displayed.set(false);
     void openingState(workspaceId).then(async ({ state: next, fromStash }) => {
       if (disposed) return;
@@ -81,7 +83,7 @@ export function useWorkspaceFrameState(
       // Calls from this window name its workspace themselves (the bridge adds it), so modules may call at once.
       kernel.workspace.bind({ workspaceId, snapshotId: next.snapshotId });
       await platformRuntime().ready();
-      if (!disposed) await workspaceWindowCommand({ kind: "ready", id: workspaceId });
+      if (!disposed) setRuntimeReady(true);
     }).catch(reason => {
       const message = detail(reason);
       say(t("Workspace not opened: {reason}", { reason: message }), true);
@@ -200,5 +202,5 @@ export function useWorkspaceFrameState(
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, [kernel]);
 
-  return { workspace, ref, commit, readers, live, flush, syncDirty, rolledBackSaves };
+  return { workspace, runtimeReady, ref, commit, readers, live, flush, syncDirty, rolledBackSaves };
 }

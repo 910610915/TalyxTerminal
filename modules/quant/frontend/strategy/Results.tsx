@@ -4,7 +4,7 @@ import { TxButton, TxIcon } from "@talyx/sdk";
 import { t } from "../i18n";
 import type { Parameter } from "../objects";
 import { when } from "../shared/format";
-import { Report } from "../shared/Report";
+import { LegacyCalcBar, Report } from "../shared/Report";
 import { isLookaheadLeak } from "../shared/runApi";
 import { TxRegionHead } from "../ui";
 import type { ByYearResult, CostSensitivityResult, MonteCarloResult, ResultsViewData, StrategyApi, StrategyRun } from "./api";
@@ -91,6 +91,8 @@ export function ResultsView({
   onTrade,
   onDrawdown,
   onUse,
+  onRerun,
+  rerunning,
   byYear,
   byYearBusy,
   onRunByYear,
@@ -126,6 +128,8 @@ export function ResultsView({
   onTrade?(id: number): void;
   onDrawdown?(span: Stretch): void;
   onUse?(): void;
+  onRerun?(): void;
+  rerunning?: boolean;
   byYear?: ByYearResult | null;
   byYearBusy?: boolean;
   onRunByYear?(): void;
@@ -167,7 +171,13 @@ export function ResultsView({
           .join(" · ")
       : null);
 
-  const items = view.toc.map(item => ({ value: item.id, label: titled(item) }));
+  const projection = view.reportProjection ?? view.work?.reportProjection ?? null;
+  const visibleToc = view.toc.filter(item => {
+    if (item.id !== "sectors") return true;
+    if (projection?.hasSectors === false) return false;
+    return view.sections.sectors !== undefined;
+  });
+  const items = visibleToc.map(item => ({ value: item.id, label: titled(item) }));
   return (
     <Report
       key={JSON.stringify([run.id, cell])}
@@ -176,33 +186,41 @@ export function ResultsView({
       items={items}
       busy={pending}
       header={
-        <header className="qx-rhead">
-          {onWork && <TxButton size="sm" variant="quiet" onClick={onWork}><TxIcon name="arrow-left" />{t("Work")}</TxButton>}
-          {picker ?? <b>#{run.number}</b>}
-          {cell != null && !picker && <span className="fx-t3">{resolvedCellLabel || t("Combination #{cell}", { cell })}</span>}
-          <span className="fx-t3 qw-run-time">{run.createdAt ? when(run.createdAt) : ""}</span>
-          {run.settings.data.since && (
-            <span className="fx-t3 qx-per" title={run.settings.data.since + " – " + (run.dataTo ?? run.settings.data.until)}>
-              {dataToText(run.settings.data.since)} – {dataToText(run.dataTo ?? run.settings.data.until)}
-            </span>
+        <>
+          <header className="qx-rhead">
+            {onWork && <TxButton size="sm" variant="quiet" onClick={onWork}><TxIcon name="arrow-left" />{t("Work")}</TxButton>}
+            {picker ?? <b>#{run.number}</b>}
+            {cell != null && !picker && <span className="fx-t3">{resolvedCellLabel || t("Combination #{cell}", { cell })}</span>}
+            <span className="fx-t3 qw-run-time">{run.createdAt ? when(run.createdAt) : ""}</span>
+            {run.settings.data.since && (
+              <span className="fx-t3 qx-per" title={run.settings.data.since + " – " + (run.dataTo ?? run.settings.data.until)}>
+                {dataToText(run.settings.data.since)} – {dataToText(run.dataTo ?? run.settings.data.until)}
+              </span>
+            )}
+            {lh && <span className={isLookaheadLeak(effectiveLookahead) ? "fx-attn" : "fx-t3"}>{lh}</span>}
+            {compare}
+            <span className="tx-spacer" />
+            {onNotebook && <TxButton size="sm" variant="quiet" onClick={onNotebook}>{t("Notebook")}</TxButton>}
+            {onStar && (
+              <TxButton
+                size="sm"
+                variant="quiet"
+                aria-pressed={run.starred}
+                onClick={onStar}
+                title={run.starred ? t("★ Kept") : t("☆ Keep")}
+                aria-label={run.starred ? t("★ Kept") : t("☆ Keep")}
+              >
+                <TxIcon name="star" /><span className="qw-keep-label">{run.starred ? t("Kept") : t("Keep")}</span>
+              </TxButton>
+            )}
+          </header>
+          {run.legacyCalc && (
+            <LegacyCalcBar
+              onRerun={run.kind === "single" ? onRerun : undefined}
+              rerunning={rerunning}
+            />
           )}
-          {lh && <span className={isLookaheadLeak(effectiveLookahead) ? "fx-attn" : "fx-t3"}>{lh}</span>}
-          {compare}
-          <span className="tx-spacer" />
-          {onNotebook && <TxButton size="sm" variant="quiet" onClick={onNotebook}>{t("Notebook")}</TxButton>}
-          {onStar && (
-            <TxButton
-              size="sm"
-              variant="quiet"
-              aria-pressed={run.starred}
-              onClick={onStar}
-              title={run.starred ? t("★ Kept") : t("☆ Keep")}
-              aria-label={run.starred ? t("★ Kept") : t("☆ Keep")}
-            >
-              <TxIcon name="star" /><span className="qw-keep-label">{run.starred ? t("Kept") : t("Keep")}</span>
-            </TxButton>
-          )}
-        </header>
+        </>
       }
     >
       <div className="qx-results qx-rsecs">
@@ -283,9 +301,15 @@ const Sections = memo(function Sections({
     }
   };
 
+  const visibleToc = view.toc.filter(item => {
+    if (item.id !== "sectors") return true;
+    if (projection?.hasSectors === false) return false;
+    return sections.sectors !== undefined;
+  });
+
   return (
     <>
-      {view.toc.map(item => (
+      {visibleToc.map(item => (
         <section key={item.id} data-report-section={item.id} className="qx-section" aria-label={titled(item)}>
           {item.id !== "summary" && item.id !== "equity" && item.id !== "trades" && (
             <TxRegionHead

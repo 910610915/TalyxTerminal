@@ -30,6 +30,77 @@ def ms(nanoseconds):
     return int(nanoseconds) // MS
 
 
+def _merge_ms_spans(spans: list[tuple[int, int]]) -> list[list[int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda pair: (pair[0], pair[1]))
+    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def spans_ns_to_ms(raw_spans) -> list[list[int]]:
+    """Convert Market UTC nanosecond string ``TimeRange`` objects into conservative merged ``[start_ms, end_ms]`` pairs.
+
+    Uses inner-containment rounding (ceil start, floor end) so sub-millisecond boundary
+    fractions never overstate coverage for half-open ``[bar_open, bar_close)`` bars.
+    """
+    if not raw_spans:
+        return []
+    pairs: list[tuple[int, int]] = []
+    for item in raw_spans:
+        raw_s = raw_e = None
+        if isinstance(item, dict):
+            raw_s, raw_e = item.get("start"), item.get("end")
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            raw_s, raw_e = item[0], item[1]
+        if raw_s is None or raw_e is None:
+            continue
+        s_val, e_val = int(raw_s), int(raw_e)
+        # Distinguish ns epoch (>= 10**14) vs already-ms epoch
+        if abs(s_val) >= 10**14 or abs(e_val) >= 10**14 or (isinstance(item, dict) and item.get("unit") == "ns"):
+            s_ms = (s_val + MS - 1) // MS
+            e_ms = e_val // MS
+        else:
+            s_ms, e_ms = s_val, e_val
+        if e_ms > s_ms:
+            pairs.append((int(s_ms), int(e_ms)))
+    return _merge_ms_spans(pairs)
+
+
+def source_segments_ns_to_ms(raw_segments) -> list[dict]:
+    """Convert Market ``SourceSegment`` entries from UTC ns strings into ms-bounded dicts."""
+    if not raw_segments:
+        return []
+    out: list[dict] = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        raw_s, raw_e = seg.get("start"), seg.get("end")
+        if raw_s is None or raw_e is None:
+            continue
+        s_val, e_val = int(raw_s), int(raw_e)
+        s_ms = (s_val + MS - 1) // MS if abs(s_val) >= 10**14 else s_val
+        e_ms = e_val // MS if abs(e_val) >= 10**14 else e_val
+        if e_ms <= s_ms:
+            continue
+        item = {
+            "startMs": int(s_ms),
+            "endMs": int(e_ms),
+            "sourceId": str(seg.get("sourceId") or ""),
+            "granularity": str(seg.get("granularity") or ""),
+        }
+        if seg.get("sourceTimeframe") is not None:
+            item["sourceTimeframe"] = str(seg["sourceTimeframe"])
+        out.append(item)
+    return out
+
+
 async def lookup(ctx, key, values, *, include_codes=False):
     """The full batch, in input order. The public action pages whole instrument records."""
     items = []
@@ -184,16 +255,21 @@ def decimal_columns(frame, fields=FIELDS):
 
 
 
-def _window_page(page, lower, upper):
+def _window_page(page, lower, upper, *, allow_duplicate_times: bool = False):
     import numpy as np
     import pandas as pd
 
     frame = pd.DataFrame({k: v for k, v in page["columns"].items() if v is not None})
+    if "time" not in frame.columns or frame.empty:
+        if page["range"] is not None:
+            raise ContractError("conflict", t("Market reported a range without observations."))
+        return frame
     times = frame["time"].to_numpy(dtype="int64")
     if len(times):
         first, last = int(times[0]), int(times[-1])
+        bad_order = bool(np.any(times[1:] < times[:-1])) if allow_duplicate_times else bool(np.any(times[1:] <= times[:-1]))
         if (first < lower or (upper is not None and last >= upper)
-                or np.any(times[1:] <= times[:-1])
+                or bad_order
                 or page["range"] != {"start": str(first), "end": str(last + 1), "unit": "ns", "bounds": "[)"}):
             raise ContractError("conflict", t("Market returned duplicate, unordered or out-of-range observations."))
         frame["time"] = times
@@ -202,7 +278,7 @@ def _window_page(page, lower, upper):
     return frame
 
 
-async def read_window(ctx, series, lower, upper, *, fill="await", source=None, cache_only=False):
+async def read_window(ctx, series, lower, upper, *, fill="await", source=None, cache_only=False, allow_duplicate_times=None):
     """Read [lower, upper) nanoseconds backwards, retaining the lower bound on every page.
 
     end selects the oldest page in Market. before selects the newest page and is
@@ -212,8 +288,19 @@ async def read_window(ctx, series, lower, upper, *, fill="await", source=None, c
 
     eff_fill = "none" if cache_only else fill
     identity = series["instrumentId"]
+    if allow_duplicate_times is None:
+        allow_duplicate_times = (
+            series.get("timeframe") is None
+            and series.get("capability") in ("liquidations", "trades", "quotes")
+        )
     before = upper
     chunks, revision, gaps = [], None, []
+    covered_raw: list[tuple[int, int]] = []
+    tick_covered_raw: list[tuple[int, int]] = []
+    saw_covered = False
+    saw_tick_covered = False
+    mixed_sources: bool | None = None
+    source_segments: list[dict] = []
     while True:
         req = {"instrumentId": identity, "series": series, "start": str(lower), "limit": 10000,
                "fill": "none" if chunks else eff_fill}
@@ -230,7 +317,19 @@ async def read_window(ctx, series, lower, upper, *, fill="await", source=None, c
         if not chunks:
             gaps = page["gaps"]
             revision = state
-        frame = await asyncio.to_thread(_window_page, page, lower, before)
+        if page.get("coveredSpans") is not None:
+            saw_covered = True
+            for pair in spans_ns_to_ms(page["coveredSpans"]):
+                covered_raw.append((pair[0], pair[1]))
+        if page.get("tickCoveredSpans") is not None:
+            saw_tick_covered = True
+            for pair in spans_ns_to_ms(page["tickCoveredSpans"]):
+                tick_covered_raw.append((pair[0], pair[1]))
+        if page.get("mixedSources") is not None:
+            mixed_sources = bool(mixed_sources or page["mixedSources"])
+        if page.get("sourceSegments"):
+            source_segments.extend(source_segments_ns_to_ms(page["sourceSegments"]))
+        frame = await asyncio.to_thread(_window_page, page, lower, before, allow_duplicate_times=allow_duplicate_times)
         if frame.empty:
             if page["nextBefore"] is not None:
                 raise ContractError("conflict", t("Market returned an empty page with a continuation."))
@@ -241,9 +340,30 @@ async def read_window(ctx, series, lower, upper, *, fill="await", source=None, c
             raise ContractError("conflict", t("Market returned an inconsistent series cursor."))
         if first == lower or not page["hasMoreBefore"]:
             break
+        if before is not None and first >= before:
+            raise ContractError("conflict", t("Market returned a non-advancing series cursor."))
         before = first
     result = await asyncio.to_thread(pd.concat, chunks[::-1], ignore_index=True) if chunks else frame
-    return result, {**revision, "seriesId": series["seriesId"], "count": len(result), "gaps": gaps}
+    meta = {**revision, "seriesId": series["seriesId"], "count": len(result), "gaps": gaps}
+    if saw_covered:
+        meta["coveredSpans"] = _merge_ms_spans(covered_raw)
+    if saw_tick_covered:
+        meta["tickCoveredSpans"] = _merge_ms_spans(tick_covered_raw)
+    if source_segments:
+        distinct_sources = {
+            (str(seg.get("sourceId") or ""), str(seg.get("granularity") or ""))
+            for seg in source_segments
+            if seg.get("sourceId") or seg.get("granularity")
+        }
+        if len(distinct_sources) > 1:
+            mixed_sources = True
+        elif mixed_sources is None:
+            mixed_sources = False
+    if mixed_sources is not None:
+        meta["mixedSources"] = mixed_sources
+    if source_segments:
+        meta["sourceSegments"] = source_segments
+    return result, meta
 
 
 def table_rows(page):

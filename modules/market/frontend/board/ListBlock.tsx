@@ -10,7 +10,7 @@ import type { AvailableListItem, BoardInstrument } from "./types";
 
 export interface SlotCell { content: ReactNode; numeric?: boolean; cls?: string }
 export interface SlotRow { key: string; name: string; code?: string; instrumentId?: string | null; pct?: number | null; industry?: string; cells: SlotCell[] }
-export interface SlotTab { label?: string; count?: number; head: [string, boolean?][]; rows: SlotRow[] }
+export interface SlotTab { label?: string; count?: number; head: [string, boolean?][]; rows: SlotRow[]; more?: () => void }
 export interface SlotList { id?: string; section: string; label: string; tabs: SlotTab[]; more?: () => void }
 
 const defaultRow = (r: BoardInstrument): SlotRow => ({
@@ -193,12 +193,13 @@ export function ListBlock({ lists, availableLists, rowBuilder, dynamicHead, onOp
       options={current.tabs.map((item, i) => ({ value: String(i), label: item.count == null ? item.label! : `${item.label} ${item.count}` }))} />
     : shown.count != null ? <span className="mkb-slot-n mkb-num">{shown.count}</span> : null;
 
+  const activeMore = shown.more ?? current.more;
   return <>
     <div className="mkb-h mkb-slot-h" data-wrap={multiRow ? "" : undefined}>
       <TxMenu label={t("Lists")} items={items} trigger={<TxButton ref={name} variant="quiet" size="sm" className="mkb-slot-name">
         <span>{current.label}</span><TxIcon name="chevron-down" /></TxButton>} />
       {!multiRow && seg}
-      {current.more && <div className="mkb-end"><TxButton variant="quiet" size="sm" className="mkb-all" onClick={current.more}><span>{t("All")}</span></TxButton></div>}
+      {activeMore && <div className="mkb-end"><TxButton variant="quiet" size="sm" className="mkb-all" onClick={activeMore}><span>{t("All")}</span></TxButton></div>}
       {multiRow && seg && <div className="mkb-slot-tabs">{seg}</div>}
     </div>
     {before}

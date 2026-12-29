@@ -211,6 +211,9 @@ def format_validation_error(exc: ValidationError) -> str:
             return t("Must be at most 1 character.")
         return t("Must be at most {max} characters.", max=expected)
 
+    if kind == "maxItems" and isinstance(expected, int) and not isinstance(expected, bool):
+        return t("Must have at most {max} items.", max=expected)
+
     if kind == "pattern":
         return t("Value does not match the required format.")
 

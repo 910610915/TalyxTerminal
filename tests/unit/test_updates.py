@@ -7,13 +7,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shlex
 
 import httpx
 import pytest
 from talyx_sdk.errors import ContractError
 
-from host.desktop import install
-from host.updates import INSTALLER, REFUSED, Updates, current_version, release
+from host.updates import (
+    INSTALLER,
+    MACOS_INSTALLER,
+    REFUSED,
+    Updates,
+    build_macos_install_command,
+    current_version,
+    release,
+)
 
 SETUP = b"MZ" + bytes(range(256)) * 9000   # about 2.3 MB: several chunks, so progress is reported along the way
 UPDATE = b"MZ" + bytes(range(255, -1, -1)) * 2000   # the update package: the program alone, smaller
@@ -48,8 +56,8 @@ def server(release_json: dict | None = None, setup: bytes = SETUP, tag: dict | N
     return httpx.MockTransport(answer)
 
 
-def updates(folder, transport, fresh=False, dependencies=None) -> Updates:
-    return Updates(lambda: True, folder, fresh=fresh, dependencies=dependencies, transport=transport)
+def updates(folder, transport, fresh=False, dependencies=None, platform=None) -> Updates:
+    return Updates(lambda: True, folder, fresh=fresh, dependencies=dependencies, transport=transport, platform=platform)
 
 
 async def downloaded(found: Updates) -> list[dict]:
@@ -68,9 +76,17 @@ async def downloaded(found: Updates) -> list[dict]:
 
 
 def test_a_newer_published_version_is_offered_with_its_page_notes_and_installer(tmp_path):
-    state = asyncio.run(updates(tmp_path, server(latest(newer()))).check())
-    assert state["latest"] == {"version": newer(), "url": f"https://github.com/TalyxTerminal/TalyxTerminal/releases/tag/v{newer()}",
-                               "notes": "Fixes", "publishedAt": "2026-12-01T00:00:00Z", "installer": True, "size": len(SETUP)}
+    state = asyncio.run(updates(tmp_path, server(latest(newer())), platform="win32").check())
+    assert state["latest"] == {
+        "version": newer(),
+        "url": f"https://github.com/TalyxTerminal/TalyxTerminal/releases/tag/v{newer()}",
+        "notes": "Fixes",
+        "publishedAt": "2026-12-01T00:00:00Z",
+        "installer": True,
+        "size": len(SETUP),
+        "installMode": "in_app",
+        "installCommand": None,
+    }
     assert state["problem"] is None and state["checkedAt"] is not None
 
 
@@ -168,19 +184,6 @@ def test_an_installer_that_failed_is_reported_once_and_its_download_cleared(tmp_
     found.transport = server(latest(newer()))
     assert "did not install" in asyncio.run(found.check())["problem"], "a check that succeeds does not hide it"
     assert updates(tmp_path, server()).state["problem"] is None
-
-
-def test_the_install_helper_waits_for_the_desktop_installs_silently_and_reopens_as_opened(tmp_path, monkeypatch):
-    monkeypatch.setenv("TALYX_RELEASE_LAUNCHER", r"C:\Users\o'brien\TALYX\launch.py")
-    command, folder = install.relaunch()
-    assert command[0].lower().endswith("pythonw.exe") and command[-1] == r"C:\Users\o'brien\TALYX\launch.py" and folder == r"C:\Users\o'brien\TALYX"
-    text = install.script(4242, tmp_path / "TALYX-Update-9.9.9.exe", "9.9.9", tmp_path / "install.json", command, folder)
-    lines = text.splitlines()
-    assert '"installer": "TALYX-Update-9.9.9.exe", "code": \' + $code' in lines[4], "the result names the installer"
-    assert "Get-Process -Id 4242" in lines[1] and "WaitForExit" in lines[1]
-    assert "/SILENT /SUPPRESSMSGBOXES /NORESTART" in lines[3] and "-Wait" in lines[3]
-    assert r"o''brien" in lines[-1], "a quote in a path is escaped for PowerShell"
-    assert lines.index(lines[3]) < len(lines) - 2, "the result is written after the installer ends, before reopening"
 
 
 # ── which installer: the update package only over the dependencies it was built for ──
@@ -392,3 +395,168 @@ def test_update_check_selects_full_installer_on_dep_fingerprint_change(tmp_path,
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _macos_release(version: str, dmg_bytes: bytes, *, url: str | None = None, digest: str | None = None) -> dict:
+    sha = hashlib.sha256(dmg_bytes).hexdigest()
+    asset_url = url or f"https://github.com/TalyxTerminal/TalyxTerminal/releases/download/v{version}/{MACOS_INSTALLER}"
+    asset = {"name": MACOS_INSTALLER, "browser_download_url": asset_url, "size": len(dmg_bytes)}
+    if digest != "":
+        asset["digest"] = digest if digest is not None else f"sha256:{sha}"
+    return {
+        "tag_name": f"v{version}",
+        "html_url": f"https://github.com/TalyxTerminal/TalyxTerminal/releases/tag/v{version}",
+        "body": "macOS release notes",
+        "published_at": "2026-12-05T00:00:00Z",
+        "assets": [asset],
+    }
+
+
+def test_macos_unsigned_release_uses_verified_command_mode(tmp_path, monkeypatch):
+    monkeypatch.delenv("TALYX_MAC_SIGNED", raising=False)
+    dmg = b"DMG" + b"\xab" * 4096
+    sha = hashlib.sha256(dmg).hexdigest()
+    ver = newer()
+    rel = _macos_release(ver, dmg)
+
+    found = updates(tmp_path, server(rel, setup=dmg), platform="darwin")
+    state = asyncio.run(found.check())
+    lat = state["latest"]
+    assert lat is not None
+    assert lat["installMode"] == "command"
+    assert lat["installer"] is False
+    assert lat["size"] == len(dmg)
+    cmd = lat["installCommand"]
+    assert isinstance(cmd, str)
+    assert f"https://github.com/TalyxTerminal/TalyxTerminal/releases/download/v{ver}/{MACOS_INSTALLER}" in cmd
+    assert sha in cmd
+    assert "shasum -a 256 -c -" in cmd
+    assert "hdiutil attach" in cmd
+    assert 'ditto "$MNT/TALYX.app" "$STAGE"' in cmd
+    assert 'xattr -cr "$STAGE"' in cmd
+    assert 'codesign --verify --deep --strict "$STAGE"' in cmd
+    assert "codesign --force" not in cmd
+    assert "--force --deep" not in cmd
+    assert "rm -rf /Applications/TALYX.app" not in cmd
+
+    # In command mode, in-app download() is refused
+    with pytest.raises(ContractError) as exc:
+        asyncio.run(found.download())
+    assert exc.value.code == "not_found"
+
+
+def test_macos_install_command_stages_verifies_and_rolls_back_safely():
+    url = f"https://github.com/TalyxTerminal/TalyxTerminal/releases/download/v9.9.9/{MACOS_INSTALLER}"
+    digest = "0123456789abcdef" * 4
+    cmd = build_macos_install_command(url, digest)
+    assert cmd is not None
+
+    # Outer command parses cleanly with shlex and passes URL + digest as positional args.
+    argv = shlex.split(cmd)
+    assert argv[:2] == ["bash", "-c"]
+    assert argv[3:] == ["_", url, digest]
+    script = argv[2]
+
+    # Never destructively deletes /Applications/TALYX.app up front or re-signs with deprecated --force --deep.
+    assert "rm -rf /Applications/TALYX.app" not in script
+    assert 'rm -rf "$APP"' not in script
+    assert "codesign --force" not in script
+    assert "--force --deep" not in script
+
+    # Stages on the same volume (/Applications), verifies quarantine/signature, swaps via backup with rollback,
+    # and removes the backup only after the final move succeeds.
+    ordered_steps = [
+        'trap cleanup EXIT',
+        'shasum -a 256 -c -',
+        'hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" -quiet',
+        'STAGE_DIR="$(mktemp -d /Applications/.TALYX.update.XXXXXX)"',
+        'ditto "$MNT/TALYX.app" "$STAGE"',
+        'xattr -cr "$STAGE"',
+        'codesign --verify --deep --strict "$STAGE"',
+        'if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi',
+        'if ! mv "$STAGE" "$APP"; then',
+        'mv "$BACKUP" "$APP" || true',
+        'rm -rf "$BACKUP"',
+    ]
+    pos = -1
+    for step in ordered_steps:
+        idx = script.find(step, pos + 1)
+        assert idx > pos, f"Expected step {step!r} in order inside macOS install command"
+        pos = idx
+
+    # Trap cleanup guards rollback on unexpected interruption and removes staged temp directories.
+    cleanup_section = script[:script.index("trap cleanup EXIT")]
+    assert 'hdiutil detach "$MNT" -quiet 2>/dev/null || true' in cleanup_section
+    assert 'mv "$BACKUP" "$APP" 2>/dev/null || true' in cleanup_section
+    assert 'rm -rf "$STAGE_DIR" 2>/dev/null || true' in cleanup_section
+    assert 'rm -rf "$TMP" 2>/dev/null || true' in cleanup_section
+
+
+def test_macos_signed_release_uses_in_app_mode_and_downloads_dmg(tmp_path, monkeypatch):
+    monkeypatch.setenv("TALYX_MAC_SIGNED", "1")
+    dmg = b"DMG" + bytes(range(256)) * 2000
+    ver = newer()
+    rel = _macos_release(ver, dmg)
+
+    found = updates(tmp_path, server(rel, setup=dmg), platform="darwin")
+    steps = asyncio.run(downloaded(found))
+    lat = found.state["latest"]
+    assert lat["installMode"] == "in_app"
+    assert lat["installer"] is True
+    assert lat["installCommand"] is None
+    assert lat["size"] == len(dmg)
+
+    last = steps[-1]
+    assert last["state"] == "ready"
+    expected_path = tmp_path / f"TALYX-macOS-arm64-{ver}.dmg"
+    assert last["path"] == str(expected_path)
+    assert expected_path.read_bytes() == dmg
+
+
+def test_macos_command_validates_allowed_github_hosts_and_sha256(tmp_path, monkeypatch):
+    monkeypatch.delenv("TALYX_MAC_SIGNED", raising=False)
+    valid_sha = "a" * 64
+
+    # Allowed GitHub asset hosts succeed
+    for host_name in ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+        cmd = build_macos_install_command(f"https://{host_name}/TalyxTerminal/TALYX-macOS-arm64.dmg", valid_sha)
+        assert cmd is not None and host_name in cmd
+
+    # Untrusted host, non-HTTPS, credentials, control chars, or malformed SHA-256 are rejected
+    bad_inputs = [
+        ("https://evil.example/TALYX-macOS-arm64.dmg", valid_sha),
+        ("http://github.com/TalyxTerminal/TALYX-macOS-arm64.dmg", valid_sha),
+        ("https://user:pass@github.com/TalyxTerminal/TALYX-macOS-arm64.dmg", valid_sha),
+        ("https://github.com/TalyxTerminal/a\nrm -rf /", valid_sha),
+        ("https://github.com/TalyxTerminal/TALYX-macOS-arm64.dmg", "not-a-sha"),
+        ("https://github.com/TalyxTerminal/TALYX-macOS-arm64.dmg", "a" * 63),
+    ]
+    for bad_url, bad_sha in bad_inputs:
+        assert build_macos_install_command(bad_url, bad_sha) is None
+
+    # End-to-end check downgrades untrusted macOS asset URL to manual mode with no command
+    dmg = b"DMG-DATA"
+    rel = _macos_release(newer(), dmg, url="https://evil.example/TALYX-macOS-arm64.dmg")
+    state = asyncio.run(updates(tmp_path, server(rel), platform="darwin").check())
+    assert state["latest"]["installMode"] == "manual"
+    assert state["latest"]["installCommand"] is None
+    assert state["latest"]["installer"] is False
+    assert state["latest"]["size"] is None
+
+
+def test_missing_platform_asset_falls_back_to_manual_mode(tmp_path, monkeypatch):
+    monkeypatch.delenv("TALYX_MAC_SIGNED", raising=False)
+    # Windows-only release checked from macOS -> manual mode
+    win_only = latest(newer())
+    mac_state = asyncio.run(updates(tmp_path, server(win_only), platform="darwin").check())
+    assert mac_state["latest"]["installMode"] == "manual"
+    assert mac_state["latest"]["installCommand"] is None
+    assert mac_state["latest"]["installer"] is False
+    assert mac_state["latest"]["size"] is None
+
+    # Unsupported platform -> manual mode
+    linux_state = asyncio.run(updates(tmp_path, server(win_only), platform="linux").check())
+    assert linux_state["latest"]["installMode"] == "manual"
+    assert linux_state["latest"]["installCommand"] is None
+    assert linux_state["latest"]["installer"] is False
+    assert linux_state["latest"]["size"] is None

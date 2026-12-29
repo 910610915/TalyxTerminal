@@ -34,6 +34,7 @@ interface ExperienceDockviewProps {
   /** What an empty workspace offers to start with. */
   modules?: ShellModuleChoice[];
   onAddModuleKind?: (module: ShellModuleChoice) => void;
+  onManageModules?: () => void;
 }
 
 /* The workspace's panels in a dock: groups meet on a 1px line; the layout only scales with the window; a drop lands
@@ -96,6 +97,7 @@ export function ExperienceDockview({
   onAddModule,
   modules = [],
   onAddModuleKind,
+  onManageModules,
 }: ExperienceDockviewProps) {
   const apiRef = useRef<DockviewApi | null>(null);
   const disposablesRef = useRef<Array<{ dispose: () => void }>>([]);
@@ -433,6 +435,7 @@ export function ExperienceDockview({
       panels,
       modules,
       onAddModuleKind,
+      onManageModules,
     }}>
       <div className="experience-dockview-host" ref={hostRef} data-single={panels.length === 1 || undefined}>
         {hint && <div className="talyx-dock-drop-hint" data-line={hint.line || undefined} aria-hidden="true"

@@ -245,10 +245,19 @@ def build_strategy_report(
         if stats.get("cagr") is not None and b_cagr is not None:
             stats["overBenchmark"] = _r(stats["cagr"] - b_cagr)
 
-    run_ret_rows = _return_stats_table(returns, stats, ann, rf_per_bar=rf_arr)
+    short_sample = len(returns) < M.RUN_MINIMUM
+    stats["days"] = int(len(returns))
+    stats["shortSample"] = short_sample
+
+    run_ret_rows = _return_stats_table(
+        returns,
+        stats,
+        ann,
+        rf_per_bar=rf_arr,
+        subdaily_returns=result.subdaily_returns,
+    )
     bench_ret_rows = _return_stats_table(bench_ret, None, ann, rf_per_bar=rf_arr) if bench_ret is not None else {}
 
-    short_sample = len(returns) < M.RUN_MINIMUM
     short_sample_notice = (
         t(
             "Short sample ({days} daily observations < {minimum}); annualized ratios are computed for reference and carry higher estimation variance.",
@@ -338,10 +347,12 @@ def build_strategy_report(
         spec_footnotes=spec_footnotes, fundamentals_meta=fin_meta,
     )
 
+    has_sectors = bool(report_projection.get("hasSectors", True))
     sections = {
         "summary": sec_summary, "equity": sec_equity, "periods": sec_periods, "rolling": sec_rolling,
         "longShort": sec_long_short, "trades": sec_trades, "orders": sec_orders, "account": sec_account,
-        "sectors": sec_sectors, "instruments": sec_instruments, "style": sec_style, "costs": sec_costs,
+        **({"sectors": sec_sectors} if has_sectors else {}),
+        "instruments": sec_instruments, "style": sec_style, "costs": sec_costs,
         "crisis": sec_crisis, "settings": sec_settings,
     }
 
@@ -377,11 +388,17 @@ def build_strategy_report(
         **({"engineBuildId": result.engine_build_id} if getattr(result, "engine_build_id", "") else {}),
     }
 
+    toc = [
+        {"id": sid, "title": title}
+        for sid, title in SECTIONS_TOC
+        if sid != "sectors" or has_sectors
+    ]
+
     return {
         "work": work,
         "sections": sections,
         "reportProjection": report_projection,
-        "toc": [{"id": sid, "title": title} for sid, title in SECTIONS_TOC],
+        "toc": toc,
         "tables": (
             {"trades": [], "orders": [], "fills": [], "ledger": [], "daily": daily_rows, "rebalances": rebalance_rows, "log": result.logs}
             if streamed_dir

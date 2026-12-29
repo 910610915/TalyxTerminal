@@ -91,7 +91,9 @@ Descarga el instalador desde [Releases](https://github.com/talyxterminal/TalyxTe
 ```powershell
 uv sync --python 3.13 --locked
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
 Por ahora es compatible con Windows x64. La configuración desde el código fuente está en [docs/development.md](../development.md) y el desarrollo de módulos externos en [docs/developer-guide.md](../developer-guide.md) (en inglés).

@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from ..common import MarketError
+from ..common import MarketError, default_session_scope_for
 from ..sources.eastmoney import DATACENTER_URL as EM_DATACENTER_URL
 from ..sources.precious import canonical_precious_code, precious_price_decimals
 from ..sources.tencent import (
@@ -205,7 +205,7 @@ class BoardTransportService:
         venue = str(rec.get("venueId") or "")
         sym = b.market.public.spelling(rec)
         is_crypto = rec.get("identityVersion") == 1
-        key = SeriesKey(iid, "ohlcv", "last", "continuous" if is_crypto else "regular", "1d")
+        key = SeriesKey(iid, "ohlcv", "last", default_session_scope_for(rec), "1d")
         cols = b.market.store.last_rows(key, None, 65)
         last = prev = pct_v = turnover = volume = None
         daily_spark: list[float] = []

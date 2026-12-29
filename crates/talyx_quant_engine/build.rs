@@ -198,4 +198,8 @@ fn main() {
     let build_id = format!("v{pkg_ver}-{}", &hash[..12]);
     println!("cargo:rustc-env=TALYX_ENGINE_SOURCE_HASH={hash}");
     println!("cargo:rustc-env=TALYX_ENGINE_BUILD_ID={build_id}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-cdylib-link-arg=-undefined");
+        println!("cargo:rustc-cdylib-link-arg=dynamic_lookup");
+    }
 }

@@ -229,7 +229,15 @@ def test_tool_definitions_stay_small():
     assert set(contract["actions"]) == {"read_chart", "read_data", "write_chart", "read_indicator", "read_alert",
                                         "write_alert", "restart_indicators", "retry_alert_save", "write_indicator", "backfill_chart",
                                         "export_chart", "replay_chart", "write_template",
-                                        "manage_panel", "navigate_chart", "retry_indicator"}
+                                        "manage_panel", "navigate_chart", "retry_indicator",
+                                        "check_community_conflict", "import_community"}
+    ai_actions = {
+        name for name, spec in contract["actions"].items()
+        if "ai" in spec.get("callers", ["ai", "user", "module"])
+    }
+    assert len(ai_actions) == 15
+    assert "check_community_conflict" not in ai_actions
+    assert "import_community" not in ai_actions
     assert all(len(json.dumps(spec, ensure_ascii=False)) <= 9_000 for spec in contract["actions"].values())
 
 

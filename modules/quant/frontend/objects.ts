@@ -58,6 +58,8 @@ export interface DataSettings {
   freezeId?: string | null;
   filingDateMode?: FilingDateMode | null;
   rawFinancials?: RawFinancialSpec[] | null;
+  extras?: string[] | null;
+  derivedSeries?: { provider: string; key: string; timeframe?: string | null; scope?: string | null; alias?: string | null }[] | null;
 }
 export const RESEARCH_KINDS: Kind[] = ["signal", "allocation"];
 
@@ -105,6 +107,8 @@ const CELL_AXIS_LABELS: Record<string, string> = {
   frequency: t("Frequency"),
   ew_half_life: t("EW half-life"),
   risk_aversion: t("Risk aversion"),
+  borrow_pct: t("Short borrow rate (%/yr)"),
+  margin_interest_pct: t("Margin interest (%/yr)"),
 };
 
 const CELL_AXIS_UNITS: Record<string, string> = {
@@ -113,6 +117,8 @@ const CELL_AXIS_UNITS: Record<string, string> = {
   min_weight: "%",
   max_turnover: "%",
   ew_half_life: "d",
+  borrow_pct: t("%/yr"),
+  margin_interest_pct: t("%/yr"),
 };
 
 const CELL_RESERVED_KEYS = new Set([
@@ -280,6 +286,7 @@ export interface RunSource { instrument: Instrument; series: {timeframe: string}
 export interface RunView {
   workspaceId: string; editableObjectId: string | null; objectKind: ResearchKind; number: number; reportBuilt: boolean;
   cell?: number | null; cellLabel?: string | null;
+  calcEpoch?: number | null; legacyCalc?: boolean;
   id: string; objectId: string; state: RunState; error: RunError | null; data: {sources: RunSource[]} | null;
   result: import("./types").ResearchResult | null; summary: RunSummary;
 }
@@ -840,6 +847,8 @@ export const api = (ctx: ModuleContext) => {
         reportBuilt: summary.reportBuilt === true,
         cell: typeof summary.cell === "number" ? summary.cell : cell ?? null,
         cellLabel: cell != null ? formatSweepCellSummary(summary) : null,
+        calcEpoch: typeof summary.calcEpoch === "number" ? summary.calcEpoch : null,
+        legacyCalc: summary.legacyCalc === true,
       };
     },
     cancel: (runId: string) => quant.manage_run({op: "cancel", runId}) as unknown as Promise<RunSummary>,

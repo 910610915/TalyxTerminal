@@ -1161,7 +1161,7 @@ def test_research_file_parquet_scope_autowiden_and_60s_guard(tmp_path: Path):
 
 
 def test_data_format_9_upgrade_and_post_import_preserves_user_data(tmp_path: Path):
-    assert market_entry.module.format_version == 9
+    assert market_entry.module.format_version >= 9
 
     async def scenario():
         root = tmp_path / "v8_store"

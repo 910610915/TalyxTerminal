@@ -8,6 +8,7 @@ systems a job is a process group ended with ``killpg``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import os
 import signal
@@ -63,11 +64,16 @@ class Job:
     """One kill-on-close job holding a process tree."""
 
     def __init__(self, process: asyncio.subprocess.Process | subprocess.Popen, *, suspended: bool = False,
-                 allow_breakaway: bool = False):
+                 allow_breakaway: bool = False, own_process_group: bool = False):
         """``suspended``: the process was created suspended (so nothing it starts escapes the job); it is resumed
-        once inside. ``allow_breakaway``: direct children started with ``spawn_detached`` may leave this job."""
+        once inside. ``allow_breakaway``: direct children started with ``spawn_detached`` may leave this job.
+        ``own_process_group``: on POSIX, ``process`` was started in its own session/process group so ``os.killpg``
+        targets only its tree."""
         self.process = process
         self.handle = None
+        self.own_process_group = own_process_group
+        self._closed = False
+        self._posix_group_gone = False
         self.ending: list = []      # handles of processes terminated but maybe not gone yet
         if sys.platform == "win32":
             self.handle = _kernel.CreateJobObjectW(None, None)
@@ -97,6 +103,32 @@ class Job:
                 self.handle = None
                 raise
 
+    def _leader_alive(self) -> bool:
+        poll = getattr(self.process, "poll", None)
+        if callable(poll):
+            return poll() is None
+        return self.process.returncode is None
+
+    def _posix_group_alive(self) -> bool:
+        """True if any process remains in the POSIX process group ``pgid == process.pid``.
+
+        POSIX kernels cannot recycle ``pid`` while any member remains in process group ``pgid == pid``,
+        so probing ``os.killpg(pid, 0)`` stays PID-reuse-safe until the whole group disappears.
+        """
+        pid = self.process.pid
+        if not pid or pid <= 0:
+            return False
+        killpg = getattr(os, "killpg", None)
+        if killpg is None:
+            return False
+        try:
+            killpg(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     def alive(self) -> bool:
         """Whether any process of the tree still runs."""
         if sys.platform == "win32":
@@ -106,10 +138,43 @@ class Job:
                 info = _Accounting()
                 _kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None)
                 return info.active > 0
-        poll = getattr(self.process, "poll", None)
-        if callable(poll):
-            return poll() is None
-        return self.process.returncode is None
+        if self._leader_alive():
+            return True
+        if sys.platform != "win32" and self.own_process_group and not self._posix_group_gone:
+            if self._posix_group_alive():
+                return True
+            self._posix_group_gone = True
+        return False
+
+    def _kill_posix(self) -> None:
+        pid = self.process.pid
+        if not pid or pid <= 0:
+            return
+        if self.own_process_group:
+            if self._posix_group_gone:
+                return
+            if not self.alive():
+                return
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if killpg is not None and sigkill is not None:
+                try:
+                    killpg(pid, sigkill)
+                    return
+                except ProcessLookupError:
+                    if not self._leader_alive():
+                        self._posix_group_gone = True
+                        return
+                except PermissionError:
+                    pass
+            if self._leader_alive():
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    self.process.kill()
+        else:
+            if not self._leader_alive():
+                return
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                self.process.kill()
 
     def terminate(self) -> None:
         """End every process of the tree (asynchronously: ``ended`` waits until they are gone)."""
@@ -121,10 +186,7 @@ class Job:
                         self.ending.append(handle)
                 _kernel.TerminateJobObject(self.handle, 1)
         else:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            self._kill_posix()
 
     async def ended(self, seconds: float = 5) -> bool:
         """Wait until every process of the tree has exited; False if some still run after ``seconds``."""
@@ -165,20 +227,30 @@ class Job:
                 _kernel.TerminateJobObject(self.handle, 1)
                 _kernel.CloseHandle(self.handle)
                 self.handle = None
+        elif not self._closed:
+            self._closed = True
+            self._kill_posix()
 
 
 async def spawn(args: Sequence[str], *, allow_breakaway: bool = False, **options) -> tuple[asyncio.subprocess.Process, Job]:
     """Start a process in a job of its own (``asyncio.create_subprocess_exec`` options)."""
     options.setdefault("close_fds", True)
+    own_group = False
     if sys.platform != "win32":
         options.setdefault("start_new_session", True)
+        own_group = bool(options.get("start_new_session") or options.get("process_group") == 0)
     else:
         # Created suspended and resumed inside the job: a venv's python.exe starts the real interpreter at once,
         # which would otherwise run outside the job.
         options["creationflags"] = options.get("creationflags", 0) | 0x00000004  # CREATE_SUSPENDED
     process = await asyncio.create_subprocess_exec(*args, **options)
     try:
-        return process, Job(process, suspended=sys.platform == "win32", allow_breakaway=allow_breakaway)
+        return process, Job(
+            process,
+            suspended=sys.platform == "win32",
+            allow_breakaway=allow_breakaway,
+            own_process_group=own_group,
+        )
     except OSError:
         process.kill()
         raise

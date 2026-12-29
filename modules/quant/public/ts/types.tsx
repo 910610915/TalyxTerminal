@@ -13,6 +13,9 @@ export interface ContractTypes {
 "view:result": {
 runId: string
 }
+"view:optional_packages_settings": {
+
+}
 analyze_run: {
 input: AnalyzeRun
 output: AnalyzeRunResult
@@ -37,6 +40,10 @@ freeze_research_bars: {
 input: FreezeResearchBars
 output: FreezeBarsResult
 }
+import_community: {
+input: CommunityImportInput
+output: CommunityImportResult
+}
 install_packages: {
 input: InstallPackages
 output: PackagesStatusResult
@@ -60,6 +67,18 @@ output: ManageLibraryResult
 manage_run: {
 input: (ManageRunCancel | ManageRunAnnotate | ManageRunApply | ManageRunSaveShock | ManageRunDelete)
 output: ManageRunResult
+}
+"optional_packages.install": {
+input: OptionalPackageAction
+output: OptionalPackageItem
+}
+"optional_packages.status": {
+input: OptionalPackagesStatus
+output: OptionalPackagesStatusResult
+}
+"optional_packages.uninstall": {
+input: OptionalPackageAction
+output: OptionalPackageItem
 }
 preview_snapshot_import: {
 input: PreviewSnapshotImport
@@ -124,6 +143,7 @@ item: ResearchFact
 "event:library_changed": LibraryChangedEvent
 "event:object_changed": ObjectChangedEvent
 "event:object_run_changed": ObjectRunChangedEvent
+"event:optional_packages_changed": OptionalPackagesChangedEvent
 "event:packages_changed": PackagesChangedEvent
 "event:research_completed": ResearchCompletedEvent
 "event:research_lists_changed": ResearchListsChangedEvent
@@ -304,6 +324,10 @@ returnClock?: ("close_to_close" | "next_open_to_next_open")
 nGroups?: number
 costBps?: (number | null)
 borrowPct?: (number | null)
+portfolioMode?: ("auto" | "long_short" | "long_only")
+includeFunding?: boolean
+includeStampDuty?: boolean
+enforcePriceLimits?: boolean
 neutralize?: ("none" | "industry" | "size" | "industry+size")
 winsorize?: (number | null)
 standardize?: boolean
@@ -365,7 +389,10 @@ end?: (string | null)
 cacheOnly?: boolean
 filingDateMode?: ("strict" | "statutory_lag")
 rawFinancials?: (RawFinancialSpec[] | null)
-extras?: (("industry" | "shares" | "corporate_actions" | "financials" | "st" | "limits" | "funding" | "mark" | "index" | "fx" | "open_interest" | "long_short_account_ratio" | "top_trader_account_ratio" | "top_trader_position_ratio" | "taker_volume" | "derived_value")[] | null)
+derivedSeries?: ({
+[k: string]: unknown
+}[] | null)
+extras?: (("industry" | "shares" | "corporate_actions" | "financials" | "st" | "margin" | "limits" | "funding" | "mark" | "index" | "premium" | "fx" | "open_interest" | "long_short_account_ratio" | "top_trader_account_ratio" | "top_trader_position_ratio" | "taker_volume" | "liquidations" | "derived_value")[] | null)
 }
 export interface IndexSpec {
 symbol: string
@@ -395,6 +422,47 @@ droppedSample?: {
 }[]
 start: string
 end: string
+[k: string]: unknown
+}
+export interface CommunityImportInput {
+itemId: string
+category: string
+title: string
+payload?: {
+[k: string]: unknown
+}
+files?: {
+[k: string]: string
+}
+extraPackages?: string[]
+conflictResolution?: ("ask" | "overwrite" | "copy")
+openInWorkspace?: boolean
+}
+export interface CommunityImportResult {
+status: ("imported" | "conflict")
+conflict?: (CommunityConflictInfo | null)
+importedName?: (string | null)
+openTarget?: (CommunityPanelTarget | null)
+missingPackages?: string[]
+notice?: (CommunityNoticeInfo | null)
+[k: string]: unknown
+}
+export interface CommunityConflictInfo {
+existingName: string
+hasUnsavedEdits?: boolean
+message: string
+[k: string]: unknown
+}
+export interface CommunityPanelTarget {
+module: string
+panelType: string
+objectId: string
+[k: string]: unknown
+}
+export interface CommunityNoticeInfo {
+message: string
+actionLabel?: (string | null)
+actionTarget?: (CommunityPanelTarget | null)
 [k: string]: unknown
 }
 export interface InstallPackages {
@@ -467,6 +535,8 @@ starred?: boolean
 publishedVersions?: {
 [k: string]: unknown
 }[]
+calcEpoch?: (number | null)
+legacyCalc?: boolean
 [k: string]: unknown
 }
 export interface ManageFoldersCreate {
@@ -542,6 +612,40 @@ extraFiles?: (string[] | null)
 nonTextFiles?: (string[] | null)
 projectDigest?: (string | null)
 op: ("cancel" | "annotate" | "apply" | "save_shock" | "delete")
+[k: string]: unknown
+}
+export interface OptionalPackageAction {
+package: ("xgboost" | "catboost")
+}
+export interface OptionalPackageItem {
+id: ("xgboost" | "catboost")
+displayName: string
+version: string
+status: ("not_installed" | "installing" | "installed" | "user_overlay")
+source: ("ml_extras" | "user_overlay" | "environment" | "missing")
+canUninstall?: boolean
+estimatedDownloadMb: number
+installedBytes?: (number | null)
+taskId?: (string | null)
+progress?: (OptionalPackageProgress | null)
+error?: (string | null)
+algorithms?: string[]
+[k: string]: unknown
+}
+export interface OptionalPackageProgress {
+stage?: (string | null)
+progress?: (number | null)
+message?: (string | null)
+[k: string]: unknown
+}
+export interface OptionalPackagesStatus {
+
+}
+export interface OptionalPackagesStatusResult {
+platform: string
+pythonVersion: string
+builtInAlternatives?: string[]
+packages?: OptionalPackageItem[]
 [k: string]: unknown
 }
 export interface PreviewSnapshotImport {
@@ -819,6 +923,8 @@ publishedVersions?: {
 }[]
 reportBuilt?: boolean
 engineBuildId?: (string | null)
+calcEpoch?: (number | null)
+legacyCalc?: boolean
 summary?: (Summary | null)
 [k: string]: unknown
 }
@@ -1166,6 +1272,12 @@ workspaceId: string
 state: string
 [k: string]: unknown
 }
+export interface OptionalPackagesChangedEvent {
+package: ("xgboost" | "catboost")
+status: ("not_installed" | "installing" | "installed" | "user_overlay")
+source: ("ml_extras" | "user_overlay" | "environment" | "missing")
+[k: string]: unknown
+}
 export interface PackagesChangedEvent {
 state: ("completed" | "failed" | "cancelled")
 mode: ("host" | "overlay")
@@ -1184,9 +1296,9 @@ listId: string
 }
 
 export const MODULE = "quant";
-export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "evaluate_formulas", "freeze_research_bars", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
+export const ACTIONS = ["analyze_run", "control_notebook_kernel", "create_object", "delete_object", "evaluate_formulas", "freeze_research_bars", "import_community", "install_packages", "list_objects", "list_runs", "manage_folders", "manage_library", "manage_run", "optional_packages.install", "optional_packages.status", "optional_packages.uninstall", "preview_snapshot_import", "publish_snapshot", "read_library", "read_library_values", "read_object", "read_resources", "read_run", "read_run_table", "run_cell", "start_run", "update_object", "validate_object", "write_cell", "write_research_list"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
-export const TASKS = ["analyze_run", "evaluate_formulas", "freeze_research_bars", "install_packages", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
+export const TASKS = ["analyze_run", "evaluate_formulas", "freeze_research_bars", "install_packages", "optional_packages.install", "preview_snapshot_import", "publish_snapshot", "run_cell", "start_run"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };
 export function createClient(ctx: Parameters<typeof client>[0]): TypedClient<Actions, (typeof TASKS)[number]> {
   return client<Actions, (typeof TASKS)[number]>(ctx, "quant");

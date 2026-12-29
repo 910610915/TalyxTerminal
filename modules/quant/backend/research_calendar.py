@@ -41,7 +41,8 @@ async def trading_sessions(ctx, calendar_id, start, end, *, listing_days=0, intr
         # A full preceding year lets short intraday windows use genuine session counts.
         first -= timedelta(days=365)
     if listing_days:
-        first = min(first, date.fromisoformat(start[:10]) - timedelta(days=listing_days * 2))
+        buffer_days = max(listing_days * 2 + 20, int(listing_days * 1.7) + 25)
+        first = min(first, date.fromisoformat(start[:10]) - timedelta(days=buffer_days))
     # Scheduling evidence for expiry and overnight accrual, never additional price coverage.
     if include_next:
         last += timedelta(days=35)

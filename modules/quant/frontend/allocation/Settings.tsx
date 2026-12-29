@@ -1,6 +1,6 @@
 /* Slimmed 3-tier Allocation Setup orchestrator (Code mode + Flat 10 Standard inputs + AdvancedSection + PoolSheet re-export). */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { TxButton, TxIcon } from "@talyx/sdk";
+import { TxButton, TxCheckbox, TxIcon } from "@talyx/sdk";
 import { t } from "../i18n";
 import type { Parameter, ParameterError, ParamValue } from "../objects";
 import { CodeSetting } from "../shared/CodeSetting";
@@ -30,10 +30,15 @@ import {
   allocationFieldErrors,
   benchmarkSyntaxError,
   buildPoolRows,
+  computeAllocationPoolEligibility,
   defaultGroupBps,
   defaultGroupForInstrument,
+  isBorrowEligiblePoolRow,
+  isPerpetualPoolRow,
   listValues,
   normalizeGroupCosts,
+  poolHasBorrowEligible,
+  poolHasPerpetual,
   poolImpact,
   shownDay,
   withStrategySnapshot,
@@ -51,10 +56,15 @@ export {
   allocationFieldErrors,
   benchmarkSyntaxError,
   buildPoolRows,
+  computeAllocationPoolEligibility,
   defaultGroupBps,
   defaultGroupForInstrument,
+  isBorrowEligiblePoolRow,
+  isPerpetualPoolRow,
   listValues,
   normalizeGroupCosts,
+  poolHasBorrowEligible,
+  poolHasPerpetual,
   poolImpact,
   shownDay,
   withStrategySnapshot,
@@ -67,6 +77,10 @@ export interface AllocationSettingsProps {
   values: Record<string, unknown>;
   pool: PoolRow[];
   poolSummary?: string | null;
+  hasDynamicUniverse?: boolean;
+  universeResolved?: boolean;
+  resolvedHasPerp?: boolean;
+  resolvedHasBorrowEligible?: boolean;
   capabilities: Record<string, MethodCapability>;
   changed: Set<string>;
   extraChangedCount?: number;
@@ -87,6 +101,10 @@ export function AllocationSettings({
   values,
   pool,
   poolSummary,
+  hasDynamicUniverse = false,
+  universeResolved = false,
+  resolvedHasPerp,
+  resolvedHasBorrowEligible,
   capabilities,
   changed,
   extraChangedCount = 0,
@@ -103,7 +121,19 @@ export function AllocationSettings({
 }: AllocationSettingsProps) {
   const objective = String(values.objective ?? DEFAULTS.objective);
   const caps = capabilityOf(objective, capabilities);
-  const shows = (field: string) => isFieldVisible(field, values, capabilities);
+  const {
+    showFundingToggle,
+    poolEligibility,
+  } = useMemo(
+    () => computeAllocationPoolEligibility(pool, {
+      hasDynamicUniverse,
+      universeResolved,
+      resolvedHasPerp,
+      resolvedHasBorrowEligible,
+    }),
+    [pool, hasDynamicUniverse, universeResolved, resolvedHasPerp, resolvedHasBorrowEligible],
+  );
+  const shows = (field: string) => isFieldVisible(field, values, capabilities, poolEligibility);
   const turnoverDisabled = isMaxTurnoverDisabled(values, capabilities);
 
   const [benchDraft, setBenchDraft] = useState(String(values.benchmark ?? ""));
@@ -115,6 +145,8 @@ export function AllocationSettings({
   const benchErr = benchmarkSyntaxError(benchDraft);
 
   const groups = useMemo(() => Array.from(new Set(pool.map(r => r.group || "Other"))), [pool]);
+  const accountCurrency = String(values.currency ?? DEFAULTS.currency).trim().toUpperCase();
+  const nonUsdTbill = String(values.risk_free ?? DEFAULTS.risk_free) === "tbill" && Boolean(accountCurrency) && accountCurrency !== "USD";
   const effectiveCosts = useMemo(() => normalizeGroupCosts(pool, values.costs), [pool, values.costs]);
   const groupLimits: GroupLimitRow[] = useMemo(
     () =>
@@ -133,11 +165,11 @@ export function AllocationSettings({
     [groups, values.budget],
   );
   const fieldErrors = useMemo(
-    () => allocationFieldErrors(values, capabilities, groups),
-    [values, capabilities, groups],
+    () => allocationFieldErrors(values, capabilities, groups, poolEligibility),
+    [values, capabilities, groups, poolEligibility],
   );
   const totalChanged = changed.size + extraChangedCount;
-  const advSum = useMemo(() => advancedSummary(values, capabilities), [values, capabilities]);
+  const advSum = useMemo(() => advancedSummary(values, capabilities, poolEligibility), [values, capabilities, poolEligibility]);
   const isAdvancedObj = caps.tier === "advanced";
 
   const sweepableNumber = (name: string, label: string, suffix?: string, hint?: string, boundsUnit?: string) => {
@@ -202,6 +234,22 @@ export function AllocationSettings({
             ))}
           </PropertySelect>
         </TxParamRow>
+
+        {showFundingToggle && (
+          <TxParamRow
+            wide
+            hint={t("Apply historical perpetual funding rate settlements to daily returns")}
+            changed={changed.has("include_funding")}
+          >
+            <div className="fx-chk">
+              <TxCheckbox
+                label={t("Include perpetual funding")}
+                checked={values.include_funding !== false}
+                onCheckedChange={checked => onValue("include_funding", checked)}
+              />
+            </div>
+          </TxParamRow>
+        )}
 
         {codeErrors.length > 0 && (
           <div className="al-code-errors">
@@ -387,14 +435,18 @@ export function AllocationSettings({
         </div>
       </TxParamRow>
 
-      <TxParamRow label={t("Risk-free")} changed={changed.has("risk_free") || changed.has("risk_free_pct")}>
+      <TxParamRow
+        label={t("Risk-free")}
+        hint={nonUsdTbill ? t("USD 13-week T-bill (^IRX) is a US Dollar rate; consider Fixed or Zero for {ccy} accounts", { ccy: accountCurrency }) : undefined}
+        changed={changed.has("risk_free") || changed.has("risk_free_pct")}
+      >
         <span className="al-inline">
           <PropertySelect
             aria-label={t("Risk-free")}
             value={String(values.risk_free ?? DEFAULTS.risk_free)}
             onChange={event => onValue("risk_free", event.target.value)}
           >
-            <option value="tbill">{t("13-week T-bill")}</option>
+            <option value="tbill">{t("USD 13-week T-bill (^IRX)")}</option>
             <option value="fixed">{t("Fixed")}</option>
             <option value="zero">{t("Zero")}</option>
           </PropertySelect>
@@ -422,10 +474,27 @@ export function AllocationSettings({
         </span>
       </TxParamRow>
 
+      {showFundingToggle && (
+        <TxParamRow
+          wide
+          hint={t("Apply historical perpetual funding rate settlements to daily returns")}
+          changed={changed.has("include_funding")}
+        >
+          <div className="fx-chk">
+            <TxCheckbox
+              label={t("Include perpetual funding")}
+              checked={values.include_funding !== false}
+              onCheckedChange={checked => onValue("include_funding", checked)}
+            />
+          </div>
+        </TxParamRow>
+      )}
+
       <AdvancedSection
         values={values}
         caps={caps}
         shows={shows}
+        hasPerp={showFundingToggle}
         turnoverDisabled={turnoverDisabled}
         groups={groups}
         groupLimits={groupLimits}

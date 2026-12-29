@@ -92,7 +92,9 @@ TalyxTerminal 不是一个大而全的应用，而是一层很薄的平台加上
 uv sync --python 3.13 --locked
 .\.venv\Scripts\python.exe -B scripts/build_quant_engine.py --build
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
 目前支持 Windows x64。完整的源码环境配置见 [docs/development.md](../development.md)（英文），第三方模块开发见 [docs/developer-guide.md](../developer-guide.md)（英文）。

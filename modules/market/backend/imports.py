@@ -26,6 +26,7 @@ import numpy as np
 from talyx_sdk.i18n import t
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
+from vocabulary.instruments import MarketInstrument, default_session_scope
 
 from . import bars, calendars, codes, derived
 from .common import DAY_NS, MarketError, now_ns
@@ -142,8 +143,13 @@ def _resolve_context(probe: FileProbe, spec: dict[str, Any]) -> tuple[dict[str, 
     contract_venue = prefix if sep and "/" in symbol and "/" not in prefix else None
     inferred_market = "FX" if _is_fx_pair_code(file_code) else None
     venue = spec.get("market") or contract_venue or typed_market or inferred_market or "US"
-    market_name = venue.upper() if venue.upper() in codes.MARKET_CALENDARS else venue.lower()
-    calendar = codes.MARKET_CALENDARS.get(market_name, "24_7")
+    if venue.upper() in codes.MARKET_CALENDARS:
+        market_name = venue.upper()
+    elif venue.lower().startswith("mt5:"):
+        market_name = "mt5:" + venue[4:]
+    else:
+        market_name = venue.lower()
+    calendar = codes.MARKET_CALENDARS.get(market_name, market_name if market_name.startswith("mt5:") else "24_7")
     exchange_zone = ZoneInfo(calendars.timezone(calendar))
 
     tz_spec = spec.get("timezone")
@@ -656,7 +662,7 @@ class WriteData:
         add_rejected,
     ) -> int:
         record = self.market.identity.record(inst_id)
-        session_scope = "continuous" if record["identityVersion"] == 1 else "regular"
+        session_scope = default_session_scope(MarketInstrument.from_wire(record))
         skey = SeriesKey(inst_id, "ohlcv", "last", session_scope, timeframe, import_id)
         tx = transactions.get(skey)
         if tx is None:

@@ -1,7 +1,7 @@
 /* Quant research workbench UI components migrated from sdk/ui.
    Composed exclusively from @talyx/sdk primitives; styles live in research.css. */
 import { useState, type CSSProperties, type ReactNode } from "react";
-import { TxButton, TxIcon, TxMenu, TxPopover, type IconName, type TxMenuItem } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxIcon, TxMenu, TxPopover, type IconName, type TxMenuItem } from "@talyx/sdk";
 import { t } from "../i18n";
 import "./research.css";
 
@@ -32,7 +32,7 @@ export function TxRunButton({ label, kinds, onRun, onKind, locked, disabled, tit
   }));
   const variant = locked ? "default" : "primary";
   return <span className="tx-runbutton" data-locked={on(locked)} data-disabled={on(disabled)}>
-    <TxButton variant={variant} className="tx-runbutton-main" disabled={disabled} onClick={onRun} title={title ?? t("{label} (Ctrl+Enter)", { label })}>
+    <TxButton variant={variant} className="tx-runbutton-main" disabled={disabled} onClick={onRun} title={title ?? t("{label} ({shortcut})", { label, shortcut: formatShortcut("Ctrl+Enter") })}>
       {locked ? <TxIcon name="lock" /> : <TxIcon name="play" data-fill="" />}{label}
     </TxButton>
     <TxMenu label={t("Kind of run")} align="end" items={items} trigger={

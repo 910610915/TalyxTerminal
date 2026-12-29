@@ -8,7 +8,7 @@ use crate::rules::{
 };
 use crate::types::{
     CapitalModel, FillRs, InstrumentSpecRs, OrderRequest, OrderRs, OrderSide, OrderType,
-    PositionMode, PositionSide, DAY_NS,
+    PositionMode, PositionSide, TimeInForce, DAY_NS,
 };
 use crate::venue::VenueEvent;
 
@@ -721,31 +721,59 @@ impl SimulationCore {
         Ok(true)
     }
 
-    fn clamp_taker_limit_price(
+    /// Rule A: When an aggressive (`!is_maker`) Limit order's slippage/impact-adjusted `exec_px`
+    /// breaches `order.limit_price`, never zero-out slippage for a free fill:
+    /// - IOC orders expire immediately (`ioc_expired`).
+    /// - Non-IOC orders rest back on the book (`rested_on_book = true`, `requires_trade_through = true`),
+    ///   requiring at least 1 tick of trade-through past `min(limit_price, maker_ref_px)` (Buy)
+    ///   or `max(limit_price, maker_ref_px)` (Sell) on subsequent matching steps.
+    fn handle_taker_limit_breach(
+        &mut self,
         order: &OrderRs,
+        spec: &InstrumentSpecRs,
         base_price: f64,
-        is_maker: bool,
-        ep: &mut f64,
-        sc: &mut f64,
-        ic: &mut f64,
-    ) {
-        let ltol = rel_tol(order.limit_price.max(base_price).max(*ep).max(1e-15));
+        exec_px: f64,
+        is_real_quote: bool,
+    ) -> Result<bool, String> {
+        let ltol = rel_tol(exec_px.max(order.limit_price).max(1e-15));
         if order.order_type == OrderType::Limit
-            && !is_maker
-            && order.side.sign() * (base_price - order.limit_price) <= ltol
-            && order.side.sign() * (*ep - order.limit_price) > ltol
+            && order.side.sign() * (exec_px - order.limit_price) > ltol
         {
-            let orig_adverse = (*ep - base_price).abs();
-            *ep = order.limit_price;
-            let new_adverse = (*ep - base_price).abs();
-            let ratio = if orig_adverse > rel_tol(base_price.max(1e-15)) {
-                (new_adverse / orig_adverse).clamp(0.0, 1.0)
+            if order.tif == TimeInForce::Ioc {
+                if let Some(exp) = self.venue.expire_order_now(
+                    order.order_id,
+                    "ioc_expired",
+                    self.config.lightweight,
+                ) {
+                    self.push_venue_event(VenueEvent::OrderStatusLegacy(exp));
+                    self.flush_terminal_orders_to_sink()?;
+                }
             } else {
-                0.0
-            };
-            *sc *= ratio;
-            *ic *= ratio;
+                let maker_ref_px = if is_real_quote {
+                    base_price
+                } else {
+                    execution_price(
+                        spec,
+                        order.side,
+                        base_price,
+                        order.remaining_qty(),
+                        0.0,
+                        0.0,
+                        true,
+                        self.config.cost_multiple,
+                        false,
+                    )
+                    .0
+                };
+                self.venue.mark_order_rested_trade_through(
+                    order.order_id,
+                    maker_ref_px,
+                    self.config.lightweight,
+                );
+            }
+            return Ok(true);
         }
+        Ok(false)
     }
 
     /// Stage 2 of `try_fill_order`: apply `max_position` cap and cash/margin affordability check
@@ -892,14 +920,6 @@ impl SimulationCore {
                 *exec_px = ep2;
                 *spread_cost = sc2;
                 *impact_cost = ic2;
-                Self::clamp_taker_limit_price(
-                    order,
-                    base_price,
-                    is_maker,
-                    exec_px,
-                    spread_cost,
-                    impact_cost,
-                );
                 let (f2, t2) = self.compute_fees(
                     order_id, s, order.side, *qty, *exec_px, day_ord, is_maker, false,
                 );
@@ -996,16 +1016,13 @@ impl SimulationCore {
             self.config.cost_multiple,
             is_real_quote,
         );
-        Self::clamp_taker_limit_price(
-            &order,
-            base_price,
-            is_maker,
-            &mut exec_px,
-            &mut spread_cost,
-            &mut impact_cost,
-        );
         if exec_px <= 0.0 || !exec_px.is_finite() {
             self.reject_or_keep_open(order_id, "invalid_price", false)?;
+            return Ok(false);
+        }
+        if !is_maker
+            && self.handle_taker_limit_breach(&order, &spec, base_price, exec_px, is_real_quote)?
+        {
             return Ok(false);
         }
 
@@ -1046,6 +1063,9 @@ impl SimulationCore {
             && order.side.sign() * (exec_px - order.limit_price)
                 > rel_tol(exec_px.max(order.limit_price).max(1e-15))
         {
+            if !is_maker {
+                self.handle_taker_limit_breach(&order, &spec, base_price, exec_px, is_real_quote)?;
+            }
             return Ok(false);
         }
         self.record_fill_volume_cap(s, &spec, qty, trade_tick_vol);
@@ -1452,7 +1472,7 @@ impl SimulationCore {
             tp_req.parent_id = ord.order_id;
             tp_req.is_strategy_risk_order = true;
             tp_req.is_full_close = true;
-            tp_req.allow_same_bar_phase2 = phase < 3;
+            tp_req.allow_same_bar_phase2 = phase < 3 && !(phase == 2 && self.in_coarse_ohlc);
             tp_req.immediate_direct = true;
             if let Some(tp_ord) = self.submit_order_from_strategy(data, tp_req)? {
                 tp_id = tp_ord.order_id;

@@ -46,7 +46,7 @@ def split(item: dict) -> list[dict]:
     for start in range(0, count, step):
         piece = {}
         for key, value in item.items():
-            if isinstance(value, list) and len(value) == count:
+            if isinstance(value, list) and len(value) == count and key not in ("meta", "profileRows"):
                 piece[key] = value[start:start + step]
             elif key in ("values", "colors"):
                 piece[key] = {name: column[start:start + step] for name, column in value.items()}

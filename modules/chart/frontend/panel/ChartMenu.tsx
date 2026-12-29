@@ -5,7 +5,8 @@ import { t } from "../i18n";
 import { useRef } from "react";
 import { TxContextMenu, useTxToast, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import { startChartReplay, stopChartReplay } from "../chart/Replay";
-import { chartEntry, commit, openOverlay, removeObjects, setAutoScale, setUi, useStore } from "../store";
+import { syncAutoScale } from "../chart/bindingStream";
+import { chartEntry, commit, openOverlay, removeObjects, setUi, useStore } from "../store";
 import type { ChartView, ScaleMode } from "../engine/ChartView";
 import { overlayTool } from "../drawings/registry";
 import { formatPrice, shownFormat } from "../engine/precision";
@@ -17,7 +18,7 @@ export interface ChartMenuAt { chartId: string; x: number; y: number; drawingId?
 const MODES: { id: ScaleMode; label: string }[] = [{ id: "regular", label: t("Regular") }, { id: "percent", label: t("Percent") }, { id: "indexed", label: t("Indexed to 100") }, { id: "log", label: t("Logarithmic") }];
 
 /** Auto on or off: the view fits the price scale, the store shows it. */
-export function setAuto(view: ChartView, chartId: string, auto: boolean): void { view.setScale({ auto }); setAutoScale(chartId, auto); }
+export { syncAutoScale as setAuto } from "../chart/bindingStream";
 
 /** Build the chart context menu's replay actions without exiting active replay when re-picking a bar. */
 export function buildReplayMenuItems({
@@ -94,7 +95,7 @@ export function ChartMenu({ open, ctx, panelId, at, onClose, view }: { open: boo
     const scaleItem = (key: keyof typeof scales, label: string, group?: string) =>
       ({ id: key, label, group, checked: scales[key] !== false, onSelect: () => display({ scales: { ...scales, [key]: scales[key] === false } }) });
     items = [
-      { id: "auto", label: t("Auto (fits data to screen)"), checked: auto, onSelect: () => setAuto(shown, chartId, !auto) },
+      { id: "auto", label: t("Auto (fits data to screen)"), checked: auto, onSelect: () => syncAutoScale(shown, chartId, !auto) },
       { id: "invert", label: t("Invert scale"), checked: scale.invert === true, onSelect: () => display({ scale: { ...scale, invert: scale.invert !== true } }) },
       ...MODES.map((mode, index) => ({ id: mode.id, label: mode.label, separated: index === 0, checked: (scale.mode ?? "regular") === mode.id, onSelect: () => display({ scale: { ...scale, mode: mode.id } }) })),
       { id: "side", label: side === "right" ? t("Move scale to left") : t("Move scale to right"), separated: true, onSelect: () => display({ scale: { ...scale, side: side === "right" ? "left" : "right" } }) },
@@ -139,7 +140,7 @@ export function ChartMenu({ open, ctx, panelId, at, onClose, view }: { open: boo
       ...(hasAlertItem ? [{ id: "alert", label: t("Add alert on {displaySymbol} at {formatPrice}", { displaySymbol: document.instrument.displaySymbol, formatPrice: formatPrice(activeAt.price!, precision) }), icon: "bell" as const,
         onSelect: () => openOverlay(panelId, { kind: "alert", chartId, price: Number(activeAt.price!.toFixed(precision)) }) }] : []),
       ...replayItems.map((item, idx) => (idx === 0 && hasAlertItem ? { ...item, separated: true } : item)),
-      { id: "reset", label: t("Reset chart view"), icon: "restore", separated: hasAlertItem || replayItems.length > 0, onSelect: () => { if (chartView) { chartView.resetView(); setAutoScale(chartId, true); } } },
+      { id: "reset", label: t("Reset chart view"), icon: "restore", separated: hasAlertItem || replayItems.length > 0, onSelect: () => { if (chartView) { chartView.resetView(); syncAutoScale(chartView, chartId, true); } } },
       { id: "tree", label: t("Object tree"), icon: "layers", onSelect: () => setUi(panelId, { rightPanel: "objects" }) },
       ...(drawings ? [{ id: "drawings", label: drawings === 1 ? t("Remove 1 drawing") : t("Remove {count} drawings", { count: drawings }), icon: "trash" as const, separated: true, onSelect: () => void removeObjects(ctx, chartId, "drawings") }] : []),
       ...(indicators ? [{ id: "indicators", label: indicators === 1 ? t("Remove 1 indicator") : t("Remove {count} indicators", { count: indicators }), icon: "trash" as const, separated: !drawings, onSelect: () => void removeObjects(ctx, chartId, "indicators") }] : []),

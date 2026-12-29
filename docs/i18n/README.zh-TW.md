@@ -91,7 +91,9 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 ```powershell
 uv sync --python 3.13 --locked
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
 目前支援 Windows x64。完整的原始碼環境設定見 [docs/development.md](../development.md)（英文），第三方模組開發見 [docs/developer-guide.md](../developer-guide.md)（英文）。

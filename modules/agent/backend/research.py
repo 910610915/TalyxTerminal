@@ -14,6 +14,15 @@ from talyx_sdk.jobs import spawn
 
 from .tools import TOOL_CALL
 
+RESEARCH_ENVIRONMENT_VARIABLES = (
+    "PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE",
+    "LOCALAPPDATA", "APPDATA", "UV_CACHE_DIR", "npm_config_cache",
+    "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "DYLD_FALLBACK_LIBRARY_PATH", "TALYX_LIBOMP_PATH",
+    "TALYX_NODE_EXECUTABLE", "TALYX_NODE_RUN_AS_NODE",
+)
+
 
 def research_tools(service, turn, filesystem):
     async def run_python(path: str | None = None, code: str | None = None, stdin_source: str | None = None) -> str:
@@ -76,9 +85,7 @@ def research_tools(service, turn, filesystem):
         if script is None:
             stdin = (json.dumps(code, ensure_ascii=False) + "\n").encode() + (stdin or b"")
         token = await service.ctx.run_token(workspace, conversation=turn["conversationId"])
-        env = {key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE",
-                                                 "LOCALAPPDATA", "APPDATA", "UV_CACHE_DIR", "npm_config_cache")
-               if key in os.environ}
+        env = {key: os.environ[key] for key in RESEARCH_ENVIRONMENT_VARIABLES if key in os.environ}
         env.update(TALYX_CALL_URL=token["url"], TALYX_RUN_TOKEN=token["token"],
                    PYTHONPATH=str(Path(talyx_call.__file__).parent), PYTHONIOENCODING="utf-8")
         # The complete output stays in the chat's private /.agent/ folder. Only a preview enters the model context.

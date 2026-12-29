@@ -24,6 +24,9 @@ export interface ModuleEntry {
   homepage: string | null;
   repository: string | null;
   minPlatformVersion: string | null;
+  assetBase: string;
+  preview: string | null;
+  previewLight: string | null;
   official: boolean;
   readable: boolean;
   enabled: boolean;
@@ -31,6 +34,8 @@ export interface ModuleEntry {
   /** Why it isn't running, as the platform or its frontend said it. */
   reason: string | null;
   panels: string[];
+  /** Whether the module declares at least one `launcher: true` workspace panel. */
+  hasLauncher: boolean;
   /** Its public actions, which AI can call (each in its declaration's words). */
   actions: ModuleAction[];
   /** Where its settings open: its declared settings, else its first settings section. */
@@ -80,13 +85,19 @@ export function readModules(rows: readonly Listed[], sources: readonly Platform.
       homepage: manifest?.homepage ?? null,
       repository: manifest?.repository ?? null,
       minPlatformVersion: manifest?.minPlatformVersion ?? null,
+      assetBase: definition?.assetBase ?? "",
+      preview: typeof manifest?.preview === "string" && manifest.preview ? manifest.preview : null,
+      previewLight: typeof manifest?.previewLight === "string" && manifest.previewLight ? manifest.previewLight : null,
       readable: Boolean(definition),
       official: row.source === "official",
       enabled: row.enabled,
       ...stateOf(row),
       panels: Object.values(manifest?.panels ?? {}).map(panel => translator(row.id)(panel.title)),
-      actions: Object.entries(contract?.actions ?? {}).map(([local, spec]) =>
-        ({ name: `${row.id}.${local}`, title: translator(row.id)(actionSummary(spec.description)) })),
+      hasLauncher: Object.values(manifest?.panels ?? {}).some(panel => panel.launcher === true),
+      actions: Object.entries(contract?.actions ?? {})
+        .filter(([, spec]) => !spec.callers || spec.callers.includes("ai"))
+        .map(([local, spec]) =>
+          ({ name: `${row.id}.${local}`, title: translator(row.id)(actionSummary(spec.description)) })),
       settings: Object.keys(contract?.settings ?? {}).length ? `settings:${row.id}` : section ? `${row.id}.${section.id}` : null,
       requires: Object.entries(manifest?.requires ?? {}).filter(([, value]) => !value.optional).map(([id]) => nameOf(id)),
       dependents: [...kernel.definitions.values()]

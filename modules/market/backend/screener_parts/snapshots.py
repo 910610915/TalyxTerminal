@@ -7,6 +7,8 @@ margin snapshots -> halted detection -> text columns) while re-exporting bar/fin
 
 from __future__ import annotations
 
+import asyncio
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -14,10 +16,18 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .. import terms
-from ..common import NS, now_ns
+from .. import bars, crypto_aggregate, terms
+from ..common import NS, MarketError, now_ns
 from ..financials_eval import DYNAMIC_VALUATION_SET, LIVE_QUOTE_ONLY_FIELDS
-from ..screener_formula import _EvalContext, _record_asset_class
+from ..microstructure_parts import daily_store
+from ..routing import PRIORITY, QUOTES, in_worker
+from ..screener_formula import (
+    CRYPTO_LIQ_24H_FIELDS,
+    CRYPTO_RATIO_FIELDS,
+    _EvalContext,
+    _record_asset_class,
+)
+from ..sources.base import Target
 from .bar_loader import (
     apply_factors,
     empty_bar_matrices,
@@ -42,6 +52,11 @@ _LIVE_QUOTE_FIELD_MAP: tuple[tuple[str, str], ...] = (
     ("pe", "pe"), ("pb", "pb"), ("dy", "dy"), ("divYield", "dy"), ("div_yield", "dy"),
     ("funding8h", "funding_8h"), ("funding_8h", "funding_8h"), ("fundingRate", "funding_8h"),
     ("funding", "funding"), ("mark", "mark"), ("index", "index_price"),
+    ("basisPct", "basis"), ("lsRatio", "long_short_account_ratio"),
+    ("long_short_account_ratio", "long_short_account_ratio"),
+    ("top_trader_account_ratio", "top_trader_account_ratio"),
+    ("top_trader_position_ratio", "top_trader_position_ratio"),
+    ("taker_volume", "taker_volume"),
 )
 
 _SNAPSHOT_TO_PRICE_FIELDS: tuple[tuple[str, str], ...] = (
@@ -60,7 +75,10 @@ _NAN_SNAP_FIELDS: tuple[str, ...] = (
     "turnPct", "turn_pct", "volRatio", "vol_ratio", "market_cap", "cap", "float_cap",
     "fdv", "circulating_supply", "total_supply", "pe", "pb", "dy", "div_yield",
     "funding", "funding_8h", "funding_annual", "oi", "open_interest", "mark",
-    "index_price", "basis", "limit_up", "limit_down", "sealed_amount",
+    "index_price", "basis",
+    "long_short_account_ratio", "top_trader_account_ratio", "top_trader_position_ratio", "taker_volume",
+    "liq_long_24h_usd", "liq_short_24h_usd", "liq_total_24h_usd",
+    "limit_up", "limit_down", "sealed_amount",
     "financing_net_buy", "financing_buy", "financing_balance", "financing_net_5d",
 )
 
@@ -340,9 +358,10 @@ def load_columnar_data(
     snapshots, text_cols = screener._build_snapshots(
         records, symbols, names, venues, industries, raw_cols, lengths, pool_name,
         None if is_historical else live_quotes,
+        is_historical=is_historical,
     )
     if is_historical:
-        for lq_field in LIVE_QUOTE_ONLY_FIELDS:
+        for lq_field in LIVE_QUOTE_ONLY_FIELDS | CRYPTO_RATIO_FIELDS | CRYPTO_LIQ_24H_FIELDS:
             if lq_field in snapshots:
                 snapshots[lq_field] = np.full(n, np.nan, dtype=np.float64)
     effective_pit = pit_mode if pit_mode in ("strict", "statutory_lag") else ("strict" if is_historical else "statutory_lag")
@@ -367,6 +386,7 @@ def load_columnar_data(
         instrument_ids=inst_ids, symbols=symbols, names=names, venues=venues, industries=industries,
         raw_cols=raw_cols, adj_cols=adj_cols, lengths=lengths, financials=financials,
         snapshots=snapshots, text_cols=text_cols, is_historical=is_historical,
+        screener=screener, records=records,
     )
 
 
@@ -487,41 +507,191 @@ def _overlay_live_quotes(
 def _overlay_stored_crypto_derivatives(
     snap: dict[str, np.ndarray],
     records: list[dict[str, Any]],
-    store: Any,
+    market: Any,
+    *,
+    now_t: int | None = None,
 ) -> None:
     from ..store import SeriesKey
 
+    store = market.store
     store_root = getattr(store, "root", None)
-    stored_inst_dirs = {p.name for p in store_root.iterdir() if p.is_dir()} if (store_root is not None and store_root.is_dir()) else None
+    stored_inst_dirs = (
+        {p.name for p in store_root.iterdir() if p.is_dir()}
+        if (store_root is not None and store_root.is_dir())
+        else None
+    )
+    market_root = getattr(market, "root", None)
+    exchange_span_keys: set[tuple[str, str | None]] = set()
+    if market_root is not None:
+        venue_orients = {
+            (str(r.get("venueId") or "").lower(), daily_store.infer_contract_orientation(r))
+            for r in records
+            if r.get("marketType") in ("swap", "perpetual")
+        }
+        for venue_cand, orient_cand in venue_orients:
+            if venue_cand and daily_store.read_exchange_spans(
+                market_root, venue_cand, "swap", orientation=orient_cand
+            ):
+                exchange_span_keys.add((venue_cand, orient_cand))
+
     for i, rec in enumerate(records):
         if rec.get("marketType") not in ("swap", "perpetual"):
             continue
         iid = rec["instrumentId"]
-        if stored_inst_dirs is not None and iid not in stored_inst_dirs:
+        venue = str(rec.get("venueId") or "").lower()
+        orient = daily_store.infer_contract_orientation(rec)
+        has_local_dir = stored_inst_dirs is None or iid in stored_inst_dirs
+        has_ex_spans = (venue, orient) in exchange_span_keys
+        if not has_local_dir and not has_ex_spans:
             continue
-        if np.isnan(snap["funding_8h"][i]):
-            f_cols = store.last_rows(SeriesKey(iid, "funding_rate", "last", "continuous", None), None, 1)
-            if f_cols and len(f_cols.get("rate", ())):
-                rate = float(f_cols["rate"][-1])
-                if np.isfinite(rate):
-                    iv_col = f_cols.get("intervalHours")
-                    iv = float(iv_col[-1]) if (iv_col is not None and len(iv_col) and np.isfinite(iv_col[-1])) else 8.0
-                    f8h = round(rate * (8.0 / max(iv, 1.0)) * 100.0, 4)
-                    snap["funding_8h"][i] = f8h
-                    snap["funding"][i] = f8h
-                    snap["funding_annual"][i] = round(f8h * 3.0 * 365.0, 2)
-        if np.isnan(snap["oi"][i]):
-            oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", None), None, 1)
-            if oi_cols:
-                vq, vv = oi_cols.get("valueQuote"), oi_cols.get("value")
-                oi_val = np.nan
-                if vq is not None and len(vq) and np.isfinite(vq[-1]) and float(vq[-1]) > 0:
-                    oi_val = float(vq[-1])
-                elif vv is not None and len(vv) and np.isfinite(vv[-1]) and np.isfinite(snap["last"][i]) and snap["last"][i] > 0:
-                    oi_val = float(vv[-1]) * float(snap["last"][i])
-                if np.isfinite(oi_val):
-                    snap["oi"][i] = oi_val
-                    snap["open_interest"][i] = oi_val
+        if has_local_dir:
+            if np.isnan(snap["funding_8h"][i]):
+                f_cols = store.last_rows(SeriesKey(iid, "funding_rate", "last", "continuous", None), None, 1)
+                if f_cols and len(f_cols.get("rate", ())):
+                    rate = float(f_cols["rate"][-1])
+                    if np.isfinite(rate):
+                        iv_col = f_cols.get("intervalHours")
+                        iv = float(iv_col[-1]) if (iv_col is not None and len(iv_col) and np.isfinite(iv_col[-1])) else 8.0
+                        f8h = round(rate * (8.0 / max(iv, 1.0)) * 100.0, 4)
+                        snap["funding_8h"][i] = f8h
+                        snap["funding"][i] = f8h
+                        snap["funding_annual"][i] = round(f8h * 3.0 * 365.0, 2)
+            if np.isnan(snap["oi"][i]):
+                # Fix: OI is stored under timeframe="5m" (or "1h"/"1d"/None); check 5m first!
+                best_t = -1
+                best_oi = np.nan
+                for tf in ("5m", "1h", "1d", None):
+                    oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", tf), None, 1)
+                    if not oi_cols or not len(oi_cols.get("time", ())):
+                        continue
+                    ts_cur = int(oi_cols["time"][-1])
+                    if ts_cur < best_t:
+                        continue
+                    vq, vv = oi_cols.get("valueQuote"), oi_cols.get("value")
+                    cand = np.nan
+                    if vq is not None and len(vq) and np.isfinite(vq[-1]) and float(vq[-1]) > 0:
+                        cand = float(vq[-1])
+                    elif vv is not None and len(vv) and np.isfinite(vv[-1]) and np.isfinite(snap["last"][i]) and snap["last"][i] > 0:
+                        cand = float(vv[-1]) * float(snap["last"][i])
+                    if np.isfinite(cand):
+                        best_t, best_oi = ts_cur, cand
+                if np.isfinite(best_oi):
+                    snap["oi"][i] = best_oi
+                    snap["open_interest"][i] = best_oi
+            for r_kind in CRYPTO_RATIO_FIELDS:
+                if np.isnan(snap[r_kind][i]):
+                    for tf in ("5m", "1h", "1d", None):
+                        r_cols = store.last_rows(SeriesKey(iid, r_kind, "last", "continuous", tf), None, 1)
+                        if r_cols and len(r_cols.get("ratio", ())):
+                            r_val = float(r_cols["ratio"][-1])
+                            if np.isfinite(r_val):
+                                snap[r_kind][i] = r_val
+                                break
+        if np.isnan(snap["liq_total_24h_usd"][i]):
+            liq_sum = crypto_aggregate.summarize_liquidation_24h(market, rec, now_t=now_t)
+            # Honest 24h guard: ONLY populate numeric values when >= 90% of trailing 24h is covered; else NaN.
+            if liq_sum["covered24h"]:
+                snap["liq_long_24h_usd"][i] = liq_sum["longUsd"]
+                snap["liq_short_24h_usd"][i] = liq_sum["shortUsd"]
+                snap["liq_total_24h_usd"][i] = liq_sum["totalUsd"]
+
+
+_ON_DEMAND_RATIO_WINDOW_NS = 60 * 5 * 60 * NS  # 5h = 60 x 5m bars (strictly <= 100-row single-page limit)
+
+
+async def fetch_missing_ratios_for_candidates(
+    screener: Screener,
+    candidate_records: list[dict[str, Any]],
+    ratio_fields: set[str] | frozenset[str],
+    *,
+    max_candidates: int = 80,
+    max_concurrency: int = 4,
+    deadline_seconds: float = 20.0,
+    now_t: int | None = None,
+) -> dict[tuple[str, str], float]:
+    """Rate-limited on-demand ratio fetcher for post-filter surviving candidates, caching into ``SeriesStore``.
+
+    Requests a recent 5-hour single-page window (60 x 5m bars, strictly below OKX/Gate/Bitget's 100-row
+    page cap), clamps ``span_hi`` to the last returned bar's close (never raw ``now_ns()``, MS-C3),
+    enforces an overall ``deadline_seconds`` cap (MS-H3), acquires ``market.data.lock(key)``, and
+    tolerates single-source conflicts without aborting the batch.
+    """
+    from ..store import SeriesKey
+
+    needed_kinds = sorted(k for k in ratio_fields if k in CRYPTO_RATIO_FIELDS)
+    if not candidate_records or not needed_kinds:
+        return {}
+    market = screener.market
+    registry = getattr(market, "registry", None)
+    store = getattr(market, "store", None)
+    if registry is None or store is None:
+        return {}
+
+    end_ns = now_ns() if now_t is None else int(now_t)
+    start_ns = max(0, end_ns - _ON_DEMAND_RATIO_WINDOW_NS)
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    results: dict[tuple[str, str], float] = {}
+    data_mod = getattr(market, "data", None)
+    lock_fn: Any = getattr(data_mod, "lock", None) if data_mod is not None else None
+
+    async def _fetch_one(rec: dict[str, Any], kind: str) -> None:
+        iid = rec.get("instrumentId")
+        if not iid or rec.get("marketType") not in ("swap", "perpetual"):
+            return
+        ranked = registry.rank(rec, kind, "5m", history=True)
+        if not ranked:
+            return
+        source_id = ranked[0][0]
+        target = Target(rec, [])
+        async with sem:
+            token = PRIORITY.set(QUOTES)
+            try:
+                hist = await registry.call(
+                    source_id, "history", target, kind, "5m", "last", start_ns, end_ns, priority=QUOTES
+                )
+            except MarketError:
+                return
+            finally:
+                PRIORITY.reset(token)
+        if hist is None or not bars.length(hist.columns) or "ratio" not in hist.columns:
+            return
+        latest = float(hist.columns["ratio"][-1])
+        if not math.isfinite(latest):
+            return
+        results[(iid, kind)] = latest
+
+        last_bar_close = int(hist.columns["time"][-1]) + 5 * 60 * NS
+        span_lo = max(start_ns, int(hist.fetched_start)) if hist.fetched_start is not None else start_ns
+        raw_hi = min(end_ns, int(hist.next)) if hist.next is not None else end_ns
+        span_hi = min(raw_hi, last_bar_close)
+        fetched_spans = [(span_lo, span_hi)] if span_hi > span_lo else []
+        key = SeriesKey(iid, kind, "last", "continuous", "5m")
+        try:
+            if lock_fn is not None:
+                async with lock_fn(key):
+                    await in_worker(store.write, key, hist.columns, fetched=fetched_spans, source=source_id)
+            else:
+                await in_worker(store.write, key, hist.columns, fetched=fetched_spans, source=source_id)
+        except MarketError:
+            # Single-source store conflict (e.g. series previously cached from coinalyze): keep live value for screen.
+            return
+
+    tasks = [
+        asyncio.create_task(_fetch_one(rec, kind))
+        for rec in candidate_records[:max_candidates]
+        for kind in needed_kinds
+    ]
+    if tasks:
+        done, pending = await asyncio.wait(tasks, timeout=max(0.5, float(deadline_seconds)))
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Retrieve results/exceptions from completed tasks so no unhandled warnings leak.
+        for d in done:
+            if not d.cancelled():
+                d.exception()
+    return results
 
 
 def _build_snap_indexes(records: list[dict[str, Any]]) -> tuple[dict[str, int], dict[str, int]]:
@@ -645,12 +815,14 @@ def build_snapshots(
     screener: Screener, records: list[dict[str, Any]], symbols: list[str], names: list[str],
     venues: list[str], industries: list[str], raw_cols: dict[str, np.ndarray],
     lengths: np.ndarray, pool_name: str | None, live_quotes: dict[str, dict[str, Any]] | None,
+    *, is_historical: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Build unified 1D snapshot & text arrays by layering bars, live quotes, stored crypto series, CN pools, and margin."""
     del pool_name
     snap, has_bars = _init_snapshot_arrays(len(records), names, raw_cols)
     _overlay_live_quotes(snap, records, live_quotes)
-    _overlay_stored_crypto_derivatives(snap, records, screener.market.store)
+    if not is_historical:
+        _overlay_stored_crypto_derivatives(snap, records, screener.market)
     id_to_idx, code_to_idx = _build_snap_indexes(records)
     with screener._cache_lock:
         pool_copy = {k: list(v) for k, v in screener._pool_snapshots.items()}
@@ -663,6 +835,7 @@ def build_snapshots(
 
 
 __all__ = [
-    "_ST_NAME_RE", "apply_factors", "build_snapshots", "file_sig", "load_bars_duckdb",
-    "load_columnar_data", "load_financials_duckdb", "load_intraday_bars", "select_daily_files", "stitch_live_quotes",
+    "_ST_NAME_RE", "apply_factors", "build_snapshots", "fetch_missing_ratios_for_candidates", "file_sig",
+    "load_bars_duckdb", "load_columnar_data", "load_financials_duckdb", "load_intraday_bars",
+    "select_daily_files", "stitch_live_quotes",
 ]

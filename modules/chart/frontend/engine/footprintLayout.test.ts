@@ -423,7 +423,11 @@ describe("ChartBinding extracted pure helpers", () => {
     expect(batch.replace).toBe(true);
     expect(batch.bars).toBe(true);
     expect(batch.format).toBe(true);
-    expect(batch.indicators.get("sma")).toEqual({ rebuild: true, drawings: true, from: 20 });
+    expect(batch.indicators.get("sma")).toEqual({ rebuild: true, drawings: true, profile: false, heatmap: false, from: 20 });
+    recordFeedEvent(batch, { kind: "indicator", id: "sma", rebuild: false, drawings: false, profile: true, from: 30 });
+    expect(batch.indicators.get("sma")).toEqual({ rebuild: true, drawings: true, profile: true, heatmap: false, from: 20 });
+    recordFeedEvent(batch, { kind: "indicator", id: "sma", rebuild: false, drawings: false, heatmap: true, from: 35 });
+    expect(batch.indicators.get("sma")).toEqual({ rebuild: true, drawings: true, profile: true, heatmap: true, from: 20 });
     expect(batch.comparisons.get("cmp")).toEqual({ replace: true, from: 10 });
 
     const nowMs = Date.parse("2026-12-01T12:00:00Z");
@@ -440,6 +444,24 @@ describe("ChartBinding extracted pure helpers", () => {
     expect(intradayWin.daily).toBe(false);
     expect(intradayWin.macroStart).toBe(intradayWin.start);
     expect(intradayWin.end).toBe("2026-12-08");
+
+    // Historical imported datasets must cap event queries at the dataset's own last bar instead of nowMs.
+    const hist0 = Date.parse("2024-05-09T18:00:00Z");
+    const histLast = Date.parse("2024-05-13T12:00:00Z");
+    const importedWin = computeEventQueryWindow(
+      { time: [hist0, histLast], closeTime: [hist0 + 900_000, histLast + 900_000] },
+      "15m",
+      nowMs,
+      null,
+      false,
+      true,
+    );
+    expect(importedWin).toEqual({
+      daily: false,
+      start: "2024-05-08",
+      macroStart: "2024-05-08",
+      end: "2024-05-14",
+    });
 
     const alerts: Record<string, Alert> = {
       a1: {

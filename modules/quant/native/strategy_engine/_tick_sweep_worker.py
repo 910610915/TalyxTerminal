@@ -12,7 +12,6 @@ a user strategy explicitly invokes them).
 """
 from __future__ import annotations
 
-import ctypes
 import importlib
 import math
 import os
@@ -20,7 +19,12 @@ from typing import Any
 
 from .loader import instantiate_strategy_from_source
 from .runtime import RustClockEngine
-from .types import EngineConfig, InstrumentSpec
+from .types import EngineConfig, InstrumentSpec, trading_day_ns_for_specs
+
+if __package__ and "." in __package__:
+    from ..ml_runtime import apply_ml_extras_runtime
+else:
+    from ml_runtime import apply_ml_extras_runtime  # type: ignore[import-not-found]
 
 _DAY_NS = 86_400_000_000_000
 
@@ -44,8 +48,6 @@ def _normalize_subdaily_eq_py(
     if times_ns is None or bucket_ns <= 0 or len(times_ns) < 2 or len(eq_pts) != len(times_ns):
         return [init_cap, *eq_pts]
     half_b = bucket_ns * 0.5
-    gap_thresh = bucket_ns * 1.5
-    max_fill = max(1, int(_DAY_NS // bucket_ns))
 
     kept_t: list[int] = [int(times_ns[0])]
     kept_e: list[float] = [float(eq_pts[0])]
@@ -59,15 +61,7 @@ def _normalize_subdaily_eq_py(
             kept_t.append(ti)
             kept_e.append(ei)
 
-    out: list[float] = [float(init_cap), kept_e[0]]
-    for i in range(1, len(kept_t)):
-        dt = kept_t[i] - kept_t[i - 1]
-        if dt > gap_thresh:
-            k_fill = min(max_fill, max(1, int(round(dt / float(bucket_ns))) - 1))
-            prev_eq = out[-1]
-            out.extend([prev_eq] * k_fill)
-        out.append(kept_e[i])
-    return out
+    return [float(init_cap), *kept_e]
 
 
 def _build_eq_and_returns(
@@ -100,15 +94,21 @@ def _effective_ann_and_rf(
     annualization: int,
     bucket_ns: int,
     risk_free_per_day: float | None,
+    *,
+    trading_day_ns: int = _DAY_NS,
 ) -> tuple[float, float | None]:
-    has_rf = risk_free_per_day is not None and math.isfinite(risk_free_per_day)
+    rf_val = (
+        float(risk_free_per_day)
+        if risk_free_per_day is not None and math.isfinite(risk_free_per_day)
+        else None
+    )
     if bucket_ns > 0:
-        buckets_per_day = max(1.0, float(_DAY_NS) / float(bucket_ns))
+        buckets_per_day = max(1.0, float(trading_day_ns) / float(bucket_ns))
         eff_ann = float(max(1, int(round(float(annualization) * buckets_per_day))))
-        eff_rf = (float(risk_free_per_day) / buckets_per_day) if has_rf else None
+        eff_rf = (rf_val / buckets_per_day) if rf_val is not None else None
         return eff_ann, eff_rf
     eff_ann = float(max(1, int(annualization)))
-    eff_rf = float(risk_free_per_day) if has_rf else None
+    eff_rf = rf_val
     return eff_ann, eff_rf
 
 
@@ -170,11 +170,14 @@ def _pure_py_returns_and_metrics(
     traded_notional: float = 0.0,
     total_costs: float = 0.0,
     subdaily_times_ns: list[int] | None = None,
+    trading_day_ns: int = _DAY_NS,
 ) -> tuple[list[float], dict[str, Any]]:
     eq, rets, all_finite, total_ret, max_dd = _build_eq_and_returns(
         init_cap, eq_pts, subdaily_times_ns, bucket_ns,
     )
-    eff_ann, eff_rf = _effective_ann_and_rf(annualization, bucket_ns, risk_free_per_day)
+    eff_ann, eff_rf = _effective_ann_and_rf(
+        annualization, bucket_ns, risk_free_per_day, trading_day_ns=trading_day_ns
+    )
 
     total_trades = len(closed_pnls) + open_count
     idle = total_trades == 0
@@ -219,31 +222,9 @@ def _pure_py_returns_and_metrics(
 
 
 def _private_rss_bytes() -> int:
-    if os.name == "nt":
-        from ctypes import wintypes
+    import psutil
 
-        class _PMC_EX(ctypes.Structure):
-            _fields_ = [
-                ("cb", wintypes.DWORD),
-                ("PageFaultCount", wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-                ("PrivateUsage", ctypes.c_size_t),
-            ]
-
-        pmc = _PMC_EX()
-        pmc.cb = ctypes.sizeof(_PMC_EX)
-        handle = wintypes.HANDLE(-1)
-        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-            # PrivateUsage (Commit / private bytes) excludes shared read-only mmap pages!
-            return int(pmc.PrivateUsage)
-    return 0
+    return int(psutil.Process().memory_info().rss)
 
 
 def _instantiate_tick_cell_strategy(
@@ -273,6 +254,7 @@ def _summarize_tick_cell(
     cell_params: dict[str, Any],
     cfg: EngineConfig,
     summary: dict[str, Any],
+    specs: list[InstrumentSpec],
 ) -> dict[str, Any]:
     daily_pts = list(summary["daily_equity_pts"])
     sub_pts = list(summary["subdaily_equity_pts"])
@@ -290,6 +272,7 @@ def _summarize_tick_cell(
     )
     rf_raw = cfg.risk_free_per_day
     rf_scalar = float(rf_raw) if isinstance(rf_raw, (int, float)) else (0.0 if rf_raw is None else None)
+    day_ns = trading_day_ns_for_specs(specs, annualization=int(cfg.annualization))
     rets, metrics = _pure_py_returns_and_metrics(
         float(summary["initial_capital"]),
         sub_pts if use_sub else daily_pts,
@@ -302,6 +285,7 @@ def _summarize_tick_cell(
         traded_notional=float(summary["total_traded_notional"]),
         total_costs=total_costs,
         subdaily_times_ns=sub_times if use_sub else None,
+        trading_day_ns=day_ns,
     )
     return {
         "index": cell_idx,
@@ -366,7 +350,7 @@ def _execute_tick_cell(
         finally:
             eng.dispose()
             del eng, strategy
-        return _summarize_tick_cell(cell_idx, cell_params, cfg, summary)
+        return _summarize_tick_cell(cell_idx, cell_params, cfg, summary, specs)
     except (ValueError, RuntimeError, ArithmeticError, LookupError, TypeError, AttributeError, AssertionError) as exc:
         return {
             "index": cell_idx,
@@ -425,6 +409,7 @@ def _cli_main() -> None:
     import pickle
     import sys
 
+    apply_ml_extras_runtime()
     req_path = sys.argv[1]
     res_path = sys.argv[2]
     with open(req_path, "rb") as fh:

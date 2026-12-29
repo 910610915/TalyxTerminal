@@ -365,7 +365,8 @@ class Tap:
             raw_prec = item.get("precision")
             precision = int(raw_prec) if isinstance(raw_prec, int) and not isinstance(raw_prec, bool) else None
             fmt = item.get("format") if isinstance(item.get("format"), str) else None
-            title = item.get("title") if isinstance(item.get("title"), str) and item.get("title") else plot_id
+            raw_title = item.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else plot_id.strip()
             plot_overlay = bool(item.get("overlay") or item.get("force_overlay") or self.overlay)
             result.append(PlotValue(id=plot_id, title=title, value=val, precision=precision, format=fmt, overlay=plot_overlay))
         return result
@@ -792,6 +793,7 @@ class Alerts:
     async def create(self, workspace: str, spec: dict) -> dict:
         spec = normalize_timeframe_in_spec(spec)
         await check_spec(spec, self.watchlists, workspace)
+        await validate_latest_indicators(self.pins.catalog, spec["conditions"])
         spec = recompute_series_id(spec)
         shapes = self.capture(workspace, spec)
         pins = self.pin(spec)
@@ -816,6 +818,7 @@ class Alerts:
         self.checked_revision(workspace, alert_id, revision)
         spec = normalize_timeframe_in_spec(spec)
         await check_spec(spec, self.watchlists, workspace)
+        await validate_latest_indicators(self.pins.catalog, spec["conditions"])
         spec = recompute_series_id(spec)
         current = self.checked_revision(workspace, alert_id, revision)
         shapes = self.capture(workspace, spec)
@@ -1391,7 +1394,7 @@ class Alerts:
 
     def pin(self, spec: dict) -> dict[str, str]:
         """The digest of every indicator the conditions use; its code is kept."""
-        return {tap_key(operand): self.pins.pin(operand["definition"]) for condition in spec["conditions"]
+        return {tap_key(operand): self.pins.pin(operand["definition"], operand.get("params")) for condition in spec["conditions"]
                 for operand in operands(condition) if operand["kind"] in ("indicator", "alertcondition")}
 
     # ── drawings ──

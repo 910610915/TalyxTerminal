@@ -49,6 +49,61 @@ def test_a_launch_file_held_by_another_program_is_reported(tmp_path, monkeypatch
     assert list((tmp_path / ".vscode").iterdir()) == []
 
 
+def test_macos_vscode_discovery_and_open_folder(tmp_path, monkeypatch):
+    import sys
+
+    assert str(vscode.MACOS_SYSTEM_CODE).replace("\\", "/") == "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+    assert vscode.MACOS_USER_CODE_REL.as_posix() == "Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+
+    # 1. PATH `code` always wins on all platforms.
+    monkeypatch.setattr(vscode.shutil, "which", lambda name: "/usr/local/bin/code" if name == "code" else None)
+    assert vscode.find_code_command(platform="darwin", home=tmp_path) == "/usr/local/bin/code"
+
+    # 2. On darwin without `code` on PATH, discovers ~/Applications/Visual Studio Code.app/.../bin/code.
+    monkeypatch.setattr(vscode.shutil, "which", lambda _name: None)
+    user_code = tmp_path / vscode.MACOS_USER_CODE_REL
+    user_code.parent.mkdir(parents=True)
+    user_code.write_text("#!/bin/sh\n", encoding="utf-8")
+    user_code.chmod(0o755)
+    assert vscode.find_code_command(platform="darwin", home=tmp_path) == str(user_code)
+
+    # 3. System /Applications bundle takes precedence over ~/Applications bundle when both exist.
+    sys_code = tmp_path / "sys_apps" / "Visual Studio Code.app" / "Contents" / "Resources" / "app" / "bin" / "code"
+    sys_code.parent.mkdir(parents=True)
+    sys_code.write_text("#!/bin/sh\n", encoding="utf-8")
+    sys_code.chmod(0o755)
+    assert vscode.find_code_command(platform="darwin", macos_candidates=(sys_code, user_code)) == str(sys_code)
+
+    # 4. On win32 without `code` on PATH, does not probe macOS app bundles and open_folder raises unavailable.
+    assert vscode.find_code_command(platform="win32", home=tmp_path) is None
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(ContractError) as exc:
+        vscode.open_folder(tmp_path)
+    assert exc.value.code == "unavailable"
+    assert "Add to PATH" in exc.value.message
+
+    # 4b. On darwin without VS Code installed, error message uses macOS-appropriate guidance (never 'Add to PATH').
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(vscode.Path, "home", classmethod(lambda cls: tmp_path / "empty_home"))
+    monkeypatch.setattr(vscode, "MACOS_SYSTEM_CODE", tmp_path / "missing-system-code")
+    with pytest.raises(ContractError) as mac_exc:
+        vscode.open_folder(tmp_path)
+    assert mac_exc.value.code == "unavailable"
+    assert "Add to PATH" not in mac_exc.value.message
+    assert "Applications" in mac_exc.value.message or "Shell Command" in mac_exc.value.message
+
+    # 5. On darwin, open_folder invokes spawn_detached with discovered bundle path and no Windows creationflags.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(vscode.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(vscode, "MACOS_SYSTEM_CODE", tmp_path / "missing-system-code")
+    spawned: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(vscode, "spawn_detached", lambda args, **kw: spawned.append((list(args), dict(kw))))
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    vscode.open_folder(project_dir)
+    assert spawned == [([str(user_code), str(project_dir)], {})]
+
+
 def test_debug_route_reads_the_selected_modules_current_pid_on_each_click(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock

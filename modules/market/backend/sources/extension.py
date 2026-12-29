@@ -76,7 +76,7 @@ class ExtensionSource(Source):
         if archive is not None:
             value["archive"] = {"unit": archive[0], "start": str(archive[1])}
         result = await self._call(source_id, "history", value)
-        columns = bars.from_wire_for_kind(kind, result.get("columns"), source_id=source_id)
+        columns = bars.from_wire_for_kind(kind, result.get("columns"), source_id=source_id, timeframe=timeframe)
         missing = result["emptyReason"] == "missing"
         return History(columns, None if result["next"] is None else int(result["next"]),
                        None if missing else result["emptyReason"],
