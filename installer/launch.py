@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
-DEFAULT_BACKEND_PORT = 8752
+DEFAULT_BACKEND_PORT = 8753
 
 
 def launch_arguments(argv):

@@ -665,6 +665,15 @@ def test_ai_summary_paths_handles_additional_properties_and_non_dict():
     assert ("tuple", "*") in paths
 
 
+def test_fork_ports_leave_both_upstream_listeners_free():
+    import installer.launch as launcher
+
+    contract = Path(launcher.__file__).resolve().parents[1] / "host/public/contract.json"
+    webhook = json.loads(contract.read_text(encoding="utf8"))["settings"]["signalWebhookPort"]["default"]
+    assert (launcher.DEFAULT_BACKEND_PORT, webhook) == (8753, 8754)
+    assert len({8751, 8752, launcher.DEFAULT_BACKEND_PORT, webhook}) == 4
+
+
 def test_installer_dependencies_dynamic_port_and_upgrade_wait(tmp_path):
     """Installer excludes web/node_modules, picks a free backend port, and waits for install_dir processes."""
     import installer.build as inst_build

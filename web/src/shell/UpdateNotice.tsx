@@ -181,6 +181,6 @@ export function VersionGroup() {
     </TxRow>
     {state.latest && <ReleaseDialog state={state} open={open} onOpenChange={setOpen} />}
     <TxRow title="TALYX-Fork · 非官方衍生版" detail="基于 TalyxTerminal · Copyright 2026 the TalyxTerminal authors · Apache 2.0" />
-    <TxRow title="GitHub Releases" detail="910610915/TalyxTerminal · 仅接收 Fork 版本" />
+    <TxRow title="本版本免费分享" detail="请尊重原作者的辛勤付出，严禁买卖或变相收费。" />
   </TxSettingsGroup>;
 }

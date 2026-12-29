@@ -4,6 +4,7 @@ import {
   buildConfigurePayload,
   buildWebhookExample,
   createInitialFormState,
+  DEFAULT_WEBHOOK_PORT,
   defaultHeaderForAuth,
   formatAuditDetail,
   formatSignalTestResult,
@@ -66,6 +67,10 @@ function makeAudit(overrides: Partial<SignalAuditEntry>): SignalAuditEntry {
 }
 
 describe("externalSignalForms validation and payload builders", () => {
+  it("reserves the upstream webhook port for the other desktop", () => {
+    expect(DEFAULT_WEBHOOK_PORT).toBe(8754);
+  });
+
   it("validates webhook listener port bounds (1024 to 65535)", () => {
     expect(validateWebhookPort("8752")).toEqual({ value: 8752, error: null });
     expect(validateWebhookPort("1024")).toEqual({ value: 1024, error: null });

@@ -128,7 +128,7 @@ class SignalService:
             return dict(self._listener_status_fn())
         port = self._signal_port_fn()
         return {
-            "configuredPort": port or 8752,
+            "configuredPort": port or 8754,
             "boundPort": port,
             "state": "listening" if port else "stopped",
             "problem": None,
@@ -141,7 +141,7 @@ class SignalService:
         info = self._listener_info()
         if info.get("state") == "port_conflict":
             return None
-        port = info.get("boundPort") or info.get("configuredPort") or self._host_port() or 8752
+        port = info.get("boundPort") or info.get("configuredPort") or self._host_port() or 8754
         base = f"http://127.0.0.1:{port}/hooks/signals/{channel_id}"
         if auth_mode == "query_token":
             return f"{base}?token=<secret>"
@@ -286,7 +286,7 @@ class SignalService:
         has_enabled_webhooks = any(r["kind"] == "webhook" and r["enabled"] for r in rows)
         info = self._listener_info()
         return {
-            "configuredPort": int(info.get("configuredPort") or 8752),
+            "configuredPort": int(info.get("configuredPort") or 8754),
             "boundPort": info.get("boundPort"),
             "state": info.get("state") or "stopped",
             "problem": info.get("problem"),

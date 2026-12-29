@@ -19,7 +19,7 @@ export type SignalAuditDirection = SignalAuditEntry["direction"];
 export type SignalChannelChange = Platform.SignalChannelChange;
 export type WebhookExampleFormat = "powershell" | "python" | "curl";
 
-export const DEFAULT_WEBHOOK_PORT = 8752;
+export const DEFAULT_WEBHOOK_PORT = 8754;
 export const MIN_WEBHOOK_PORT = 1024;
 export const MAX_WEBHOOK_PORT = 65535;
 export const DEFAULT_HEADER_NAME = "X-Talyx-Secret";

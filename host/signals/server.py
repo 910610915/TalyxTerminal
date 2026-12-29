@@ -87,7 +87,7 @@ class SignalWebhookServer:
         self._server: _EmbeddedSignalServer | None = None
         self._serve_task: asyncio.Task | None = None
         self._socket: socket.socket | None = None
-        self.configured_port: int = 8752
+        self.configured_port: int = 8754
         self.bound_port: int | None = None
         self.state: str = "stopped"  # "stopped" | "listening" | "port_conflict"
         self.problem: str | None = None
@@ -103,7 +103,7 @@ class SignalWebhookServer:
 
     async def start(self, requested_port: int, *, configured_port: int | None = None, main_port: int | None = None) -> bool:
         await self.stop()
-        self.configured_port = configured_port if configured_port is not None else (requested_port or 8752)
+        self.configured_port = configured_port if configured_port is not None else (requested_port or 8754)
         if requested_port < 0:
             self.bound_port = None
             self.state = "stopped"

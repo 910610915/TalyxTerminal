@@ -122,7 +122,7 @@ class HostConfig:
     desktop: bool = False                         # run for the desktop app: apply the machine's General settings
     web_dist: Path | None = None                  # compiled frontend directory served directly in non-dev mode
     register_toast_aumid: bool = False            # register HKCU AppUserModelId for real launches only (never tests/trials)
-    signal_port: int | None = None                # None = signalWebhookPort setting (8752); 0 = ephemeral loopback; -1 = disabled
+    signal_port: int | None = None                # None = signalWebhookPort setting (8754); 0 = ephemeral loopback; -1 = disabled
 
 
 class PlatformEndpoint(Endpoint):

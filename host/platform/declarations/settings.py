@@ -97,7 +97,7 @@ module.setting("inAppNotifications", bool, False, title="In-app notification ban
                description="Show module alerts and notifications as floating banners in the top-right corner of TALYX.")
 module.setting("inAppModules", dict[str, bool], {}, title="Per-module in-app banners", global_only=False, group="Notifications",
                description="Choose which modules can show in-app notification banners.")
-module.setting("signalWebhookPort", Annotated[int, Field(ge=1024, le=65535)], 8752,
+module.setting("signalWebhookPort", Annotated[int, Field(ge=1024, le=65535)], 8754,
                title="Webhook port", global_only=True, group="Signals",
                description="Dedicated local loopback port (127.0.0.1) for inbound external signal webhooks.")
 
