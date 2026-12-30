@@ -54,11 +54,13 @@ function Ranking({ market, onChart }: RankingProps & { market: Market }) {
   const cn = market === "cn";
   const title = cn ? t("A-share gainers") : t("Crypto gainers");
   const scope = cn ? t("Shanghai · Shenzhen · Beijing / vs previous close") : t("{venue} · USDT spot / 24h", { venue: "OKX" });
-  const stamp = data && (cn ? data.asOf : new Date(data.asOf).toLocaleTimeString(intlLocale(), { hour12: false }));
+  const stamp = data && new Date(data.asOf).toLocaleTimeString(intlLocale(), {
+    hourCycle: "h23", ...(cn ? { timeZone: "Asia/Shanghai" } : {}),
+  });
   return <section className="talyx-home-card talyx-home-rank" aria-label={title}>
     <header className="talyx-rank-head">
       <strong>{title}</strong><small title={scope}>{scope}</small>
-      <time dateTime={data?.asOf} title={data?.asOf}>{error && data ? t("Update failed") + " · " : ""}{stamp}</time>
+      <time dateTime={data?.asOf} title={cn && data ? t("Fetched at {time} (Beijing)", { time: stamp ?? "" }) : data?.asOf}>{error && data ? t("Update failed") + " · " : ""}{stamp}</time>
     </header>
     <div className="talyx-rank-list" ref={body}>
       {data?.rows.slice(0, count).map((row, index) => <button type="button" className="talyx-rank-row" key={row.symbol}

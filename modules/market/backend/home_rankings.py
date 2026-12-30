@@ -75,7 +75,9 @@ class HomeRankings:
         as_of = max(dates)
         current = sorted((r for day, r in rows if day == as_of), key=lambda r: (-r["pct"], r["symbol"]))
         await in_worker(self._register_missing, current)
-        return {"asOf": as_of, "rows": current}
+        # MAX_TRADE_DATE is often the previous close during live trading.
+        # Report the time we actually received the snapshot, not an inferred trade date.
+        return {"asOf": datetime.now(UTC).isoformat(), "rows": current}
 
     def _register_missing(self, rows):
         # A new listing can reach the gainers before the daily exchange directory refresh.

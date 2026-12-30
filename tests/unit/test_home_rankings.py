@@ -32,6 +32,8 @@ def test_gainers_sort_filter_and_share_success_across_windows(tmp_path):
         market.instruments = Instruments(market)
         rankings = HomeRankings(market)
         first, second, crypto = await asyncio.gather(rankings.read("cn"), rankings.read("cn"), rankings.read("crypto"))
+        from datetime import datetime
+        assert datetime.fromisoformat(first["asOf"]).tzinfo is not None
         assert first == second and [r["symbol"] for r in first["rows"]] == ["920001.BJ"]
         assert [(r["name"], round(r["pct"])) for r in crypto["rows"]] == [("B", 50), ("A", 20)]
         assert calls.count("eastmoney") == calls.count("okx") == 1

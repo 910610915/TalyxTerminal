@@ -603,6 +603,7 @@ class Intelligence:
 
             rows = j["data"]["diff"]
             return [item(x["f14"],symbol=None if sector else code_of(x["f12"]),percent=num(x["f3"]),
+                         boardCode=x["f12"] if sector and re.fullmatch(r"BK[0-9]{4,6}", str(x.get("f12"))) else None,
                          amount=num(x["f62"]),up=num(x["f104"]),down=num(x["f105"]),
                          at=int(x["f124"])*1000 if num(x.get("f124")) else None) for x in rows]
         if feed=="hot":

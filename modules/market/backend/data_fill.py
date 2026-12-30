@@ -30,6 +30,7 @@ from .routing import FREE_BILLING, PRIORITY, BillingPolicy, in_worker
 from .sources.base import Target
 from .store import SeriesKey, Spans
 
+_FAILOVER_ERRORS = {"forbidden", "network_unreachable", "source_unavailable", "rate_limited", "timeout"}
 READ_REQUEST_LIMIT = 50
 WINDOW_FILL_LIMIT = 400
 FIRST_PAGE_MAX_ROWS = 1_000
@@ -536,6 +537,7 @@ class ArchiveFetcher:
         *,
         billing: BillingPolicy = FREE_BILLING,
         min_overlap: float | None = None,
+        fallback_from: str | None = None,
         cutoff_ns: int | None = None,
         limit: int | None = None,
         progress=None,
@@ -564,6 +566,11 @@ class ArchiveFetcher:
                 await in_worker(tx.abort)
                 return Fill("failed", sink.problems[0], sink.requests), False
             async with self.lock(plan.key):
+                if fallback_from is not None:
+                    before = await in_worker(self.store.pointer, plan.key)
+                    if not tx.has_rows or (before and before.get("source") not in (None, fallback_from)):
+                        await in_worker(tx.abort)
+                        return Fill("not_needed", None, sink.requests), False
                 committed = await in_worker(tx.commit, min_overlap=min_overlap)
                 if committed is None:
                     return Fill("not_needed", None, sink.requests), False
@@ -638,6 +645,53 @@ class ArchiveFetcher:
                 await in_worker(self.store.write, plan.key, None, unavailable=unavail, source=plan.source_id)
 
     async def fill(
+        self, plan: FetchPlan, start: int, end: int, *, billing: BillingPolicy = FREE_BILLING,
+        limit: int | None = READ_REQUEST_LIMIT, progress=None, retry_unavailable: bool = False,
+    ) -> Fill:
+        result = await self._fill_primary(plan, start, end, billing=billing, limit=limit,
+                                          progress=progress, retry_unavailable=retry_unavailable)
+        if not (plan.source_id == "baostock" and plan.kind == "bars" and plan.base == "1d"
+                and plan.key.price_basis == "last" and plan.instrument.get("venueId") == "CN"
+                and plan.instrument.get("assetClass") == "equity"
+                and not plan.pinned and not plan.replace_source and not plan.key.import_id):
+            return result
+        problem = result.problem
+        if not problem and result.state == "not_needed":
+            problem = await in_worker(self.planner.waiting_problem, plan, start, end)
+        if not problem or problem.get("sourceId") != "baostock" or problem.get("code") not in _FAILOVER_ERRORS:
+            return result
+        registry = self.market.registry
+        if not registry.enabled("baostock") or "sina" not in registry.entries or not registry.enabled("sina"):
+            return result
+        period = self.planner.period_of("sina", plan.instrument, "1d")
+        remaining = None if limit is None else limit - result.requests
+        if not period or (remaining is not None and remaining < 1):
+            return result
+        # Never append another vendor's rows under a Baostock label. Stage the entire
+        # range, including every cached session, then atomically change its provenance.
+        fallback = dc_replace(plan, source_id="sina", period=period, paid_tier=False)
+        async with self._coord.track(plan.key):
+            pointer = await in_worker(self.store.pointer, plan.key)
+            if pointer and pointer.get("source") != "baostock":
+                return result
+            lo, hi = await in_worker(self.planner.replace_window, fallback, start, end, pointer, self.now())
+            if hi <= lo:
+                return result
+            try:
+                other, changed = await self.replace_series(
+                    fallback, [(lo, hi)], min_overlap=1.0, fallback_from="baostock",
+                    billing=FREE_BILLING, limit=remaining, progress=progress,
+                )
+            except MarketError as exc:
+                if exc.code not in ("fill_too_large", "forbidden", "network_unreachable", "source_unavailable",
+                                    "rate_limited", "timeout", "not_found", "unsupported"):
+                    raise
+                return result
+            if changed:
+                return Fill("done", None, result.requests + other.requests)
+            return Fill(result.state, result.problem or problem, result.requests + other.requests)
+
+    async def _fill_primary(
         self,
         plan: FetchPlan,
         start: int,
@@ -950,9 +1004,22 @@ class ArchiveFetcher:
             if gaps:
                 target = await in_worker(self.target, instrument, environment, source)
             for gap_start, gap_end in gaps[:request_limit]:
-                history = await self.market.registry.call(
-                    source, "history", target, "actions", None, "last", gap_start, gap_end
-                )
+                try:
+                    history = await self.market.registry.call(
+                        source, "history", target, "actions", None, "last", gap_start, gap_end
+                    )
+                except MarketError as exc:
+                    # Keep split/dividend semantics. A raw series must never masquerade as adjusted.
+                    if (source != "baostock" or plan.pinned or instrument.get("venueId") != "CN"
+                            or instrument.get("assetClass") != "equity"
+                            or exc.code not in _FAILOVER_ERRORS
+                            or "yfinance" not in dict(self.market.registry.rank(instrument, "actions"))):
+                        raise
+                    source = "yfinance"
+                    target = await in_worker(self.target, instrument, environment, source)
+                    history = await self.market.registry.call(
+                        source, "history", target, "actions", None, "last", gap_start, gap_end
+                    )
                 revision = await in_worker(self.market.next_revision, instrument["instrumentId"])
                 rows = [row for row in history.extra.get("actions", []) if int(row["exDate"]) >= 0]
                 await in_worker(

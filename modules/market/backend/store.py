@@ -538,6 +538,10 @@ class ReplaceTransaction:
         self._created_paths: set[Path] = set()
         self._closed = False
 
+    @property
+    def has_rows(self) -> bool:
+        return bool(self._parts)
+
     def __enter__(self) -> ReplaceTransaction:
         return self
 

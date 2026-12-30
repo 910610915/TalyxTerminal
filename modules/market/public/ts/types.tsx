@@ -1870,6 +1870,7 @@ note: (string | null)
 rows: IntelligenceRow[]
 }
 export interface IntelligenceRow {
+boardCode?: (string | null)
 increase?: (IncreaseDetail | null)
 provider?: (string | null)
 title: string

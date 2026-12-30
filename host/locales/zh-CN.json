@@ -1634,6 +1634,7 @@
   "Delete channel": "删除通道",
   "Sent {count} simulated signal(s)": "已发送 {count} 条模拟信号",
   "{count} active external AI write operations in progress": "有 {count} 个外部 AI 写入操作正在进行",
+  "Fetched at {time} (Beijing)": "北京时间 {time} 采集，非交易日期",
   "A-share gainers": "A 股涨幅榜",
   "Crypto gainers": "数字货币涨幅榜",
   "Shanghai · Shenzhen · Beijing / vs previous close": "沪深北 · 较昨收",

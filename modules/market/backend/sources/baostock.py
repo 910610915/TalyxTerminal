@@ -27,6 +27,10 @@ import zlib
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from pathlib import Path
+from time import monotonic
+
+from filelock import FileLock, Timeout
 from typing import Any
 
 import numpy as np
@@ -116,7 +120,13 @@ def _quiet(*_args, **_kwargs) -> None:
 class BaostockClient:
     """One Baostock session for the process: one login, one query at a time, on one thread."""
 
-    def __init__(self, route_resolver=None):
+    def __init__(self, route_resolver=None, *, root: Path | None = None):
+        # Baostock has one global socket. Hold a lease for the whole session, not
+        # just login. Other processes sharing this data directory use the backup.
+        self._lease = FileLock(str(root / 'baostock.session.lock'), thread_local=False) if root else None
+        self._refusal = root / 'baostock.refused' if root else None
+        self._retry_ns = 0
+        self._network_until = 0.0
         self._executor = ThreadPoolExecutor(1, thread_name_prefix="talyx-baostock")
         self._logged_in = False
         self._route_resolver = route_resolver
@@ -126,6 +136,15 @@ class BaostockClient:
         return await loop.run_in_executor(self._executor, self._run, name, args)
 
     def _reset_connection_sync(self) -> None:
+        if self._lease is not None and not self._lease.is_locked:
+            return
+        try:
+            self._disconnect()
+        finally:
+            if self._lease is not None:
+                self._lease.release()
+
+    def _disconnect(self) -> None:
         self._logged_in = False
         if "baostock.common.context" in sys.modules:
             ctx = sys.modules["baostock.common.context"]
@@ -157,13 +176,54 @@ class BaostockClient:
         return baostock
 
     def _run(self, name: str, args: tuple):
+        if self._network_until > monotonic():
+            raise MarketError("source_unavailable", "Baostock 暂停重试", source_id="baostock")
+        if self._lease is not None and not self._lease.is_locked:
+            try:
+                self._lease.acquire(timeout=0)
+            except (Timeout, OSError) as exc:
+                raise MarketError("source_unavailable", "Baostock 会话被占用", source_id="baostock") from exc
+        try:
+            if self._refusal and not self._logged_in and not self._retry_ns:
+                try:
+                    self._retry_ns = int(self._refusal.read_text(encoding="ascii"))
+                except (OSError, ValueError):
+                    pass
+            if self._retry_ns > now_ns():
+                raise MarketError("forbidden", "Baostock 访问受限，已暂停重试", source_id="baostock",
+                                  retry_at=self._retry_ns)
+            self._retry_ns = 0
+            return self._query_sync(name, args)
+        except MarketError as exc:
+            if exc.code == "source_unavailable":
+                self._network_until = monotonic() + 60
+            if exc.code in ("source_unavailable", "forbidden"):
+                self._reset_connection_sync()
+            raise
+        except BaseException:
+            self._reset_connection_sync()
+            raise
+
+    def _refused(self, code, message):
+        if code == "10001011":
+            self._retry_ns = now_ns() + 12 * 3600 * NS
+            if self._refusal:
+                try:
+                    self._refusal.write_text(str(self._retry_ns), encoding="ascii")
+                except OSError:
+                    pass
+            return MarketError("forbidden", f"Baostock 10001011: {message}", source_id="baostock",
+                               retry_at=self._retry_ns)
+        return _error(code, message)
+
+    def _query_sync(self, name: str, args: tuple):
         baostock = self._prepare()
         for attempt in (0, 1):
             try:
                 if not self._logged_in:
                     result = baostock.login()
                     if result.error_code != "0":
-                        raise _error(result.error_code, result.error_msg)
+                        raise self._refused(result.error_code, result.error_msg)
                     self._logged_in = True
                 result = getattr(baostock, name)(*args)
                 rows = []
@@ -175,7 +235,7 @@ class BaostockClient:
                 if result.error_code in _LOST and attempt == 0:
                     self._logged_in = False
                     continue
-                raise _error(result.error_code, result.error_msg)
+                raise self._refused(result.error_code, result.error_msg)
             except (_Lost, OSError) as exc:
                 self._logged_in = False
                 if attempt == 0:
@@ -185,7 +245,9 @@ class BaostockClient:
         raise MarketError("source_unavailable", t("Baostock gave no answer"), source_id="baostock")
 
     def close(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._lease is not None:
+            self._executor.submit(self._reset_connection_sync)
+        self._executor.shutdown(wait=False)
 
 
 def _error(code: str, message: str) -> MarketError:
@@ -229,7 +291,7 @@ class BaostockSource(Source):
 
     def __init__(self, market):
         super().__init__(market)
-        self.client = BaostockClient(route_resolver=self.egress.resolver_for("baostock"))
+        self.client = BaostockClient(route_resolver=self.egress.resolver_for("baostock"), root=getattr(market, "root", None))
         self._basic: list[list[str]] | None = None
         self._pending_shares: dict[str, dict[str, list[dict[str, str]]]] = {}
         self._share_flush_tasks: dict[str, asyncio.Task[None]] = {}

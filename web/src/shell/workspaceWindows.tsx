@@ -17,7 +17,7 @@ export type OpenWorkspace = Omit<OpenRecord, "presentation"> & { presentation?: 
 export const OpenWorkspacesContext = createContext<OpenWorkspace[]>([]);
 export interface PanelNavigation { workspaceId: string; panel: string; state: Json }
 /** Generic module panel target routed into a workspace frame. */
-export interface WorkspaceOpenTarget { module: string; panelType: string; objectId: string }
+export interface WorkspaceOpenTarget { module: string; panelType: string; objectId: string; tabKey?: string }
 /** Generic toast notice displayed inside a visible workspace frame (zero hardcoded module names). */
 export interface WorkspaceToastNotice {
   message: string;

@@ -8,7 +8,7 @@ same immutable ``FetchPlan`` produced by ``Planner``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -67,6 +67,7 @@ class FetchPlan:
     conflict: dict[str, Any] | None = None
     selection_reason: str | None = None
     paid_tier: bool = False
+    pinned: bool = False
 
     @property
     def base_period(self) -> dict | None:
@@ -865,10 +866,10 @@ class Planner:
         if kind == "derived_value":
             return self._plan_derived(instrument, series, environment)
         if source_override is not None and not local_only:
-            return self._plan_with_override(
+            return replace(self._plan_with_override(
                 instrument, series, kind, target_tf, start, environment, source_override,
                 replace_source=replace_source,
-            )
+            ), pinned=True)
         now = self.now()
         if kind != "bars":
             return self._plan_non_bars(

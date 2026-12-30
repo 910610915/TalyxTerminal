@@ -330,7 +330,9 @@ class CnEquitiesService:
         if not raw:
             return {"code": "", "sectorName": "", "kind": board_kind, "constituents": [], "refreshedAt": iso_of_ns(now_ns())}
         boards = b._cn_concepts if board_kind in ("concept", "concepts") else b._cn_industries
-        if not boards:
+        # An Eastmoney industry ID is unambiguous even when the preferred board
+        # catalog uses Tencent's (different) classification.
+        if not boards and not (raw.upper().startswith("BK") and raw[2:].isdigit()):
             await self.board.refresh_cn_boards_if_stale(wait=True, timeout=6.0)
             boards = b._cn_concepts if board_kind in ("concept", "concepts") else b._cn_industries
         matched = next(

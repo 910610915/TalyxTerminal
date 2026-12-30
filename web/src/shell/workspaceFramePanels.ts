@@ -246,7 +246,7 @@ export function useFrameRequests(
       if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
       kernel.shell?.activate(panelRef);
     };
-    const answer = (request: FrameRequest): Promise<boolean> => answerFrameRequest(request.chartTarget ? { ...request, openTarget: { module: "chart", panelType: "main", objectId: request.chartTarget } } : request, {
+    const answer = (request: FrameRequest): Promise<boolean> => answerFrameRequest(request.chartTarget ? { ...request, openTarget: { module: "chart", panelType: "main", objectId: request.chartTarget, tabKey: request.chartTarget } } : request, {
       workspaceId,
       current: () => ref.current,
       prepareLeave: () => kernel.prepareLeave("close"),

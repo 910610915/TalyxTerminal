@@ -9822,6 +9822,18 @@
   "IntelligenceRow": {
    "additionalProperties": false,
    "properties": {
+    "boardCode": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Boardcode"
+    },
     "increase": {
      "anyOf": [
       {

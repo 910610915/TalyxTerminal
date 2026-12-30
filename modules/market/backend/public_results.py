@@ -128,6 +128,7 @@ class IncreaseDetail(Model):
 
 
 class IntelligenceRow(Model):
+    boardCode: str | None = None
     increase: IncreaseDetail | None = None
     provider: str | None = None
     title: str
