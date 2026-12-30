@@ -3,16 +3,95 @@ import { bindSketches } from "./monitorDrawings";
 import { t } from "./i18n";
 /* Chart's frontend entry: the panel (one TradingView layout of up to 8 charts) and the workspace Save hook.
    A panel's saved state is its layout and the revision of each chart; the charts themselves live in the backend. */
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { ModuleContextProvider, TxRoot, TxToastProvider, failure, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
+import { ModuleContextProvider, TxRoot, TxToastProvider, failure, useTxToast, type Json, type ModuleContext, type PanelRef } from "@talyx/sdk";
 import { post } from "./api";
-import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, onlyActiveChanged, openChart, opensChart, openOverlay, registerPanelEmptyHandler, setLayout, settleCharts, setUi, store, watchWorkspace, withLayoutDefaults, workspaceChartCount, type Layout } from "./store";
+import { DEFAULT_FAVORITES, MAX_WORKSPACE_CHARTS, commit, createChart, closeChart, focusChart, newPanelUi, onlyActiveChanged, openChart, opensChart, openOverlay, refreshCatalog, registerPanelEmptyHandler, setLayout, settleCharts, setUi, store, watchWorkspace, withLayoutDefaults, workspaceChartCount, type Layout } from "./store";
+import { addIndicator } from "./panel/IndicatorsDialog";
 import { ChartPanel } from "./panel/ChartPanel";
 import { chartStyles } from "./styles";
 import { reportHealth } from "./health";
 import { LayerChart, type LayerProps } from "./chart/LayerChart";
 import { ChartStart } from "./panel/ChartStart";
+
+export type ChartPanelNotify = (message: string, failed?: boolean) => void;
+
+/** Extract user indicator id from canonical `indicator:user:<id>` openTarget string. */
+export function parseUserIndicatorTarget(objectId: unknown): string | null {
+  if (typeof objectId !== "string") return null;
+  const match = /^indicator:user:(.+)$/.exec(objectId);
+  return match && match[1].trim() ? match[1] : null;
+}
+
+/** Force-refresh the indicator catalog and attach a user indicator to `chartId`, surfacing readable errors via `notify`. */
+export async function attachUserIndicator(
+  ctx: ModuleContext,
+  chartId: string,
+  indicatorId: string,
+  notify?: ChartPanelNotify,
+): Promise<boolean> {
+  try {
+    await refreshCatalog(ctx, { force: true });
+  } catch (reason) {
+    const detail = reason instanceof Error ? reason.message : String(reason);
+    notify?.(t("Indicator catalog could not be refreshed: {error}", { error: detail }), true);
+    return false;
+  }
+  const entry = (store.getState().catalog ?? []).find(item => item.source === "user" && item.id === indicatorId);
+  if (!entry) {
+    notify?.(t("Indicator {id} could not be found in My indicators.", { id: indicatorId }), true);
+    return false;
+  }
+  if (entry.error) {
+    notify?.(t("Indicator {name} could not be added: {error}", { name: entry.title || indicatorId, error: entry.error }), true);
+    return false;
+  }
+  try {
+    return await addIndicator(ctx, chartId, entry);
+  } catch (reason) {
+    const detail = reason instanceof Error ? reason.message : String(reason);
+    notify?.(t("Indicator {name} could not be added: {error}", { name: entry.title || indicatorId, error: detail }), true);
+    return false;
+  }
+}
+
+/** Consume a pending `indicator:user:<id>` once a new chart is created (including after `<ChartStart>` `onPick`). */
+export function consumePendingIndicator(
+  pendingRef: { current: string | null },
+  ctx: ModuleContext,
+  chartId: string,
+  notify?: ChartPanelNotify,
+): Promise<boolean> | null {
+  const indId = pendingRef.current;
+  if (!indId) return null;
+  pendingRef.current = null;
+  return attachUserIndicator(ctx, chartId, indId, notify);
+}
+
+/** Handle `<ChartStart>` instrument pick: enforce 8-chart limit, create chart, show layout (which attaches any pending indicator). */
+export async function pickChartStartInstrument(
+  ctx: ModuleContext,
+  panelId: string,
+  instrument: { instrumentId: string },
+  show: (layout: Layout) => void,
+): Promise<string> {
+  if (workspaceChartCount(panelId) >= MAX_WORKSPACE_CHARTS) {
+    throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
+  }
+  const chartId = await createChart(ctx, { instrumentId: instrument.instrumentId });
+  show(withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }));
+  return chartId;
+}
+
+function ToastBridge({ onReady }: { onReady: (notify: ChartPanelNotify | null) => void }) {
+  const toast = useTxToast();
+  useEffect(() => {
+    onReady((title, failed = false) => toast({ title, tone: failed ? "failed" : "info", duration: 8000 }));
+    return () => onReady(null);
+  }, [onReady, toast]);
+  return null;
+}
 
 interface PanelState { version: 1; layout: Layout; revisions: Record<string, number> }
 
@@ -25,13 +104,39 @@ export function resolveTargetChartId(layout: Layout): string | null {
   return layout.charts.find(id => !layout.lockedCharts?.[id]) ?? null;
 }
 
-/** Handle an incoming `openTarget` for a mounted Chart panel: focus a chart pane, open an alert, or route an instrument jump. */
-export function acceptChartTarget(ctx: ModuleContext, panelId: string, objectId: string): boolean | Promise<PanelRef> {
+/** Handle an incoming `openTarget` for a mounted Chart panel: focus a chart pane, attach a user indicator, open an alert, or route an instrument jump. */
+export function acceptChartTarget(
+  ctx: ModuleContext,
+  panelId: string,
+  objectId: string,
+  notify?: ChartPanelNotify,
+): boolean | Promise<boolean | PanelRef> {
   if (objectId.startsWith("watchlist:") || objectId.startsWith("screen:")) {
     return ctx.platform.panels.openTarget({ module: "market", panelType: "main", objectId });
   }
   const layout = store.getState().layouts[panelId];
   if (!layout) return false;
+  const userIndicatorId = parseUserIndicatorTarget(objectId);
+  if (userIndicatorId) {
+    const targetChartId = resolveTargetChartId(layout);
+    if (!targetChartId) {
+      const allChartsLocked = Object.values(store.getState().layouts).every(
+        panelLayout => resolveTargetChartId(panelLayout) === null,
+      );
+      if (workspaceChartCount() >= MAX_WORKSPACE_CHARTS && allChartsLocked) {
+        notify?.(
+          t("Indicator added to My indicators. This workspace has reached the 8-chart limit and all charts are locked. Unlock or close a chart to add it."),
+          false,
+        );
+        return true;
+      }
+      return false;
+    }
+    if (targetChartId !== layout.active) {
+      setLayout(panelId, current => ({ ...current, active: targetChartId }));
+    }
+    return attachUserIndicator(ctx, targetChartId, userIndicatorId, notify).then(() => true);
+  }
   const chartMatch = /^chart:(.+)$/.exec(objectId);
   if (chartMatch) {
     const chartId = chartMatch[1];
@@ -191,12 +296,21 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   const panelId = ctx.panelRef.panelId;
   element.style.height = "100%"; element.style.minHeight = "0";
   const root = createRoot(element);
+  let panelNotify: ChartPanelNotify | null = null;
+  const notify: ChartPanelNotify = (msg, failed = false) => { panelNotify?.(msg, failed); };
   const render = (body: ReactNode) => root.render(<ModuleContextProvider.Provider value={ctx}>
-    <TxRoot overlay={ctx.overlayRoot} style={{ height: "100%", minHeight: 0 }}><TxToastProvider><style>{chartStyles}</style>{body}</TxToastProvider></TxRoot>
+    <TxRoot overlay={ctx.overlayRoot} style={{ height: "100%", minHeight: 0 }}><TxToastProvider><ToastBridge onReady={fn => { panelNotify = fn; }} /><style>{chartStyles}</style>{body}</TxToastProvider></TxRoot>
   </ModuleContextProvider.Provider>);
 
   let disposed = false;
   const stops: (() => void)[] = [];
+  const pendingIndicatorRef = {
+    current: parseUserIndicatorTarget(
+      typeof ctx.initialState === "object" && ctx.initialState !== null && !Array.isArray(ctx.initialState)
+        ? (ctx.initialState as { objectId?: unknown }).objectId
+        : null,
+    ),
+  };
   const legacy = objectTarget(ctx.initialState);
   if (legacy && (legacy[1] === "watchlist" || legacy[1] === "screen")) {
     const objectId = (ctx.initialState as { objectId: string }).objectId;
@@ -239,6 +353,7 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
       ctx.panel?.stateChanged(before && onlyActiveChanged(before, next) ? { derived: true } : undefined);
     }));
     render(<ChartPanel ctx={ctx} panelId={panelId} />);
+    void consumePendingIndicator(pendingIndicatorRef, ctx, layout.active, notify);
   };
   // A chart that cannot open leaves the panel its recovery state: retry, symbol search, or network settings.
   void initialLayout(ctx).then(show, error => {
@@ -249,16 +364,12 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
         show(layout);
       }}
       onPick={async instrument => {
-        if (workspaceChartCount(panelId) >= MAX_WORKSPACE_CHARTS) {
-          throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
-        }
-        const chartId = await createChart(ctx, { instrumentId: instrument.instrumentId });
-        show(withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }));
+        await pickChartStartInstrument(ctx, panelId, instrument, show);
       }} />);
   });
 
   return {
-    acceptTarget: (objectId: string) => acceptChartTarget(ctx, panelId, objectId),
+    acceptTarget: (objectId: string) => acceptChartTarget(ctx, panelId, objectId, notify),
     prepareSave: async (): Promise<void> => {
       const layout = store.getState().layouts[panelId];
       if (layout) await settleCharts(layout.charts);

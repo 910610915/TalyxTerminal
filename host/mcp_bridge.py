@@ -32,26 +32,17 @@ class HostStartingError(RuntimeError):
 
 def discover_host(data_dir: Path) -> tuple[int | None, int] | None:
     """Return ``(pid, port)`` of the running Host for ``data_dir``, or ``None`` if TALYX is not running."""
-    if sys.platform == "win32":
-        from .desktop.instance import HostAlreadyRunning, HostInstance
+    from .instance import HostAlreadyRunning, HostInstance
 
-        deadline = time.monotonic() + 3.0
-        while True:
-            try:
-                info = HostInstance.running(data_dir)
-                break
-            except HostAlreadyRunning as exc:
-                if time.monotonic() >= deadline:
-                    raise HostStartingError(STARTING_MESSAGE) from exc
-                time.sleep(0.1)
-            except (OSError, ValueError):
-                return None
-    else:
-        path = Path(data_dir).resolve() / "host" / "instance.json"
-        if not path.is_file():
-            return None
+    deadline = time.monotonic() + 3.0
+    while True:
         try:
-            info = json.loads(path.read_text(encoding="utf-8"))
+            info = HostInstance.running(data_dir)
+            break
+        except HostAlreadyRunning as exc:
+            if time.monotonic() >= deadline:
+                raise HostStartingError(STARTING_MESSAGE) from exc
+            time.sleep(0.1)
         except (OSError, ValueError):
             return None
     if not isinstance(info, dict) or not info.get("port"):

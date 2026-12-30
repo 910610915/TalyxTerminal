@@ -352,14 +352,17 @@ describe("DataSourcesTab real Chromium DOM rendering, category collapse, and act
   let origin: string;
   let cacheDir: string;
 
-  const sourcesFixture = `<div id="root"></div><script type="module">
+  const sourcesFixture = `<style>html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; }</style><div id="root"></div><script type="module">
     import React, { useRef } from "react";
     import { createRoot } from "react-dom/client";
     import { ModuleContextProvider, TxRoot } from "@talyx/sdk";
+    import "${boardFs}/dataPanel.css";
+    import { boardStyles } from "${boardFs}/styles.ts";
     import { DataSourcesTab } from "${boardFs}/DataSourcesTab.tsx";
 
     window.__calls = [];
     window.__failNextConfigure = false;
+    window.__failNextWriteSource = null;
 
     const ctx = {
       routes: {
@@ -376,6 +379,20 @@ describe("DataSourcesTab real Chromium DOM rendering, category collapse, and act
       actions: {
         async call(action, input) {
           window.__calls.push({ action, input });
+          if (action === "market.write_source") {
+            const failMsg = window.__failNextWriteSource;
+            window.__failNextWriteSource = null;
+            window.__lastTaskFail = failMsg;
+            return { taskId: "task-1" };
+          }
+          if (action === "platform.tasks.get") {
+            if (window.__lastTaskFail) {
+              const message = window.__lastTaskFail;
+              window.__lastTaskFail = null;
+              return { state: "failed", error: { code: "invalid_input", message } };
+            }
+            return { state: "completed", result: { tests: [], changed: true } };
+          }
           return { ok: true };
         },
       },
@@ -481,17 +498,43 @@ describe("DataSourcesTab real Chromium DOM rendering, category collapse, and act
 
     function App() {
       const escRef = useRef(null);
+      const urlParams = new URLSearchParams(window.location.search);
+      const bridgeMode = urlParams.get("bridge");
+      const narrow = urlParams.get("narrow") === "1";
+      const activeSources = bridgeMode === "service_uninstalled"
+        ? sources.map(s => s.source.sourceId === "mt5" ? {
+            ...s,
+            mt5: {
+              ...s.mt5,
+              running: true,
+              selectedPath: "/Applications/MetaTrader 5.app",
+              terminals: [{ path: "/Applications/MetaTrader 5.app", label: "MetaTrader 5", running: true }],
+              bridge: {
+                mode: "service",
+                installed: false,
+                running: false,
+                protocolVersion: null,
+                expectedProtocolVersion: 1,
+                needsUpdate: false,
+                servicePath: "/Users/demo/MQL5/Services/TALYXBridge.ex5",
+              },
+            },
+          } : s)
+        : sources;
       return React.createElement(TxRoot, null,
         React.createElement(ModuleContextProvider.Provider, { value: ctx },
-          React.createElement(DataSourcesTab, {
-            sources,
-            loaded: true,
-            loadError: null,
-            narrow: false,
-            active: true,
-            onRefresh: () => window.__calls.push({ op: "refresh" }),
-            onEscapeRef: escRef,
-          }),
+          React.createElement("div", { className: "mkb", style: { width: "100%", height: "100%" } },
+            React.createElement("style", null, boardStyles),
+            React.createElement(DataSourcesTab, {
+              sources: activeSources,
+              loaded: true,
+              loadError: null,
+              narrow,
+              active: true,
+              onRefresh: () => window.__calls.push({ op: "refresh" }),
+              onEscapeRef: escRef,
+            }),
+          ),
         ),
       );
     }
@@ -609,6 +652,7 @@ describe("DataSourcesTab real Chromium DOM rendering, category collapse, and act
     await page.locator("td.k", { hasText: "MetaTrader 5" }).click();
     await page.getByRole("heading", { name: "MetaTrader 5" }).waitFor({ timeout: 5_000 });
     expect(await page.getByText("Usage priority").count()).toBe(0);
+    expect(await page.getByText("Connection plugin").count()).toBe(0);
     await page.getByRole("button", { name: "Start MetaTrader 5" }).click();
     await page.waitForFunction(() =>
       (window as unknown as { __calls: { action?: string; input?: { source?: string } }[] }).__calls
@@ -616,5 +660,106 @@ describe("DataSourcesTab real Chromium DOM rendering, category collapse, and act
     );
 
     await page.close();
+  }, 30_000);
+
+  it("renders MT5 Connection plugin onboarding card in service mode and calls market.install_mt5_bridge", async () => {
+    const page = await context.newPage();
+    await page.goto(`${origin}/__mkt_sources__?bridge=service_uninstalled`);
+    await page.getByRole("heading", { name: "Alpaca" }).waitFor({ timeout: 15_000 });
+
+    await page.locator("td.k", { hasText: "MetaTrader 5" }).click();
+    await page.getByRole("heading", { name: "Connection plugin" }).waitFor({ timeout: 5_000 });
+    expect(await page.getByText("Not installed").isVisible()).toBe(true);
+    expect(await page.getByText("In MetaTrader 5 Navigator › Services, right-click TALYXBridge and click Start (auto-starts thereafter).").isVisible()).toBe(true);
+
+    await page.getByRole("button", { name: "Install connection plugin" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { action?: string; input?: { terminalPath?: string } }[] }).__calls
+        .some(c => c.action === "market.install_mt5_bridge" && c.input?.terminalPath === "/Applications/MetaTrader 5.app"),
+    );
+
+    await page.getByRole("button", { name: "Re-check" }).click();
+    await page.waitForFunction(() =>
+      (window as unknown as { __calls: { action?: string; input?: { operation?: { op?: string; sources?: string[] } } }[] }).__calls
+        .some(c => c.action === "market.write_source" && c.input?.operation?.op === "test" && c.input?.operation?.sources?.[0] === "mt5"),
+    );
+
+    await page.close();
+  }, 30_000);
+
+  it("shows MT5 invalid terminalPath errors inside the detail pane without losing draft, and fills full width at 900x700 narrow in-place mode", async () => {
+    // 1. Wide viewport: invalid path shows error once inside .mkb-dp-side and preserves user input
+    const widePage = await context.newPage();
+    await widePage.setViewportSize({ width: 1280, height: 720 });
+    await widePage.goto(`${origin}/__mkt_sources__`);
+    await widePage.locator("td.k", { hasText: "MetaTrader 5" }).click();
+    await widePage.getByRole("heading", { name: "MetaTrader 5" }).waitFor({ timeout: 5_000 });
+
+    await widePage.getByRole("button", { name: "Specify path…" }).click();
+    const wideInput = widePage.getByLabel("Terminal path");
+    await wideInput.fill("C:\\Bad\\MetaTrader 5");
+    await widePage.evaluate(() => {
+      (window as unknown as { __failNextWriteSource: string | null }).__failNextWriteSource =
+        "MetaTrader 5 was not found at C:\\Bad\\MetaTrader 5";
+    });
+    await widePage.getByRole("button", { name: "Save", exact: true }).click();
+
+    const wideErr = widePage.locator(".mkb-dp-side .mkb-fail", { hasText: "MetaTrader 5 was not found at C:\\Bad\\MetaTrader 5" });
+    await wideErr.waitFor({ timeout: 5_000 });
+    expect(await wideErr.isVisible()).toBe(true);
+    expect(await widePage.locator(".mkb-fail").count()).toBe(1);
+    expect(await wideInput.isVisible()).toBe(true);
+    expect(await wideInput.inputValue()).toBe("C:\\Bad\\MetaTrader 5");
+
+    // Valid save clears the error and closes the manual path editor
+    await wideInput.fill("C:\\Good\\MetaTrader 5");
+    await widePage.getByRole("button", { name: "Save", exact: true }).click();
+    await widePage.getByRole("button", { name: "Specify path…" }).waitFor({ timeout: 5_000 });
+    expect(await widePage.locator(".mkb-fail").count()).toBe(0);
+    await widePage.close();
+
+    // 2. Narrow 900x700 viewport: in-place detail pane spans full width (zero 460px left void) and surfaces errors visibly
+    const narrowPage = await context.newPage();
+    await narrowPage.setViewportSize({ width: 900, height: 700 });
+    await narrowPage.goto(`${origin}/__mkt_sources__?narrow=1`);
+    await narrowPage.locator("td.k", { hasText: "MetaTrader 5" }).click();
+    await narrowPage.getByRole("heading", { name: "MetaTrader 5" }).waitFor({ timeout: 5_000 });
+
+    const sideMetrics = await narrowPage.evaluate(() => {
+      const aside = document.querySelector<HTMLElement>('.mkb-dp-side[data-inplace="true"]');
+      if (!aside) return null;
+      const rect = aside.getBoundingClientRect();
+      const cs = window.getComputedStyle(aside);
+      return {
+        left: rect.left,
+        width: rect.width,
+        position: cs.position,
+        maxWidth: cs.maxWidth,
+        boxShadow: cs.boxShadow,
+      };
+    });
+    expect(sideMetrics).not.toBeNull();
+    expect(sideMetrics!.position).toBe("static");
+    expect(sideMetrics!.maxWidth).toBe("none");
+    expect(sideMetrics!.boxShadow).toBe("none");
+    expect(sideMetrics!.left).toBeLessThanOrEqual(1);
+    expect(sideMetrics!.width).toBeGreaterThanOrEqual(880);
+
+    await narrowPage.getByRole("button", { name: "Specify path…" }).click();
+    const narrowInput = narrowPage.getByLabel("Terminal path");
+    await narrowInput.fill("C:\\Missing\\MetaTrader 5");
+    await narrowPage.evaluate(() => {
+      (window as unknown as { __failNextWriteSource: string | null }).__failNextWriteSource =
+        "MetaTrader 5 was not found at C:\\Missing\\MetaTrader 5";
+    });
+    await narrowPage.getByRole("button", { name: "Save", exact: true }).click();
+
+    const narrowErr = narrowPage.locator(".mkb-dp-side .mkb-fail", { hasText: "MetaTrader 5 was not found at C:\\Missing\\MetaTrader 5" });
+    await narrowErr.waitFor({ timeout: 5_000 });
+    expect(await narrowErr.isVisible()).toBe(true);
+    expect(await narrowPage.locator(".mkb-fail").count()).toBe(1);
+    expect(await narrowInput.isVisible()).toBe(true);
+    expect(await narrowInput.inputValue()).toBe("C:\\Missing\\MetaTrader 5");
+    await narrowPage.close();
   }, 30_000);
 });

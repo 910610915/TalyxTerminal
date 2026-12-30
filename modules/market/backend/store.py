@@ -104,11 +104,27 @@ _CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
 _TICK_CAPABILITIES = frozenset({"quotes", "trades"})
 
 
+def is_tick_series(capability: str, timeframe: str | None) -> bool:
+    """True for tick-level series (quotes, trades, and tick-granularity liquidations with timeframe=None)."""
+    return capability in _TICK_CAPABILITIES or (capability == "liquidations" and timeframe is None)
+
+
+def _is_multi_source_exempt(capability: str, timeframe: str | None) -> bool:
+    """Tick liquidations (like trades/order_book) allow multi-source merges; periodic liquidations stay single-source."""
+    return capability in ("trades", "order_book") or (capability == "liquidations" and timeframe is None)
+
+
 def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
     """Validate required columns and reject illegal NaN/Inf before writing to disk."""
     if not columns or not bars.length(columns):
         return columns
-    expected = _CANONICAL_COLUMNS.get(key.capability)
+    if key.capability == "liquidations":
+        is_tick = key.timeframe is None
+        expected = bars.LIQUIDATION_TICK_COLUMNS if is_tick else bars.LIQUIDATION_PERIODIC_COLUMNS
+        if is_tick and "eventId" not in columns:
+            columns = {**columns, "eventId": np.full(bars.length(columns), "", dtype=object)}
+    else:
+        expected = _CANONICAL_COLUMNS.get(key.capability)
     if expected is not None:
         missing = [name for name in expected if name not in columns]
         if missing:
@@ -119,7 +135,7 @@ def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
                 ordered[name] = values
         columns = ordered
     for name, values in columns.items():
-        if name in ("time", "close_time", "flags", "side", "trade_id", "id", "levels"):
+        if name in ("time", "close_time", "flags", "side", "trade_id", "id", "levels", "eventId"):
             continue
         arr = np.asarray(values, dtype=np.float64)
         if np.isinf(arr).any():
@@ -131,6 +147,38 @@ def _canonical_columns(key: SeriesKey, columns: bars.Columns) -> bars.Columns:
             "ask": np.asarray(columns["ask"], dtype=np.float64),
             "flags": np.asarray(columns["flags"], dtype=np.int32),
         }
+    elif key.capability == "liquidations":
+        times = np.asarray(columns["time"], dtype=np.int64)
+        if key.timeframe is None:
+            price = np.asarray(columns["price"], dtype=np.float64)
+            size = np.asarray(columns["size"], dtype=np.float64)
+            notional = np.asarray(columns["notionalUsd"], dtype=np.float64)
+            for col_name, arr in (("price", price), ("size", size), ("notionalUsd", notional)):
+                if np.isnan(arr).any() or np.isinf(arr).any() or (arr < 0).any():
+                    raise MarketError("source_unavailable", t("Illegal value in liquidation column {name}", name=col_name))
+            raw_sides = [str(v).strip().lower() for v in np.asarray(columns["side"]).tolist()]
+            if any(s not in ("long", "short") for s in raw_sides):
+                raise MarketError("source_unavailable", t("Illegal side value in liquidations"))
+            raw_eids = ["" if v is None else str(v) for v in np.asarray(columns["eventId"]).tolist()]
+            columns = {
+                "time": times,
+                "price": price,
+                "size": size,
+                "notionalUsd": notional,
+                "side": np.asarray(raw_sides, dtype=object),
+                "eventId": np.asarray(raw_eids, dtype=object),
+            }
+        else:
+            long_usd = np.asarray(columns["longUsd"], dtype=np.float64)
+            short_usd = np.asarray(columns["shortUsd"], dtype=np.float64)
+            for col_name, arr in (("longUsd", long_usd), ("shortUsd", short_usd)):
+                if np.isnan(arr).any() or np.isinf(arr).any() or (arr < 0).any():
+                    raise MarketError("source_unavailable", t("Illegal value in liquidation column {name}", name=col_name))
+            columns = {
+                "time": times,
+                "longUsd": long_usd,
+                "shortUsd": short_usd,
+            }
     elif key.capability == "ohlcv":
         for name in bars.PRICE_COLUMNS:
             arr = np.asarray(columns[name], dtype=np.float64)
@@ -172,8 +220,8 @@ _UNCACHED_CAPABILITIES = frozenset({"trades", "quotes", "order_book"})
 
 
 def _should_cache_series(capability: str, timeframe: str | None) -> bool:
-    """Exclude tick series and sub-minute (< 1m) bars from the hot-table LRU cache."""
-    if capability in _UNCACHED_CAPABILITIES:
+    """Exclude tick series (including tick liquidations) and sub-minute (< 1m) bars from the hot-table LRU cache."""
+    if capability in _UNCACHED_CAPABILITIES or is_tick_series(capability, timeframe):
         return False
     return not (timeframe is not None and is_sub_minute_timeframe(timeframe))
 
@@ -246,7 +294,7 @@ class SeriesKey:
 
 
 def partition_unit(timeframe: str | None, capability: str | None = None) -> str:
-    if capability in ("trades", "quotes", "order_book"):
+    if capability in ("trades", "quotes", "order_book") or (capability == "liquidations" and timeframe is None):
         return "day"
     step = None if timeframe is None else timeframe_nanoseconds(timeframe)
     if step is None or step >= DAY_NS:
@@ -257,7 +305,7 @@ def partition_unit(timeframe: str | None, capability: str | None = None) -> str:
 
 
 def _dedupe_ticks(columns: bars.Columns, capability: str) -> bars.Columns:
-    """Sort tick/trade columns by time and drop exact duplicates while preserving distinct same-ns events."""
+    """Sort tick/trade/liquidation columns by time and drop exact duplicates while preserving distinct same-ns events."""
     n = bars.length(columns)
     if n == 0:
         return columns
@@ -266,6 +314,26 @@ def _dedupe_ticks(columns: bars.Columns, capability: str) -> bars.Columns:
     if n <= 1:
         return sorted_cols
     t_arr = sorted_cols["time"]
+    if capability == "liquidations":
+        p_arr = sorted_cols["price"]
+        s_arr = sorted_cols["size"]
+        side_arr = sorted_cols["side"]
+        id_arr = sorted_cols.get("eventId")
+        keep = np.ones(n, dtype=bool)
+        seen_eids: set[str] = set()
+        seen_tups: set[tuple[int, str, float, float]] = set()
+        for k in range(n):
+            raw_eid = id_arr[k] if id_arr is not None else None
+            eid = "" if raw_eid is None else str(raw_eid).strip()
+            has_eid = bool(eid and eid.lower() != "none")
+            tup = (int(t_arr[k]), str(side_arr[k]), float(p_arr[k]), float(s_arr[k]))
+            if (has_eid and eid in seen_eids) or tup in seen_tups:
+                keep[k] = False
+                continue
+            if has_eid:
+                seen_eids.add(eid)
+            seen_tups.add(tup)
+        return {name: arr[keep] for name, arr in sorted_cols.items()}
     dup_next = t_arr[1:] == t_arr[:-1]
     if not dup_next.any():
         return sorted_cols
@@ -323,7 +391,7 @@ def _dedupe_ticks(columns: bars.Columns, capability: str) -> bars.Columns:
     return {name: arr[keep] for name, arr in sorted_cols.items()}
 
 
-def _strip_spans(columns: bars.Columns, spans: list[tuple[int, int]]) -> bars.Columns:
+def _strip_spans(columns: bars.Columns, spans: Sequence[tuple[int, int]]) -> bars.Columns:
     """Drop rows whose time falls inside any authoritative [a, b) replacement span."""
     n = bars.length(columns)
     if not n or not spans:
@@ -343,17 +411,17 @@ def _merge_ticks(
     incoming: bars.Columns,
     capability: str,
     *,
-    replace_spans: list[tuple[int, int]] = (),
+    replace_spans: Sequence[tuple[int, int]] = (),
 ) -> bars.Columns:
     """Merge tick/trade columns: drop stale rows inside authoritative ``replace_spans``, then deduplicate exact matches."""
-    if capability == "trades" and replace_spans:
+    if capability in ("trades", "liquidations") and replace_spans:
         previous = _strip_spans(previous, list(replace_spans))
     if not bars.length(previous):
         return _dedupe_ticks(incoming, capability)
     if not bars.length(incoming):
         return _dedupe_ticks(previous, capability)
     names = [name for name in incoming if name in previous]
-    for opt_col in ("trade_id", "id"):
+    for opt_col in ("trade_id", "id", "eventId"):
         if (opt_col in incoming or opt_col in previous) and opt_col not in names:
             names.append(opt_col)
     prev_n = bars.length(previous)
@@ -362,7 +430,7 @@ def _merge_ticks(
     for name in names:
         p_arr = np.asarray(previous[name]) if name in previous else np.full(prev_n, "", dtype=object)
         i_arr = np.asarray(incoming[name]) if name in incoming else np.full(inc_n, "", dtype=object)
-        if name in ("trade_id", "id"):
+        if name in ("trade_id", "id", "eventId"):
             p_arr = np.asarray(["" if x is None else str(x) for x in p_arr.tolist()], dtype=object)
             i_arr = np.asarray(["" if x is None else str(x) for x in i_arr.tolist()], dtype=object)
         merged[name] = np.concatenate([p_arr, i_arr])
@@ -461,7 +529,7 @@ class ReplaceTransaction:
         self._tx_id = uuid4().hex[:12]
         self._seq = 0
         self._unit = partition_unit(key.timeframe, key.capability)
-        self._is_tick = key.capability in _TICK_CAPABILITIES
+        self._is_tick = is_tick_series(key.capability, key.timeframe)
         self._parts: dict[str, str] = {}
         self._part_hashes: dict[str, str] = {}
         self._spans: list[list] = []
@@ -956,7 +1024,7 @@ class SeriesStore:
                 and old["source"] is not None
                 and old["source"] != source
                 and old["parts"]
-                and key.capability not in ("trades", "order_book")
+                and not _is_multi_source_exempt(key.capability, key.timeframe)
             ):
                 raise MarketError("invalid_input", t("A series holds one source's rows; switch sources by replacing it"))
             pointer = json.loads(json.dumps(old))
@@ -968,7 +1036,7 @@ class SeriesStore:
             stale = []
             written_labels: set[str] = set()
             unit = partition_unit(key.timeframe, key.capability)
-            is_tick = key.capability in _TICK_CAPABILITIES
+            is_tick = is_tick_series(key.capability, key.timeframe)
             existing_have = [span for span in old.get("spans", ()) if span[2] == "have"]
             replace_spans = (
                 [
@@ -977,7 +1045,7 @@ class SeriesStore:
                     if b > a
                     for span in Spans.missing(existing_have, a, b)
                 ]
-                if key.capability == "trades"
+                if (key.capability == "trades" or (key.capability == "liquidations" and is_tick))
                 else []
             )
             compression_level = 3 if unit == "day" else 6

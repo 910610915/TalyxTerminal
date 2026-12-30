@@ -469,9 +469,11 @@ def test_q06_1_crossing_limit_taker_vs_passive_maker_and_limit_through_ticks():
     # Wide crossing limit paid 10bps slippage on top of ask=100.5 AND 0.1% taker fee
     assert by_tag["aggr_wide"].price == pytest.approx(100.5 * 1.001, rel=1e-9)
     assert by_tag["aggr_wide"].fee == pytest.approx(by_tag["aggr_wide"].price * 0.0010, rel=1e-9)
-    # Crossing limit at exact ask was clamped to limit_price=100.5 AND still paid taker fee!
+    # Crossing limit at exact ask exceeded limit_price after 10bps slippage -> rested on book (Rule A)
+    # and filled passively on tick 3 (ask=98.5 <= 100.5 - 2*0.5 = 99.5) at limit_price=100.5 with MAKER fee!
+    assert by_tag["aggr_at_ask"].fill_time_ns == 3_000
     assert by_tag["aggr_at_ask"].price == pytest.approx(100.5, abs=1e-9)
-    assert by_tag["aggr_at_ask"].fee == pytest.approx(100.5 * 0.0010, rel=1e-9)
+    assert by_tag["aggr_at_ask"].fee == pytest.approx(100.5 * 0.0002, rel=1e-9)
     # Passive limit did NOT fill on tick 3 (ask=98.5 > eff_limit=98.0); filled on tick 4 (ask=98.0) at resting 99.0 as MAKER!
     assert by_tag["passive"].fill_time_ns == 4_000
     assert by_tag["passive"].price == pytest.approx(99.0, abs=1e-9)
@@ -553,17 +555,17 @@ def test_q06_2_magnifier_partial_fill_continuation_and_mark_index_triggers():
             np.array([[100.0], [100.0], [100.0], [100.0]]),
         ),
     )
-    # Sub-bars for Bar 1, Bar 2, Bar 3
+    # Sub-bars for Bar 1, Bar 2, Bar 3 (15-tuples with real sub-bar mark/index OHLC, no lookahead scaling)
     mag_bars = {
         0: [
-            # Bar 1: 3 sub-bars with volumes 4, 6, 10 (50% cap -> 2, 3, 5 = 10 total!)
-            (int(opens[1]), int(opens[1] + 20 * MIN_NS), 100.0, 101.0, 90.0, 99.0, 4.0),
-            (int(opens[1] + 20 * MIN_NS), int(opens[1] + 40 * MIN_NS), 99.0, 102.0, 96.0, 99.0, 6.0),
-            (int(opens[1] + 40 * MIN_NS), int(closes[1]), 99.0, 105.0, 95.0, 100.0, 10.0),
-            # Bar 2: dips to raw_low=97 -> mapped mark hits 94.0 <= 95.0!
-            (int(opens[2]), int(closes[2]), 100.0, 102.0, 97.0, 100.0, 100.0),
-            # Bar 3: dips to raw_low=97 -> mapped index hits 93.0 <= 94.0!
-            (int(opens[3]), int(closes[3]), 100.0, 102.0, 97.0, 100.0, 100.0),
+            # Bar 1: 3 sub-bars with volumes 4, 6, 10 (50% cap -> 2, 3, 5 = 10 total!), mark>=98 & index>=97 (no SL fires)
+            (int(opens[1]), int(opens[1] + 20 * MIN_NS), 100.0, 101.0, 90.0, 99.0, 4.0, 100.0, 101.0, 98.0, 100.0, 100.0, 101.0, 97.0, 100.0),
+            (int(opens[1] + 20 * MIN_NS), int(opens[1] + 40 * MIN_NS), 99.0, 102.0, 96.0, 99.0, 6.0, 100.0, 102.0, 98.5, 100.0, 100.0, 102.0, 97.5, 100.0),
+            (int(opens[1] + 40 * MIN_NS), int(closes[1]), 99.0, 105.0, 95.0, 100.0, 10.0, 100.0, 102.0, 99.0, 100.0, 100.0, 102.0, 98.0, 100.0),
+            # Bar 2: real sub-bar mark hits 94.0 <= 95.0 (MARK SL fires!), index stays >= 96.0
+            (int(opens[2]), int(closes[2]), 100.0, 102.0, 97.0, 100.0, 100.0, 100.0, 101.0, 94.0, 100.0, 100.0, 101.0, 96.0, 100.0),
+            # Bar 3: real sub-bar index hits 93.0 <= 94.0 (INDEX SL fires!), mark stays >= 99.0
+            (int(opens[3]), int(closes[3]), 100.0, 102.0, 97.0, 100.0, 100.0, 100.0, 101.0, 99.0, 100.0, 100.0, 101.0, 93.0, 100.0),
         ]
     }
 
@@ -1130,7 +1132,7 @@ class CommonDirStrat:
     assert len(res_stub.subdaily_times_ns) == len(res_4h.subdaily_times_ns)
     assert res_stub.stats["sharpe"] == pytest.approx(res_4h.stats["sharpe"], rel=0.02)
 
-    # 2) Multi-bucket gap normalization in compute_subdaily_stats: 6 buckets separated by 10m (2x bucket_ns=5m)
+    # 2) Multi-bucket gaps (e.g. lunch breaks / closed sessions) MUST NOT be flat-padded with synthetic 0.0 steps
     gap_times = np.array([t0 + (i + 1) * 600_000_000_000 for i in range(6)], dtype=np.int64)  # 10m spacing
     gap_eq = np.array([100_000.0, 101_000.0, 100_500.0, 102_000.0, 101_200.0, 103_000.0, 104_000.0], dtype=np.float64)
     st_gap, _, ret_gap, _ = compute_subdaily_stats(
@@ -1146,24 +1148,9 @@ class CommonDirStrat:
         subdaily_times_ns=gap_times,
         subdaily_bucket_ns=300_000_000_000,  # 5m bucket vs 10m actual spacing
     )
-    # 5 interior 10m gaps expanded with 1 flat step each -> 11 returns instead of 6!
-    assert ret_gap is not None and len(ret_gap) == 11
-    # Compare CAGR against true 10m-bucket CAGR: (104/100)^(365*144 / 6) - 1 vs gap-expanded 5m CAGR
-    st_true_10m, _, _, _ = compute_subdaily_stats(
-        daily_equity=np.array([100_000.0, 104_000.0]),
-        daily_returns=np.array([0.04]),
-        annualization=365,
-        risk_free_per_day=0.0,
-        closed_pnls=[4_000.0],
-        total_trades=1,
-        total_traded_notional=100_000.0,
-        total_costs=0.0,
-        subdaily_equity=gap_eq,
-        subdaily_times_ns=gap_times,
-        subdaily_bucket_ns=600_000_000_000,
-    )
-    # Volatility with 5m gap-expansion matches true 10m volatility closely (NOT inflated by sqrt(2)!)
-    assert st_gap["volatility"] == pytest.approx(st_true_10m["volatility"], rel=0.12)
+    # Only the 6 real bucket returns are retained (zero synthetic 0.0 return padding in gaps!)
+    assert ret_gap is not None and len(ret_gap) == 6
+    assert st_gap["days"] == 1 and st_gap["shortSample"] is True
 
 
 # ── 10. Q-06.8: O(1) StreamingIndicatorEngine Accuracy & Scaling ─────────────

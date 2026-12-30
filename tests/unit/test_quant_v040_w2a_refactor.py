@@ -268,14 +268,14 @@ def test_task1_source_passthrough_into_freeze_and_tightened_derivatives(tmp_path
                     "revision": 1,
                     "source": {"sourceId": "binance"},
                     "gaps": [],
-                    "range": {"start": str(t0_ns), "end": str(t0_ns + 1), "unit": "ns", "bounds": "[)"},
+                    "range": {"start": str(t0_ns), "end": str(t0_ns + 7_200_000_000_000 + 1), "unit": "ns", "bounds": "[)"},
                     "nextBefore": None,
                     "hasMoreBefore": False,
                     "columns": {
-                        "time": [t0_ns],
-                        "value": [12345.0],
-                        "valueQuote": [99999.0],
-                        "bogusGuess": [777.0],
+                        "time": [t0_ns, t0_ns + 3_600_000_000_000, t0_ns + 7_200_000_000_000],
+                        "value": [12345.0, "118583.084", "NaN"],
+                        "valueQuote": [99999.0, "99999.25", True],
+                        "bogusGuess": [777.0, "888.0", "999.0"],
                     },
                 }
 
@@ -297,7 +297,11 @@ def test_task1_source_passthrough_into_freeze_and_tightened_derivatives(tmp_path
                 _DerivCtx(), btc, (t0_ns, t0_ns + NS_DAY), "open_interest", "1h", revs, source="binance"
             )
         )
-        assert rows == [{"time": t0_ns // 1_000_000, "value": 12345.0, "valueQuote": 99999.0}]
+        assert rows == [
+            {"time": t0_ns // 1_000_000, "value": 12345.0, "valueQuote": 99999.0},
+            {"time": (t0_ns + 3_600_000_000_000) // 1_000_000, "value": 118583.084, "valueQuote": 99999.25},
+            {"time": (t0_ns + 7_200_000_000_000) // 1_000_000},
+        ]
 
         # 3. SignalPanel ignores fuzzy 'oi' / 'sumOpenInterest' keys
         bars = pd.DataFrame({

@@ -362,10 +362,10 @@ class Strategy:
         launches = 0
         launch = execution._launch
 
-        async def count_launch(*args):
+        async def count_launch(*args, **kwargs):
             nonlocal launches
             launches += 1
-            return await launch(*args)
+            return await launch(*args, **kwargs)
 
         with monkeypatch.context() as patch:
             patch.setattr(execution, "_launch", count_launch)

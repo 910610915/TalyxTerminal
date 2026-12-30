@@ -59,6 +59,7 @@ export interface DerivativeCapabilities {
   openInterest: boolean;
   longShortRatios: boolean;
   takerVolume: boolean;
+  liquidations?: boolean;
   derivedValue: boolean;
   fields: string[];
 }

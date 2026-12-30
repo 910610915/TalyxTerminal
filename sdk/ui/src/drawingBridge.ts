@@ -1,4 +1,4 @@
-// Optional capability provided by Chart. Consumers keep their own layout and history.
+// Optional drawing synchronization capability. Consumers keep their own layout and history.
 export type SketchTool = "hline" | "vline" | "trendline" | "ray" | "arrow" | "rect" | "fib";
 export type Sketch = {
   id: string; tool: SketchTool; points: {time: number; price: number}[];

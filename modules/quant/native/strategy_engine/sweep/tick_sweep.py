@@ -14,9 +14,8 @@ from uuid import uuid4
 
 from talyx_sdk.jobs import Job, spawn
 
-from ..types import EngineConfig
+from ..types import EngineConfig, trading_day_ns_for_specs
 from .grid import (
-    _DAY_NS_SWEEP,
     _chunk_combos,
     _is_cancelled,
     _run_coro_sync,
@@ -296,7 +295,13 @@ def _resolve_tick_sweep_mmap(
     return str(meta["path"]), Path(meta["mmapDir"])
 
 
-def _resolve_tick_sweep_rf_per_bar(ordered_cells: list[dict[str, Any]], base_rf: Any) -> Any:
+def _resolve_tick_sweep_rf_per_bar(
+    ordered_cells: list[dict[str, Any]],
+    base_rf: Any,
+    *,
+    specs: Any = None,
+    annualization: int = 252,
+) -> Any:
     sub_cell = next(
         (
             c for c in ordered_cells
@@ -306,7 +311,8 @@ def _resolve_tick_sweep_rf_per_bar(ordered_cells: list[dict[str, Any]], base_rf:
     )
     if sub_cell is None:
         return base_rf
-    buckets_per_day = max(1.0, float(_DAY_NS_SWEEP) / float(int(sub_cell["bucketNs"])))
+    day_ns = trading_day_ns_for_specs(specs, annualization=annualization)
+    buckets_per_day = max(1.0, float(day_ns) / float(int(sub_cell["bucketNs"])))
     rf_scalar = _scalarize_rf_for_worker(base_rf)
     return (rf_scalar / buckets_per_day) if rf_scalar is not None else None
 
@@ -396,7 +402,9 @@ def run_tick_mmap_sweep(
     ipc_root = (owned_mmap_dir or Path(eff_mmap_path).parent) / f"_ipc_{uuid4().hex[:8]}"
     cells_by_idx, worker_rss = _run_tick_sweep_subprocesses(payloads, ipc_root, owned_mmap_dir, cancel_token=eff_cancel)
     ordered_cells = [cells_by_idx[i] for i in range(total)]
-    eff_rf_bar = _resolve_tick_sweep_rf_per_bar(ordered_cells, config.risk_free_per_day)
+    eff_rf_bar = _resolve_tick_sweep_rf_per_bar(
+        ordered_cells, config.risk_free_per_day, specs=specs, annualization=config.annualization
+    )
     return _summarize_sweep_cells(
         norm_axes, ordered_cells, metric,
         returns_key="returns", risk_free_per_bar=eff_rf_bar, worker_rss=worker_rss,

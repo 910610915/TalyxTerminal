@@ -12,7 +12,7 @@ UsePreviousAppDir=no
 CloseApplications=no
 RestartApplications=no
 InfoBeforeFile={#Payload}\FORK.txt
-; The desktop holds this mutex while it runs (host/desktop/app.py): Setup asks to quit TALYX-Fork before replacing its files.
+; The Host holds this mutex while the desktop runs (host/instance.py): Setup asks to quit TALYX-Fork before replacing its files.
 AppMutex=TALYX-Fork.Desktop
 DefaultDirName={localappdata}\Programs\TALYX-Fork
 PrivilegesRequired=lowest
@@ -25,8 +25,8 @@ OutputBaseFilename=TALYX-Fork-Update-x64-{#Copy(Dependencies, 1, 16)}
 #else
 OutputBaseFilename=TALYX-Fork-Setup-x64
 #endif
-SetupIconFile={#Payload}\host\desktop\talyx.ico
-UninstallDisplayIcon={app}\host\desktop\talyx.ico
+SetupIconFile={#Payload}\desktop\assets\talyx.ico
+UninstallDisplayIcon={app}\desktop\assets\talyx.ico
 Compression=lzma2/fast
 LZMANumBlockThreads=4
 SolidCompression=yes
@@ -36,8 +36,10 @@ SetupLogging=no
 #ifndef Dependencies
 [InstallDelete]
 ; An upgrade replaces the program, not adds to it: a file the new version no longer has (a removed module, an old
-; package's files in the environment) would otherwise stay and still be loaded. The user's data and files are not here
-; (they are under %LOCALAPPDATA%\TALYX-Fork\Data), so these folders are the program alone.
+; package's files in the environment, old host/desktop) would otherwise stay and still be loaded. The user's data and
+; files are not here (they are under %LOCALAPPDATA%\TALYX-Fork\Data), so these folders are the program alone.
+Type: filesandordirs; Name: "{app}\desktop"
+Type: filesandordirs; Name: "{app}\electron"
 Type: filesandordirs; Name: "{app}\host"
 Type: filesandordirs; Name: "{app}\kernel"
 Type: filesandordirs; Name: "{app}\modules"
@@ -54,16 +56,13 @@ Type: filesandordirs; Name: "{app}\.venv"
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "__pycache__,*.pyc"
-#ifndef Dependencies
-Source: "{#Build}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
-#endif
 
 [Icons]
-Name: "{userprograms}\TALYX-Fork"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
-Name: "{userdesktop}\TALYX-Fork"; Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; WorkingDir: "{app}"; IconFilename: "{app}\host\desktop\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
+Name: "{userprograms}\TALYX-Fork"; Filename: "{app}\electron\TALYX-Fork.exe"; WorkingDir: "{app}"; IconFilename: "{app}\desktop\assets\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
+Name: "{userdesktop}\TALYX-Fork"; Filename: "{app}\electron\TALYX-Fork.exe"; WorkingDir: "{app}"; IconFilename: "{app}\desktop\assets\talyx.ico"; AppUserModelID: "TALYX-Fork.Desktop"
 
 [Run]
-Filename: "{app}\.venv\Scripts\pythonw.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"""; Description: "Open TALYX-Fork"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\electron\TALYX-Fork.exe"; Description: "Open TALYX-Fork"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\.venv\Scripts\python.exe"; Parameters: "-B -X utf8 ""{app}\launch.py"" --uninstall"; Flags: runhidden waituntilterminated
@@ -99,7 +98,7 @@ end;
 const
   // The program's folders, the dependencies inside them (left as they are) and the project's own entries in the
   // environment (replaced with the rest of the program); build.py names the last two.
-  ProgramFolders = 'host;kernel;modules;sdk;vocabulary;contracts;scripts;web;examples;docs';
+  ProgramFolders = 'desktop;host;kernel;modules;sdk;vocabulary;contracts;scripts;web;examples;docs';
   Kept = '{#Kept}';
   Project = '{#Project}';
 
@@ -184,10 +183,6 @@ var
 begin
   Result := CheckForkTarget();
   if Result <> '' then Exit;
-  if not FileExists(ExpandConstant('{app}\FORK.txt')) then begin
-    Result := 'Install TALYX-Fork before applying this update.';
-    Exit;
-  end;
   if not LoadStringFromFile(ExpandConstant('{app}\dependencies.json'), Installed) or
       (Pos('"fingerprint": "{#Dependencies}"', String(Installed)) = 0) then
     Result := 'This update package only updates a TALYX-Fork installed with the same components. Run the full installer (TALYX-Fork-Setup-x64.exe) instead.';
@@ -210,29 +205,9 @@ begin
   end;
 end;
 #else
-const
-  WebViewKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
-
-function HasWebView(Root: Integer): Boolean;
-var
-  Version: String;
-begin
-  Result := RegQueryStringValue(Root, WebViewKey, 'pv', Version) and
-    (Version <> '') and (Version <> '0.0.0.0');
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Code: Integer;
 begin
   Result := CheckForkTarget();
-  if Result <> '' then Exit;
-  if HasWebView(HKLM32) or HasWebView(HKCU) then Exit;
-  ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
-  if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',
-      '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) or
-      not (HasWebView(HKLM32) or HasWebView(HKCU)) then
-    Result := Format('Microsoft WebView2 installation failed (%d). Check the internet connection and try again.', [Code]);
 end;
 
 procedure CurStepChanged(Step: TSetupStep);

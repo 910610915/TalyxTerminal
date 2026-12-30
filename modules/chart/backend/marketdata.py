@@ -157,6 +157,59 @@ class Market:
             "fill": fill,
         })
 
+    async def aggregate_series(
+        self,
+        coin: str | None = None,
+        metric: str = "open_interest",
+        timeframe: str = "5m",
+        *,
+        instrument_id: str | None = None,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        margin_scope: str = "all_perp",
+        fill: str = "await",
+        limit: int | None = None,
+    ) -> dict:
+        """Cross-exchange aggregate crypto derivatives series (open_interest, liquidations, funding_rate)."""
+        req: dict = {
+            "metric": metric,
+            "timeframe": timeframe,
+            "marginScope": margin_scope,
+            "fill": fill,
+        }
+        if instrument_id is not None:
+            req["instrumentId"] = instrument_id
+        elif coin is not None:
+            req["coin"] = coin
+        if start_ms is not None:
+            req["start"] = str(int(start_ms) * 1_000_000)
+        if end_ms is not None:
+            req["end"] = str(int(end_ms) * 1_000_000)
+        if limit is not None:
+            req["limit"] = int(limit)
+        return await self.client.read_crypto_aggregate_series(req)
+
+    async def subscribe_aggregate(
+        self,
+        coin: str | None = None,
+        metric: str = "open_interest",
+        timeframe: str = "5m",
+        *,
+        instrument_id: str | None = None,
+        margin_scope: str = "all_perp",
+    ):
+        """Live cross-exchange aggregate derivatives stream (same-source invariant enforced by Market)."""
+        req: dict = {
+            "metric": metric,
+            "timeframe": timeframe,
+            "marginScope": margin_scope,
+        }
+        if instrument_id is not None:
+            req["instrumentId"] = instrument_id
+        elif coin is not None:
+            req["coin"] = coin
+        return await self.client.subscribe_aggregate_session(req)
+
     async def derived_catalog(
         self,
         *,

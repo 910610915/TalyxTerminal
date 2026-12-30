@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.jobs import spawn_detached
+from talyx_sdk.platform_open import open_folder, reveal_file
 
 from ..changes import humanize_action, is_raw_action_label
 from ..skills import SkillsService
@@ -684,8 +684,8 @@ async def dispatch(bots, ws, operation, args):
         file_kind = args.get("file")
         target_path = exp_dir / f"{file_kind}.md" if file_kind in {"lessons", "ledger"} else exp_dir
         if target_path.is_file():
-            await asyncio.to_thread(spawn_detached, ["explorer.exe", "/select,", str(target_path)])
+            await asyncio.to_thread(reveal_file, target_path)
         else:
-            await asyncio.to_thread(spawn_detached, ["explorer.exe", str(exp_dir)])
+            await asyncio.to_thread(open_folder, exp_dir)
         return {}
     raise ContractError("invalid_input", t("Unknown bot operation"))

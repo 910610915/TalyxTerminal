@@ -7,6 +7,7 @@ import importlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 from talyx_sdk import ContractError
 from talyx_sdk.declare import Module
@@ -108,7 +109,7 @@ async def upgrade_yahoo_prices(ctx):
         store = SeriesStore(root)
         for key in store.keys(environment=None):
             pointer = store.pointer(key)
-            if pointer["source"] != YahooSource.id:
+            if not pointer or pointer["source"] != YahooSource.id:
                 continue
             unit = partition_unit(key.timeframe)
             for label in pointer["parts"]:
@@ -199,8 +200,8 @@ async def upgrade_v7_global_watchlists_and_daily_store(ctx):
 
     # Resolve workspace display names via platform.workspace.list & list_open when host RPC is available.
     workspace_names: dict[str, str] = {}
-    call_fn = getattr(ctx, "call", None)
-    if callable(call_fn):
+    call_fn: Any = getattr(ctx, "call", None)
+    if call_fn is not None:
         for action_name in ("platform.workspace.list", "platform.workspace.list_open"):
             try:
                 ans = await call_fn(action_name, {})
@@ -452,7 +453,7 @@ def upgrade_v9_canonical_financials_sync(root: Path, *, running=None) -> dict[st
                     keep = True
             except (OSError, ValueError):
                 keep = False
-            if not keep:
+            if not keep or not isinstance(parsed, dict):
                 path.unlink(missing_ok=True)
                 if raw_dir.is_dir():
                     (raw_dir / path.name).unlink(missing_ok=True)
@@ -576,8 +577,48 @@ async def upgrade_v9_canonical_financials(ctx):
     await asyncio.to_thread(upgrade_v9_canonical_financials_sync, root)
 
 
+def upgrade_v10_recording_scope_sync(root: Path) -> dict[str, int]:
+    """Idempotently upgrade Market data_format 9 -> 10: add ``scope: "instrument"`` to legacy ``recordings/*.json`` docs.
+
+    Safe to re-run and safe with ``PRESERVE_PATHS`` (``data/recordings``); ignores subdirectories such as
+    ``data/recordings/exchange_spans/``.
+    """
+    import json
+
+    from talyx_sdk.atomic import write_json_atomic
+
+    rec_dir = root / "recordings"
+    updated = 0
+    skipped = 0
+    if not rec_dir.is_dir():
+        return {"updated": 0, "skipped": 0}
+    for path in list(rec_dir.glob("*.json")):
+        if not path.is_file():
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            skipped += 1
+            continue
+        if not isinstance(doc, dict):
+            skipped += 1
+            continue
+        if doc.get("scope") in ("instrument", "exchange"):
+            skipped += 1
+            continue
+        write_json_atomic(path, {**doc, "scope": "instrument"})
+        updated += 1
+    return {"updated": updated, "skipped": skipped}
+
+
+async def upgrade_v10_recording_scope(ctx):
+    """Upgrade data_format 9 -> 10: backfill ``scope: 'instrument'`` on legacy recording documents."""
+    root = Path((await ctx.platform.storage())["dataDir"])
+    await asyncio.to_thread(upgrade_v10_recording_scope_sync, root)
+
+
 module.data_format(
-    9,
+    10,
     {
         2: upgrade_member_dates,
         3: upgrade_databento_dataset,
@@ -587,6 +628,7 @@ module.data_format(
         7: upgrade_v7_global_watchlists_and_daily_store,
         8: upgrade_v8_hf_roles_and_spread,
         9: upgrade_v9_canonical_financials,
+        10: upgrade_v10_recording_scope,
     },
 )
 
@@ -1081,6 +1123,19 @@ async def launch_source(input: inputs.LaunchSource, call: Call) -> outputs.Launc
     return await market.launch_source(input.source, terminal_path=input.terminalPath)
 
 
+@module.action(
+    "install_mt5_bridge",
+    effects=["write"],
+    callers=["user"],
+    errors=["not_found", "unsupported", "unavailable"],
+    examples=[{}],
+)
+async def install_mt5_bridge(input: inputs.InstallMt5Bridge, call: Call) -> outputs.InstallMt5BridgeResult:
+    """Install or update the precompiled TALYXBridge.ex5 MQL5 background service in the target MetaTrader 5
+    terminal's MQL5/Services directory."""
+    return await market.install_mt5_bridge(terminal_path=input.terminalPath)
+
+
 @module.action(effects=["write"], task=True, examples=[
     {"symbols": ["AAPL", "MSFT"], "data": "bars", "timeframe": "1d", "start": "2020-01-01", "format": "csv"},
     {"index": {"symbol": "^GSPC"}, "data": "bars", "timeframe": "1d", "start": "2020-01-01", "destination": {"folder": "D:/research/sp500"}}])
@@ -1203,6 +1258,18 @@ async def write_screen(input: inputs.WriteScreen, call: Call) -> outputs.WriteSc
 
 
 @module.action(
+    effects=["write"],
+    callers=["user"],
+    errors=["invalid_input", "conflict"],
+)
+async def import_community(input: inputs.CommunityImportInput, call: Call) -> outputs.CommunityImportResult:
+    """Import a verified community screener (conditions, formula, or AST-checked Python script) into the active workspace."""
+    from .community_import import import_community as run_import
+
+    return await run_import(market, _value(input), call.workspace_id)
+
+
+@module.action(
     effects={
         "path": "mode",
         "branches": {
@@ -1290,6 +1357,57 @@ async def read_footprint(input: inputs.ReadFootprint, call: Call) -> outputs.Foo
 async def footprint_session(params: m.FootprintSessionParams, call: Call) -> AsyncIterator[m.FootprintSessionItem]:
     """Live footprint clusters for one instrument: initial snapshot followed by forming and closed footprint bars."""
     async for item in market.microstructure.footprint_session(_value(params)):
+        yield item
+
+
+@module.action(
+    "read_crypto_derivatives_aggregate",
+    effects=["read"],
+    errors=["invalid_input", "too_large"],
+    examples=[
+        {"sortBy": "oi", "limit": 20},
+        {"coins": ["BTC", "ETH"], "includeVenues": True},
+    ],
+)
+async def read_crypto_derivatives_aggregate(
+    input: inputs.ReadCryptoDerivativesAggregate, call: Call
+) -> outputs.CryptoDerivativesAggregateOutput:
+    """Cross-exchange perpetual derivatives snapshot aggregated per normalized coin (total OI USD/coin, OI-weighted
+    8h/annual funding rate as decimals, funding spread, honest 24h liquidations, and optional per-venue breakdown).
+    Enforces a 20,000-char page cap with cursor continuation (includeVenues caps limit to 15 unless coins is set)."""
+    from .crypto_aggregate import read_crypto_derivatives_aggregate as _read_agg
+
+    return await _read_agg(market, _value(input))
+
+
+@module.action(
+    "read_crypto_aggregate_series",
+    effects=["read"],
+    errors=["invalid_input", "no_data", "too_large", "unsupported"],
+    examples=[
+        {"coin": "BTC", "metric": "open_interest", "timeframe": "1h"},
+        {"coin": "ETH", "metric": "funding_rate", "timeframe": "8h", "fill": "none"},
+    ],
+)
+async def read_crypto_aggregate_series(
+    input: inputs.ReadCryptoAggregateSeries, call: Call
+) -> outputs.CryptoAggregateSeriesOutput:
+    """Cross-exchange historical aggregate series for a normalized crypto coin (open_interest, liquidations, or
+    funding_rate). Prefers configured native aggregate providers (provider_aggregate) and falls back to an anti-cliff
+    >=95%-coverage fixed-venue-set local_sum (with historical equal-weighted 8h funding fallback when OI < 2 venues)."""
+    from .crypto_aggregate import read_crypto_aggregate_series as _read_agg_series
+
+    return await _read_agg_series(market, _value(input))
+
+
+@module.stream()
+async def aggregate_session(
+    params: m.AggregateSessionParams, call: Call
+) -> AsyncIterator[m.AggregateSessionItem]:
+    """Live cross-exchange aggregate series stream: initial replace followed by same-source update/append/status items."""
+    from .crypto_aggregate import aggregate_session as _agg_session
+
+    async for item in _agg_session(market, _value(params)):
         yield item
 
 

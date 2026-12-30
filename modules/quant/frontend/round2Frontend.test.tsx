@@ -755,7 +755,7 @@ describe("Round 2 Quant frontend real Chromium DOM behavior", () => {
     await page.getByText("MVRV Ratio").click();
     await page.waitForFunction(() => (window as unknown as { __savedPayloads: unknown[] }).__savedPayloads.length === 2);
     const secondSave = await page.evaluate(() => (window as unknown as { __savedPayloads: Record<string, unknown>[] }).__savedPayloads[1]);
-    expect(secondSave.derivedSeries).toEqual([{ provider: "coinmetrics", key: "MVRV" }]);
+    expect(secondSave.derivedSeries).toEqual([{ provider: "coinmetrics", key: "MVRV", scope: "instrument" }]);
     expect(secondSave.freezeId).toBeNull();
     await page.close();
   }, 30_000);

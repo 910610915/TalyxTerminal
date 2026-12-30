@@ -26,6 +26,7 @@ import {
 import { useInstrumentCapabilities } from "../chart/capabilities";
 import { timeframeLabel } from "../chart/timeframes";
 import type { OverlayType } from "../drawings/registry";
+import type { ChartDocument } from "../wire";
 import { TopBar } from "./TopBar";
 import { RightPanelSplit, RightRail } from "../rail/RightRail";
 import { DomPanel } from "../rail/DomPanel";
@@ -36,6 +37,15 @@ import { Overlays } from "./Overlays";
 import { ChartMenu, type ChartMenuAt } from "./ChartMenu";
 
 const SHORTCUT_TOOLS = Object.fromEntries(Object.entries(TOOL_SHORTCUTS).map(([tool, keys]) => [keys!.toLowerCase(), tool as OverlayType]));
+
+/** Format the active chart's instrument open target key, preserving non-default priceBasis and importId. */
+export function instrumentOpenTargetKey(document: Pick<ChartDocument, "instrument" | "series">): string {
+  const basis = document.series.priceBasis && document.series.priceBasis !== "last"
+    ? `;basis=${document.series.priceBasis}`
+    : "";
+  const imported = document.series.importId ? `;import=${document.series.importId}` : "";
+  return `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}${basis}${imported}`;
+}
 
 export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const layout = useStore(state => state.layouts[panelId]);
@@ -139,7 +149,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
         },
         facts: visible,
         // The chart on screen, as the open target (the manifest's) that leads here.
-        openTargets: [{ kind: "instrument", key: `instrument:${document.instrument.instrumentId}/${document.series.timeframe!}${document.series.priceBasis && document.series.priceBasis !== "last" ? `;basis=${document.series.priceBasis}` : ""}${document.series.importId ? `;import=${document.series.importId}` : ""}`, label: document.instrument.displaySymbol },
+        openTargets: [{ kind: "instrument", key: instrumentOpenTargetKey(document), label: document.instrument.displaySymbol },
           ...liveLayout.charts.map(id => ({ kind: "chart", key: `chart:${id}`, label: chartEntry(id)?.chart?.document.instrument.displaySymbol ?? t("Chart") }))],
       });
     };

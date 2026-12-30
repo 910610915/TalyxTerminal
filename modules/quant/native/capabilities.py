@@ -16,6 +16,7 @@ Layer 2 (Workbench): applies workbench-specific admission rules on top of Layer 
 from __future__ import annotations
 
 import ast
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -50,8 +51,13 @@ EQUITY_ASSET_CLASSES: frozenset[str] = frozenset({"equity", "stock", "etf", "fun
 INDEX_RATE_CLASSES: frozenset[str] = frozenset({"index", "rate", "rates"})
 FX_METAL_CLASSES: frozenset[str] = frozenset({"fx", "forex", "metal", "precious_metal"})
 CRYPTO_VENUES: frozenset[str] = frozenset({
-    "BINANCE", "OKX", "BYBIT", "COINBASE", "KRAKEN", "BITGET", "GATE", "HUOBI", "HTX", "KUCOIN", "DERIBIT", "CRYPTO",
+    "BINANCE", "OKX", "BYBIT", "COINBASE", "KRAKEN", "BITGET", "GATE",
+    "HUOBI", "HTX", "KUCOIN", "DERIBIT", "MEXC", "HYPERLIQUID", "BITFINEX", "CRYPTO",
 })
+MARK_INDEX_SUPPORTED_VENUES: frozenset[str] = frozenset({
+    "BINANCE", "OKX", "BYBIT", "BITGET", "GATE", "HTX", "KUCOIN", "MEXC",
+})
+NATIVE_PREMIUM_VENUES: frozenset[str] = frozenset({"BINANCE"})
 
 # Currency-aware default initial capital for margin/FX/crypto/CFD accounts.
 CURRENCY_DEFAULT_CAPITAL: dict[str, float] = {
@@ -219,6 +225,23 @@ class AdmissionDecision:
         }
 
 
+_PERP_SETTLE_SUFFIXES: tuple[str, ...] = (":USDT", ":USD", ":USDC", ":BUSD", ":BTC", ":ETH")
+_PERP_MARKERS: tuple[str, ...] = ("-SWAP", "_SWAP", "-PERP", "_PERP", ".PERP")
+
+
+def _looks_like_perpetual_symbol(symbol_upper: str) -> bool:
+    """Detect perpetual swap contract symbols (already stripped of any venue prefix)."""
+    if not symbol_upper:
+        return False
+    if "/" in symbol_upper and symbol_upper.endswith(_PERP_SETTLE_SUFFIXES):
+        return True
+    if any(marker in symbol_upper for marker in _PERP_MARKERS):
+        return True
+    return (symbol_upper.endswith("SWAP") or symbol_upper.endswith("PERP")) and any(
+        ch in symbol_upper for ch in ("-", "_", ":")
+    )
+
+
 def classify_instrument(
     record: Mapping[str, Any],
     *,
@@ -227,14 +250,17 @@ def classify_instrument(
     """Classify a Market instrument into Layer 1 structural capabilities without silent fallbacks."""
     raw_full = str(record.get("symbol") or record.get("column") or record.get("displaySymbol") or "").strip()
     venue_raw = str(record.get("venueId") or record.get("venue") or record.get("exchange") or record.get("market") or "").strip()
-    if not venue_raw and ":" in raw_full:
+    has_venue_prefix = False
+    if ":" in raw_full:
         prefix = raw_full.split(":", 1)[0].strip()
-        if prefix:
-            venue_raw = prefix
+        if prefix and "/" not in prefix:
+            has_venue_prefix = True
+            if not venue_raw:
+                venue_raw = prefix
     venue = venue_raw.upper()
     asset_class = str(record.get("assetClass") or "").strip().lower()
     market_type = str(record.get("marketType") or "").strip().lower()
-    symbol = raw_full.split(":", 1)[1] if ":" in raw_full else raw_full
+    symbol = raw_full.split(":", 1)[1] if has_venue_prefix else raw_full
     symbol_upper = symbol.upper()
     source = str(record.get("source") or "").strip().lower()
 
@@ -313,13 +339,14 @@ def classify_instrument(
         )
 
     # Crypto & exchange tokenized equities (spot / perpetual swap)
-    if asset_class in ("crypto", "tokenized_equity") or venue in CRYPTO_VENUES:
-        if market_type in ("swap", "perpetual", "perp"):
+    is_perp_symbol = (not market_type or market_type in ("swap", "perpetual", "perp")) and _looks_like_perpetual_symbol(symbol_upper)
+    if asset_class in ("crypto", "crypto_perp", "tokenized_equity") or venue in CRYPTO_VENUES or is_perp_symbol:
+        if market_type in ("swap", "perpetual", "perp") or asset_class == "crypto_perp" or is_perp_symbol:
             market = "CRYPTO_PERP"
             ccy = _infer_currency(record, market, terms)
             return AssetCapability(
                 market=market,
-                asset_class=asset_class or "crypto",
+                asset_class="crypto" if asset_class in ("", "crypto_perp") else asset_class,
                 market_type="swap",
                 venue_id=venue_raw,
                 symbol=symbol,
@@ -1144,18 +1171,95 @@ def detect_strategy_fundamentals_usage(
 
 # ── Formula field pre-check & on-demand auxiliary detection ─────────────────────
 
-_FORMULA_FIELD_RE_MAP: dict[str, str] = {
-    "$open": "open",
-    "$high": "high",
-    "$low": "low",
-    "$close": "close",
-    "$volume": "volume",
-    "$turnover": "turnover",
-    "$amount": "turnover",
-    "$vwap": "vwap",
-    "$shares": "shares",
-    "$size": "size",
-    "$industry": "industry",
+ORDERFLOW_FORMULA_FIELDS: frozenset[str] = frozenset({
+    "buy_volume",
+    "sell_volume",
+    "delta",
+    "spread",
+})
+
+DERIVATIVE_FIELD_TO_EXTRA: dict[str, str] = {
+    "open_interest": "open_interest",
+    "open_interest_value": "open_interest",
+    "long_short_account_ratio": "long_short_account_ratio",
+    "long_account_ratio": "long_short_account_ratio",
+    "short_account_ratio": "long_short_account_ratio",
+    "top_trader_account_ratio": "top_trader_account_ratio",
+    "top_trader_long_account": "top_trader_account_ratio",
+    "top_trader_short_account": "top_trader_account_ratio",
+    "top_trader_position_ratio": "top_trader_position_ratio",
+    "top_trader_long_position": "top_trader_position_ratio",
+    "top_trader_short_position": "top_trader_position_ratio",
+    "taker_volume": "taker_volume",
+    "liq_long": "liquidations",
+    "liq_short": "liquidations",
+    "liq_total": "liquidations",
+    "liq_net": "liquidations",
+    "liq_count": "liquidations",
+}
+DERIVATIVE_RATIO_SHARE_COLUMNS: dict[str, tuple[str, str]] = {
+    "long_short_account_ratio": ("longAccount", "shortAccount"),
+    "top_trader_account_ratio": ("longAccount", "shortAccount"),
+    "top_trader_position_ratio": ("longPosition", "shortPosition"),
+}
+
+
+def populate_ratio_shares(capability: str, rec: dict[str, Any]) -> None:
+    """Derive missing long/short share columns from ``ratio`` via ``r/(1+r)`` and ``1/(1+r)`` in place."""
+    pair = DERIVATIVE_RATIO_SHARE_COLUMNS.get(capability)
+    if pair is None or "ratio" not in rec:
+        return
+    raw_r = rec["ratio"]
+    if isinstance(raw_r, bool) or not isinstance(raw_r, (int, float)):
+        return
+    r_val = float(raw_r)
+    if not math.isfinite(r_val) or r_val < 0.0:
+        return
+    long_k, short_k = pair
+    denom = 1.0 + r_val
+    if long_k not in rec:
+        rec[long_k] = r_val / denom
+    if short_k not in rec:
+        rec[short_k] = 1.0 / denom
+
+
+PERP_DERIVATIVE_FORMULA_FIELDS: frozenset[str] = frozenset(DERIVATIVE_FIELD_TO_EXTRA.keys())
+PERP_FUNDING_FORMULA_FIELDS: frozenset[str] = frozenset({"funding_rate"})
+PERP_MARK_FORMULA_FIELDS: frozenset[str] = frozenset({"mark_open", "mark_high", "mark_low", "mark_close"})
+PERP_INDEX_FORMULA_FIELDS: frozenset[str] = frozenset({"index_open", "index_high", "index_low", "index_close"})
+PERP_PREMIUM_FORMULA_FIELDS: frozenset[str] = frozenset({
+    "premium", "premium_open", "premium_high", "premium_low", "premium_close",
+})
+PERP_REF_PRICE_FORMULA_FIELDS: frozenset[str] = (
+    PERP_MARK_FORMULA_FIELDS | PERP_INDEX_FORMULA_FIELDS | PERP_PREMIUM_FORMULA_FIELDS
+)
+CN_ST_FORMULA_FIELDS: frozenset[str] = frozenset({"is_st"})
+CN_MARGIN_FORMULA_FIELDS: frozenset[str] = frozenset({
+    "margin_balance",
+    "margin_buy",
+    "margin_net_buy",
+    "short_balance",
+    "margin_total",
+})
+
+_FORMULA_FIELD_NAME_MAP: dict[str, str] = {
+    "open": "open",
+    "high": "high",
+    "low": "low",
+    "close": "close",
+    "volume": "volume",
+    "turnover": "turnover",
+    "amount": "turnover",
+    "vwap": "vwap",
+    "shares": "shares",
+    "size": "size",
+    "industry": "industry",
+    **{f: f for f in ORDERFLOW_FORMULA_FIELDS},
+    **{f: f for f in PERP_DERIVATIVE_FORMULA_FIELDS},
+    **{f: f for f in PERP_FUNDING_FORMULA_FIELDS},
+    **{f: f for f in PERP_REF_PRICE_FORMULA_FIELDS},
+    **{f: f for f in CN_ST_FORMULA_FIELDS},
+    **{f: f for f in CN_MARGIN_FORMULA_FIELDS},
 }
 
 
@@ -1169,17 +1273,24 @@ def detect_formula_fields(text: str | None) -> set[str]:
 
     low = text.lower()
     found: set[str] = set()
-    for token, field in _FORMULA_FIELD_RE_MAP.items():
-        if token in low:
-            found.add(field)
     if "neutralize(" in low or "indrank(" in low:
         found.add("industry")
     for m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_-]+)*)", text):
         raw_name = m.group(1)
-        if raw_name in STANDARD_FINANCIAL_SET:
+        lower_name = raw_name.lower()
+        mapped = _FORMULA_FIELD_NAME_MAP.get(lower_name)
+        if mapped is not None:
+            found.add(mapped)
+        elif raw_name in STANDARD_FINANCIAL_SET:
             found.add(raw_name)
+        elif lower_name in STANDARD_FINANCIAL_SET:
+            found.add(lower_name)
         elif raw_name.startswith("raw_fin."):
             found.add(raw_name)
+        elif lower_name.startswith("derived."):
+            parts = raw_name.split(".", 1)
+            if len(parts) == 2 and parts[1]:
+                found.add(f"derived.{parts[1]}")
     return found
 
 
@@ -1226,6 +1337,95 @@ def check_formula_capabilities(
                     sample=", ".join(no_eq[:3]),
                 ),
             })
+
+    cn_used = sorted(used & (CN_ST_FORMULA_FIELDS | CN_MARGIN_FORMULA_FIELDS))
+    if cn_used:
+        non_cn = [c.symbol for c in caps if c.market != "CN"]
+        if non_cn:
+            issues.append({
+                "code": "unsupported_cn_field",
+                "severity": "warning",
+                "fields": cn_used,
+                "symbols": non_cn[:10],
+                "count": len(non_cn),
+                "message": t(
+                    "{count} instrument(s) (e.g. {sample}) are outside CN A-shares and do not support {fields}.",
+                    count=len(non_cn),
+                    sample=", ".join(non_cn[:3]),
+                    fields=", ".join(cn_used),
+                ),
+            })
+
+    perp_only_used = sorted(used & (PERP_FUNDING_FORMULA_FIELDS | PERP_REF_PRICE_FORMULA_FIELDS | PERP_DERIVATIVE_FORMULA_FIELDS))
+    if perp_only_used:
+        non_perp = [c.symbol for c in caps if c.market != "CRYPTO_PERP"]
+        if non_perp:
+            issues.append({
+                "code": "unsupported_perpetual_field",
+                "severity": "warning",
+                "fields": perp_only_used,
+                "symbols": non_perp[:10],
+                "count": len(non_perp),
+                "message": t(
+                    "{count} instrument(s) (e.g. {sample}) are not crypto perpetual contracts and do not support {fields}.",
+                    count=len(non_perp),
+                    sample=", ".join(non_perp[:3]),
+                    fields=", ".join(perp_only_used),
+                ),
+            })
+
+    ref_used = sorted(used & PERP_REF_PRICE_FORMULA_FIELDS)
+    if ref_used:
+        no_ref_perp = [
+            c.symbol
+            for c in caps
+            if c.market == "CRYPTO_PERP"
+            and c.venue_id.strip().upper()
+            and c.venue_id.strip().upper() not in MARK_INDEX_SUPPORTED_VENUES
+        ]
+        if no_ref_perp:
+            issues.append({
+                "code": "unsupported_reference_price_venue",
+                "severity": "warning",
+                "fields": ref_used,
+                "symbols": no_ref_perp[:10],
+                "count": len(no_ref_perp),
+                "message": t(
+                    "{count} perpetual instrument(s) (e.g. {sample}) are on venues that do not publish mark/index/premium candles.",
+                    count=len(no_ref_perp),
+                    sample=", ".join(no_ref_perp[:3]),
+                ),
+            })
+
+    flow_vol_used = sorted(used & {"buy_volume", "sell_volume", "delta"})
+    spread_used = ["spread"] if "spread" in used else []
+    if flow_vol_used or spread_used:
+        no_flow: list[str] = []
+        unsupported_fields: set[str] = set()
+        for c in caps:
+            missing_for_c = False
+            if flow_vol_used and c.market not in ("CRYPTO_SPOT", "CRYPTO_PERP"):
+                missing_for_c = True
+                unsupported_fields.update(flow_vol_used)
+            if spread_used and c.market not in ("CRYPTO_SPOT", "CRYPTO_PERP", "FX", "MT5_CFD"):
+                missing_for_c = True
+                unsupported_fields.update(spread_used)
+            if missing_for_c:
+                no_flow.append(c.symbol)
+        if no_flow:
+            issues.append({
+                "code": "missing_orderflow_field",
+                "severity": "warning",
+                "fields": sorted(unsupported_fields),
+                "symbols": no_flow[:10],
+                "count": len(no_flow),
+                "message": t(
+                    "{count} instrument(s) (e.g. {sample}) do not provide bar orderflow/spread fields ({fields}).",
+                    count=len(no_flow),
+                    sample=", ".join(no_flow[:3]),
+                    fields=", ".join(sorted(unsupported_fields)),
+                ),
+            })
     return issues
 
 
@@ -1235,7 +1435,7 @@ def required_signal_extras(
     code_text: str | None = None,
     capabilities: Iterable[AssetCapability] | None = None,
 ) -> list[str]:
-    """Determine which optional Signal freeze extras (``industry``, ``shares``, ``financials``, ``corporate_actions``, ``fx``) are genuinely needed.
+    """Determine which optional Signal freeze extras are genuinely needed.
 
     Avoids unconditionally fetching equity-only metadata for pure FX/crypto/index runs or simple
     price-only formulas.
@@ -1245,22 +1445,31 @@ def required_signal_extras(
     cfg = settings or {}
     caps = list(capabilities or [])
     has_any_equity = (not caps) or any(c.has_industry_shares for c in caps)
-    if not has_any_equity:
-        return []
+    has_any_cn = (not caps) or any(c.market == "CN" for c in caps)
+    has_any_perp = (not caps) or any(c.market == "CRYPTO_PERP" for c in caps)
 
     need_industry = False
     need_shares = False
     need_financials = False
     need_actions = False
     need_fx = False
+    need_st = False
+    need_margin = False
+    need_funding = False
+    need_mark = False
+    need_index = False
+    need_premium = False
+    need_derived = False
+    need_derivatives: set[str] = set()
 
     post = cfg.get("post") or cfg.get("postProcess") or {}
     neut = str(post.get("neutralize") or cfg.get("neutralize") or "none").strip().lower()
-    if neut in ("industry", "both", "industry_size", "industry+size"):
-        need_industry = True
-    if neut in ("size", "both", "industry_size", "industry+size"):
-        need_shares = True
-        need_fx = True
+    if has_any_equity:
+        if neut in ("industry", "both", "industry_size", "industry+size"):
+            need_industry = True
+        if neut in ("size", "both", "industry_size", "industry+size"):
+            need_shares = True
+            need_fx = True
 
     mode = str(cfg.get("mode") or "").strip().lower()
     formula = str(cfg.get("formula") or cfg.get("expression") or "")
@@ -1287,45 +1496,136 @@ def required_signal_extras(
                 if isinstance(expr, str):
                     fields |= detect_formula_fields(expr)
 
-    if "industry" in fields:
-        need_industry = True
-    if "shares" in fields:
-        need_shares = True
-    if "size" in fields:
-        need_shares = True
-        need_fx = True
-
-    used_fin = {f for f in fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
-    if used_fin or bool(data_cfg.get("rawFinancials")):
-        need_financials = True
-        if "eps_yoy" in used_fin:
-            need_actions = True
-        if used_fin & DYNAMIC_VALUATION_SET:
-            need_shares = True
-            need_actions = True
-
-    if mode == "code" or code_text:
-        text = str(code_text or "")
-        code_fields = detect_formula_fields(text)
-        if any(tok in text for tok in (".industry", "industry", "IndRank", "Neutralize")):
+    if has_any_equity:
+        if "industry" in fields:
             need_industry = True
-        if any(tok in text for tok in (".shares", "shares", "mktcap", "market_cap")):
+        if "shares" in fields:
             need_shares = True
-        if ".size" in text or "size" in code_fields:
+        if "size" in fields:
             need_shares = True
             need_fx = True
-        ast_any, ast_dyn, ast_eps = _code_ast_mentions_fundamentals(text)
-        code_fin_fields = {f for f in code_fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
-        if ast_any or code_fin_fields:
+
+        used_fin = {f for f in fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
+        if used_fin or bool(data_cfg.get("rawFinancials")):
             need_financials = True
-        if ast_eps or "eps_yoy" in code_fin_fields:
-            need_actions = True
-        if ast_dyn or (code_fin_fields & DYNAMIC_VALUATION_SET):
-            need_shares = True
-            need_actions = True
+            if "eps_yoy" in used_fin:
+                need_actions = True
+            if used_fin & DYNAMIC_VALUATION_SET:
+                need_shares = True
+                need_actions = True
+
+    if has_any_cn:
+        if fields & CN_ST_FORMULA_FIELDS:
+            need_st = True
+        if fields & CN_MARGIN_FORMULA_FIELDS:
+            need_margin = True
+
+    if has_any_perp:
+        if fields & PERP_FUNDING_FORMULA_FIELDS:
+            need_funding = True
+        if fields & PERP_MARK_FORMULA_FIELDS:
+            need_mark = True
+        if fields & PERP_INDEX_FORMULA_FIELDS:
+            need_index = True
+        if fields & PERP_PREMIUM_FORMULA_FIELDS:
+            need_premium = True
+        for f in fields & PERP_DERIVATIVE_FORMULA_FIELDS:
+            need_derivatives.add(DERIVATIVE_FIELD_TO_EXTRA[f])
+
+    if any(f.startswith("derived.") for f in fields):
+        need_derived = True
+
+    if mode == "code" or code_text:
+        import re
+
+        text = str(code_text or "")
+        code_fields = detect_formula_fields(text)
+        code_attrs = set(re.findall(r"\.([A-Za-z_][A-Za-z0-9_]*)\b", text))
+        extra_args = {
+            arg.strip().lstrip("$").lower()
+            for arg in re.findall(r"\.extra\(\s*['\"]([^'\"]+)['\"]", text)
+            if arg.strip()
+        }
+        if has_any_equity:
+            if (
+                "industry" in code_attrs
+                or "industry" in extra_args
+                or any(tok in text for tok in ("IndRank", "Neutralize"))
+                or bool(re.search(r"\bindustry\b", text))
+            ):
+                need_industry = True
+            if (
+                "shares" in code_attrs
+                or "shares" in extra_args
+                or any(tok in text for tok in ("mktcap", "market_cap"))
+                or bool(re.search(r"\bshares\b", text))
+            ):
+                need_shares = True
+            if "size" in code_attrs or "size" in code_fields:
+                need_shares = True
+                need_fx = True
+            if "fx" in extra_args:
+                need_fx = True
+            ast_any, ast_dyn, ast_eps = _code_ast_mentions_fundamentals(text)
+            code_fin_fields = {f for f in code_fields if f in STANDARD_FINANCIAL_SET or f.startswith("raw_fin.")}
+            if ast_any or code_fin_fields:
+                need_financials = True
+            if ast_eps or "eps_yoy" in code_fin_fields:
+                need_actions = True
+            if ast_dyn or (code_fin_fields & DYNAMIC_VALUATION_SET):
+                need_shares = True
+                need_actions = True
+        if has_any_cn:
+            if "is_st" in code_attrs or bool(extra_args & {"st", "is_st"}) or (code_fields & CN_ST_FORMULA_FIELDS):
+                need_st = True
+            if (
+                (code_fields & CN_MARGIN_FORMULA_FIELDS)
+                or (code_attrs & CN_MARGIN_FORMULA_FIELDS)
+                or "margin" in extra_args
+                or bool(extra_args & CN_MARGIN_FORMULA_FIELDS)
+            ):
+                need_margin = True
+        if has_any_perp:
+            if (
+                "funding_rate" in code_attrs
+                or bool(extra_args & {"funding", "funding_rate"})
+                or (code_fields & PERP_FUNDING_FORMULA_FIELDS)
+            ):
+                need_funding = True
+            if (
+                (code_fields & PERP_MARK_FORMULA_FIELDS)
+                or (code_attrs & PERP_MARK_FORMULA_FIELDS)
+                or "mark" in extra_args
+                or bool(extra_args & PERP_MARK_FORMULA_FIELDS)
+            ):
+                need_mark = True
+            if (
+                (code_fields & PERP_INDEX_FORMULA_FIELDS)
+                or (code_attrs & PERP_INDEX_FORMULA_FIELDS)
+                or "index" in extra_args
+                or bool(extra_args & PERP_INDEX_FORMULA_FIELDS)
+            ):
+                need_index = True
+            if (
+                (code_fields & PERP_PREMIUM_FORMULA_FIELDS)
+                or (code_attrs & PERP_PREMIUM_FORMULA_FIELDS)
+                or bool(extra_args & PERP_PREMIUM_FORMULA_FIELDS)
+            ):
+                need_premium = True
+            for f in (code_fields | code_attrs | extra_args) & PERP_DERIVATIVE_FORMULA_FIELDS:
+                need_derivatives.add(DERIVATIVE_FIELD_TO_EXTRA[f])
+            if "liquidations" in extra_args:
+                need_derivatives.add("liquidations")
+        if (
+            bool(re.search(r"\.derived\s*\(", text))
+            or "derived_value" in extra_args
+            or any(arg.startswith("derived.") for arg in extra_args)
+            or any(f.startswith("derived.") for f in code_fields)
+        ):
+            need_derived = True
 
     # Factor-attribution style check on equity runs can use shares/industry when explicitly enabled
-    if bool(cfg.get("includeStyleExposure")) or bool(cfg.get("includeSectorBreakdown")):
+    if has_any_equity and (bool(cfg.get("includeStyleExposure")) or bool(cfg.get("includeSectorBreakdown"))):
         need_industry = True
         need_shares = True
 
@@ -1340,6 +1640,22 @@ def required_signal_extras(
         extras.append("corporate_actions")
     if need_fx:
         extras.append("fx")
+    if need_st:
+        extras.append("st")
+    if need_margin:
+        extras.append("margin")
+    if need_funding:
+        extras.append("funding")
+    if need_mark:
+        extras.append("mark")
+    if need_index:
+        extras.append("index")
+    if need_premium:
+        extras.append("premium")
+    for deriv in sorted(need_derivatives):
+        extras.append(deriv)
+    if need_derived:
+        extras.append("derived_value")
     return extras
 
 
@@ -1361,6 +1677,7 @@ def report_projection_for_markets(
     has_tax = bool(mkt_set & {"CN", "HK", "TW"})
     has_funding = "CRYPTO_PERP" in mkt_set
     has_swap = "MT5_CFD" in mkt_set
+    has_sectors = bool(mkt_set & {"CN", "HK", "US", "TW"})
     has_borrow = bool((mkt_set & {"CN", "HK", "US", "TW"}) and (has_shorting or has_margin))
     has_non_mt5_fx = "FX" in mkt_set
     has_t_plus_one = "CN" in mkt_set
@@ -1396,6 +1713,8 @@ def report_projection_for_markets(
         "hasFunding": has_funding,
         "hasSwap": has_swap,
         "hasBorrow": has_borrow,
+        "hasMargin": bool(has_margin),
+        "hasSectors": has_sectors,
         "hasTPlusOne": has_t_plus_one,
         "hasContractMultiplier": bool(has_contract_multiplier or (mkt_set & {"CRYPTO_PERP", "MT5_CFD"})),
         "fxNoOvernightSwap": has_non_mt5_fx,

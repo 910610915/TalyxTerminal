@@ -51,6 +51,7 @@ from .screener_parts.output import (
     compile_screen_request,
     evaluate_formula_screen,
     export_file_result,
+    hydrate_missing_ratios_post_filter,
     paginate_rows_result,
     select_output_columns,
     sort_and_materialize,
@@ -234,9 +235,11 @@ class Screener:
         self, records: list[dict[str, Any]], symbols: list[str], names: list[str],
         venues: list[str], industries: list[str], raw_cols: dict[str, np.ndarray],
         lengths: np.ndarray, pool_name: str | None, live_quotes: dict[str, dict[str, Any]] | None,
+        *, is_historical: bool = False,
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         return build_snapshots(
             self, records, symbols, names, venues, industries, raw_cols, lengths, pool_name, live_quotes,
+            is_historical=is_historical,
         )
 
     # ── Stage 3 & 4: Script execution, file export, and run() orchestrator ───
@@ -303,8 +306,12 @@ class Screener:
             return matched_indices, [], script_extra
 
         assert compiled.tree is not None
+        await hydrate_missing_ratios_post_filter(
+            ctx, compiled.tree, compiled.cond_trees, extra_fields=compiled.extra_ratio_fields
+        )
         matched_indices, condition_counts = await in_worker(
             evaluate_formula_screen, ctx, compiled.tree, compiled.cond_trees,
+            extra_fields=compiled.extra_ratio_fields,
         )
         return matched_indices, condition_counts, {}
 
@@ -400,7 +407,7 @@ class Screener:
         sort_by = request.get("sortBy") or loaded_spec.get("sortBy")
         sort_dir = str(request.get("sortDir") or loaded_spec.get("sortDir") or "desc").lower()
         group_by = request.get("groupBy") or loaded_spec.get("groupBy")
-        extra_columns, live_quotes, pool_name = list(request.get("columns") or []), self._collect_live_quotes(request), scope.get("pool")
+        extra_columns, live_quotes, pool_name = list(request.get("columns") or loaded_spec.get("columns") or []), self._collect_live_quotes(request), scope.get("pool")
 
         # Stage 1 & 2: resolve scope, compute PIT cutoff, compile requirements, and load columnar context
         records = await self._resolve_scope(scope, workspace_id)
@@ -428,6 +435,7 @@ class Screener:
             fin_metrics=compiled.fin_metrics, live_quote_cols=compiled.live_quote_cols,
             pool_name=pool_name, scope=scope,
             extra_columns=extra_columns, script_extra=script_extra,
+            group_by=group_by,
         )
         start, limit = offset(request), min(int(request.get("limit") or 100), 1000)
         row_dicts, total_matches = await in_worker(
@@ -435,10 +443,30 @@ class Screener:
             ctx, matched_indices, out_cols, sort_by, sort_dir, fmt, start, limit, computed_extra, script_extra,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        raw_warnings: Any = getattr(ctx, "_warnings", None)
+        screen_warnings: list[str] | None = [str(w) for w in raw_warnings] if raw_warnings else None
         if fmt == "file":
-            return await self._export_file_result(row_dicts, out_cols, ctx.n, elapsed_ms, condition_counts, missing_history)
+            return await export_file_result(
+                self,
+                row_dicts,
+                out_cols,
+                ctx.n,
+                elapsed_ms,
+                condition_counts,
+                missing_history,
+                warnings=screen_warnings,
+            )
         return paginate_rows_result(
-            row_dicts, out_cols, total_matches, ctx.n, elapsed_ms, condition_counts, group_by, missing_history, start,
+            row_dicts,
+            out_cols,
+            total_matches,
+            ctx.n,
+            elapsed_ms,
+            condition_counts,
+            group_by,
+            missing_history,
+            start,
+            warnings=screen_warnings,
         )
 
 

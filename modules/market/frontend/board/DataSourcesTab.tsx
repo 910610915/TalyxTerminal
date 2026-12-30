@@ -32,6 +32,7 @@ export {
   SOURCE_CATEGORY_ORDER,
   sourceCategoryLabel,
   sourceCategoryOf,
+  sourceDetailNote,
   sourceSettingsResetKey,
   terminalStatusOf,
   visibleSourceSettings,
@@ -64,6 +65,7 @@ export function DataSourcesTab({
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [launchingSourceId, setLaunchingSourceId] = useState<string | null>(null);
+  const [installingMt5Bridge, setInstallingMt5Bridge] = useState(false);
   const [confirmDeleteSource, setConfirmDeleteSource] = useState<LiveSourceRow | null>(null);
   const [closedGroups, setClosedGroups] = useState<Set<string>>(() => new Set(DEFAULT_COLLAPSED_CATEGORIES));
 
@@ -169,6 +171,19 @@ export function DataSourcesTab({
     }
   };
 
+  const installMt5Bridge = async (terminalPath?: string | null) => {
+    setChosenId("mt5");
+    setInstallingMt5Bridge(true); setProblem(null);
+    try {
+      await createClient(ctx).install_mt5_bridge(terminalPath ? { terminalPath } : {});
+      onRefresh();
+    } catch (err) {
+      setProblem(errorText(err));
+    } finally {
+      setInstallingMt5Bridge(false);
+    }
+  };
+
   const configureSource = async (settings: Record<string, string | number | boolean | null>): Promise<boolean> => {
     if (!s || Object.keys(settings).length === 0) return false;
     setChosenId(s.source.sourceId);
@@ -209,6 +224,11 @@ export function DataSourcesTab({
     if (term) {
       if (launchingSourceId === x.source.sourceId) return <span className="q3t">{t("Connecting")}</span>;
       if (!term.running) return <span className="q3t">{t("Not running")}</span>;
+      if (term.bridge?.mode === "service") {
+        if (term.bridge.needsUpdate) return <span className="mkb-fixing">{t("Plugin update")}</span>;
+        if (!term.bridge.installed) return <span className="mkb-fixing">{t("Plugin required")}</span>;
+        if (!term.bridge.running) return <span className="q3t">{t("Plugin off")}</span>;
+      }
       if (term.earliest1mMonth) {
         return <TxTooltip label={t("The terminal gives at most {max} bars a chart (Tools › Options › Charts › Max bars in chart), so 1-minute bars reach back to {month}. Set it to Unlimited to get earlier ones.", { max: num(term.maxbars ?? 100000, 0), month: term.earliest1mMonth })}>
           <span className="q3t mkb-dp-limit">{t("Bars from {month}", { month: term.earliest1mMonth })}</span>
@@ -267,10 +287,11 @@ export function DataSourcesTab({
   ];
 
   const inplaceDetail = narrow && showSide;
+  const showDetailProblem = showSide && Boolean(s);
 
   return <div className="mkb-dp" data-compact={compact ? "true" : undefined}>
     <div className="mkb-dp-main" hidden={inplaceDetail}>
-      {problem && <div className="mkb-fail"><span className="mkb-fixing">{problem}</span></div>}
+      {problem && !showDetailProblem && <div className="mkb-fail"><span className="mkb-fixing">{problem}</span></div>}
       {!loaded && sources.length === 0 ? (
         <div className="mkb-dp-loading"><TxEmpty title={t("Loading…")} /></div>
       ) : loadError && sources.length === 0 ? (
@@ -291,14 +312,17 @@ export function DataSourcesTab({
     {showSide && (
       <DataSourceDetailPane
         source={s}
+        problem={problem}
         inplaceDetail={inplaceDetail}
         busy={busy}
         launchingSourceId={launchingSourceId}
+        installingMt5Bridge={installingMt5Bridge}
         onCloseInplace={() => setDrawerOpen(false)}
         onTest={sourceId => void writeSource({ op: "test", sources: [sourceId] })}
         onToggleEnabled={(sourceId, next) => void writeSource({ op: next ? "enable" : "disable", source: sourceId })}
         onChangeRole={(sourceId, role) => void writeSource({ op: "set_role", source: sourceId, role })}
         onLaunch={sourceId => void launchSource(sourceId)}
+        onInstallMt5Bridge={terminalPath => void installMt5Bridge(terminalPath)}
         onConfigureMt5={(sourceId, settings) => writeSource({ op: "configure", source: sourceId, settings })}
         onSaveSettings={configureSource}
         onClearSecret={clearSecretField}

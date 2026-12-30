@@ -31,7 +31,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .common import NS, MarketError
+from .common import NS, MarketError, default_session_scope_for
 from .financials_norm import STANDARD_STORED_SET, market_timezone
 from .research_parts.storage import apply_recomputed_eps_yoy, doc_filing_date_mode, parse_doc_key
 from .store import SeriesKey
@@ -349,7 +349,7 @@ class MergedStore:
                 continue
             rec = self.market.identity.record(inst_id) or {}
             cal = str(rec.get("calendarId") or "24_7")
-            session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+            session_scope = default_session_scope_for(rec)
             daily_key = SeriesKey(inst_id, "ohlcv", "last", session_scope, "1d")
             given = {int(row["exDate"]) for row in doc["rows"] if row.get("kind") == "factor" and row.get("exDate") is not None}
             known_by_ex: dict[int, int] = {}
@@ -444,7 +444,7 @@ class MergedStore:
             cadence = str(doc.get("reportingCadence") or "quarterly")
             if doc.get("adrGuard"):
                 adr_guards.append([inst_id, src_id])
-            doc_rows = list(doc.get("rows") or ())
+            doc_rows: list[dict[str, Any]] = list(doc.get("rows") or ())
             if doc.get("epsQuarterBase"):
                 rec = self.market.identity.record(inst_id) or {}
                 tz_name = market_timezone(str(rec.get("venueId") or ""))
@@ -482,7 +482,8 @@ class MergedStore:
                 units.append(str(item.get("unit") or ""))
                 currencies.append(str(item.get("currency") or ""))
                 known_ats.append(k_at)
-                revisions.append(int(item.get("revision") if item.get("revision") is not None else (doc.get("revision") or 1)))
+                raw_rev = item.get("revision") if item.get("revision") is not None else doc.get("revision")
+                revisions.append(int(raw_rev) if raw_rev is not None else 1)
                 scopes.append("standard")
 
         if inst_ids:

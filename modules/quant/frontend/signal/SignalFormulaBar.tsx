@@ -6,6 +6,23 @@ import { t } from "../i18n";
 import { useMemo, useRef, useState } from "react";
 import { TxButton, TxIcon, TxPopover, TxSearch, TxTextarea } from "@talyx/sdk";
 import type { FieldSpec, FormulaError, FormulaWarning, OperatorSpec } from "./api";
+import type { SignalUniverseFlags } from "./SignalSetup";
+
+const EQUITY_ONLY_MARKET_FIELDS = new Set(["$shares", "$industry"]);
+
+export function filterFieldSpecsForUniverse(
+  specs: readonly FieldSpec[],
+  flags?: Pick<SignalUniverseFlags, "resolved" | "hasPerp" | "hasCn" | "hasEquity">,
+): FieldSpec[] {
+  if (!flags || !flags.resolved) return [...specs];
+  return specs.filter(item => {
+    if (item.group === "perpetual") return flags.hasPerp;
+    if (item.group === "cn_equity") return flags.hasCn;
+    if (item.group === "fundamentals") return flags.hasEquity;
+    if (item.group === "market" && EQUITY_ONLY_MARKET_FIELDS.has(item.name)) return flags.hasEquity;
+    return true;
+  });
+}
 
 function fieldDescriptions(): Record<string, string> {
   return {
@@ -20,14 +37,29 @@ function fieldDescriptions(): Record<string, string> {
     "$industry": t("Industry classification"),
     "$size": t("Market capitalization (or dollar volume proxy)"),
     "$shares": t("Total shares outstanding"),
+    "$liq_long": t("Long position liquidations in USD within the bar (0 when covered and quiet, NaN when uncovered)"),
+    "$liq_short": t("Short position liquidations in USD within the bar (0 when covered and quiet, NaN when uncovered)"),
+    "$liq_total": t("Total liquidations in USD (long + short) within the bar"),
+    "$liq_net": t("Net liquidation flow in USD (short - long) within the bar"),
+    "$liq_count": t("Liquidation event count on tick-covered bars (NaN for periodic aggregators)"),
   };
 }
 
 function fieldGroupLabel(group: string): string {
-  if (group === "market") return t("Market & derivatives");
+  if (group === "market") return t("Market & orderflow");
+  if (group === "perpetual") return t("Perpetual & derivatives");
+  if (group === "cn_equity") return t("China A-share");
+  if (group === "derived") return t("Derived series");
   if (group === "fundamentals") return t("Fundamentals (PIT)");
   if (group === "library") return t("Library snapshots");
   return group;
+}
+
+function cadenceLabel(cadence: string): string {
+  if (cadence === "Bar") return t("Bar");
+  if (cadence === "Daily") return t("Daily");
+  if (cadence === "Raw") return t("Raw");
+  return cadence;
 }
 
 function operatorGroupLabel(group: string): string {
@@ -46,6 +78,8 @@ export function SignalFormulaBar({
   operators,
   fields,
   fieldSpecs,
+  universeFlags,
+  derivedSeries,
   libraryKeys,
   onChange,
   onRun,
@@ -59,6 +93,8 @@ export function SignalFormulaBar({
   operators: OperatorSpec[];
   fields: string[];
   fieldSpecs?: FieldSpec[];
+  universeFlags?: Pick<SignalUniverseFlags, "resolved" | "hasPerp" | "hasCn" | "hasEquity">;
+  derivedSeries?: { provider: string; key: string; alias?: string | null; timeframe?: string | null }[] | null;
   libraryKeys: string[];
   onChange(next: string): void;
   onRun(): void;
@@ -112,7 +148,7 @@ export function SignalFormulaBar({
   const groupedFields = useMemo(() => {
     const q = fieldQuery.trim().toLowerCase();
     const descs = fieldDescriptions();
-    const specs: FieldSpec[] = fieldSpecs && fieldSpecs.length > 0
+    const baseSpecs: FieldSpec[] = fieldSpecs && fieldSpecs.length > 0
       ? [...fieldSpecs]
       : (fields.length ? fields : Object.keys(descs)).map(name => ({
           name,
@@ -120,6 +156,27 @@ export function SignalFormulaBar({
           label: name,
           help: descs[name] ?? "",
         }));
+    const rawSpecs: FieldSpec[] = derivedSeries !== undefined
+      ? baseSpecs.filter(item => item.group !== "derived")
+      : baseSpecs;
+    const specs: FieldSpec[] = filterFieldSpecsForUniverse(rawSpecs, universeFlags);
+    const existingNames = new Set(specs.map(item => item.name));
+    for (const ds of derivedSeries ?? []) {
+      const provider = String(ds.provider ?? "").trim();
+      const key = String(ds.key ?? "").trim();
+      if (!provider || !key) continue;
+      const alias = String(ds.alias ?? `${provider}.${key}`).trim();
+      const name = `$derived.${alias}`;
+      if (existingNames.has(name)) continue;
+      existingNames.add(name);
+      specs.push({
+        name,
+        group: "derived",
+        label: `${provider}:${key}`,
+        cadence: ds.timeframe ?? "PIT",
+        help: t("Configured derived series {provider}:{key}", { provider, key }),
+      });
+    }
     for (const k of libraryKeys) {
       const name = k.startsWith("$lib.") ? k : `$lib.${k}`;
       specs.push({ name, group: "library", label: k, help: t("Attached snapshot library series") });
@@ -139,7 +196,7 @@ export function SignalFormulaBar({
       groups.set(item.group, list);
     }
     return [...groups.entries()];
-  }, [fieldSpecs, fields, libraryKeys, fieldQuery]);
+  }, [fieldSpecs, fields, universeFlags, derivedSeries, libraryKeys, fieldQuery]);
 
   const errorPos = error ? (typeof error.offset === "number" ? error.offset : error.at) + 1 : null;
 
@@ -199,7 +256,7 @@ export function SignalFormulaBar({
                         onClick={() => insertAtCursor(spec.name)}
                       >
                         <span className="fx-num sg-picker-code">{spec.name}</span>
-                        {spec.cadence && <span className="fx-t3 sg-picker-cadence">{spec.cadence}</span>}
+                        {spec.cadence && <span className="fx-t3 sg-picker-cadence">{cadenceLabel(spec.cadence)}</span>}
                         <span className="fx-t3 sg-picker-help">{spec.label || spec.help}</span>
                       </TxButton>
                     ))}

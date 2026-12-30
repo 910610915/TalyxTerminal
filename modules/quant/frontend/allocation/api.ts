@@ -16,6 +16,7 @@ import {
   isLookaheadLeak,
   isRunActive,
   isRunCompleted,
+  normalizeCalcEpoch,
   toFiniteNumber,
 } from "../shared/runApi";
 import type { TaskProgress } from "../shared/tasks";
@@ -47,7 +48,12 @@ export interface MethodCapability {
 }
 
 export const DEFAULT_CAPABILITIES = spec.methods as Record<string, MethodCapability>;
-export const DEFAULTS = spec.defaults;
+export const DEFAULTS = {
+  ...spec.defaults,
+  borrow_pct: 0.3,
+  margin_interest_pct: 6.0,
+  include_funding: true,
+};
 
 export interface AllocationOptions {
   mode: AllocationMode;
@@ -56,6 +62,10 @@ export interface AllocationOptions {
   advancedObjectives: string[];
   covariances: string[];
   frequencies: string[];
+  markets?: string[];
+  universeResolved?: boolean;
+  hasPerpetuals?: boolean;
+  hasBorrowEligible?: boolean;
   parameters: Parameter[];
   codeErrors: ParameterError[];
 }
@@ -67,6 +77,8 @@ export interface PoolRow {
   group: string;
   currency?: string;
   from?: string;
+  marketType?: string;
+  assetClass?: string;
   kind?: "strategy_returns" | "workspace_strategy" | "";
   versionId?: string;
   version?: number;
@@ -110,6 +122,12 @@ export interface AllocationMetrics {
   maxDrawdown: number | null;
   turnover: number | null;
   costDrag?: number | null;
+  borrowCostTotal?: number | null;
+  borrowCostAnnual?: number | null;
+  marginInterestTotal?: number | null;
+  marginInterestAnnual?: number | null;
+  fundingPnlTotal?: number | null;
+  fundingPnlAnnual?: number | null;
   cashWeight?: number | null;
   cashRateBasis?: string | null;
   vsBenchmark?: number | null;
@@ -148,6 +166,8 @@ export interface AllocationRunRow {
   publishedVersions: { itemId?: string; versionId?: string; version?: number }[];
   message: string | null;
   selectedCell?: number | null;
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
 }
 
 export interface AllocationWarning {
@@ -172,6 +192,7 @@ export interface AllocationSymbolsSummary {
 
 export interface AllocationRunSummary extends AllocationRunRow {
   objectId: string;
+  editableObjectId?: string | null;
   freezeId: string | null;
   resolvedUntil: string | null;
   symbols: AllocationSymbolsSummary | null;
@@ -225,6 +246,9 @@ export interface DailyPoint {
   net: number;
   gross: number;
   cost: number;
+  borrowCost?: number;
+  marginInterest?: number;
+  fundingPnl?: number;
   equity: number;
   benchmark?: number | null;
 }
@@ -241,6 +265,8 @@ export interface BrinsonSection {
     selection: number | null;
     interaction: number | null;
     costDrag: number;
+    borrowCostDrag?: number;
+    marginInterestDrag?: number;
     grossReturn?: number;
     netReturn: number;
     benchmarkReturn: number;
@@ -378,6 +404,12 @@ function normalizeMetrics(raw: Record<string, unknown> | null | undefined): Allo
     maxDrawdown: toNum(raw.maxDrawdown),
     turnover: toNum(raw.turnover),
     costDrag: toNum(raw.costDrag),
+    borrowCostTotal: toNum(raw.borrowCostTotal),
+    borrowCostAnnual: toNum(raw.borrowCostAnnual),
+    marginInterestTotal: toNum(raw.marginInterestTotal),
+    marginInterestAnnual: toNum(raw.marginInterestAnnual),
+    fundingPnlTotal: toNum(raw.fundingPnlTotal),
+    fundingPnlAnnual: toNum(raw.fundingPnlAnnual),
     cashWeight: toNum(raw.cashWeight),
     cashRateBasis: typeof raw.cashRateBasis === "string" ? raw.cashRateBasis : null,
     vsBenchmark: toNum(raw.vsBenchmark),
@@ -431,6 +463,7 @@ export function normalizeAllocationRunRow(raw: Record<string, unknown>): Allocat
     publishedVersions: Array.isArray(raw.publishedVersions) ? (raw.publishedVersions as AllocationRunRow["publishedVersions"]) : [],
     message: msg,
     selectedCell: typeof raw.selectedCell === "number" ? raw.selectedCell : null,
+    ...normalizeCalcEpoch(raw),
   };
 }
 
@@ -443,6 +476,7 @@ export function normalizeAllocationRunSummary(raw: Record<string, unknown>): All
   return {
     ...row,
     objectId: String(raw.objectId ?? ""),
+    editableObjectId: typeof raw.editableObjectId === "string" ? raw.editableObjectId : raw.editableObjectId === null ? null : undefined,
     freezeId: typeof raw.freezeId === "string" ? raw.freezeId : null,
     resolvedUntil: typeof raw.resolvedUntil === "string" ? raw.resolvedUntil : null,
     symbols: (raw.symbols && typeof raw.symbols === "object" ? raw.symbols : null) as AllocationSymbolsSummary | null,
@@ -537,7 +571,7 @@ export function assetLabel(pool: PoolRow[], asset: string): string {
 
 export function cashRateLabel(basis: string | null | undefined): string {
   if (!basis || basis === "zero") return t("0% cash rate");
-  if (basis === "irx" || basis === "tbill") return t("T-bill (^IRX)");
+  if (basis === "irx" || basis === "tbill") return t("USD 13-week T-bill (^IRX)");
   if (basis === "fixed") return t("Fixed rate");
   return basis;
 }

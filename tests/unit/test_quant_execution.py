@@ -215,7 +215,7 @@ def test_expand_cell_is_crash_idempotent_when_tables_already_exist(tmp_path, mon
 
             attempt = 0
 
-            async def fake_launch(work, executable, call):
+            async def fake_launch(work, executable, call, *_args, **_kwargs):
                 nonlocal attempt
                 attempt += 1
                 built = work / "outputs" / run["id"] / "cells" / "0"

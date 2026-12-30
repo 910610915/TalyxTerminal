@@ -4,7 +4,7 @@ import { isHomeModule } from "./homeModules";
 import { t } from "./i18n";
 import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { SerializedDockview } from "dockview-react";
-import { failure, translator, useTxToast, type Platform } from "@talyx/sdk";
+import { failure, translator, useTxToast, type CommunityOpenTarget, type Platform } from "@talyx/sdk";
 import type { JsonValue } from "@talyx/sdk-ui";
 import { platformRuntime } from "../kernel/runtime";
 import { RegisteredPanelHost } from "../kernel/RegisteredPanelHost";
@@ -20,7 +20,7 @@ import { useWorkspaceAutoSave } from "./workspaceAutoSave";
 import { detail, useWorkspaceFrameState } from "./workspaceFrameState";
 import { useFramePanels, useFrameRequests } from "./workspaceFramePanels";
 import { BANNER_WINDOW_ACTIVE_EVENT } from "./InAppNotificationBanner";
-import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace } from "./workspaceWindows";
+import { workspaceFrameId, workspaceWindowChannel, workspaceWindowCommand, type OpenWorkspace, type WorkspaceToastNotice } from "./workspaceWindows";
 
 const WorkspaceCommandHeader = lazy(() => import("./WorkspaceCommandHeader"));
 
@@ -43,7 +43,7 @@ export function WorkspaceFrame() {
   const layoutReader = useRef<(() => SerializedDockview) | null>(null);
   const dockControllerRef = useRef<DockController | null>(null);
   const dirtyRef = useRef(false);
-  const { workspace, ref, commit, readers, live, flush, syncDirty, rolledBackSaves } = useWorkspaceFrameState(workspaceId, say, layoutReader, dirtyRef);
+  const { workspace, runtimeReady, ref, commit, readers, live, flush, syncDirty, rolledBackSaves } = useWorkspaceFrameState(workspaceId, say, layoutReader, dirtyRef);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [openWorkspaces, setOpenWorkspaces] = useState<OpenWorkspace[]>([]);
@@ -129,16 +129,17 @@ export function WorkspaceFrame() {
     return { workspaceId, name: trimmed };
   }, [commit, workspaceId]);
 
-  const goHomeTo = useCallback((event: "talyx:shell-home" | "talyx:shell-community", moduleId: string | null = null) => {
-    void workspaceWindowCommand({ kind: "home" }).then(() => window.parent.dispatchEvent(new CustomEvent(event, { detail: moduleId }))).catch(reason => say(detail(reason), true));
+  const goHomeTo = useCallback((event: "talyx:shell-home" | "talyx:shell-community", target: CommunityOpenTarget = null) => {
+    void workspaceWindowCommand({ kind: "home" }).then(() => window.parent.dispatchEvent(new CustomEvent(event, { detail: target }))).catch(reason => say(detail(reason), true));
   }, [say]);
 
   const panels = useFramePanels(ref, commit, workspace !== null, say, {
     dockControllerRef,
     saveWorkspace: name => save(name),
     renameWorkspace: renameInMemory,
-    openCommunity: moduleId => goHomeTo("talyx:shell-community", moduleId ?? null),
+    openCommunity: target => goHomeTo("talyx:shell-community", target ?? null),
   });
+  const managePinnedModules = useCallback(() => goHomeTo("talyx:shell-community", { half: "installed" }), [goHomeTo]);
   useEffect(() => { if (launcherOpen) void catalog.refresh(); }, [launcherOpen, catalog.refresh]);
 
   // The open workspaces (for the capsules) and whether this frame is the one shown come from the home window.
@@ -170,7 +171,39 @@ export function WorkspaceFrame() {
     };
   }, []);
 
-  useFrameRequests(workspaceId, ref, workspace !== null, live, save, flush);
+  const showFrameToast = useCallback((notice: WorkspaceToastNotice) => {
+    toast({
+      title: notice.message,
+      tone: notice.tone ?? "info",
+      ...(notice.actionLabel && notice.actionTarget
+        ? {
+          duration: 10000,
+          action: {
+            label: notice.actionLabel,
+            onClick: () => {
+              void kernel.openTarget(notice.actionTarget!)
+                .then(panelRef => {
+                  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+                  kernel.shell?.activate(panelRef);
+                })
+                .catch(reason => say(detail(reason), true));
+            },
+          },
+        }
+        : {}),
+    });
+  }, [kernel, say, toast]);
+
+  useFrameRequests(workspaceId, ref, workspace !== null, live, save, flush, showFrameToast);
+
+  // Announce ready only after useFramePanels (kernel.shell) and useFrameRequests (message listener) have mounted
+  // and platformRuntime().ready() has finished activating enabled module frontends.
+  const announcedReadyFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!workspace || !runtimeReady || announcedReadyFor.current === workspaceId) return;
+    announcedReadyFor.current = workspaceId;
+    void workspaceWindowCommand({ kind: "ready", id: workspaceId }).catch(() => undefined);
+  }, [workspace, runtimeReady, workspaceId]);
 
   const resetAutoSaveRef = useRef<() => void>(() => undefined);
   const reportSaveError = useCallback((reason: unknown) => {
@@ -343,7 +376,7 @@ export function WorkspaceFrame() {
           onNameInput={value => { setNameInput(value); if (nameError) setNameError(null); }}
           onCommitName={() => void commitName()} onCancelName={() => { setNameMode(null); setNameError(null); }} />}
       </Suspense>
-      <ModuleMenu anchor={moduleMenu} modules={moduleChoices} onOpenChange={open => { if (!open) setModuleMenu(null); }} onPick={panels.addModule} />
+      <ModuleMenu anchor={moduleMenu} modules={moduleChoices} onOpenChange={open => { if (!open) setModuleMenu(null); }} onPick={panels.addModule} onManageModules={managePinnedModules} />
       <ShellConfirm open={panelConfirm !== null} title={panelConfirm?.title ?? ""} confirm={t("Close")}
         onCancel={() => { panelConfirm?.resolve(false); setPanelConfirm(null); }}
         onConfirm={() => { panelConfirm?.resolve(true); setPanelConfirm(null); }}>
@@ -383,7 +416,7 @@ export function WorkspaceFrame() {
                   registerLayoutReader={reader => { layoutReader.current = reader; }}
                   registerDockController={controller => { dockControllerRef.current = controller; }}
                   consumePanelPlacement={panels.consumePanelPlacement}
-                  onAddModule={openModulePicker} modules={moduleChoices} onAddModuleKind={panels.addModule} />
+                  onAddModule={openModulePicker} modules={moduleChoices} onAddModuleKind={panels.addModule} onManageModules={managePinnedModules} />
             </div>
           </div>
         </section>

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import date as date_aliased
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import ConfigDict, Field, RootModel
+from pydantic import ConfigDict, Field, RootModel, model_validator
 from talyx_sdk.declare import Model
 
 from .core import (
@@ -14,6 +14,7 @@ from .core import (
     FormerCode,
     Instrument,
     Problem,
+    Remedy,
     SessionItem1,
     SessionItem2,
     SessionItem3,
@@ -67,6 +68,7 @@ from .sources import (
     SourceLiveItem4,
     SourceLiveItem5,
     SourceLiveItem6,
+    SourceLiveItem7,
 )
 
 
@@ -317,6 +319,53 @@ class ExportSelection1(Model):
     series: SeriesId
 
 
+class Mt5TerminalStatus(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    label: str
+    folder: str | None = None
+    path: str
+    running: bool
+    server: str | None = None
+    account: str | None = None
+
+
+class Mt5BridgeStatus(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    mode: Literal["native", "service"]
+    installed: bool
+    running: bool
+    protocolVersion: int | None = None
+    expectedProtocolVersion: int
+    needsUpdate: bool
+    servicePath: str | None = None
+
+
+class Mt5StatusDetail(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    terminals: list[Mt5TerminalStatus]
+    path: str | None = None
+    selectedPath: str | None = None
+    running: bool
+    server: str | None = None
+    account: str | None = None
+    maxbars: int
+    earliest1mMonth: str | None = None
+    timezoneRule: str
+    inferredTimezoneRule: str | None = None
+    effectiveTimezoneRule: str | None = None
+    timezoneInferred: bool
+    timezoneLabel: str | None = None
+    needsTimezoneSelection: bool
+    observedAt: str | None = None
+    bridge: Mt5BridgeStatus
+
+
 class Details(Model):
     model_config = ConfigDict(
         extra="forbid",
@@ -333,6 +382,7 @@ class Details(Model):
     """
     In words, what configuring the key adds over the current declaration (from withKey).
     """
+    mt5: Mt5StatusDetail | None = None
 
 
 class ReadSourceOutput(Model):
@@ -373,6 +423,10 @@ class SourceDescriptor(Model):
     defaultRole: Literal["preferred", "supplement"] | None = None
     """
     Optional default single-source role for third-party data sources (defaults to supplement for usageBilled or unkeyed optional-paid sources, else preferred).
+    """
+    category: Literal["equities", "crypto", "fx_local", "paid", "reference"] | None = None
+    """
+    Optional declarative UX category grouping for the Sources settings view.
     """
     settings: Annotated[list[Setting] | None, Field(max_length=20)] = None
     """
@@ -656,6 +710,131 @@ class FootprintSessionItem3(Model):
     problem: Problem | None
 
 
+class CryptoAggregateColumns(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    time: list[TimestampNs]
+    oiUsd: list[float | None] | None = None
+    oiCoin: list[float | None] | None = None
+    longUsd: list[float | None] | None = None
+    shortUsd: list[float | None] | None = None
+    rate8h: list[float | None] | None = None
+
+
+class CryptoAggregateRow(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    time: TimestampNs
+    oiUsd: float | None = None
+    oiCoin: float | None = None
+    longUsd: float | None = None
+    shortUsd: float | None = None
+    rate8h: float | None = None
+
+
+class CryptoAggregateExcludedVenue(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    venueId: str
+    venueName: str
+    reason: str
+    reasonLabel: str
+
+
+class CryptoAggregateSeriesPage(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    coin: str
+    metric: Literal["open_interest", "liquidations", "funding_rate"]
+    timeframe: Timeframe
+    mode: Literal["provider_aggregate", "local_sum"]
+    source: str
+    sourceLabel: str
+    includedVenues: list[str]
+    includedVenueNames: list[str]
+    excludedVenues: list[CryptoAggregateExcludedVenue]
+    warnings: list[str]
+    statusText: str | None = None
+    statusDetail: str | None = None
+    remedy: Remedy | None = None
+    coveredSpans: list[TimeRange]
+    nextBefore: TimestampNs | None = None
+    columns: CryptoAggregateColumns
+
+
+class AggregateSessionParams(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    coin: Annotated[str | None, Field(min_length=1, max_length=32)] = None
+    instrumentId: Annotated[str | None, Field(min_length=1, max_length=128)] = None
+    metric: Literal["open_interest", "liquidations", "funding_rate"]
+    timeframe: Timeframe
+    marginScope: Literal["all_perp", "linear_only", "inverse_only"] = "all_perp"
+
+    @model_validator(mode="after")
+    def _require_coin_or_instrument(self) -> Self:
+        if not self.coin and not self.instrumentId:
+            raise ValueError("Specify coin or instrumentId")
+        return self
+
+
+class AggregateSessionItem1(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["replace"]
+    page: CryptoAggregateSeriesPage
+
+
+class AggregateSessionItem2(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["append"]
+    columns: CryptoAggregateColumns
+    revision: Annotated[int, Field(ge=0)] = 0
+
+
+class AggregateSessionItem3(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["update"]
+    row: CryptoAggregateRow
+    receivedAt: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
+    """
+    Unix epoch nanoseconds as a decimal string
+    """
+
+
+class AggregateSessionItem4(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["status"]
+    state: Literal[
+        "connecting", "live", "delayed", "history_only", "market_closed", "recovering", "failed"
+    ]
+    problem: Problem | None = None
+    statusText: str | None = None
+    statusDetail: str | None = None
+    delayMinutes: int | None = None
+    since: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
+    """
+    Unix epoch nanoseconds as a decimal string
+    """
+
+
+AggregateSessionItem = (
+    AggregateSessionItem1 | AggregateSessionItem2 | AggregateSessionItem3 | AggregateSessionItem4
+)
+
+
 FootprintSessionItem = FootprintSessionItem1 | FootprintSessionItem2 | FootprintSessionItem3
 
 
@@ -668,4 +847,12 @@ SessionStreamItem = SessionItem1 | SessionItem2 | SessionItem3 | SessionItem4
 ReadSourceInput = ReadSourceInput1 | ReadSourceInput2 | ReadSourceInput3
 
 
-SourceLiveItem = SourceLiveItem1 | SourceLiveItem2 | SourceLiveItem3 | SourceLiveItem4 | SourceLiveItem5 | SourceLiveItem6
+SourceLiveItem = (
+    SourceLiveItem1
+    | SourceLiveItem2
+    | SourceLiveItem3
+    | SourceLiveItem4
+    | SourceLiveItem5
+    | SourceLiveItem6
+    | SourceLiveItem7
+)

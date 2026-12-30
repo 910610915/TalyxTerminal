@@ -329,6 +329,19 @@ class Microstructure:
             self, instrument, kind, price_step=price_step, environment=environment
         )
 
+    async def start_exchange_recording(
+        self,
+        venue_id: str,
+        market_type: str = "swap",
+        *,
+        kind: str = "liquidations",
+        orientation: str | None = None,
+        environment: str = "production",
+    ) -> dict[str, Any]:
+        return await _orderbook.start_exchange_recording(
+            self, venue_id, market_type, kind=kind, orientation=orientation, environment=environment
+        )
+
     async def stop_recording(self, rec_id: str) -> dict[str, Any]:
         return await _orderbook.stop_recording(self, rec_id)
 

@@ -1,4 +1,4 @@
-export type MarketTab = "library" | "watchlists" | "screener" | "sources";
+export type MarketTab = "library" | "watchlists" | "screener" | "sources" | "recordings";
 
 export interface MarketRoute {
   tab: MarketTab;
@@ -27,6 +27,9 @@ export function parseMarketTarget(objectId?: string | null): MarketRoute | null 
     const id = objectId.startsWith("source:") ? objectId.slice("source:".length).trim() : "";
     return { tab: "sources", sourceId: id || null };
   }
+  if (objectId === "recordings" || objectId.startsWith("recordings:")) {
+    return { tab: "recordings" };
+  }
   if (objectId === "data" || objectId.startsWith("data:")) {
     return { tab: "library" };
   }
@@ -50,16 +53,27 @@ export function explicitMarketRoute(initialState: unknown): MarketRoute | null {
     const parsed = parseMarketTarget(record.objectId);
     if (parsed) return parsed;
   }
-  if (record.tab === "library" || record.tab === "watchlists" || record.tab === "screener" || record.tab === "sources") {
+  if (
+    record.tab === "library"
+    || record.tab === "watchlists"
+    || record.tab === "screener"
+    || record.tab === "sources"
+    || record.tab === "recordings"
+  ) {
     return { tab: record.tab };
   }
   return null;
 }
 
 /** Map a MarketRoute to Board area & Data sub-view. */
-export function routeToBoardPlace(route: MarketRoute): { area: "data" | "watchlists" | "screener"; data?: "library" | "sources" | "get" } {
+export function routeToBoardPlace(route: MarketRoute): {
+  area: "data" | "watchlists" | "screener";
+  data?: "library" | "sources" | "get";
+  getTab?: "history" | "live";
+} {
   if (route.tab === "watchlists") return { area: "watchlists" };
   if (route.tab === "screener") return { area: "screener" };
   if (route.tab === "sources") return { area: "data", data: "sources" };
+  if (route.tab === "recordings") return { area: "data", data: "get", getTab: "live" };
   return { area: "data", data: "library" };
 }

@@ -38,7 +38,7 @@ TalyxTerminal is not one big application. It is a thin platform and a set of mod
 - **Official modules get no special treatment.** Modules work together only through what each one publishes, and the official modules use the same contracts as third-party ones. Anything we build, you can build too.
 - **Extend it anywhere.** Add a data source and Chart, Quant and Agent can all use it at once. Write an indicator and charts, alerts and screens all understand it.
 - **People and AI use the same actions.** Whatever you can do in the interface, the AI can do too, and external AI tools can connect over MCP to work in the same workspace.
-- **Community** is where modules live: what exists, what is installed, and where to open it.
+- **Community** is where works and modules live: browse and one-click import open-source indicators, strategies, signals, allocations, and screeners from [TalyxTerminal Community](https://github.com/TalyxTerminal/tt-community), and manage installed modules.
 
 <p align="center"><img src=".github/assets/screenshot-community.png" alt="Community"></p>
 
@@ -52,7 +52,7 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 - Order-flow footprint charts, liquidity heatmap and depth of market (DOM), plus on-chart earnings, macro and news marks; alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
 
 **[Quant](modules/quant/README.md): quantitative research and backtesting.** The whole path from an idea to a strategy you can trust, running in one unified Python 3.13 environment.
-- Signals: test one-line formulas (including 37 standardized point-in-time financial and valuation metrics), batch formula screening, multi-factor blends, tabular ML models (LightGBM, XGBoost, CatBoost, scikit-learn) or custom Python with Rank IC, ICIR, quantile spreads and simulated long-short portfolios
+- Signals: test one-line formulas (including 37 standardized point-in-time financial and valuation metrics, perpetual funding/premium/liquidation fields, and A-share margin data), batch formula screening, multi-factor blends, tabular ML models (built-in LightGBM and scikit-learn, plus optional on-demand XGBoost and CatBoost) or custom Python with Rank IC, ICIR, Newey-West t-stats, BH-FDR correction, quantile spreads, and simulated long-short or long-only portfolios
 - Strategy backtesting: compiled native Rust strategy engine covering 8 market rule sets (US, China A-shares, Hong Kong, Taiwan, crypto spot/perpetuals, FX/precious metals and MT5 CFDs) across bar, intrabar magnifier, and tick-level execution with fees, stamp duty, spread, borrow, swap and funding costs, parameter sweeps, continuous carried-position walk-forward validation, tick verification, lookahead checks and full reports covering equity, drawdowns, crisis periods, style attribution, costs and capacity
 - Portfolio allocation (14 built-in methods via skfolio/CVXPY or custom Python), interactive Python notebooks, and a snapshot library that versions research outputs for downstream strategies
 
@@ -74,6 +74,8 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 
 **[Developer](modules/developer/README.md): where modules and indicators are written.** Code, documentation and examples in one place, with Node-free Python hot reload and breakpoint debugging in VS Code. See the [Module Development Guide](docs/developer-guide.md).
 
+<p align="center"><img src=".github/assets/screenshot-developer.png" alt="Developer portal home"></p>
+
 ## Community modules
 
 Community-built modules use the same public contracts as official modules. Browse all community modules and contributors — or submit your own — in [docs/community-modules.md](docs/community-modules.md).
@@ -90,10 +92,12 @@ Download the installer from [Releases](https://github.com/talyxterminal/TalyxTer
 uv sync --python 3.13 --locked
 .\.venv\Scripts\python.exe -B scripts/build_quant_engine.py --build
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+npm --prefix desktop ci
+npm --prefix desktop run build
+.\desktop\node_modules\.bin\electron.cmd desktop
 ```
 
-Windows x64 is supported today. Full source setup and checks are in [docs/development.md](docs/development.md); external module authoring is in [docs/developer-guide.md](docs/developer-guide.md).
+Windows x64 is supported today with a bundled Electron runtime (no separate WebView2 install required); a macOS Apple Silicon beta is currently being tested in our [Discord community](https://discord.gg/7GZ87RJ8CU). Full source setup and checks are in [docs/development.md](docs/development.md); external module authoring is in [docs/developer-guide.md](docs/developer-guide.md).
 
 ## Where the data comes from
 

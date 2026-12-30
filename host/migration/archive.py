@@ -28,6 +28,18 @@ MAX_PROFILE_JSON_BYTES = 16 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def is_secret_vault_filename(name: str) -> bool:
+    """True for local encrypted secret vault files and atomic-write temp sidecars (never exported or overwritten)."""
+    lower = name.lower()
+    return lower == "secrets.enc" or lower.startswith("secrets.enc.") or lower.startswith(".secrets.enc")
+
+
+def is_secret_vault_relpath(rel_posix: str) -> bool:
+    """True when a normalized archive relative path points to ``platform/secrets.enc`` or any sidecar."""
+    parts = [p for p in rel_posix.strip("/").split("/") if p]
+    return len(parts) >= 2 and parts[0].lower() == "platform" and is_secret_vault_filename(parts[-1])
+
+
 def parse_format_version(raw: Any, label: str) -> int:
     """Strictly parse a positive integer data-format version (rejecting booleans, floats, and strings)."""
     if type(raw) is not int or raw < 1:
@@ -89,7 +101,7 @@ def build_archive_zip(
                     if is_symlink_or_junction(item) or not item.is_file():
                         continue
                     rel = item.relative_to(staging_root).as_posix()
-                    if rel == PROFILE_NAME:
+                    if rel == PROFILE_NAME or is_secret_vault_relpath(rel):
                         continue
                     hasher = hashlib.sha256()
                     info = zipfile.ZipInfo(rel)
@@ -213,6 +225,11 @@ def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
+                if is_secret_vault_relpath(rel_posix):
+                    raise ContractError(
+                        "invalid_input",
+                        t("The archive contains a forbidden secret vault entry: {member}", member=rel_posix),
+                    )
                 if rel_posix != PROFILE_NAME and rel_posix not in normalized_manifest:
                     raise ContractError(
                         "invalid_input",

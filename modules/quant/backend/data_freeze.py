@@ -24,10 +24,12 @@ DERIVATIVE_EXTRAS = frozenset({
     "top_trader_account_ratio",
     "top_trader_position_ratio",
     "taker_volume",
+    "liquidations",
     "derived_value",
 })
 EXTRA_KINDS = frozenset({
-    "industry", "shares", "corporate_actions", "financials", "st", "limits", "funding", "mark", "index", "fx",
+    "industry", "shares", "corporate_actions", "financials", "st", "margin", "limits",
+    "funding", "mark", "index", "premium", "fx",
     *DERIVATIVE_EXTRAS,
 })
 SUB_MINUTE_TIMEFRAMES = CAP.SUB_MINUTE_TIMEFRAMES
@@ -259,7 +261,8 @@ class FreezeService:
             _report_stage(call, "fetching_bars", done=pos, total=len(instruments))
             iid, cal = inst["instrumentId"], inst["calendarId"]
             if cal not in clocks:
-                listing_days = signal["filters"]["newListingDays"] if signal else 0
+                sig_filters = signal.get("filters") if isinstance(signal, dict) else None
+                listing_days = int(sig_filters.get("newListingDays") or 0) if isinstance(sig_filters, dict) else 0
                 clocks[cal] = await research_calendar.trading_sessions(
                     self.ctx, cal, first_day, last_day, listing_days=listing_days, intraday=timeframe != "1d",
                     include_next=signal is not None or strategy is not None,
@@ -375,6 +378,15 @@ class FreezeService:
             raise ContractError("invalid_input", t("Unsupported filingDateMode: {mode}", mode=filing_date_mode))
         norm_raw_fin = validate_raw_financials(raw_financials)
         requested_extras = sorted(set(extras or []))
+        if "liquidations" in requested_extras and tick_kind in ("quotes", "trades"):
+            raise ContractError(
+                "unsupported",
+                t(
+                    "Liquidations extra is only supported in bar mode (without intrabar tick simulation) in this release; "
+                    "switch to bar mode or remove 'liquidations' from extras."
+                ),
+                details={"code": "liquidations_unsupported_in_tick_mode", "eventMode": tick_kind},
+            )
         unknown = set(requested_extras) - EXTRA_KINDS
         if unknown:
             raise ContractError("invalid_input", t("Unsupported freeze extras: {items}", items=", ".join(sorted(unknown))))
@@ -429,6 +441,15 @@ class FreezeService:
                 stream_parts=stream_parts, fill="none" if cache_only else "missing",
                 source=source, replace_source=replace_source,
             )
+            await self._capture_magnifier_perp_basis_streams(
+                used, clocks, start, end,
+                magnifier_timeframe=magnifier_timeframe,
+                strategy=strategy,
+                stream_parts=stream_parts,
+                cache_only=cache_only,
+                source=source,
+                replace_source=replace_source,
+            )
         if tick_kind in ("quotes", "trades"):
             _report_stage(call, "fetching_ticks")
             await self._capture_stream(
@@ -450,11 +471,32 @@ class FreezeService:
             "barAnnualization": annual, "instruments": used, "coverage": coverage, "dropped": dropped,
             "revisions": revisions, "calendars": clocks, "members": members, "factors": dict(factors),
         }
-        if signal and "fx" not in requested_extras:
-            from .allocation_prep import money
+        if signal:
+            if "fx" not in requested_extras:
+                from .allocation_prep import money
 
-            if len({money(inst.get("currency") or inst.get("quote")) for inst in used} - {""}) > 1:
-                requested_extras.append("fx")
+                if len({money(inst.get("currency") or inst.get("quote")) for inst in used} - {""}) > 1:
+                    requested_extras.append("fx")
+            caps = [CAP.classify_instrument(inst) for inst in used]
+            markets_used = {cap.market for cap in caps}
+            sig_filters = signal.get("filters") if isinstance(signal.get("filters"), dict) else {}
+            if (
+                bool(signal.get("includeFunding", True))
+                and any(cap.market == "CRYPTO_PERP" or cap.market_type == "swap" for cap in caps)
+                and "funding" not in requested_extras
+            ):
+                requested_extras.append("funding")
+            need_limits = (
+                (bool(signal.get("includeStampDuty", True)) and bool(markets_used & {"CN", "HK", "TW"}))
+                or (bool(signal.get("enforcePriceLimits", True)) and bool(markets_used & {"CN", "TW"}))
+            )
+            if need_limits and "limits" not in requested_extras:
+                requested_extras.append("limits")
+            if bool(sig_filters.get("excludeSt", True)) and "CN" in markets_used and "st" not in requested_extras:
+                requested_extras.append("st")
+        if allocation and bool(allocation.get("includeFunding", True)) and "funding" not in requested_extras:
+            if any(inst.get("marketType") == "swap" for inst in used):
+                requested_extras.append("funding")
         extra_data = await freeze_auxiliaries(self.ctx, requested_extras, info, window, timeframe,
                                              strategy=strategy, allocation=allocation,
                                              derived_series=derived_series, source=source,
@@ -570,6 +612,99 @@ class FreezeService:
             )
         return start[:10], (end or datetime.now(UTC).date().isoformat())[:10]
 
+    async def _capture_magnifier_perp_basis_streams(
+        self,
+        used: list[dict[str, Any]],
+        clocks: dict[str, Any],
+        start: str,
+        end: str | None,
+        *,
+        magnifier_timeframe: str,
+        strategy: dict[str, Any] | None,
+        stream_parts: dict[str, list[dict[str, Any]]],
+        cache_only: bool = False,
+        source: str | None = None,
+        replace_source: bool = False,
+    ) -> None:
+        """Capture real sub-timeframe mark/index Parquet streams for perpetuals in magnifier mode."""
+        perp_used = [inst for inst in used if str(inst.get("marketType") or "").lower() == "swap"]
+        if not perp_used or strategy is None:
+            return
+        from . import strategy_settings
+        from .run_data_plan import resolve_mark_index_timeframe
+
+        _, eff_strat = strategy_settings.resolve(used, strategy)
+        ex = eff_strat.get("exchange") or {}
+        stop_trigger = str(ex.get("stopTrigger") or "last")
+        liq_enabled = bool(ex.get("liquidation", True))
+        needed_bases: list[str] = []
+        if stop_trigger == "mark" or liq_enabled:
+            needed_bases.append("mark")
+        if stop_trigger == "index":
+            needed_bases.append("index")
+        if not needed_bases:
+            return
+
+        ref_tf = resolve_mark_index_timeframe(magnifier_timeframe)
+        for basis in needed_bases:
+            if ref_tf != magnifier_timeframe:
+                raise ContractError(
+                    "unavailable",
+                    t(
+                        "Magnifier mode at '{timeframe}' requires real sub-timeframe {basis} bars for perpetual contracts, "
+                        "which Market does not publish at this granularity. Switch stopTrigger to 'last' or use intrabar='tick'.",
+                        timeframe=magnifier_timeframe,
+                        basis=basis,
+                    ),
+                    details={"code": "magnifier_basis_unavailable", "basis": basis, "timeframe": magnifier_timeframe},
+                )
+            stream_kind = f"magnifier_{basis}"
+            try:
+                await self._capture_stream(
+                    perp_used, clocks, start, end,
+                    capability="ohlcv", stream_kind=stream_kind, timeframe=magnifier_timeframe,
+                    stream_parts=stream_parts, fill="none" if cache_only else "missing",
+                    source=source, replace_source=replace_source, price_basis=basis,
+                )
+            except ContractError as exc:
+                if exc.code in ("unsupported", "no_data", "not_found", "unavailable"):
+                    raise ContractError(
+                        "unavailable",
+                        t(
+                            "Magnifier mode requires real sub-timeframe {basis} bars for perpetual contracts, "
+                            "which are unavailable from Market. Switch stopTrigger to 'last' or use intrabar='tick'.",
+                            basis=basis,
+                        ),
+                        details={"code": "magnifier_basis_unavailable", "basis": basis, "timeframe": magnifier_timeframe},
+                    ) from exc
+                raise
+            covered_iids = {
+                str(p.get("instrumentId") or "")
+                for p in stream_parts.get(stream_kind) or ()
+                if int(p.get("rows") or 0) > 0
+            }
+            missing = [
+                str(inst.get("displaySymbol") or inst.get("symbol") or inst["instrumentId"])
+                for inst in perp_used
+                if str(inst["instrumentId"]) not in covered_iids
+            ]
+            if missing:
+                raise ContractError(
+                    "unavailable",
+                    t(
+                        "Magnifier mode requires real sub-timeframe {basis} bars for perpetual contracts ({symbols}), "
+                        "which are unavailable from Market. Switch stopTrigger to 'last' or use intrabar='tick'.",
+                        basis=basis,
+                        symbols=", ".join(missing[:5]),
+                    ),
+                    details={
+                        "code": "magnifier_basis_unavailable",
+                        "basis": basis,
+                        "timeframe": magnifier_timeframe,
+                        "symbols": missing,
+                    },
+                )
+
     async def _capture_stream(
         self,
         instruments: list[dict[str, Any]],
@@ -584,6 +719,7 @@ class FreezeService:
         fill: str = "missing",
         source: str | None = None,
         replace_source: bool = False,
+        price_basis: str | None = None,
     ) -> None:
         from vocabulary.instruments import MarketInstrument, market_data_series
 
@@ -599,7 +735,11 @@ class FreezeService:
             until_ms = (upper_ns // M.MS) if upper_ns is not None else int(datetime.now(UTC).timestamp() * 1000)
             inst_windows[iid] = (since_ms, until_ms)
             if capability == "ohlcv":
-                series = M.price_series(inst, timeframe, False)
+                series = (
+                    M.price_series(inst, timeframe, False, price_basis=price_basis)
+                    if price_basis
+                    else M.price_series(inst, timeframe, False)
+                )
             else:
                 series = market_data_series(
                     MarketInstrument.from_wire(inst),
@@ -738,6 +878,15 @@ class FreezeService:
             raise ContractError("invalid_input", t("Unsupported filingDateMode: {mode}", mode=filing_date_mode))
         norm_raw_fin = validate_raw_financials(raw_financials)
         requested_extras = sorted(set(extras or []))
+        if "liquidations" in requested_extras:
+            raise ContractError(
+                "unsupported",
+                t(
+                    "Liquidations extra is only supported in bar mode (without intrabar tick simulation) in this release; "
+                    "switch to bar mode or remove 'liquidations' from extras."
+                ),
+                details={"code": "liquidations_unsupported_in_tick_mode", "eventMode": tick_kind},
+            )
         if norm_raw_fin and "financials" not in requested_extras:
             requested_extras.append("financials")
             requested_extras.sort()

@@ -13,6 +13,7 @@ import {
   type Mt5TerminalInfo,
 } from "./dataPanelShared";
 import type { Group } from "./QuoteTable";
+import { normalizeTerminalPath } from "./sourceHealth";
 
 export const SOURCE_CATEGORY_ORDER: readonly SourceCategoryId[] = [
   "equities",
@@ -44,11 +45,24 @@ export function sourceCategoryOf(
   if (row.category && SOURCE_CATEGORY_ORDER.includes(row.category)) return row.category;
   if (row.paid || row.usageBilled) return "paid";
   if (row.localGateway) return "fx_local";
-  const hasVenueBars = row.coverage.some(c => c.kind === "bars" && (c.scope.venues?.length ?? 0) > 0);
-  if (hasVenueBars) return "crypto";
+  const hasVenueCrypto = row.coverage.some(
+    c => (c.scope.venues?.length ?? 0) > 0 && (
+      c.kind === "bars"
+      || c.kind === "liquidations"
+      || c.kind === "open_interest"
+      || c.kind === "funding_rate"
+      || c.kind === "long_short_account_ratio"
+    ),
+  );
+  if (hasVenueCrypto) return "crypto";
   const hasPriceKind = row.coverage.some(c => c.kind === "bars" || c.kind === "quotes" || c.kind === "trades");
   if (!hasPriceKind && row.coverage.length > 0) return "reference";
   return "equities";
+}
+
+/** Concise plan/tier note from backend source metadata shown in the Sources detail pane. */
+export function sourceDetailNote(source: Pick<LiveSourceRow, "note" | "plan">): string | null {
+  return source.note?.trim() || source.plan?.trim() || null;
 }
 
 /** True iff the detail panel should expose the plain-language "Usage priority" selector (Standard vs Supplement only). */
@@ -111,6 +125,19 @@ export function canApplyMt5Timezone(
   if (needsTimezoneSelection) return true;
   const nextValue = rule === "fixed" ? `fixed:${offset}` : rule;
   return nextValue !== effectiveRule;
+}
+
+export const MT5_MANUAL_PATH_OPTION = "__manual__";
+
+export function canApplyMt5TerminalPath(
+  draftPath: string,
+  currentPath: string,
+  hasTerminals: boolean,
+): boolean {
+  const trimmed = draftPath.trim();
+  if (!trimmed) return false;
+  if (!hasTerminals) return true;
+  return normalizeTerminalPath(trimmed) !== normalizeTerminalPath(currentPath);
 }
 
 export function mt5TerminalOptionLabel(

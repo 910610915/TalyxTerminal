@@ -9,6 +9,31 @@ export interface SyncableBinding {
   anchorToLatest(): void;
 }
 
+/** Compute the synced `[fromTime, toTime]` for a target pane with optional replay `targetCutoff`.
+    Preserves right whitespace proportionally when the source pane is merely showing whitespace past
+    its own `sourceCutoff`, while preventing syncing into future real bars past `targetCutoff`. */
+export function clampSyncedDateRange(
+  range: Pick<VisibleTimeRange, "fromTime" | "toTime">,
+  targetCutoff: number | null,
+  sourceCutoff: number | null,
+): { fromTime: number; toTime: number } {
+  if (targetCutoff === null || range.toTime <= targetCutoff) {
+    return { fromTime: range.fromTime, toTime: range.toTime };
+  }
+  const width = Math.max(1, range.toTime - range.fromTime);
+  const sourceRightMargin = sourceCutoff !== null && range.fromTime < sourceCutoff
+    ? Math.max(0, range.toTime - sourceCutoff)
+    : 0;
+  const maxTo = targetCutoff + sourceRightMargin;
+  if (range.toTime <= maxTo) {
+    return { fromTime: range.fromTime, toTime: range.toTime };
+  }
+  return {
+    fromTime: Math.min(range.fromTime, maxTo - width),
+    toTime: maxTo,
+  };
+}
+
 export function createLayoutSyncDispatcher(
   bindings: ReadonlyMap<string, SyncableBinding>,
   getSync: () => SyncOptions,
@@ -63,15 +88,12 @@ export function createLayoutSyncDispatcher(
     visibleRange(sourceChartId: string, range: VisibleTimeRange): void {
       if (!getSync().dateRange) return;
       runGuarded(() => {
+        const sourceCutoff = effectiveCutoff(chartEntry(sourceChartId));
         for (const [id, binding] of bindings) {
           if (id === sourceChartId || !binding.view) continue;
           const cutoff = effectiveCutoff(chartEntry(id));
-          if (cutoff !== null && range.toTime > cutoff) {
-            const width = Math.max(1, range.toTime - range.fromTime);
-            binding.view.syncDateRange(Math.min(range.fromTime, cutoff - width), cutoff);
-          } else {
-            binding.view.syncDateRange(range.fromTime, range.toTime);
-          }
+          const synced = clampSyncedDateRange(range, cutoff, sourceCutoff);
+          binding.view.syncDateRange(synced.fromTime, synced.toTime);
         }
       });
     },

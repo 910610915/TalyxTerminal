@@ -112,6 +112,40 @@ export function formatLabelTooltip(tooltip: string, maxHeightPx: number): Format
   };
 }
 
+export interface ChartCellOverlayInput {
+  loaded: boolean;
+  barCount: number;
+  statusState: string | null;
+  hasStreamProblem: boolean;
+  hasError: boolean;
+  stalled: boolean;
+  liveOnly: boolean;
+  timeframe: string | null | undefined;
+  replayActive: boolean;
+}
+
+/** Pure visibility state for ChartCell's loading vs recovery overlays (handles 0-closed-bar replay cleanly). */
+export function resolveChartCellOverlayState(input: ChartCellOverlayInput): {
+  failed: boolean;
+  emptyLoaded: boolean;
+  showRecovery: boolean;
+  loading: boolean;
+} {
+  const { loaded, barCount, statusState, hasStreamProblem, hasError, stalled, liveOnly, timeframe, replayActive } = input;
+  const failed = hasError || statusState === "failed" || hasStreamProblem || (stalled && barCount === 0 && !replayActive);
+  const waitingLiveSubMinute = loaded && barCount === 0 && !failed
+    && (statusState === "live" || statusState === "delayed")
+    && (liveOnly || Boolean(timeframe && isSubMinuteTimeframe(timeframe)));
+  const replayAwaitingFirstBar = replayActive && loaded && barCount === 0 && !failed;
+  const emptyLoaded = loaded && barCount === 0 && !waitingLiveSubMinute && !replayAwaitingFirstBar
+    && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
+  const showRecovery = (failed && barCount === 0) || emptyLoaded;
+  const loading = !showRecovery && !replayAwaitingFirstBar && (
+    !loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering" || waitingLiveSubMinute))
+  );
+  return { failed, emptyLoaded, showRecovery, loading };
+}
+
 export interface CellProps {
   ctx: ModuleContext;
   panelId: string;
@@ -215,25 +249,30 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
   useEffect(() => { binding.current?.setActive(active); }, [active]);
   const statusState = entry?.status?.state ?? null;
   const statusSince = entry?.status?.since ?? null;
+  const replayActive = Boolean(entry?.replay?.active);
   useEffect(() => {
     setStalled(false);
-    if (barCount > 0) return;
+    if (barCount > 0 || replayActive) return;
     if (statusState !== null && statusState !== "connecting" && statusState !== "recovering") return;
     const age = statusSince ? Date.now() - statusSince : 0;
     const wait = Math.max(0, 15_000 - age);
     const timer = setTimeout(() => setStalled(true), wait);
     return () => clearTimeout(timer);
-  }, [seriesId, barCount, statusState, statusSince]);
+  }, [seriesId, barCount, statusState, statusSince, replayActive]);
   const shownEvent = pinnedEvent ?? hoveredEvent;
   useEffect(() => { binding.current?.setSelectedEventKey(shownEvent?.key ?? null); }, [shownEvent?.key]);
   const hasStreamProblem = Boolean(entry?.status?.problem) && (statusState === "failed" || statusState === "recovering" || statusState === "connecting");
-  const failed = Boolean(entry?.error) || statusState === "failed" || hasStreamProblem || (stalled && barCount === 0);
-  const waitingLiveSubMinute = loaded && barCount === 0 && !failed
-    && (statusState === "live" || statusState === "delayed")
-    && (liveOnly || Boolean(timeframe && isSubMinuteTimeframe(timeframe)));
-  const emptyLoaded = loaded && barCount === 0 && !waitingLiveSubMinute && statusState !== null && statusState !== "connecting" && statusState !== "recovering";
-  const showRecovery = (failed && barCount === 0) || emptyLoaded;
-  const loading = !showRecovery && (!loaded || (barCount === 0 && (statusState === null || statusState === "connecting" || statusState === "recovering" || waitingLiveSubMinute)));
+  const { showRecovery, loading } = resolveChartCellOverlayState({
+    loaded,
+    barCount,
+    statusState,
+    hasStreamProblem,
+    hasError: Boolean(entry?.error),
+    stalled,
+    liveOnly,
+    timeframe,
+    replayActive,
+  });
   // Background backfill, partial window fill, or series-switch load shows a quiet, click-through pill while keeping the chart usable.
   const dataLoadingHint = (dataLoading !== null || partial) && !loading && !showRecovery;
   const sourceLabel = entry?.chart?.document.instrument.venueName ?? entry?.chart?.document.instrument.venueId ?? "";

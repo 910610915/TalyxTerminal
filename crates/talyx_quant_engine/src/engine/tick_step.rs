@@ -210,10 +210,18 @@ impl SimulationCore {
                     &[(s, liq_px)],
                     2,
                     Some(&q_snap),
+                    true,
                 )?;
-                self.pending_liquidation_syms.remove(&s);
+                let has_any = self
+                    .ledger
+                    .positions
+                    .iter()
+                    .any(|p| p.symbol_idx == s && p.qty != 0.0);
+                if !has_any {
+                    self.pending_liquidation_syms.remove(&s);
+                }
+                let eq_now = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
                 if self.pending_liquidation_syms.is_empty() {
-                    let eq_now = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
                     if eq_now <= 0.0 || (!self.ledger.has_positions && self.ledger.cash <= 0.0) {
                         let deficit = if !self.ledger.has_positions {
                             self.ledger.cash
@@ -222,6 +230,8 @@ impl SimulationCore {
                         };
                         self.trigger_bankruptcy(data, self.current_bar, deficit, 2)?;
                     }
+                } else if eq_now <= 0.0 {
+                    self.trigger_bankruptcy(data, self.current_bar, eq_now, 2)?;
                 }
             }
             if !self.ledger.bankrupt && self.ledger.has_positions {
@@ -265,6 +275,11 @@ impl SimulationCore {
                     ) {
                         let q_snap = self.event_quotes.clone();
                         self.check_margin(data, self.current_bar, &q_snap, &q_snap, 2, None, None)?;
+                    }
+                } else if !self.all_active_positions_fully_paid_cash_long() {
+                    let eq = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
+                    if eq <= 0.0 {
+                        self.trigger_bankruptcy(data, self.current_bar, eq, 2)?;
                     }
                 }
             }

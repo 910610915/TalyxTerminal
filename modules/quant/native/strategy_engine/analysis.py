@@ -409,23 +409,70 @@ def run_walk_forward_by_year(
     years_out: list[dict[str, Any]] = []
     if len(wf_result.daily_session_ids) == 0:
         return {"years": years_out}
+    n_days_total = len(wf_result.daily_session_ids)
     year_arr = np.array([date.fromordinal(int(o)).year for o in wf_result.daily_session_ids], dtype=np.int32)
+    rf_raw = config.risk_free_per_day
+    rf_is_scalar = np.ndim(rf_raw) == 0
+    rf_arr = None if rf_is_scalar else np.asarray(rf_raw, dtype=np.float64)
+    sid_to_rf: dict[int, float] | None = None
+    if not rf_is_scalar and rf_arr is not None and data is not None and data.session_ends is not None:
+        ends = np.flatnonzero(data.session_ends)
+        if len(ends) == len(rf_arr):
+            sid_to_rf = {
+                int(data.daily_day_ids[int(end_b)]): float(rf_arr[k])
+                for k, end_b in enumerate(ends)
+            }
+
     for yr in sorted({int(y) for y in year_arr}):
         idxs = np.flatnonzero(year_arr == yr)
         if len(idxs) == 0:
             continue
         i0, i1 = int(idxs[0]), int(idxs[-1])
         seg_eq = wf_result.daily_equity[i0 : i1 + 2]
-        yr_start_ns = int(wf_result.daily_times_ns[i0])
-        yr_end_ns = int(wf_result.daily_close_times_ns[i1])
-        yr_pnls = [tr.pnl for tr in wf_result.trades if tr.exit_time_ns is not None and yr_start_ns <= tr.exit_time_ns <= yr_end_ns]
-        yr_trades = sum(1 for tr in wf_result.trades if yr_start_ns <= tr.entry_time_ns <= yr_end_ns)
+        first_sid = int(wf_result.daily_session_ids[i0])
+        last_sid = int(wf_result.daily_session_ids[i1])
+
+        yr_bar_start: int | None = None
+        yr_bar_end: int | None = None
+        if data is not None and data.n_bars > 0:
+            day_bars = np.flatnonzero((data.daily_day_ids >= first_sid) & (data.daily_day_ids <= last_sid))
+            if len(day_bars) > 0:
+                yr_bar_start = int(day_bars[0])
+                yr_bar_end = int(day_bars[-1])
+                yr_start_ns = int(data.open_times_ns[yr_bar_start])
+                yr_end_ns = max(int(wf_result.daily_close_times_ns[i1]), int(data.close_times_ns[yr_bar_end]))
+            else:
+                yr_start_ns = int(wf_result.daily_close_times_ns[i0 - 1]) + 1 if i0 > 0 else 0
+                yr_end_ns = int(wf_result.daily_close_times_ns[i1])
+        else:
+            if i0 > 0:
+                yr_start_ns = int(wf_result.daily_close_times_ns[i0 - 1]) + 1
+            elif wf_result.bar_open_times_ns is not None and len(wf_result.bar_open_times_ns) > 0:
+                yr_start_ns = min(int(wf_result.daily_times_ns[0]), int(wf_result.bar_open_times_ns[0]))
+            else:
+                yr_start_ns = 0
+            yr_end_ns = int(wf_result.daily_close_times_ns[i1])
+
+        def _in_year(
+            bar_idx: int | None,
+            ts_ns: int | None,
+            _b0: int | None = yr_bar_start,
+            _b1: int | None = yr_bar_end,
+            _t0: int = yr_start_ns,
+            _t1: int = yr_end_ns,
+        ) -> bool:
+            if _b0 is not None and _b1 is not None and bar_idx is not None and bar_idx >= 0:
+                return _b0 <= bar_idx <= _b1
+            return ts_ns is not None and _t0 <= ts_ns <= _t1
+
+        yr_pnls = [tr.pnl for tr in wf_result.trades if tr.exit_time_ns is not None and _in_year(tr.exit_bar, tr.exit_time_ns)]
+        yr_trades = sum(1 for tr in wf_result.trades if _in_year(tr.entry_bar, tr.entry_time_ns))
         yr_fees = 0.0
         yr_tax = 0.0
         yr_spread = 0.0
         yr_impact = 0.0
         for f in wf_result.fills:
-            if yr_start_ns <= f.fill_time_ns <= yr_end_ns:
+            if _in_year(f.bar_idx, f.fill_time_ns):
                 fx = (
                     float(data.fx_rates[f.bar_idx, f.symbol_idx])
                     if data is not None and data.fx_rates is not None and 0 <= f.bar_idx < data.n_bars
@@ -444,7 +491,7 @@ def run_walk_forward_by_year(
         yr_swap = 0.0
         yr_borrow = 0.0
         for row in wf_result.ledger:
-            if yr_start_ns <= row.time_ns <= yr_end_ns:
+            if _in_year(row.bar_idx, row.time_ns):
                 if row.kind == "funding":
                     yr_funding += -float(row.amount)
                 elif row.kind == "swap":
@@ -453,10 +500,36 @@ def run_walk_forward_by_year(
                     yr_borrow += -float(row.amount)
         yr_total_costs = yr_fees + yr_tax + yr_spread + yr_impact + yr_funding + yr_swap + yr_borrow
         yr_net = float(seg_eq[-1] - seg_eq[0]) if len(seg_eq) >= 2 else 0.0
+
+        if rf_is_scalar:
+            yr_rf: Any = float(rf_raw)
+        elif rf_arr is not None and len(rf_arr) == n_days_total:
+            yr_rf = rf_arr[i0 : i1 + 1]
+        elif sid_to_rf is not None:
+            mapped_rf = [sid_to_rf.get(int(s)) for s in wf_result.daily_session_ids[i0 : i1 + 1]]
+            if all(v is not None for v in mapped_rf):
+                yr_rf = np.asarray(mapped_rf, dtype=np.float64)
+            elif data is not None and yr_bar_start is not None and yr_bar_end is not None:
+                cand_rf = window_rates(data, config, yr_bar_start, yr_bar_end + 1)
+                if len(cand_rf) == len(idxs):
+                    yr_rf = cand_rf
+                else:
+                    yr_rf = float(np.nanmean(rf_arr)) if rf_arr is not None and rf_arr.size > 0 and np.isfinite(rf_arr).any() else 0.0
+            else:
+                yr_rf = float(np.nanmean(rf_arr)) if rf_arr is not None and rf_arr.size > 0 and np.isfinite(rf_arr).any() else 0.0
+        elif data is not None and yr_bar_start is not None and yr_bar_end is not None:
+            cand_rf = window_rates(data, config, yr_bar_start, yr_bar_end + 1)
+            if len(cand_rf) == len(idxs):
+                yr_rf = cand_rf
+            else:
+                yr_rf = float(np.nanmean(rf_arr)) if rf_arr is not None and rf_arr.size > 0 and np.isfinite(rf_arr).any() else 0.0
+        else:
+            yr_rf = float(np.nanmean(rf_arr)) if rf_arr is not None and rf_arr.size > 0 and np.isfinite(rf_arr).any() else 0.0
+
         st = M.run_statistics(
             seg_eq,
             config.annualization,
-            0.0,
+            yr_rf,
             pnls=yr_pnls,
             trades=max(yr_trades, len(yr_pnls)),
             costs=yr_total_costs,

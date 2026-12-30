@@ -1,7 +1,7 @@
 /* Notebook header bar, status/conflict/error banners, and kernel restart/stop confirmation dialog. */
 import { t } from "../i18n";
 import type { ReactNode } from "react";
-import { TxButton, TxDialog, TxIcon, TxIconButton, TxMenu, type TxMenuItem } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxDialog, TxIcon, TxIconButton, TxMenu, type TxMenuItem } from "@talyx/sdk";
 import type { Doc } from "../notebook";
 
 export function NotebookHeader({
@@ -34,7 +34,7 @@ export function NotebookHeader({
         align="end"
         items={[
           ...(doc.dirty && saving !== "conflict"
-            ? [{ id: "save", label: t("Save"), icon: "check" as const, shortcut: "Ctrl+S", disabled: saving === "saving", onSelect: onSave }]
+            ? [{ id: "save", label: t("Save"), icon: "check" as const, shortcut: formatShortcut("Ctrl+S"), disabled: saving === "saving", onSelect: onSave }]
             : []),
           { id: "clear", label: t("Clear all outputs"), icon: "close", onSelect: onClearAll },
           {

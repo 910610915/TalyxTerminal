@@ -25,6 +25,17 @@ export const PRICE_SCALE_MODES: Record<ScaleMode, PriceScaleMode> = {
   indexed: PriceScaleMode.IndexedTo100,
 };
 
+export interface SetBarsOptions {
+  /** Anchor viewport to newest bar (preserving current or footprint bar spacing). */
+  anchorLatest?: boolean;
+  /** Reset viewport to newest bar with default spacing and auto-scale (e.g. symbol/brick change). */
+  resetView?: boolean;
+  /** Center viewport on this timestamp (ms), preserving current visible width (clamped to bar bounds). */
+  centerAt?: number;
+  /** Whether explicit target positioning emits an interactive range change (default false). */
+  interactive?: boolean;
+}
+
 export interface ChartViewOptions {
   zone: TimeScaleZone;
   type: ChartType;
@@ -42,6 +53,8 @@ export interface ChartViewOptions {
   onAlertMoved?(alertId: string, price: number): void;
   /** Whether alert price lines may be dragged (off while a drawing tool is armed). */
   alertEditing?: boolean;
+  /** Initial viewport target applied during the constructor's first `setBars` pass so `firstRow` is exact from frame 0. */
+  initialViewport?: SetBarsOptions;
 }
 
 /** Wheel zoom sensitivity bounds (Settings → Chart). 1.0 is the standard speed. */

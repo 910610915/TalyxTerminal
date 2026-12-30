@@ -1,9 +1,9 @@
 /* Layout scale: how large the whole window's layout is drawn (Settings › General › Appearance).
    The value is the platform's global setting `layoutScale` (80–150%, 100% standard); this module only applies it.
 
-   The desktop app is scaled by the window's own web view (WebView2 `ZoomFactor`): that is a real page zoom, so text
-   and the chart's canvas stay crisp and `100dvh`-sized layouts keep fitting the window. The desktop host pre-applies
-   the saved `ZoomFactor` before loading the UI so there is no startup flash or double-zoom. A workspace frame inherits
+   The desktop app is scaled by the window's own web view (`webContents.setZoomFactor`): that is a real page zoom, so
+   text and canvas elements stay crisp and `100dvh`-sized layouts keep fitting the window. The desktop host pre-applies
+   the saved zoom factor before showing the UI so there is no startup flash or double-zoom. A workspace frame inherits
    its window's zoom, so only the top window applies it (a detached workspace window is such a top window too).
    In a plain browser (the dev preview) there is no native page-zoom API, so the document root is scaled with CSS zoom
    and `--tx-ui-scale` lets viewport-sized surfaces compensate cleanly. */
@@ -22,8 +22,6 @@ export function clampLayoutScale(value: unknown): number {
 
 type DesktopWindowLike = {
   talyxDesktop?: { setZoom?: (factor: number) => Promise<unknown> };
-  pywebview?: unknown;
-  chrome?: { webview?: unknown };
 };
 
 /** The desktop bridge when this document belongs to a top-level window (a workspace frame inherits its window). */
@@ -32,11 +30,11 @@ function desktopWindow(): { setZoom?: (factor: number) => Promise<unknown> } | u
   return (window as unknown as DesktopWindowLike).talyxDesktop;
 }
 
-/** True when hosted inside the desktop WebView2 shell, even before adapter.js injects `window.talyxDesktop`. */
-function isDesktopWebView(): boolean {
+/** True when hosted inside the desktop Electron shell (preload exposes `window.talyxDesktop` before page scripts). */
+function isDesktopShell(): boolean {
   if (typeof window === "undefined" || window.top !== window) return false;
   const win = window as unknown as DesktopWindowLike;
-  return Boolean(win.talyxDesktop?.setZoom || win.pywebview || win.chrome?.webview);
+  return Boolean(win.talyxDesktop?.setZoom);
 }
 
 /** Whether this document itself takes the zoom (true for a top-level window). */
@@ -71,15 +69,6 @@ export function applyLayoutScale(raw: unknown): number {
     });
     return scale;
   }
-  if (isDesktopWebView()) {
-    // Desktop WebView2 already pre-applied ZoomFactor before page load; wait for talyx-desktop-ready instead of
-    // stacking CSS zoom on top of WebView2 ZoomFactor.
-    const root = document.documentElement;
-    root.style.removeProperty("zoom");
-    root.style.removeProperty("--tx-ui-scale");
-    delete root.dataset.uiScale;
-    return scale;
-  }
   // Dev preview in a plain browser: approximate the page zoom with CSS on the root. The scale variable lets
   // full-window surfaces size themselves against the still-unscaled viewport units.
   const root = document.documentElement;
@@ -95,7 +84,7 @@ export function applyLayoutScale(raw: unknown): number {
 }
 
 /** Registers the desktop bridge listener and initializes plain-browser CSS defaults without clobbering
-    WebView2's pre-applied ZoomFactor before the Host's saved setting arrives. */
+    the desktop shell's pre-applied zoom factor before the Host's saved setting arrives. */
 export function initLayoutScale(): void {
   if (typeof window !== "undefined" && attachedWindow !== window) {
     attachedWindow = window;
@@ -103,7 +92,7 @@ export function initLayoutScale(): void {
       if (synced) applyLayoutScale(current);
     });
   }
-  if (!isDesktopWebView()) {
+  if (!isDesktopShell()) {
     current = DEFAULT_LAYOUT_SCALE;
     if (typeof document !== "undefined" && scalesOwnDocument()) {
       const root = document.documentElement;

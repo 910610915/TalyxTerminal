@@ -1,0 +1,20 @@
+{
+  "name": "talyx-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform Electron desktop shell for TALYX",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.1",
+    "electron": "35.7.5",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.3",
+    "ws": "^8.18.1"
+  }
+}

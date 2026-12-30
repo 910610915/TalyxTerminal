@@ -15,6 +15,7 @@ import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import metrics as M
 from . import ai_views, public_pages
 from .library_store import LibraryStore, filter_snapshot_values
 from .snapshot_impact import DeletionReview
@@ -119,9 +120,20 @@ class Library:
             label = f"{run['name']} #{run['number']}"
         available = bool(run and not run.get("deleted") and run["workspaceId"] == self.ctx.workspace())
         brief = {key: ai_views.head(meta[key], 256) for key in ("note", "cell", "unit", "sha256") if key in meta}
+        if "calcEpoch" in meta:
+            brief["calcEpoch"] = meta["calcEpoch"]
         if "import" in meta:
             brief["import"] = {"filename": meta["import"]["filename"]}
+        raw_epoch = meta.get("calcEpoch")
+        if raw_epoch is None and run is not None:
+            raw_epoch = run.get("calcEpoch")
+        epoch_int = raw_epoch if (isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool)) else None
+        is_legacy = (
+            version.get("sourceKind") != "import"
+            and (epoch_int is None or epoch_int < M.CALC_EPOCH)
+        )
         return {**fields, **self._version_info(version), "runAvailable": available, "runLabel": label,
+                "calcEpoch": epoch_int, "legacyCalc": is_legacy,
                 "meta": meta if full else brief}
 
     # ── public #13 read_library ────────────────────────────────────────────────
@@ -326,6 +338,11 @@ class Library:
             if run["state"] != "completed" or run.get("deleted"):
                 raise ContractError("conflict", t("Only complete results with all dependencies can be published."))
             meta = {**(meta or {}), "runLabel": f"{run['name']} #{run['number']}"}
+            run_epoch = run.get("calcEpoch")
+            if isinstance(run_epoch, int) and not isinstance(run_epoch, bool):
+                meta["calcEpoch"] = run_epoch
+        elif source_kind != "import":
+            meta = {**(meta or {}), "calcEpoch": M.CALC_EPOCH}
         if (run and run.get("executionId") and run["runKind"] != "notebook_backtest"
                 and source_dir and source_dir.is_dir() and (source_dir.parent / "common").is_dir()
                 and not self.store.missing_versions([v for v, _ in run["bindings"]])):

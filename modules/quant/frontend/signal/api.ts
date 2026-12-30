@@ -15,6 +15,7 @@ import {
   isLookaheadLeak,
   isRunActive,
   isRunCompleted,
+  normalizeCalcEpoch,
   toFiniteNumber,
 } from "../shared/runApi";
 import type { TaskProgress } from "../shared/tasks";
@@ -49,6 +50,8 @@ export interface SignalOptions {
   operatorSpecs: OperatorSpec[];
   fields: string[];
   fieldSpecs?: FieldSpec[];
+  markets?: string[];
+  universeResolved?: boolean;
   alpha158Count: number;
   returnClocks: ("close_to_close" | "next_open_to_next_open")[];
   algorithms: ("lightgbm" | "xgboost" | "catboost" | "ridge" | "lasso" | "linear")[];
@@ -89,9 +92,21 @@ export interface CorrelationMatrix {
   matrix: (number | null)[][];
 }
 
+export interface SignalInputIssue {
+  field?: string;
+  code?: string;
+  severity?: string;
+  package?: string;
+  displayName?: string;
+  estimatedDownloadMb?: number;
+  builtInAlternatives?: string[];
+  settingsSection?: string;
+  message: string;
+}
+
 export interface SignalInputsPreflight {
   valid: boolean;
-  issues: { field: string; message: string }[];
+  issues: SignalInputIssue[];
   frozen: boolean;
   freezeId: string | null;
   barCount: number | null;
@@ -123,6 +138,20 @@ export interface SignalMetrics {
   longShortGross?: number | null;
   sharpe?: number | null;
   maxDrawdown?: number | null;
+  effectivePortfolioMode?: "long_short" | "long_only";
+  requestedPortfolioMode?: "auto" | "long_short" | "long_only";
+  shortRestrictedMarket?: boolean;
+  topGroupNet?: number | null;
+  topGroupGross?: number | null;
+  topGroupSharpe?: number | null;
+  topGroupMaxDrawdown?: number | null;
+  equalWeightBenchmark?: number | null;
+  excessReturn?: number | null;
+  informationRatio?: number | null;
+  tradingCost?: number | null;
+  borrowCost?: number | null;
+  fundingCost?: number | null;
+  stampDutyCost?: number | null;
   neweyWestT?: number | null;
   icPositiveRate?: number | null;
   breakEvenBps?: number | null;
@@ -132,6 +161,8 @@ export interface SignalMetrics {
   constantPredictionDays?: number;
   minNames?: number;
   returnClock?: string;
+  shortSample?: boolean;
+  returnDays?: number;
 }
 
 export interface SignalWarning {
@@ -156,10 +187,13 @@ export interface SignalRunRow {
   publishedVersions: { itemId?: string; versionId?: string; version?: number }[];
   message: string | null;
   formula?: string | null;
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
 }
 
 export interface SignalRunSummary extends SignalRunRow {
   objectId: string;
+  editableObjectId?: string | null;
   freezeId: string | null;
   untilLatest: boolean;
   resolvedUntil: string | null;
@@ -185,8 +219,18 @@ export interface SignalDailyRow {
   validNames: number | null;
 }
 
+export interface SignalCostBreakdown {
+  tradingCost?: number | null;
+  borrowCost?: number | null;
+  fundingCost?: number | null;
+  stampDutyCost?: number | null;
+}
+
 export interface SignalReturnsTab {
   longShortExposure?: number;
+  effectivePortfolioMode?: "long_short" | "long_only";
+  requestedPortfolioMode?: "auto" | "long_short" | "long_only";
+  shortRestrictedMarket?: boolean;
   diagnostics?: {
     eventPath: {offset: number; [key: string]: number | null}[];
     forward: {group: string; mean: number | null; observations: number}[];
@@ -197,11 +241,29 @@ export interface SignalReturnsTab {
   groups: Record<string, (number | null)[]>;
   longShortGross: (number | null)[];
   longShortNet: (number | null)[];
-  annual: { year: number; whole?: boolean; rankIc?: number | null; longShortNet?: number | null; t?: number | null; days?: number | null; sharpe?: number | null; validDays?: number }[];
+  topGroupNet?: (number | null)[];
+  equalWeightCurve?: (number | null)[];
+  excessCurve?: (number | null)[];
+  annual: { year: number; whole?: boolean; rankIc?: number | null; longShortNet?: number | null; topGroupNet?: number | null; excessReturn?: number | null; t?: number | null; days?: number | null; sharpe?: number | null; validDays?: number }[];
   longShortGrossAnnualized: number | null;
   longShortNetAnnualized: number | null;
+  topGroupNetAnnualized?: number | null;
+  topGroupGrossAnnualized?: number | null;
+  topGroupSharpe?: number | null;
+  topGroupMaxDrawdown?: number | null;
+  equalWeightBenchmarkAnnualized?: number | null;
+  excessReturnAnnualized?: number | null;
+  informationRatio?: number | null;
+  costBreakdown?: SignalCostBreakdown | null;
+  includeFunding?: boolean;
+  includeStampDuty?: boolean;
+  enforcePriceLimits?: boolean;
+  fundingMarkFallbackNotice?: string | null;
+  premiumDerivedNotice?: string | null;
   sharpe: number | null;
   maxDrawdown: number | null;
+  shortSample?: boolean;
+  returnDays?: number;
   fundamentalsNotice?: FundamentalsNotice | null;
 }
 
@@ -232,6 +294,14 @@ export interface SignalTurnoverTab {
   breakEvenBps: number | null;
   costBps: number;
   borrowPct: number;
+  effectivePortfolioMode?: "long_short" | "long_only";
+  tradingCost?: number | null;
+  borrowCost?: number | null;
+  fundingCost?: number | null;
+  stampDutyCost?: number | null;
+  includeFunding?: boolean;
+  includeStampDuty?: boolean;
+  enforcePriceLimits?: boolean;
 }
 
 export interface SignalIndustrySizeTab {
@@ -261,6 +331,7 @@ export interface SignalOverlayTab {
   latestDate: string | null;
   crossSection: CrossSectionRow[];
   settings: Record<string, unknown>;
+  markets?: string[];
   staleRemoved: Record<string, unknown>;
   delistedSymbols: string[];
   fundamentalsMeta?: FundamentalsMeta | null;
@@ -340,13 +411,18 @@ export const ACTIVE_STATES: readonly string[] = ACTIVE_RUN_STATES;
 export const isSignalActive = isRunActive;
 export const isSignalUsable = isRunCompleted;
 
-/** Report order: 6 common sections + 1 conditional section (windows) for multi-feature / ML runs. */
-export function signalResultTabs(sections: SignalSections | null | undefined): { value: SignalTabId; label: string }[] {
+/** Report order: 6 common sections (omitting Industry & size on non-equity universes) + 1 conditional section (windows). */
+export function signalResultTabs(
+  sections: SignalSections | null | undefined,
+  opts?: { hasEquity?: boolean },
+): { value: SignalTabId; label: string }[] {
+  const hasIndustryRows = Boolean(sections?.industrySize?.byIndustry && sections.industrySize.byIndustry.length > 0);
+  const showIndustrySize = opts?.hasEquity !== undefined ? (opts.hasEquity || hasIndustryRows) : true;
   const base: { value: SignalTabId; label: string }[] = [
     { value: "returns", label: t("Returns & portfolio") },
     { value: "ic", label: t("IC") },
     { value: "turnover", label: t("Turnover & costs") },
-    { value: "industrySize", label: t("Industry & size") },
+    ...(showIndustrySize ? [{ value: "industrySize" as const, label: t("Industry & size") }] : []),
     { value: "styles", label: t("Styles & similarity") },
     { value: "overlay", label: t("Price overlay & settings") },
   ];
@@ -386,6 +462,12 @@ const toNum = toFiniteNumber;
 
 function normalizeMetrics(raw: Record<string, unknown> | null | undefined): SignalMetrics | null {
   if (!raw || typeof raw !== "object") return null;
+  const effMode = raw.effectivePortfolioMode === "long_only" || raw.effectivePortfolioMode === "long_short"
+    ? raw.effectivePortfolioMode
+    : undefined;
+  const reqMode = raw.requestedPortfolioMode === "auto" || raw.requestedPortfolioMode === "long_only" || raw.requestedPortfolioMode === "long_short"
+    ? raw.requestedPortfolioMode
+    : undefined;
   return {
     rankIc: toNum(raw.rankIc),
     icir: toNum(raw.icir),
@@ -394,6 +476,20 @@ function normalizeMetrics(raw: Record<string, unknown> | null | undefined): Sign
     longShortGross: toNum(raw.longShortGross),
     sharpe: toNum(raw.sharpe),
     maxDrawdown: toNum(raw.maxDrawdown),
+    effectivePortfolioMode: effMode,
+    requestedPortfolioMode: reqMode,
+    shortRestrictedMarket: typeof raw.shortRestrictedMarket === "boolean" ? raw.shortRestrictedMarket : undefined,
+    topGroupNet: toNum(raw.topGroupNet),
+    topGroupGross: toNum(raw.topGroupGross),
+    topGroupSharpe: toNum(raw.topGroupSharpe),
+    topGroupMaxDrawdown: toNum(raw.topGroupMaxDrawdown),
+    equalWeightBenchmark: toNum(raw.equalWeightBenchmark),
+    excessReturn: toNum(raw.excessReturn),
+    informationRatio: toNum(raw.informationRatio),
+    tradingCost: toNum(raw.tradingCost),
+    borrowCost: toNum(raw.borrowCost),
+    fundingCost: toNum(raw.fundingCost),
+    stampDutyCost: toNum(raw.stampDutyCost),
     neweyWestT: toNum(raw.neweyWestT),
     icPositiveRate: toNum(raw.icPositiveRate),
     breakEvenBps: toNum(raw.breakEvenBps),
@@ -403,6 +499,8 @@ function normalizeMetrics(raw: Record<string, unknown> | null | undefined): Sign
     constantPredictionDays: typeof raw.constantPredictionDays === "number" ? raw.constantPredictionDays : undefined,
     minNames: typeof raw.minNames === "number" ? raw.minNames : undefined,
     returnClock: typeof raw.returnClock === "string" ? raw.returnClock : undefined,
+    shortSample: typeof raw.shortSample === "boolean" ? raw.shortSample : undefined,
+    returnDays: typeof raw.returnDays === "number" ? raw.returnDays : undefined,
   };
 }
 
@@ -442,6 +540,7 @@ export function normalizeSignalRunRow(raw: Record<string, unknown>): SignalRunRo
     publishedVersions: Array.isArray(raw.publishedVersions) ? (raw.publishedVersions as SignalRunRow["publishedVersions"]) : [],
     message: msg,
     formula: typeof settings.formula === "string" ? settings.formula : null,
+    ...normalizeCalcEpoch(raw),
   };
 }
 
@@ -454,6 +553,7 @@ export function normalizeSignalRunSummary(raw: Record<string, unknown>): SignalR
   return {
     ...row,
     objectId: String(raw.objectId ?? ""),
+    editableObjectId: typeof raw.editableObjectId === "string" ? raw.editableObjectId : raw.editableObjectId === null ? null : undefined,
     freezeId: typeof raw.freezeId === "string" ? raw.freezeId : null,
     untilLatest: raw.untilLatest !== false,
     resolvedUntil: typeof raw.resolvedUntil === "string" ? raw.resolvedUntil : null,
@@ -466,6 +566,9 @@ export function normalizeSignalRunSummary(raw: Record<string, unknown>): SignalR
 
 // ---------------------------------------------------------------- Solid-surface Plot figure builders
 export function portfolioBasis(tab: SignalReturnsTab): string {
+  if (tab.effectivePortfolioMode === "long_only") {
+    return t("Long only · top group vs equal-weight benchmark");
+  }
   return tab.longShortExposure === 1
     ? t("Target exposure · 50% long / 50% short")
     : t("Legacy estimate · 100% long / 100% short");
@@ -500,38 +603,86 @@ export function buildQuantileFigure(returnsTab: SignalReturnsTab | undefined, co
       line: { width: idx === 0 || idx === groupKeys.length - 1 ? 1.5 : 1.0 },
     });
   });
-  if (Array.isArray(returnsTab.longShortNet) && returnsTab.longShortNet.length) {
-    traces.push({
-      type: "scatter",
-      mode: "lines",
-      name: t("Long-short net"),
-      x: returnsTab.dates,
-      y: returnsTab.longShortNet,
-      meta: { role: "main", key: "ls_net" },
-      line: { width: 2.0 },
-    });
-  }
-  if (Array.isArray(returnsTab.longShortGross) && returnsTab.longShortGross.length) {
-    traces.push({
-      type: "scatter",
-      mode: "lines",
-      name: t("Long-short gross"),
-      x: returnsTab.dates,
-      y: returnsTab.longShortGross,
-      meta: { role: "benchmark", key: "ls_gross" },
-      line: { width: 1.2, dash: "dot" },
-    });
-  }
-  if (compareReturns?.dates?.length && compareReturns.longShortExposure === returnsTab.longShortExposure && Array.isArray(compareReturns.longShortNet) && compareReturns.longShortNet.length) {
-    traces.push({
-      type: "scatter",
-      mode: "lines",
-      name: `#${compareNumber ?? ""}`,
-      x: compareReturns.dates,
-      y: compareReturns.longShortNet,
-      meta: { role: "compare", key: "compare" },
-      line: { width: 1.4, dash: "dash" },
-    });
+  const isLongOnly = returnsTab.effectivePortfolioMode === "long_only";
+  if (isLongOnly) {
+    if (Array.isArray(returnsTab.topGroupNet) && returnsTab.topGroupNet.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: t("Top group net"),
+        x: returnsTab.dates,
+        y: returnsTab.topGroupNet,
+        meta: { role: "main", key: "top_net" },
+        line: { width: 2.0 },
+      });
+    }
+    if (Array.isArray(returnsTab.equalWeightCurve) && returnsTab.equalWeightCurve.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: t("Equal-weight benchmark"),
+        x: returnsTab.dates,
+        y: returnsTab.equalWeightCurve,
+        meta: { role: "benchmark", key: "ew_bench" },
+        line: { width: 1.4, dash: "dot" },
+      });
+    }
+    if (Array.isArray(returnsTab.excessCurve) && returnsTab.excessCurve.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: t("Excess return"),
+        x: returnsTab.dates,
+        y: returnsTab.excessCurve,
+        meta: { role: "secondary", key: "excess" },
+        line: { width: 1.4, dash: "dash" },
+      });
+    }
+    if (compareReturns?.dates?.length && Array.isArray(compareReturns.topGroupNet) && compareReturns.topGroupNet.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: `#${compareNumber ?? ""}`,
+        x: compareReturns.dates,
+        y: compareReturns.topGroupNet,
+        meta: { role: "compare", key: "compare" },
+        line: { width: 1.4, dash: "dash" },
+      });
+    }
+  } else {
+    if (Array.isArray(returnsTab.longShortNet) && returnsTab.longShortNet.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: t("Long-short net"),
+        x: returnsTab.dates,
+        y: returnsTab.longShortNet,
+        meta: { role: "main", key: "ls_net" },
+        line: { width: 2.0 },
+      });
+    }
+    if (Array.isArray(returnsTab.longShortGross) && returnsTab.longShortGross.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: t("Long-short gross"),
+        x: returnsTab.dates,
+        y: returnsTab.longShortGross,
+        meta: { role: "benchmark", key: "ls_gross" },
+        line: { width: 1.2, dash: "dot" },
+      });
+    }
+    if (compareReturns?.dates?.length && compareReturns.longShortExposure === returnsTab.longShortExposure && Array.isArray(compareReturns.longShortNet) && compareReturns.longShortNet.length) {
+      traces.push({
+        type: "scatter",
+        mode: "lines",
+        name: `#${compareNumber ?? ""}`,
+        x: compareReturns.dates,
+        y: compareReturns.longShortNet,
+        meta: { role: "compare", key: "compare" },
+        line: { width: 1.4, dash: "dash" },
+      });
+    }
   }
   if (!traces.some(trace => Array.isArray(trace.y) && trace.y.some(v => v != null))) return null;
   return {
@@ -829,6 +980,10 @@ const SIGNAL_SETTING_LABELS: Record<string, string> = {
   returnClock: t("Return clock"),
   costBps: t("Trade cost"),
   borrowPct: t("Short borrow"),
+  portfolioMode: t("Portfolio mode"),
+  includeFunding: t("Funding rate settlement"),
+  includeStampDuty: t("Exchange stamp duty"),
+  enforcePriceLimits: t("Price limit locks"),
   extremes: t("Extremes"),
   scale: t("Scale"),
   neutralize: t("Neutralize"),
@@ -850,6 +1005,18 @@ const SIGNAL_SETTING_LABELS: Record<string, string> = {
   expanding: t("Expanding training window"),
 };
 
+const SIGNAL_RUN_DEFAULTS: Record<string, unknown> = {
+  portfolioMode: "auto",
+  includeFunding: true,
+  includeStampDuty: true,
+  enforcePriceLimits: true,
+};
+
+const SIGNAL_FILTER_DEFAULTS: Record<string, unknown> = {
+  halted: true,
+  excludeSt: true,
+};
+
 function canonicalSignalValue(v: unknown): unknown {
   if (v === undefined || v === null || v === "") return null;
   if (typeof v === "number") return Number.isFinite(v) ? v : null;
@@ -861,9 +1028,12 @@ function canonicalSignalValue(v: unknown): unknown {
   return v;
 }
 
-function formatSignalValue(v: unknown): string {
+function formatSignalValue(v: unknown, key?: string): string {
   if (v == null || v === "") return "—";
   if (typeof v === "boolean") return v ? t("On") : t("Off");
+  if (key === "portfolioMode") {
+    return v === "long_only" ? t("Long only") : v === "long_short" ? t("Long / Short") : v === "auto" ? t("Auto") : String(v);
+  }
   if (Array.isArray(v)) return t("{count} items", { count: v.length });
   if (typeof v === "object") return t("Changed");
   return String(v);
@@ -900,24 +1070,46 @@ export function signalDiffEntries(
   }
   out.push(...dataDiffEntries(current.data, finished.settings.data));
 
-  const diffMap = (curMap: Record<string, unknown>, baseMap: Record<string, unknown> | undefined) => {
+  const normalizeRunKey = (key: string, value: unknown, peerValue: unknown): unknown => {
+    if (key === "filters") {
+      const hasObj = (value && typeof value === "object" && !Array.isArray(value))
+        || (peerValue && typeof peerValue === "object" && !Array.isArray(peerValue));
+      if (!hasObj) return value;
+      return {
+        ...SIGNAL_FILTER_DEFAULTS,
+        ...(value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {}),
+      };
+    }
+    if (value === undefined || value === null) {
+      return Object.hasOwn(SIGNAL_RUN_DEFAULTS, key) ? SIGNAL_RUN_DEFAULTS[key] : value;
+    }
+    return value;
+  };
+
+  const diffMap = (
+    curMap: Record<string, unknown>,
+    baseMap: Record<string, unknown> | undefined,
+    isRun = false,
+  ) => {
     if (!baseMap) return;
     const keys = new Set([...Object.keys(curMap), ...Object.keys(baseMap)]);
     for (const key of keys) {
       if (key.startsWith("__") || key === "effective" || key === "minNames") continue;
-      const a = canonicalSignalValue(curMap[key]);
-      const b = canonicalSignalValue(baseMap[key]);
+      const rawA = isRun ? normalizeRunKey(key, curMap[key], baseMap[key]) : curMap[key];
+      const rawB = isRun ? normalizeRunKey(key, baseMap[key], curMap[key]) : baseMap[key];
+      const a = canonicalSignalValue(rawA);
+      const b = canonicalSignalValue(rawB);
       if (JSON.stringify(a) === JSON.stringify(b)) continue;
       const label = Object.hasOwn(SIGNAL_SETTING_LABELS, key) ? SIGNAL_SETTING_LABELS[key] : key;
       if ((a && typeof a === "object") || (b && typeof b === "object")) {
         out.push({ label, detail: t("Setting changed") });
       } else {
-        out.push({ label, before: formatSignalValue(b), after: formatSignalValue(a) });
+        out.push({ label, before: formatSignalValue(b, key), after: formatSignalValue(a, key) });
       }
     }
   };
   diffMap(current.params, finished.settings.params);
-  diffMap(current.run, finished.settings.run);
+  diffMap(current.run, finished.settings.run, true);
   out.push(...refDiffEntries(current.refs, current.libraryInputs, runIdentity?.bindings, finished.settings.libraryInputs));
 
   if (current.mode === "code") {

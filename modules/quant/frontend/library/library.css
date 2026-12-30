@@ -123,6 +123,7 @@
 .lb-block { color: var(--tx-ember-text); }
 .lb-strong { color: var(--tx-text); font-weight: var(--tx-weight-medium); }
 .lb-num { font-family: var(--tx-font-mono); font-variant-numeric: tabular-nums; letter-spacing: var(--tx-tracking-tight); }
+.lb-legacy-note { margin-left: var(--tx-space-1-half); font-family: var(--tx-font); font-weight: var(--tx-weight); font-size: var(--tx-size-xs); }
 
 .lb-skel {
   display: flex;

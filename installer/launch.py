@@ -1,134 +1,185 @@
-"""Start the installed desktop with the bundled frontend served directly by the Host."""
+"""Thin compatibility launcher and uninstaller hook for installed Windows builds.
+
+Installed shortcuts launch ``{app}\\electron\\TALYX-Fork.exe`` directly. This stub remains beside it so:
+- pre-Electron (``<= v0.4.0``) in-app update helpers that restart ``pythonw.exe -B -X utf8 "{app}\\launch.py"``
+  seamlessly open the new Electron ``TALYX-Fork.exe``; and
+- Inno Setup's ``[UninstallRun]`` (``launch.py --uninstall``) removes legacy and Electron Windows startup entries
+  for this installation plus the per-user AppUserModelID registration.
+"""
+
+from __future__ import annotations
 
 import argparse
 import ctypes
 import hashlib
 import os
-import socket
+import subprocess
 import sys
-import traceback
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NODE = ROOT / ".venv/Lib/site-packages/nodejs_wheel/node.exe"
-DEFAULT_BACKEND_PORT = 8753
+WINDOWS_RUN_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
-def launch_arguments(argv):
+def electron_executable(install_root: Path = ROOT) -> Path:
+    return install_root / "electron" / "TALYX-Fork.exe"
+
+
+def legacy_run_value_name(data_root: Path) -> str:
+    normalized = os.path.normcase(str(Path(data_root).resolve()))
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return f"TALYX-{digest}"
+
+
+def resolve_data_root(argv: Sequence[str], env: Mapping[str, str] | None = None) -> Path:
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--data-root", type=Path)
-    args, desktop_args = parser.parse_known_args(argv)
-    data = args.data_root or os.environ.get("TALYX_FORK_DATA_DIR") or Path(os.environ["LOCALAPPDATA"]) / "TALYX-Fork" / "Data"
-    target = Path(data).resolve()
-    if "LOCALAPPDATA" in os.environ:
-        original = (Path(os.environ["LOCALAPPDATA"]) / "TALYX").resolve()
-        if target.is_relative_to(original) or original.is_relative_to(target):
-            raise ValueError("TALYX-Fork requires its own data folder")
-    return target, desktop_args
+    args, _ = parser.parse_known_args(list(argv))
+    active_env = os.environ if env is None else env
+    if args.data_root is not None:
+        return args.data_root.resolve()
+    configured = (active_env.get("TALYX_FORK_DATA_DIR") or "").strip()
+    if configured:
+        return Path(configured).resolve()
+    local_app_data = (active_env.get("LOCALAPPDATA") or "").strip()
+    if local_app_data:
+        return (Path(local_app_data) / "TALYX-Fork" / "Data").resolve()
+    return (Path.home() / "AppData" / "Local" / "TALYX-Fork" / "Data").resolve()
 
 
-def pick_backend_port(preferred: int = DEFAULT_BACKEND_PORT) -> int:
-    """Use the preferred loopback port when free; otherwise bind an ephemeral loopback port."""
-    for candidate in (preferred, 0):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind(("127.0.0.1", candidate))
-                return int(sock.getsockname()[1])
-            except OSError:
-                if candidate == 0:
-                    raise
-    return preferred
+def _matches_install_startup_entry(
+    name: str,
+    value: object,
+    *,
+    legacy_name: str,
+    install_root: Path,
+) -> bool:
+    if name == legacy_name:
+        return True
+    if not isinstance(value, str) or not value.strip():
+        return False
+    lowered = os.path.normcase(value).replace("/", "\\")
+    electron_norm = os.path.normcase(str(electron_executable(install_root).resolve())).replace("/", "\\")
+    if electron_norm in lowered:
+        return True
+    if name.startswith("TALYX-"):
+        install_norm = os.path.normcase(str(install_root.resolve())).replace("/", "\\")
+        if install_norm in lowered:
+            return True
+    return False
 
 
-def _configure_stdio(log: Path):
-    """Under pythonw.exe, redirect standard streams in-process so no outer wrapper process stays alive."""
-    log_handle = None
-    if sys.stdin is None:
-        sys.stdin = open(os.devnull, encoding="utf8")
-    if sys.stdout is None or sys.stderr is None:
-        log_handle = log.open("a", encoding="utf8", buffering=1)
-        if sys.stdout is None:
-            sys.stdout = log_handle
-        if sys.stderr is None:
-            sys.stderr = log_handle
-    return log_handle
+def cleanup_windows_run_entries(
+    install_root: Path,
+    data_root: Path,
+    *,
+    subkey: str = WINDOWS_RUN_SUBKEY,
+) -> list[str]:
+    """Delete legacy ``TALYX-<hash>`` and Electron login entries matching this installation."""
+    if sys.platform != "win32":
+        return []
+    import winreg
 
-
-def _notify_exit_failure(log: Path, *, is_pythonw: bool, started: bool, quitting: bool) -> None:
-    """Distinguish startup failure from post-startup exit failure; never show 'could not start' on user quit."""
-    if not is_pythonw:
-        return
-    if not started:
-        ctypes.windll.user32.MessageBoxW(None, f"TALYX-Fork could not start. See {log}", "TALYX-Fork", 16)
-    elif not quitting:
-        ctypes.windll.user32.MessageBoxW(None, f"TALYX-Fork exited unexpectedly. See {log}", "TALYX-Fork", 16)
-
-
-def main(data, *, on_ready=None):
-    os.chdir(ROOT)
-    os.environ.update(
-        TALYX_DATA_DIR=str(data),
-        TALYX_RELEASE_LAUNCHER=str(ROOT / "launch.py"),
-        PATH=os.pathsep.join([str(NODE.parent), str(ROOT / ".venv/Scripts"), os.environ["PATH"]]),
-        PYTHONPATH=os.pathsep.join([str(ROOT), str(ROOT / "sdk")]),
-        PYTHONNOUSERSITE="1",
-        PYTHONDONTWRITEBYTECODE="1",
-        UV_CACHE_DIR=str(data / "cache/uv"),
-        UV_PYTHON_INSTALL_DIR=str(data / "runtime/python"),
-    )
-    from host.desktop.__main__ import main as desktop
-    from host.desktop.instance import HostInstance
-
-    if sys.argv[1:] == ["--uninstall"]:
-        from host.desktop.settings import LoginStartup
-        from host.notifications.aumid import unregister_aumid
-        LoginStartup(data).configure(False)
-        unregister_aumid()
-        return
-    if HostInstance.running(data):
-        desktop(on_ready=on_ready)
-        return
-    backend_port = pick_backend_port()
-    build = hashlib.sha256((ROOT / "web/dist/index.html").read_bytes()).hexdigest()
-    url = f"http://127.0.0.1:{backend_port}/?build={build}"
-    sys.argv.extend(["--ui-url", url, "--backend-port", str(backend_port)])
-    desktop(on_ready=on_ready)
-
-
-def run_launcher(argv):
-    data, desktop_args = launch_arguments(argv)
-    data.mkdir(parents=True, exist_ok=True)
-    log = data / "desktop.log"
-    is_pythonw = Path(sys.executable).name.lower() == "pythonw.exe"
-    log_handle = _configure_stdio(log)
-    lifecycle = {"started": False, "desktop": None}
-
-    def on_ready(desktop_instance):
-        lifecycle["started"] = True
-        lifecycle["desktop"] = desktop_instance
-
+    legacy_name = legacy_run_value_name(data_root)
+    removed: list[str] = []
     try:
-        sys.argv[1:] = desktop_args
-        main(data, on_ready=on_ready)
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
-        if code:
-            desktop_instance = lifecycle["desktop"]
-            quitting = bool(desktop_instance is not None and desktop_instance.quitting)
-            _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
-        raise
-    except Exception:
-        traceback.print_exc()
-        if log_handle is not None:
-            log_handle.flush()
-        desktop_instance = lifecycle["desktop"]
-        quitting = bool(desktop_instance is not None and desktop_instance.quitting)
-        _notify_exit_failure(log, is_pythonw=is_pythonw, started=lifecycle["started"], quitting=quitting)
-        sys.exit(1)
-    finally:
-        if log_handle is not None:
-            log_handle.close()
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            subkey,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
+        )
+    except FileNotFoundError:
+        return []
+
+    with key:
+        matches: list[str] = []
+        index = 0
+        while True:
+            try:
+                name, value, _ = winreg.EnumValue(key, index)
+            except OSError:
+                break
+            index += 1
+            if _matches_install_startup_entry(
+                name,
+                value,
+                legacy_name=legacy_name,
+                install_root=install_root,
+            ):
+                matches.append(name)
+        for name in matches:
+            try:
+                winreg.DeleteValue(key, name)
+                removed.append(name)
+            except FileNotFoundError:
+                continue
+    return removed
+
+
+def uninstall(install_root: Path = ROOT, data_root: Path | None = None) -> list[str]:
+    resolved_root = install_root.resolve()
+    resolved_data = data_root.resolve() if data_root is not None else resolve_data_root(())
+    removed = cleanup_windows_run_entries(resolved_root, resolved_data)
+    for path_entry in (str(resolved_root), str(resolved_root / "sdk")):
+        if path_entry not in sys.path:
+            sys.path.insert(0, path_entry)
+    from host.notifications.aumid import unregister_aumid
+
+    unregister_aumid()
+    return removed
+
+
+def _notify_launch_error(message: str) -> None:
+    is_pythonw = Path(sys.executable).name.lower() == "pythonw.exe"
+    if is_pythonw and sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(None, message, "TALYX-Fork", 16)
+    elif sys.stderr is not None:
+        print(message, file=sys.stderr, flush=True)
+
+
+def forward_to_electron(
+    argv: Sequence[str],
+    *,
+    install_root: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+    popen=subprocess.Popen,
+) -> int:
+    exe = electron_executable(install_root.resolve())
+    if not exe.is_file():
+        raise FileNotFoundError(f"TALYX Electron executable not found: {exe}")
+    child_env = dict(os.environ if env is None else env)
+    # Never let a parent Node-mode flag suppress the Electron GUI shell.
+    child_env.pop("ELECTRON_RUN_AS_NODE", None)
+    kwargs: dict[str, object] = {
+        "cwd": str(install_root.resolve()),
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    popen([str(exe), *argv], **kwargs)
+    return 0
+
+
+def run_launcher(argv: Sequence[str], *, install_root: Path = ROOT) -> int:
+    args = list(argv)
+    if "--uninstall" in args:
+        data_root = resolve_data_root(args)
+        uninstall(install_root=install_root, data_root=data_root)
+        return 0
+    try:
+        return forward_to_electron(args, install_root=install_root)
+    except OSError as exc:
+        _notify_launch_error(f"TALYX could not start: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
-    run_launcher(sys.argv[1:])
+    raise SystemExit(run_launcher(sys.argv[1:]))

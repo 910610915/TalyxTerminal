@@ -37,16 +37,9 @@ from .document import COMMANDS, PRICE_PANE, Indicator, drawing_group
 from .feeds import is_feed_historical
 from .flows import PROJECTED
 from .models import ResearchLayer
-from .orderflow import is_native_builtin
+from .orderflow import NATIVE_OUTPUTS, is_native_builtin
 from .pine import preflight
 from .pine.indicators import ALERT_CONDITION
-
-_NATIVE_OUTPUTS: dict[str, list[str]] = {
-    "cvd": ["cvd"],
-    "delta": ["delta"],
-    "liquidity_heatmap": [],
-    "footprint": ["buy_imbalance_runs", "sell_imbalance_runs", "poc", "delta"],
-}
 
 READ_LIMIT = 20_000
 DATA_LIMIT = 18_000
@@ -496,7 +489,7 @@ async def read_data(app, value: dict, call_ctx) -> dict:
     outputs = {}
     for indicator_id, ref, params in wanted:
         try:
-            visible = app.catalog.reads_view(app.catalog.definition(ref))
+            visible = app.catalog.reads_view(app.catalog.definition(ref), params)
         except ContractError as error:
             outputs[indicator_id] = (ref, params, indicator_failure(error))
             continue
@@ -908,7 +901,7 @@ async def retry_indicator(app, value: dict, call_ctx) -> dict:
 
 def _known_indicator_outputs(app, ref: dict, definition) -> list[str]:
     if is_native_builtin(ref):
-        return list(_NATIVE_OUTPUTS.get(ref["id"], ()))
+        return list(NATIVE_OUTPUTS.get(ref["id"], ()))
     if is_derived_indicator(ref):
         return ["value"]
     for instance in app.engine.instances.values():
@@ -1056,24 +1049,61 @@ async def _save_indicator_file(ctx, folder: Path, path: Path, content: str, *, c
     await asyncio.to_thread(write_text_atomic, path, content, encoding="utf-8")
 
 
+async def _check_unsaved_indicator_documents(ctx, target: Path) -> None:
+    """Block deleting an indicator when Developer holds an unsaved or conflicted buffer for it."""
+    cursor: str | None = None
+    target_uri = target.resolve().as_uri()
+    while True:
+        payload: dict = {"rootUris": [target_uri]}
+        if cursor is not None:
+            payload["cursor"] = cursor
+        try:
+            listed = await ctx.call("developer.documents.list", payload)
+        except ContractError as error:
+            if error.code in ("not_found", "unavailable", "unknown_capability", "unknown_action", "module_unavailable"):
+                return
+            raise
+        except KeyError:
+            return
+        if not isinstance(listed, dict):
+            return
+        for doc in listed.get("documents") or ():
+            if isinstance(doc, dict) and (doc.get("dirty") or doc.get("conflict")):
+                raise ContractError(
+                    "conflict",
+                    t("{name} has unsaved edits in an editor; save or discard them first", name=target.name),
+                )
+        next_cursor = listed.get("nextCursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+
+
 async def write_indicator(app, value: dict, call_ctx) -> dict:
     operation = value["operation"]
     if operation["op"] == "reload":
         app.notify_indicators_changed()
         return {"name": None, "file": None, "check": None, "reloaded": True}
     name, folder = operation["name"], app.catalog.user_dir
-    if any(part in {".", ".."} or ntpath.isreserved(part) for part in name.split("/")):
+    root = folder.resolve()
+    if not name or "\\" in name or Path(name).is_absolute():
+        raise ContractError("invalid_input", t("Choose an indicator file inside the indicators folder"))
+    if any(part in {"", ".", ".."} or ntpath.isreserved(part) for part in name.split("/")):
         raise ContractError("invalid_input", t("Use a file or folder name valid on Windows"))
+    raw_path = folder / name
+    path = raw_path.resolve()
+    if path == root or not path.is_relative_to(root):
+        raise ContractError("invalid_input", t("Choose an indicator file inside the indicators folder"))
     if operation["op"] == "delete":
-        indicator_ref({"source": "user", "name": name}, app.catalog)
-        app.catalog.definition({"source": "user", "id": name})
-        path = folder / name
+        is_junction = getattr(raw_path, "is_junction", None)
+        if raw_path.is_symlink() or (is_junction and is_junction()):
+            raise ContractError("invalid_input", t("Choose an indicator file inside the indicators folder"))
+        if path.parent != root or not (path.is_dir() or (path.is_file() and path.suffix == ".py")):
+            raise ContractError("not_found", t("No indicator {name} with that source; read_indicator lists them", name=name))
+        await _check_unsaved_indicator_documents(app.ctx, path)
         await asyncio.to_thread(shutil.rmtree if path.is_dir() else Path.unlink, path)
         app.notify_indicators_changed()
         return {"name": name, "file": None, "check": None}
-    path = (folder / name).resolve()
-    if not path.is_relative_to(folder.resolve()):
-        raise ContractError("invalid_input", t("Choose an indicator file inside the indicators folder"))
     if "/" in name and path.name != "main.py" and not (path.parent / "main.py").is_file():
         raise ContractError("invalid_input", t("Create {name}/main.py before its helper files", name=path.parent.name))
     await _save_indicator_file(app.ctx, folder, path, operation["content"], create=operation["op"] == "create")

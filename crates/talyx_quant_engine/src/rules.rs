@@ -818,8 +818,21 @@ pub fn compute_mt5_swap_cash_delta(
             rate * val_per_pt * lots * days_f * fx_rate
         }
         2 => {
-            // SYMBOL_SWAP_MODE_CURRENCY_SYMBOL
-            rate * lots * current_price * days_f * fx_rate
+            // SYMBOL_SWAP_MODE_CURRENCY_SYMBOL (swap denominated in symbol's base currency)
+            let base_ccy = norm_ccy(&spec.cfd_currency_base);
+            let conv_fx = if base_ccy.is_empty() {
+                fx_rate
+            } else if !acct_ccy.is_empty() && base_ccy == acct_ccy {
+                1.0
+            } else if !profit_ccy.is_empty() && base_ccy == profit_ccy {
+                fx_rate
+            } else if current_price.is_finite() && current_price > 0.0 {
+                // Direct FX pair semantics (base != profit and base != account): 1 base = current_price * fx_rate acct
+                current_price * fx_rate
+            } else {
+                fx_rate
+            };
+            rate * lots * days_f * conv_fx
         }
         3 => {
             // SYMBOL_SWAP_MODE_CURRENCY_MARGIN
@@ -840,7 +853,9 @@ pub fn compute_mt5_swap_cash_delta(
                 }) {
                     dep_fx = mfx;
                 } else if !spec.cfd_currency_base.is_empty()
+                    && !profit_ccy.is_empty()
                     && tv_ccy == norm_ccy(&spec.cfd_currency_base)
+                    && norm_ccy(&spec.cfd_currency_base) != profit_ccy
                     && current_price.is_finite()
                     && current_price > 0.0
                 {
@@ -1047,4 +1062,45 @@ pub fn can_fill_bar(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt5_swap_mode2_non_fx_cfd_never_multiplies_index_price() {
+        // US500 CFD: base=USD, profit=USD, acct=USD, price=5000.0
+        let mut us500 = InstrumentSpecRs::default();
+        us500.market = MarketKind::Mt5Cfd;
+        us500.currency = "USD".to_string();
+        us500.cfd_currency_base = "USD".to_string();
+        us500.cfd_currency_profit = "USD".to_string();
+        us500.cfd_swap_mode = 2;
+        us500.cfd_swap_long = -2.5;
+        let sw_us = compute_mt5_swap_cash_delta(&us500, 1.0, 5000.0, 5000.0, 1, 1.0, "USD", None, None);
+        assert!((sw_us - (-2.5)).abs() < 1e-12, "got {sw_us}");
+
+        // DE40 CFD: base=EUR, profit=EUR, acct=USD, price=18000.0, fx_rate=1.10
+        let mut de40 = us500.clone();
+        de40.currency = "EUR".to_string();
+        de40.cfd_currency_base = "EUR".to_string();
+        de40.cfd_currency_profit = "EUR".to_string();
+        let sw_de = compute_mt5_swap_cash_delta(&de40, 2.0, 18000.0, 18000.0, 1, 1.10, "USD", None, None);
+        assert!((sw_de - (-5.5)).abs() < 1e-12, "got {sw_de}");
+
+        // Empty base_ccy guard: never multiplies price
+        let mut no_base = us500.clone();
+        no_base.cfd_currency_base = String::new();
+        let sw_nb = compute_mt5_swap_cash_delta(&no_base, 1.0, 5000.0, 5000.0, 1, 1.0, "USD", None, None);
+        assert!((sw_nb - (-2.5)).abs() < 1e-12, "got {sw_nb}");
+
+        // FX direct pair EURUSD: base=EUR, profit=USD, acct=USD, price=1.10, fx_rate=1.0
+        let mut eurusd = us500.clone();
+        eurusd.currency = "USD".to_string();
+        eurusd.cfd_currency_base = "EUR".to_string();
+        eurusd.cfd_currency_profit = "USD".to_string();
+        let sw_fx = compute_mt5_swap_cash_delta(&eurusd, 1.0, 1.10, 1.10, 1, 1.0, "USD", None, None);
+        assert!((sw_fx - (-2.75)).abs() < 1e-12, "got {sw_fx}");
+    }
 }

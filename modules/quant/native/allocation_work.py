@@ -17,7 +17,13 @@ from .allocation_calendar import (
     calendar_masks,
     select_rebalance_schedule,
 )
-from .allocation_holdings import PortfolioBook, cost_bps, groups_of, trade_cost
+from .allocation_holdings import (
+    PortfolioBook,
+    borrow_eligible_mask,
+    cost_bps,
+    groups_of,
+    trade_cost,
+)
 from .allocation_limits import (
     EPS,
     PER_YEAR,
@@ -146,9 +152,13 @@ def _visible_state(returns, closes, known_at, factors, pos, stamp):
 def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, on_period=None,
              fitter=None, risk_free=0.0, traded_mask=None, union_closes=None, cov_freq="daily",
              cov_annual=None, union_annual=None, calendars=None, delisted_dates=None, sessions=None,
-             decisions=None, known_at=None, member=None, factors=None, since=None):
+             decisions=None, known_at=None, member=None, factors=None, since=None,
+             borrow_eligible=None, funding_rates=None, instruments=None):
     """Decide from the information set at each close. Settle the actual book independently."""
-    settings = resolve(settings if settings.get("pool") else {**settings, "pool": [{"ticker": a} for a in returns]})
+    settings = resolve(
+        settings if settings.get("pool") else {**settings, "pool": [{"ticker": a} for a in returns]},
+        code=fitter is not None,
+    )
     assets = list(returns.columns)
     index = returns.index
     annual = float(union_annual or settings.get("annualization", 252))
@@ -162,8 +172,38 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
     groups = groups_of(settings)
     initial = settings.get("initial_weights")
     cash_rf = 0.0 if settings.get("risk_free", "zero") == "zero" else risk_free
-    portfolio = PortfolioBook(returns, rates, initial, cash_rate=cash_rf)
-    equal = PortfolioBook(returns, rates, cash_rate=cash_rf)
+    short_cap_val = float(settings.get("short_cap") or 0.0)
+    long_cap_val = float(settings["long_cap"]) if settings.get("long_cap") not in (None, "") else 100.0
+    net_val = float(settings["net"]) if settings.get("net") not in (None, "") else 100.0
+    eff_borrow_pct = float(settings.get("borrow_pct") or 0.0) if short_cap_val > 0.0 else 0.0
+    if fitter is not None:
+        eff_margin_interest_pct = float(settings.get("margin_interest_pct") or 0.0)
+    else:
+        eff_margin_interest_pct = (
+            float(settings.get("margin_interest_pct") or 0.0)
+            if (long_cap_val > 100.0 or net_val > 100.0)
+            else 0.0
+        )
+    if borrow_eligible is None:
+        b_elig = borrow_eligible_mask(assets, settings, instruments=instruments)
+    elif isinstance(borrow_eligible, dict):
+        b_elig = np.array([1.0 if borrow_eligible.get(a, True) else 0.0 for a in assets], dtype=np.float64)
+    elif isinstance(borrow_eligible, pd.Series):
+        b_elig = borrow_eligible.reindex(assets).fillna(True).astype(float).to_numpy(dtype=np.float64)
+    else:
+        b_elig = np.asarray(borrow_eligible, dtype=np.float64)
+    portfolio = PortfolioBook(
+        returns,
+        rates,
+        initial,
+        cash_rate=cash_rf,
+        borrow_pct=eff_borrow_pct,
+        margin_interest_pct=eff_margin_interest_pct,
+        borrow_eligible=b_elig,
+        funding_rates=funding_rates,
+        annual=annual,
+    )
+    equal = PortfolioBook(returns, rates, cash_rate=cash_rf, funding_rates=funding_rates, annual=annual)
     periods, warnings = [], []
     used, dropped, notices = set(), {}, set()
     initial_day = pd.Timestamp(since) if since else None
@@ -196,7 +236,7 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
         stale = _detect_stale_at(traded_mask, pos, cal_active=own)
         delisted = {a for a, when in (delisted_dates or {}).items() if _naive_ts(date) > _naive_ts(when)}
         outside = set() if member is None else set(member.columns[~member.iloc[pos]])
-        halted = set() if traded_mask is None else set(traded_mask.columns[~traded_mask.iloc[pos]]) - delisted
+        halted = set() if traded_mask is None else set(traded_mask.columns[~traded_mask.iloc[pos]]) - delisted - stale
         excluded = outside | halted | stale | delisted
         candidate = window.drop(columns=list(excluded))
         active, removed = pre_strip_window(candidate)
@@ -244,7 +284,7 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
         # all other tradable symbols rebalance immediately on ``start``.
         # Only defer the execution day if NO required symbol trades on ``start`` (full halt).
         next_pos = schedule[number + 1]["decisionPos"] if number + 1 < len(schedule) else len(index) - 1
-        required = [a for a in assets if a not in halted | delisted and
+        required = [a for a in assets if a not in halted | delisted | stale and
                     (a in active or portfolio.has_position(a))]
         need_any = (
             active_names
@@ -272,6 +312,27 @@ def backtest(returns, settings, *, benchmark=None, cancel=None, progress=None, o
                 "date": str(index[start].date()),
                 "message": t("{asset} halted at execution on {date}; position locked while other assets rebalanced.",
                              asset=h_asset, date=str(index[start].date())),
+            })
+        prev_map = prev.to_dict() if prev is not None else {}
+        stale_exited = sorted(
+            a for a in (stale - delisted)
+            if abs(float(prev_map.get(a, 0.0))) > EPS or portfolio.has_position(a)
+        )
+        for s_asset in stale_exited:
+            stale_id = (s_asset, "stale_exit")
+            if stale_id in notices:
+                continue
+            notices.add(stale_id)
+            warnings.append({
+                "kind": "asset_stale_exit",
+                "asset": s_asset,
+                "date": str(index[start].date()),
+                "message": t(
+                    "{asset} had no price updates for {days} trading days; exited at last valid price on {date}.",
+                    asset=s_asset,
+                    days=STALE_DAYS,
+                    date=str(index[start].date()),
+                ),
             })
         for row in removed:
             identity = row["asset"], row["reason"]
@@ -338,6 +399,12 @@ def metrics(
     risk_free=0.0,
     benchmark_label=None,
     benchmark_is_equal: bool = False,
+    borrow_cost: pd.Series | None = None,
+    margin_interest: pd.Series | None = None,
+    funding_pnl: pd.Series | None = None,
+    include_borrow: bool = False,
+    include_margin: bool = False,
+    include_funding: bool = False,
 ) -> dict[str, Any]:
     r = daily.to_numpy(dtype=np.float64)
     rate = risk_free.reindex(daily.index).to_numpy(dtype=np.float64) if isinstance(risk_free, pd.Series) else risk_free
@@ -353,6 +420,24 @@ def metrics(
         "turnover": M.finite(sum(p["turnover"] for p in periods if p.get("drifted") is not None) / years) if years else None,
         "costDrag": M.finite(sum(p["cost"] for p in periods) / years) if years else None,
     }
+    if borrow_cost is not None:
+        b_arr = borrow_cost.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64)
+        b_total = float(np.sum(b_arr))
+        if include_borrow or b_total > 0.0:
+            out["borrowCostTotal"] = M.finite(b_total)
+            out["borrowCostAnnual"] = M.finite(b_total / years) if years else None
+    if margin_interest is not None:
+        m_arr = margin_interest.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64)
+        m_total = float(np.sum(m_arr))
+        if include_margin or m_total > 0.0:
+            out["marginInterestTotal"] = M.finite(m_total)
+            out["marginInterestAnnual"] = M.finite(m_total / years) if years else None
+    if funding_pnl is not None:
+        f_arr = funding_pnl.reindex(daily.index).fillna(0.0).to_numpy(dtype=np.float64)
+        f_total = float(np.sum(f_arr))
+        if include_funding or float(np.abs(f_arr).sum()) > 0.0:
+            out["fundingPnlTotal"] = M.finite(f_total)
+            out["fundingPnlAnnual"] = M.finite(f_total / years) if years else None
     if benchmark_daily is not None and len(benchmark_daily):
         aligned_b = benchmark_daily.reindex(daily.index).dropna()
         if len(aligned_b):

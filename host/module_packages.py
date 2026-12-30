@@ -410,18 +410,35 @@ def parse_github_source(raw: str, *, strict_url_only: bool = False) -> GitHubTar
     return None
 
 
-def validate_github_url(url: str) -> str:
+def validate_allowed_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+    allowed_loopback_origin: tuple[str, int] | None = None,
+) -> str:
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https":
-        raise ContractError("invalid_input", t("Refused non-HTTPS download URL: {url}", url=url))
     if parsed.username is not None or parsed.password is not None:
         raise ContractError("invalid_input", t("Refused URL containing embedded credentials."))
+    if parsed.scheme == "http":
+        if (
+            allowed_loopback_origin is not None
+            and host == allowed_loopback_origin[0]
+            and parsed.port == allowed_loopback_origin[1]
+        ):
+            return url
+        raise ContractError("invalid_input", t("Refused non-HTTPS download URL: {url}", url=url))
+    if parsed.scheme != "https":
+        raise ContractError("invalid_input", t("Refused non-HTTPS download URL: {url}", url=url))
     if parsed.port not in (None, 443):
         raise ContractError("invalid_input", t("Refused non-standard port in GitHub URL."))
-    if host not in ALLOWED_GITHUB_HOSTS:
+    if host not in allowed_hosts:
         raise ContractError("invalid_input", t("Refused redirect to disallowed host: {host}", host=host or "(empty)"))
     return url
+
+
+def validate_github_url(url: str) -> str:
+    return validate_allowed_url(url, allowed_hosts=ALLOWED_GITHUB_HOSTS)
 
 
 @dataclass
@@ -434,12 +451,17 @@ class HttpAnswer:
 _TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
-def is_github_routable_ip(address: str, host: str = "") -> bool:
-    """Allow globally routable IPs, plus RFC 2544 TUN fake-IP (198.18.0.0/15) ONLY for TLS-verified GitHub allowlist hosts.
+def is_allowed_routable_ip(
+    address: str,
+    host: str = "",
+    *,
+    allowed_hosts: frozenset[str] = ALLOWED_GITHUB_HOSTS,
+) -> bool:
+    """Allow globally routable IPs, plus RFC 2544 TUN fake-IP (198.18.0.0/15) ONLY for TLS-verified allowlist hosts.
     Loopback, LAN (RFC1918), link-local (169.254/16, fe80::/10), multicast, and other reserved IPs remain blocked."""
     if network.is_public_ip(address):
         return True
-    if host.lower() in ALLOWED_GITHUB_HOSTS:
+    if host.lower() in allowed_hosts:
         try:
             parsed = ipaddress.ip_address(address)
         except ValueError:
@@ -449,19 +471,170 @@ def is_github_routable_ip(address: str, host: str = "") -> bool:
     return False
 
 
-class _GitHubSafeResolver(aiohttp.ThreadedResolver):
-    """DNS resolver blocking private/loopback/link-local targets while tolerating TUN fake-IP on allowlisted GitHub hosts."""
+def is_github_routable_ip(address: str, host: str = "") -> bool:
+    """Allow globally routable IPs, plus RFC 2544 TUN fake-IP (198.18.0.0/15) ONLY for TLS-verified GitHub allowlist hosts.
+    Loopback, LAN (RFC1918), link-local (169.254/16, fe80::/10), multicast, and other reserved IPs remain blocked."""
+    return is_allowed_routable_ip(address, host, allowed_hosts=ALLOWED_GITHUB_HOSTS)
+
+
+class _AllowlistedSafeResolver(aiohttp.ThreadedResolver):
+    """DNS resolver blocking private/loopback/link-local targets while tolerating TUN fake-IP on allowlisted hosts."""
+
+    def __init__(self, allowed_hosts: frozenset[str] = ALLOWED_GITHUB_HOSTS):
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
 
     async def resolve(self, host: str, port: int = 0, family: int = 0):
         records = await super().resolve(host, port, family)
         if not records:
             raise OSError(f"Host {host!r} resolved to no address")
         for record in records:
-            if not is_github_routable_ip(str(record["host"]), host):
+            if not is_allowed_routable_ip(str(record["host"]), host, allowed_hosts=self._allowed_hosts):
                 raise network.PublicTargetError(
                     "Public HTTP(S) connections cannot target local, private, or reserved addresses"
                 )
         return records
+
+
+class _GitHubSafeResolver(_AllowlistedSafeResolver):
+    """DNS resolver blocking private/loopback/link-local targets while tolerating TUN fake-IP on allowlisted GitHub hosts."""
+
+    def __init__(self):
+        super().__init__(ALLOWED_GITHUB_HOSTS)
+
+
+def build_allowed_session(
+    *,
+    allowed_hosts: frozenset[str],
+    is_loopback: bool = False,
+    connect_timeout: float = 15,
+    read_timeout: float | None = None,
+    total_timeout: float | None = 60,
+    limit: int = 16,
+    limit_per_host: int = 8,
+    keepalive_timeout: float = 30.0,
+) -> aiohttp.ClientSession:
+    """Create an allowlisted, proxy-aware ``aiohttp.ClientSession`` suitable for reuse across requests."""
+    connector: aiohttp.BaseConnector
+    if is_loopback:
+        connector = aiohttp.TCPConnector(
+            use_dns_cache=False,
+            limit=limit,
+            limit_per_host=limit_per_host,
+            keepalive_timeout=keepalive_timeout,
+        )
+    else:
+        connector = network.SystemConnector(
+            public_only=False,
+            proxy_remote_dns=True,
+            resolver=_AllowlistedSafeResolver(allowed_hosts),
+            use_dns_cache=False,
+            limit=limit,
+            limit_per_host=limit_per_host,
+            keepalive_timeout=keepalive_timeout,
+        )
+    timeout = aiohttp.ClientTimeout(
+        total=total_timeout,
+        connect=connect_timeout,
+        sock_connect=connect_timeout,
+        sock_read=read_timeout,
+    )
+    return aiohttp.ClientSession(connector=connector, timeout=timeout)
+
+
+async def fetch_allowed_bytes(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+    allowed_loopback_origin: tuple[str, int] | None = None,
+    headers: dict[str, str] | None = None,
+    default_headers: dict[str, str] | None = None,
+    max_bytes: int = MAX_ZIP_BYTES,
+    connect_timeout: float = 15,
+    read_timeout: float | None = None,
+    total_timeout: float | None = 60,
+    max_redirects: int = MAX_REDIRECTS,
+    source_name: str = "GitHub",
+    too_large_code: str = "invalid_module",
+    session_factory: Callable[[], aiohttp.ClientSession] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> HttpAnswer:
+    """Fetch a URL with caller-supplied host allowlist, manual redirect validation (<= max_redirects hops),
+    system proxy + TUN compatibility, and non-public IP blocking (plus optional pinned loopback origin for local dev)."""
+    current = validate_allowed_url(
+        url,
+        allowed_hosts=allowed_hosts,
+        allowed_loopback_origin=allowed_loopback_origin,
+    )
+    initial_parsed = urlsplit(current)
+    initial_host = (initial_parsed.hostname or "").lower()
+    is_loopback = (
+        allowed_loopback_origin is not None
+        and initial_parsed.scheme == "http"
+        and initial_host == allowed_loopback_origin[0]
+        and initial_parsed.port == allowed_loopback_origin[1]
+    )
+    req_headers = {**(default_headers or {}), **(headers or {})}
+
+    def default_factory() -> aiohttp.ClientSession:
+        return build_allowed_session(
+            allowed_hosts=allowed_hosts,
+            is_loopback=is_loopback,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            total_timeout=total_timeout,
+        )
+
+    async def _run(active_session: aiohttp.ClientSession) -> HttpAnswer:
+        nonlocal current
+        for _hop in range(max_redirects + 1):
+            validate_allowed_url(
+                current,
+                allowed_hosts=allowed_hosts,
+                allowed_loopback_origin=allowed_loopback_origin,
+            )
+            hop_host = (urlsplit(current).hostname or "").lower()
+            hop_headers = dict(req_headers)
+            if hop_host != initial_host:
+                hop_headers.pop("If-None-Match", None)
+            async with active_session.get(current, headers=hop_headers, allow_redirects=False) as response:
+                resp_headers = {k.lower(): v for k, v in response.headers.items()}
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ContractError("unavailable", t("GitHub returned a redirect without a destination."))
+                    current = validate_allowed_url(
+                        urljoin(current, location),
+                        allowed_hosts=allowed_hosts,
+                        allowed_loopback_origin=allowed_loopback_origin,
+                    )
+                    continue
+                buf = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ContractError(
+                            too_large_code,
+                            t("The download exceeds the {limit} MB size limit", limit=max(1, max_bytes // (1024 * 1024))),
+                        )
+                return HttpAnswer(response.status, resp_headers, bytes(buf))
+        raise ContractError("unavailable", t("Too many redirects while contacting GitHub."))
+
+    try:
+        if session is not None:
+            return await _run(session)
+        factory = session_factory or default_factory
+        async with factory() as owned_session:
+            return await _run(owned_session)
+    except ContractError:
+        raise
+    except network.PublicTargetError as exc:
+        raise ContractError("invalid_input", str(exc)) from exc
+    except (aiohttp.ClientError, TimeoutError, OSError, network.NetworkConfigurationError) as exc:
+        raise ContractError(
+            "unavailable",
+            t("Can't reach {Source}. Check your network or proxy.", Source=source_name),
+        ) from exc
 
 
 async def fetch_github_bytes(
@@ -473,58 +646,18 @@ async def fetch_github_bytes(
 ) -> HttpAnswer:
     """Fetch a GitHub URL with strict host allowlist, manual redirect validation (<= 5 hops),
     system proxy + TUN compatibility, and non-public IP blocking."""
-    current = validate_github_url(url)
-    initial_host = (urlsplit(current).hostname or "").lower()
-    req_headers = {**GITHUB_HEADERS, **(headers or {})}
-
-    def default_factory() -> aiohttp.ClientSession:
-        connector = network.SystemConnector(
-            public_only=False,
-            proxy_remote_dns=True,
-            resolver=_GitHubSafeResolver(),
-            use_dns_cache=False,
-        )
-        return aiohttp.ClientSession(
-            connector=connector,
-            timeout=aiohttp.ClientTimeout(total=60, connect=15),
-        )
-
-    factory = session_factory or default_factory
-    try:
-        async with factory() as session:
-            for _hop in range(MAX_REDIRECTS + 1):
-                validate_github_url(current)
-                hop_host = (urlsplit(current).hostname or "").lower()
-                hop_headers = dict(req_headers)
-                if hop_host != initial_host:
-                    hop_headers.pop("If-None-Match", None)
-                async with session.get(current, headers=hop_headers, allow_redirects=False) as response:
-                    resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                    if response.status in (301, 302, 303, 307, 308):
-                        location = response.headers.get("Location")
-                        if not location:
-                            raise ContractError("unavailable", t("GitHub returned a redirect without a destination."))
-                        current = validate_github_url(urljoin(current, location))
-                        continue
-                    buf = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            raise ContractError(
-                                "invalid_module",
-                                t("The download exceeds the {limit} MB size limit", limit=max_bytes // (1024 * 1024)),
-                            )
-                    return HttpAnswer(response.status, resp_headers, bytes(buf))
-            raise ContractError("unavailable", t("Too many redirects while contacting GitHub."))
-    except ContractError:
-        raise
-    except network.PublicTargetError as exc:
-        raise ContractError("invalid_input", str(exc)) from exc
-    except (aiohttp.ClientError, TimeoutError, OSError, network.NetworkConfigurationError) as exc:
-        raise ContractError(
-            "unavailable",
-            t("Can't reach {Source}. Check your network or proxy.", Source="GitHub"),
-        ) from exc
+    return await fetch_allowed_bytes(
+        url,
+        allowed_hosts=ALLOWED_GITHUB_HOSTS,
+        headers=headers,
+        default_headers=GITHUB_HEADERS,
+        max_bytes=max_bytes,
+        connect_timeout=15,
+        total_timeout=60,
+        source_name="GitHub",
+        too_large_code="invalid_module",
+        session_factory=session_factory,
+    )
 
 
 def _raise_if_rate_limited(answer: HttpAnswer) -> None:

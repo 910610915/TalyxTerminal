@@ -11,7 +11,7 @@ import { pineColor, scriptColor } from "../engine/pinePrimitives";
 import type { PineMeta } from "../engine/indicatorView";
 import { findSignalChannel } from "../signalChannels";
 import { commit, executeChartRemedy, openSource, refreshChart, removeComparison, retryChart, retryIndicator, shownZone, useStore, type ChartEntry } from "../store";
-import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type PlotStyle, type ProblemRemedy } from "../wire";
+import { PRICE_PANE, type CatalogEntry, type Comparison, type FootprintSettings, type Indicator, type IndicatorInput, type PlotStyle, type ProblemRemedy, type Scalar } from "../wire";
 import { comparisonColor } from "../engine/theme";
 import { wallClock } from "../engine/timeZone";
 import { isDailyOrLonger, isSubMinuteTimeframe, timeframeLabel } from "./timeframes";
@@ -91,6 +91,40 @@ function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean; li
     return feed.listen(event => { if (event.kind === "bars") sync(); });
   }, [feed]);
   return meta;
+}
+
+/** Subscribe only to an indicator's generic inline status & remedy so Legend chrome never re-renders per tick or hover. */
+function useIndicatorStatus(
+  entry: ChartEntry | undefined,
+  indicatorId: string,
+): { statusText: string | null; statusDetail: string | null; remedy: ProblemRemedy | null } {
+  const feed = entry?.feed;
+  const read = () => {
+    const data = feed?.indicators.get(indicatorId);
+    return {
+      statusText: data?.statusText ?? null,
+      statusDetail: data?.statusDetail ?? null,
+      remedy: data?.remedy ?? null,
+    };
+  };
+  const [status, setStatus] = useState(read);
+  useEffect(() => {
+    setStatus(read());
+    if (!feed) return;
+    return feed.listen(event => {
+      if ((event.kind === "indicator" && event.id === indicatorId) || (event.kind === "bars" && event.replace)) {
+        const next = read();
+        setStatus(prev => (
+          prev.statusText === next.statusText
+          && prev.statusDetail === next.statusDetail
+          && prev.remedy === next.remedy
+            ? prev
+            : next
+        ));
+      }
+    });
+  }, [feed, indicatorId]);
+  return status;
 }
 
 function ConnectionPopoverBody({ ctx, chartId, entry, issue, remedy, remedyBusy, runRemedy, stalled, onClose }: {
@@ -260,9 +294,10 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
   const hasVolumeIndicator = document.indicators.some(ind => ind.visible && ind.definition.source === "builtin" && ind.definition.id === "volume");
   return <>{panes.map(pane => {
     const rect = rects.get(pane.id)!;
+    const paneIndicators = document.indicators.filter(indicator => indicator.paneId === pane.id);
     return <div key={pane.id} className="chart-legend chart-pane-legend"
       style={{ top: `calc(${rect.top}px + var(--tx-space-1-half))`, maxHeight: `${Math.max(30, rect.height - 12)}px` }}>
-      {document.indicators.filter(indicator => indicator.paneId === pane.id).map(row)}
+      {paneIndicators.map(row)}
     </div>;
   })}<div className="chart-legend"
     style={{ top: `calc(${mainRect?.top ?? 0}px + var(--tx-space-1-half))`, maxHeight: mainRect ? `${Math.max(32, mainRect.height - 12)}px` : undefined }}>
@@ -390,13 +425,13 @@ function ComparisonRow({ ctx, chartId, entry, comparison, color, hovered, onPoin
   </div>;
 }
 
-/** Plots visible in the status-line legend: exclude `display.none`, `display.data_window`, and hidden styles. */
+/** Plots visible in the status-line legend: include `plot`, `candle`, and `bar`, excluding `display.none`, `display.data_window`, and hidden styles. */
 export function visibleLegendPlots(
   metaList: readonly PineMeta[],
   styles: Record<string, PlotStyle>,
 ): PineMeta[] {
   return metaList.filter(
-    meta => meta.kind === "plot"
+    meta => (meta.kind === "plot" || meta.kind === "candle" || meta.kind === "bar")
       && meta.display !== "none"
       && meta.display !== "data_window"
       && styles[meta.id]?.visible !== false,
@@ -438,7 +473,8 @@ function IndicatorReadout({ chartId, entry, indicator, showValues, definition }:
   const precision = definition?.overlay ? pricePrecision : 2;
   return <>
     {showValues && indicator.visible && index >= 0 && plots.length > 0 && <span className="chart-legend-values">{plots.map(meta => {
-      const rawVal = data!.values[meta.id]?.[index];
+      const valKey = meta.kind === "plot" ? meta.id : `${meta.id} (close)`;
+      const rawVal = data!.values[valKey]?.[index];
       const isBuiltinVolume = indicator.definition.source === "builtin" && indicator.definition.id === "volume" && meta.id === "volume";
       const fallbackVol = isBuiltinVolume ? entry.feed.bars.volume[index] : undefined;
       const value = rawVal !== null && rawVal !== undefined
@@ -449,6 +485,22 @@ function IndicatorReadout({ chartId, entry, indicator, showValues, definition }:
     })}</span>}
     {ticksOnlyMissing && <span className="chart-muted chart-of-note">{t("No ticks for historical span")}</span>}
   </>;
+}
+
+/** True when an indicator input is applicable given the current parameter values (e.g. hides `lookbackBars` when `rangeMode === "visible"`). */
+export function isIndicatorInputApplicable(
+  inputId: string,
+  params: Record<string, Scalar>,
+  inputs: readonly IndicatorInput[],
+): boolean {
+  if (inputId === "lookbackBars" || inputId === "lookback_bars") {
+    const modeInput = inputs.find(i => i.id === "rangeMode" || i.id === "range_mode");
+    if (modeInput) {
+      const modeVal = params[modeInput.id] ?? modeInput.default;
+      if (modeVal === "visible") return false;
+    }
+  }
+  return true;
 }
 
 /** Format a signal_channel param for the chart legend without ever exposing internal `sig_*` ids. */
@@ -471,6 +523,7 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
   hovered?: boolean; onPointerEnter?: () => void; onPointerLeave?: () => void;
 }) {
   const error = entry.indicatorErrors[indicator.id];
+  const { statusText, statusDetail, remedy } = useIndicatorStatus(entry, indicator.id);
   const signalChannels = useStore(state => state.signalChannels);
   const signalChannelsLoaded = useStore(state => state.signalChannelsLoaded);
   const isDerived = indicator.definition.source === "derived";
@@ -497,7 +550,10 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
             ? indicator.params.unit
             : null,
         ].filter(Boolean).join(" · ")
-      : definition?.inputs.filter(input => !["source", "color", "bool", "time"].includes(input.type))
+      : definition?.inputs.filter(input =>
+            !["source", "color", "bool", "time"].includes(input.type)
+            && isIndicatorInputApplicable(input.id, indicator.params, definition.inputs),
+          )
           .map(input => {
             const raw = indicator.params[input.id] ?? input.default;
             if (raw === null || raw === undefined) return null;
@@ -507,9 +563,11 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
             return input.type === "enum" ? indicatorLabel(indicator.definition.source, String(raw)) : raw;
           })
           .filter(value => value !== null && value !== undefined).join(" ");
-  const displayName = indicator.name ?? (isCfd && indicator.definition.source === "builtin" && indicator.definition.id === "volume"
-    ? t("Tick volume")
-    : indicatorDisplayName(indicator, definition));
+  const displayName = indicator.name ?? (
+    isCfd && indicator.definition.source === "builtin" && indicator.definition.id === "volume"
+      ? t("Tick volume")
+      : indicatorDisplayName(indicator, definition)
+  );
   const doc = entry.chart!.document;
   const isSubpane = indicator.paneId !== PRICE_PANE;
   const paneIdx = isSubpane ? doc.panes.findIndex(pane => pane.id === indicator.paneId) : -1;
@@ -557,12 +615,23 @@ export function IndicatorRow({ ctx, panelId, chartId, entry, indicator, argument
   // TradingView: actions appear after the name on hover; when an error is shown, place actions to the right of the error so hover never shifts the error/refresh button.
   return <div className="chart-legend-row chart-legend-indicator chart-legend-fit" data-hidden={!indicator.visible}
     data-hovered={hovered ? "true" : undefined} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
-    <span className="chart-legend-head"><span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span></span>
+    <span className="chart-legend-head">
+      <span className="chart-legend-name">{displayName}{showArguments && inputs ? ` ${inputs}` : ""}</span>
+    </span>
     {!actionsAfterError && actions}
     {selectChannelPrompt && <TxButton variant="quiet" size="sm" className="chart-legend-signal-prompt" onClick={onSettings}>{t("Select channel")}</TxButton>}
     {(!error || isSignalDegraded) && (isHeatmap
       ? (heatmapNote ? <span className="chart-muted chart-of-note">{heatmapNote}</span> : null)
       : <IndicatorReadout chartId={chartId} entry={entry} indicator={indicator} showValues={showValues} definition={definition} />)}
+    {!error && indicator.visible && statusText && (
+      <span className="chart-muted chart-of-note" title={statusDetail ?? undefined}>{statusText}</span>
+    )}
+    {!error && indicator.visible && statusText && remedy && (
+      <TxButton variant="quiet" size="sm" className="chart-legend-signal-prompt"
+        onClick={() => void executeChartRemedy(ctx, panelId, chartId, remedy, { skipRetry: true })}>
+        {remedy.label}
+      </TxButton>
+    )}
     {errorNode}
     {actionsAfterError && actions}
   </div>;

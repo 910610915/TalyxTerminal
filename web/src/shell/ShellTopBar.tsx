@@ -1,11 +1,10 @@
 import { t } from "./i18n";
-import { type PointerEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type PointerEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
 import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
-import { useDesktop, useWindowMaximized, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
-import { pressBelongsToBar } from "./titleBarPress";
-import type { TalyxDesktop } from "../../../host/desktop/preload";
+import { useDesktop, useWindowChrome, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
+import type { TalyxDesktop } from "../kernel/desktop";
 import logoMark from "./assets/talyx-logo-round.png";
 import "./WorkspaceShell.css";
 import "./ShellTopBar.css";
@@ -438,40 +437,20 @@ function SettingsGear({ alert }: { alert: boolean }) {
 }
 
 function BarEnd({ settingsAlert, desktop, maximized }: { settingsAlert: boolean; desktop: TalyxDesktop | undefined; maximized: boolean }) {
+  const showWindowControls = Boolean(desktop && desktop.platform !== "darwin");
   return <div className="talyx-topbar-end">
     <ShellStatusStrip />
     <UpdateNotice />
     <SettingsGear alert={settingsAlert} />
-    {desktop && <>
+    {showWindowControls && desktop && <>
       <span className="talyx-topbar-divider" aria-hidden="true" />
       <WindowControls desktop={desktop} maximized={maximized} />
     </>}
   </div>;
 }
 
-/** On the desktop the bar is the window's title bar: pressing its empty space moves the window (Windows snaps it at
-    the screen's edges), a double press maximizes or restores, and its top edge resizes the window. */
-function useTitleBar(desktop: TalyxDesktop | undefined) {
-  const last = useRef({ time: 0, x: 0, y: 0 });
-  const onPointerDown = (event: PointerEvent<HTMLElement>) => {
-    if (!desktop || event.button !== 0 || !(event.target instanceof Element)) return;
-    // A dialog opened from this bar portals its content to the body, but React still bubbles its pointer events here:
-    // pressing or dragging that dialog must not drag the native window (which restores a maximized window).
-    if (!pressBelongsToBar(event.currentTarget, event.target)) return;
-    if (event.target.closest("button, a, input, [role='group'], [role='menu'], .talyx-platform-controls, .talyx-window-edge")) return;
-    const now = { time: event.timeStamp, x: event.clientX, y: event.clientY };
-    const double = now.time - last.current.time < 500 && Math.abs(now.x - last.current.x) < 6 && Math.abs(now.y - last.current.y) < 6;
-    last.current = double ? { time: 0, x: 0, y: 0 } : now;
-    event.preventDefault();
-    void (double ? desktop.toggleMaximizeWindow() : desktop.dragWindow());
-  };
-  return onPointerDown;
-}
-
-/** The window's top edge and corners, above the bar; a press there resizes the window. Not while maximized. */
-function WindowEdges({ desktop }: { desktop: TalyxDesktop }) {
-  return <>{(["top-left", "top", "top-right"] as const).map(edge => <span key={edge} className="talyx-window-edge" data-edge={edge} aria-hidden="true"
-    onPointerDown={event => { if (event.button === 0) { event.preventDefault(); void desktop.resizeWindow(edge); } }} />)}</>;
+function topBarInsetStyle(insetLeftPx: number): CSSProperties | undefined {
+  return insetLeftPx > 0 ? ({ "--talyx-topbar-inset-left": `${insetLeftPx}px` } as CSSProperties) : undefined;
 }
 
 /** The workspace's top bar. */
@@ -503,18 +482,18 @@ export function ShellTopBar({ onNavigateBack, tabs, currentId, attention, settin
   addWorkspace?: ReactNode;
 }) {
   const desktop = useDesktop();
-  const maximized = useWindowMaximized(desktop);
-  const onPointerDown = useTitleBar(desktop);
+  const chrome = useWindowChrome(desktop);
+  const showTopResizeStrip = Boolean(desktop && desktop.platform !== "darwin" && !chrome.maximized && !chrome.fullScreen);
   return <TxTooltipProvider>
-    <header className="talyx-topbar" onPointerDown={onPointerDown}>
-      {desktop && !maximized && <WindowEdges desktop={desktop} />}
+    <header className="talyx-topbar" data-desktop={desktop?.platform} style={topBarInsetStyle(chrome.insetLeftPx)}>
+      {showTopResizeStrip && <span className="talyx-window-top-resize" aria-hidden="true" />}
       <ShellLogo attention={attention} places onHome={onHome} onCommunity={onCommunity} onFault={onFault} />
       <BackButton go={onNavigateBack} />
       <nav className="talyx-topbar-workspaces" aria-label={t("Workspaces")}>
         <WorkspaceRow tabs={tabs} currentId={currentId} onSelect={onSelectWorkspace} onReorder={onReorderWorkspaces} onMenu={onWorkspaceMenu} onContextMenu={onWorkspaceContextMenu} onCloseTab={onCloseWorkspaceTab} add={addWorkspace} />
       </nav>
       <div className="talyx-topbar-drag" aria-hidden="true" />
-      <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={maximized} />
+      <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={chrome.maximized} />
     </header>
   </TxTooltipProvider>;
 }
@@ -532,11 +511,11 @@ export function ShellHomeBar({ onNavigateBack, active, attention, settingsAlert,
   onFault: (item: ShellAttention) => void;
 }) {
   const desktop = useDesktop();
-  const maximized = useWindowMaximized(desktop);
-  const onPointerDown = useTitleBar(desktop);
+  const chrome = useWindowChrome(desktop);
+  const showTopResizeStrip = Boolean(desktop && desktop.platform !== "darwin" && !chrome.maximized && !chrome.fullScreen);
   return <TxTooltipProvider>
-    <header className="talyx-topbar" data-place="home" onPointerDown={onPointerDown}>
-      {desktop && !maximized && <WindowEdges desktop={desktop} />}
+    <header className="talyx-topbar" data-place="home" data-desktop={desktop?.platform} style={topBarInsetStyle(chrome.insetLeftPx)}>
+      {showTopResizeStrip && <span className="talyx-window-top-resize" aria-hidden="true" />}
       <div className="talyx-brand">
         <ShellLogo attention={attention} places={false} onHome={() => onNavigate("home")} onCommunity={() => onNavigate("community")} onFault={onFault} />
         <span className="talyx-wordmark" title="TALYX-Fork · TalyxTerminal 非官方衍生版">TALYX-Fork</span>
@@ -548,7 +527,7 @@ export function ShellHomeBar({ onNavigateBack, active, attention, settingsAlert,
             aria-pressed={active === target} aria-current={active === target ? "page" : undefined} onClick={() => onNavigate(target)}>{label}</button>)}
         <button type="button" disabled>{t("News")}</button>
       </nav>
-      <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={maximized} />
+      <BarEnd settingsAlert={settingsAlert} desktop={desktop} maximized={chrome.maximized} />
     </header>
   </TxTooltipProvider>;
 }

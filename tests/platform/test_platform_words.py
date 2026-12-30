@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 # Platform code: what every module stands on, generated files included (they come from platform declarations).
-PLATFORM = ["kernel", "host", "sdk", "web/src/kernel", "web/src/runtime", "web/src/api", "web/src/shell",
+PLATFORM = ["desktop/src", "kernel", "host", "sdk", "web/src/kernel", "web/src/runtime", "web/src/api", "web/src/shell",
             "web/src/design", "contracts", "scripts/contracts", "scripts/checks"]
 # The shared vocabulary is where instruments, bars, venues and prices are defined for every module: business words,
 # venue names and the module names that are also finance words (market, trade, chart) are its subject; the other
@@ -48,23 +48,36 @@ SENSES = {
                         r"(?-i:\b(from|in|of|and|or|to|by|with|like|than|the) Chart\b)|"
                         r"(?-i:\bChart('s|\s*[:·×]|\s+(and|or|module|panel|tab|window)\b))", re.IGNORECASE),
 }
-# Everyday technical forms of words that are caught everywhere else: an HTTP user agent, JavaScript's well-known symbols.
-TECHNICAL = re.compile(r"\buser[-_]agent|\bSymbol\.(iterator|asyncIterator|for|dispose|asyncDispose)\b", re.IGNORECASE)
+# Everyday technical forms of words that are caught everywhere else: an HTTP/DOM user agent, JavaScript's well-known symbols.
+TECHNICAL = re.compile(
+    r"\buser[-_]agent|\buserAgent(?:Data)?\b|\bSymbol\.(iterator|asyncIterator|for|dispose|asyncDispose)\b",
+    re.IGNORECASE,
+)
 # Names third-party libraries chose, which the platform's code cannot rename: Dockview's dndStrategy, the Instrument Sans
-# typeface. Matched exactly as written, so the word itself is still caught anywhere else.
-LIBRARY = re.compile(r"\bdndStrategy\b|\bInstrument Sans\b")
+# typeface, and the existing public documentation URL docs/developer-guide.md. Matched exactly as written, so the word
+# itself is still caught anywhere else.
+LIBRARY = re.compile(
+    r"\bdndStrategy\b|\bInstrument Sans\b"
+    r"|https://github\.com/TalyxTerminal/TalyxTerminal/blob/main/docs/developer-guide\.md"
+)
 FINANCE = {"market", "trade", "chart"}
 TOKEN = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 
 
 def files(roots: list[str]) -> list[Path]:
-    listed = subprocess.run(["git", "ls-files", *roots], cwd=ROOT, capture_output=True, text=True).stdout
+    listed = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", *roots],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    ).stdout
     # Lock files and generated ratchet baselines are data snapshots, not platform code.
     return [ROOT / line for line in listed.splitlines()
             if line.endswith(SUFFIXES)
             and ".test." not in line
             and not line.endswith("package-lock.json")
-            and line != "scripts/checks/ratchet_baseline.json"]
+            and line != "scripts/checks/ratchet_baseline.json"
+            and (ROOT / line).is_file()]
 
 
 def tokens(line: str) -> set[str]:
@@ -139,15 +152,21 @@ def test_the_trade_and_module_senses_are_caught():
 def test_every_other_word_is_caught_wherever_it_is():
     named = {"market": ["setMarketColors(value)", 'data-market-colors="green-up"', "Let's follow the market."],
              "trade": ["A trade", "trade.read_orders"], "agent": ["(agent-2 §1.14)", "AgentDemo"],
-             "quant": ["Quant alone 14 MB"], "okx": ["OKX perpetual swaps"], "binanceusdm": ["binanceusdm"],
+             "quant": ["Quant alone 14 MB"], "developer": ["Module developer guide", "docs/developer-guide.md"],
+             "okx": ["OKX perpetual swaps"], "binanceusdm": ["binanceusdm"],
              "backtest": [".cm-backtest dl { margin: 0; }"], "strategy": ["strategy/carry.py"],
              "symbol": ["(a symbol, a timeframe menu)"], "trading": ["TradingView-style"], "candle": ["useCandles(96, 33)"]}
     missed = {word: [line for line in lines if word not in caught(line, ALL)] for word, lines in named.items()}
     assert missed == {word: [] for word in named}
     # Only the exact technical and library forms are let through.
-    let_through = ["user-agent", "Symbol.iterator", 'dndStrategy="pointer"', "font-family: Instrument Sans, sans-serif"]
+    let_through = [
+        "user-agent", "navigator.userAgent", "nav.userAgentData", "Symbol.iterator",
+        'dndStrategy="pointer"', "font-family: Instrument Sans, sans-serif",
+        'COMMUNITY_DEV_GUIDE_URL = "https://github.com/TalyxTerminal/TalyxTerminal/blob/main/docs/developer-guide.md"',
+    ]
     assert [line for line in let_through if caught(line, ALL)] == []
     assert caught("dndStrategyName", ALL) == {"strategy"} and caught("an instrument", ALL) == {"instrument"}
+    assert caught("developer", ALL) == {"developer"}
 
 
 def test_kernel_does_not_import_host():

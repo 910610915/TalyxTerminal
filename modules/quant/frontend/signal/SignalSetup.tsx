@@ -1,6 +1,10 @@
 import { PropertySelect } from "../shared/PropertyField";
 import { CodeSetting } from "../shared/CodeSetting";
 import { FundamentalsControls, isEquityUniverse } from "../shared/FundamentalsControls";
+import { signalUniverseFlags, type SignalUniverseFlags } from "../shared/universeMarkets";
+
+export { signalUniverseFlags, type SignalUniverseFlags };
+import { DerivedSeriesPicker } from "../data/DerivedSeriesPicker";
 /* Tailored left Setup column for Signal Research's 4 modes:
    - Formula: evaluation & preprocessing + universe filters
    - Multi-factor: immutable snapshot library upstream factor picker (refs + one-click version switch),
@@ -10,10 +14,11 @@ import { FundamentalsControls, isEquityUniverse } from "../shared/FundamentalsCo
    - Code: declared q.param parameters, libraryInputs, Open common code, on-demand Check code lookahead. */
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { TxButton, TxCheckbox, TxIcon, TxIconButton, TxPopover, TxSkeleton } from "@talyx/sdk";
+import { TxButton, TxCheckbox, TxIcon, TxIconButton, TxPopover, TxSkeleton, type ModuleContext } from "@talyx/sdk";
 import { TxParamGroup, TxParamLayer, TxParamRow, TxParams, TxParamValue } from "../ui";
 import { NumberBox } from "../shared/SettingRows";
-import type { DataSettings, ObjectRef, Parameter, ParameterError, ParamValue } from "../objects";
+import { isOptionalPackageId, type OptionalPackageId, type OptionalPackagesMap } from "../optionalPackages";
+import { symbolEntryId, type DataSettings, type ObjectRef, type Parameter, type ParameterError, type ParamValue } from "../objects";
 import type {
   MultiFactorInput,
   SignalInputsPreflight,
@@ -80,6 +85,7 @@ export const FEATURE_SETS: { value: string; label: string }[] = [
 ];
 
 export interface SignalSetupProps {
+  ctx?: ModuleContext;
   mode: SignalMode;
   data?: DataSettings;
   options: SignalOptions | null;
@@ -94,6 +100,8 @@ export interface SignalSetupProps {
   preflight: SignalInputsPreflight | null;
   preflightBusy: boolean;
   checkingLookahead: boolean;
+  optionalPackages?: OptionalPackagesMap | null;
+  onInstallOptionalPackage?(pkgId: OptionalPackageId): void;
   onDataChange?(patch: Partial<DataSettings>): void;
   onParamsChange(patch: Record<string, unknown>): void;
   onRunChange(patch: Record<string, unknown>): void;
@@ -110,6 +118,7 @@ export interface SignalSetupProps {
 }
 
 export function SignalSetup({
+  ctx,
   mode,
   data,
   options,
@@ -124,6 +133,8 @@ export function SignalSetup({
   preflight,
   preflightBusy,
   checkingLookahead,
+  optionalPackages,
+  onInstallOptionalPackage,
   onDataChange,
   onParamsChange,
   onRunChange,
@@ -153,9 +164,18 @@ export function SignalSetup({
   const groups = Number(runCfg.groups);
   const costBps = Number(runCfg.costBps);
   const borrowPct = Number(runCfg.borrowPct);
+  const portfolioMode = String(runCfg.portfolioMode ?? "auto");
+  const includeFunding = runCfg.includeFunding !== false;
+  const includeStampDuty = runCfg.includeStampDuty !== false;
+  const enforcePriceLimits = runCfg.enforcePriceLimits !== false;
+  const excludeSt = filters.excludeSt !== false;
+  const resolvedMarkets = options?.markets;
+  const universeFlags = signalUniverseFlags(data, resolvedMarkets);
+  const showShortBorrow = portfolioMode !== "long_only" && !universeFlags.isPurePerp;
   const extremes = String(runCfg.extremes);
   const scale = String(runCfg.scale);
-  const neutralize = String(runCfg.neutralize);
+  const neutralize = String(runCfg.neutralize ?? "none");
+  const showNeutralize = universeFlags.hasEquity || neutralize !== "none";
 
   const updateFilter = (patch: Record<string, unknown>) => {
     onRunChange({ filters: { ...filters, ...patch } });
@@ -175,6 +195,14 @@ export function SignalSetup({
   // Tabular ML settings
   const featureSet = String(params.featureSet);
   const algorithm = String(params.algorithm);
+  const selectedOptPkg = isOptionalPackageId(algorithm) ? optionalPackages?.[algorithm] ?? null : null;
+  const formatAlgorithmOption = (algo: string): string => {
+    const label = ALGO_LABELS[algo] ?? algo;
+    const opt = isOptionalPackageId(algo) ? optionalPackages?.[algo] : undefined;
+    if (opt?.status === "not_installed") return t("{name} (not installed)", { name: label });
+    if (opt?.status === "installing") return t("{name} (installing…)", { name: label });
+    return label;
+  };
   const trainBars = Number(params.trainBars);
   const valBars = Number(params.valBars);
   const testBars = Number(params.testBars);
@@ -228,14 +256,22 @@ export function SignalSetup({
 
   const activeLibraryEntries = Object.entries(libraryInputs).filter(([, vid]) => Boolean(vid));
 
-  const evalSummary = `${returnClock === "next_open_to_next_open" ? t("Next open") : t("Close")} · ${t("{bars} bars", { bars: holding })} · Q${groups}`;
+  const portfolioModeLabel = portfolioMode === "long_only" ? t("Long only") : portfolioMode === "long_short" ? t("Long / Short") : t("Auto");
+  const evalSummary = `${portfolioModeLabel} · ${returnClock === "next_open_to_next_open" ? t("Next open") : t("Close")} · ${t("{bars} bars", { bars: holding })} · Q${groups}`;
   const extremesLabel = extremes === "mad3" ? t("MAD × 3") : extremes === "pct1" ? t("1% / 99% winsorize") : "";
   const scaleLabel = scale === "zscore" ? t("Z-score") : scale === "rank" ? t("Rank [0, 1]") : "";
   const neutralizeLabel = neutralize === "industry" ? t("Industry") : neutralize === "size" ? t("Size") : neutralize === "industry+size" ? t("Industry + Size") : "";
   const prepSummary = [extremesLabel, scaleLabel, neutralizeLabel].filter(Boolean).join(", ") || t("raw");
   const weightingLabel = weighting === "equal" ? t("Equal") : weighting === "rolling_ic" ? t("Rolling IC") : weighting === "rolling_icir" ? t("Rolling ICIR") : weighting;
   const featureSetLabel = FEATURE_SETS.find(item => item.value === featureSet)?.label ?? featureSet;
-  const filterSummary = `${filters.halted !== false ? t("exclude halted") : t("include halted")}, ${Number(filters.newListingDays)}d, ${Math.round(Number(filters.illiquidPercentile) * 100)}%`;
+  const filterSummary = [
+    filters.halted !== false ? t("exclude halted") : t("include halted"),
+    ...(universeFlags.hasCn ? [excludeSt ? t("exclude ST") : t("include ST")] : []),
+    `${Number(filters.newListingDays)}d`,
+    `${Math.round(Number(filters.illiquidPercentile) * 100)}%`,
+  ].join(", ");
+  const derivedList = Array.isArray(data?.derivedSeries) ? data.derivedSeries : [];
+  const singleInstrumentId = data?.symbols?.length === 1 ? symbolEntryId(data.symbols[0]) : null;
 
   return <TxParams
     footer={
@@ -444,14 +480,37 @@ export function SignalSetup({
           <TxParamRow label={t("Algorithm")}>
             <PropertySelect
               aria-label={t("Algorithm")}
+              className="sg-algo-select"
+              title={formatAlgorithmOption(algorithm)}
               value={algorithm}
               onChange={event => onParamsChange({ algorithm: event.target.value })}
             >
               {(options.algorithms).map(algo => (
-                <option key={algo} value={algo}>{ALGO_LABELS[algo] ?? algo}</option>
+                <option key={algo} value={algo}>{formatAlgorithmOption(algo)}</option>
               ))}
             </PropertySelect>
           </TxParamRow>
+          {selectedOptPkg && (selectedOptPkg.status === "not_installed" || selectedOptPkg.status === "installing") && (
+            <div className="sg-opt-pkg-note" role="status">
+              <span className="sg-opt-pkg-status">
+                {selectedOptPkg.status === "installing" && <span className="qx-spin" />}
+                <span>
+                  {selectedOptPkg.status === "installing"
+                    ? t("Installing {name}…", { name: selectedOptPkg.displayName })
+                    : t("Optional package · ~{mb} MB download", { mb: selectedOptPkg.estimatedDownloadMb })}
+                </span>
+              </span>
+              {selectedOptPkg.status === "not_installed" && onInstallOptionalPackage && (
+                <TxButton
+                  size="sm"
+                  variant="quiet"
+                  onClick={() => onInstallOptionalPackage(selectedOptPkg.id)}
+                >
+                  {t("Install")}
+                </TxButton>
+              )}
+            </div>
+          )}
           <TxParamRow label={t("Feature set")} hint={t("Alpha158 is fixed at 157 columns without VWAP0")}>
             <PropertySelect
               aria-label={t("Feature set")}
@@ -579,7 +638,18 @@ export function SignalSetup({
               </div>}
               {preflight.notice && <p className="fx-t3 sg-preflight-note">{preflight.notice}</p>}
               {preflight.issues.map((iss, idx) => (
-                <p key={idx} className="fx-attn sg-preflight-note" role="alert">{iss.message}</p>
+                <div key={idx} className="sg-preflight-issue" role="alert">
+                  <p className="fx-attn sg-preflight-note">{iss.message}</p>
+                  {iss.code === "optional_package_missing" && isOptionalPackageId(iss.package) && onInstallOptionalPackage && (
+                    <TxButton
+                      size="sm"
+                      variant="quiet"
+                      onClick={() => onInstallOptionalPackage(iss.package as OptionalPackageId)}
+                    >
+                      {t("Install")}
+                    </TxButton>
+                  )}
+                </div>
               ))}
             </div>
           )}
@@ -714,6 +784,17 @@ export function SignalSetup({
     <TxParamLayer title={t("Evaluation")} source={t("signal")} />
 
     <TxParamGroup title={t("Return clock & portfolio")} summary={evalSummary} defaultOpen={mode !== "tabular_ml"}>
+      <TxParamRow label={t("Portfolio mode")} hint={t("Auto uses long-only for CN A-shares and crypto spot, and long/short for shortable markets")}>
+        <PropertySelect
+          aria-label={t("Portfolio mode")}
+          value={portfolioMode}
+          onChange={event => onRunChange({ portfolioMode: event.target.value })}
+        >
+          <option value="auto">{t("Auto")}</option>
+          <option value="long_short">{t("Long / Short")}</option>
+          <option value="long_only">{t("Long only")}</option>
+        </PropertySelect>
+      </TxParamRow>
       <TxParamRow label={t("Return clock")} hint={t("Explicit forward-return clock shared across all 4 modes")}>
         <PropertySelect
           aria-label={t("Return clock")}
@@ -766,16 +847,45 @@ export function SignalSetup({
           onValue={v => { if (v !== null) onRunChange({ costBps: v }); }}
         />
       </TxParamRow>
-      <TxParamRow label={t("Short borrow")}>
-        <NumberBox
-          label={t("Short borrow")}
-          value={borrowPct}
-          unit="%"
-          min={0}
-          max={100}
-          onValue={v => { if (v !== null) onRunChange({ borrowPct: v }); }}
-        />
-      </TxParamRow>
+      {showShortBorrow && (
+        <TxParamRow label={t("Short borrow")}>
+          <NumberBox
+            label={t("Short borrow")}
+            value={borrowPct}
+            unit="%"
+            min={0}
+            max={100}
+            onValue={v => { if (v !== null) onRunChange({ borrowPct: v }); }}
+          />
+        </TxParamRow>
+      )}
+      {universeFlags.hasPerp && (
+        <div className="fx-chk">
+          <TxCheckbox
+            label={t("Funding rate settlement")}
+            checked={includeFunding}
+            onCheckedChange={checked => onRunChange({ includeFunding: checked })}
+          />
+        </div>
+      )}
+      {universeFlags.hasStampDutyMarket && (
+        <div className="fx-chk">
+          <TxCheckbox
+            label={t("Exchange stamp duty")}
+            checked={includeStampDuty}
+            onCheckedChange={checked => onRunChange({ includeStampDuty: checked })}
+          />
+        </div>
+      )}
+      {universeFlags.hasPriceLimitMarket && (
+        <div className="fx-chk">
+          <TxCheckbox
+            label={t("Price limit locks")}
+            checked={enforcePriceLimits}
+            onCheckedChange={checked => onRunChange({ enforcePriceLimits: checked })}
+          />
+        </div>
+      )}
     </TxParamGroup>
 
     <TxParamGroup title={t("Preprocessing")} summary={prepSummary} defaultOpen={false}>
@@ -801,18 +911,26 @@ export function SignalSetup({
           <option value="none">{t("None")}</option>
         </PropertySelect>
       </TxParamRow>
-      <TxParamRow label={t("Neutralize")}>
-        <PropertySelect
-          aria-label={t("Neutralize")}
-          value={neutralize}
-          onChange={event => onRunChange({ neutralize: event.target.value })}
-        >
-          <option value="none">{t("None")}</option>
-          <option value="industry">{t("Industry")}</option>
-          <option value="size">{t("Size")}</option>
-          <option value="industry+size">{t("Industry + Size")}</option>
-        </PropertySelect>
-      </TxParamRow>
+      {showNeutralize && (
+        <TxParamRow label={t("Neutralize")}>
+          <PropertySelect
+            aria-label={t("Neutralize")}
+            value={neutralize}
+            onChange={event => onRunChange({ neutralize: event.target.value })}
+          >
+            <option value="none">{t("None")}</option>
+            {(universeFlags.hasEquity || neutralize === "industry") && (
+              <option value="industry" disabled={!universeFlags.hasEquity}>{t("Industry")}</option>
+            )}
+            {(universeFlags.hasEquity || neutralize === "size") && (
+              <option value="size" disabled={!universeFlags.hasEquity}>{t("Size")}</option>
+            )}
+            {(universeFlags.hasEquity || neutralize === "industry+size") && (
+              <option value="industry+size" disabled={!universeFlags.hasEquity}>{t("Industry + Size")}</option>
+            )}
+          </PropertySelect>
+        </TxParamRow>
+      )}
     </TxParamGroup>
 
     <TxParamGroup title={t("Universe filters")} summary={filterSummary} defaultOpen={false}>
@@ -823,6 +941,15 @@ export function SignalSetup({
           onCheckedChange={checked => updateFilter({ halted: checked })}
         />
       </div>
+      {universeFlags.hasCn && (
+        <div className="fx-chk">
+          <TxCheckbox
+            label={t("Exclude ST / *ST stocks")}
+            checked={excludeSt}
+            onCheckedChange={checked => updateFilter({ excludeSt: checked })}
+          />
+        </div>
+      )}
       <TxParamRow label={t("Min listing age")}>
         <NumberBox
           label={t("Min listing age")}
@@ -847,9 +974,25 @@ export function SignalSetup({
       <TxParamRow label={t("Min cross-section")}>
         <TxParamValue>{t("{count} names", { count: options?.minNames ?? 3 })}</TxParamValue>
       </TxParamRow>
-      {data && onDataChange && isEquityUniverse(data) && (
-        <FundamentalsControls data={data} onDataChange={onDataChange} />
+      {data && onDataChange && isEquityUniverse(data, resolvedMarkets) && (
+        <FundamentalsControls data={data} onDataChange={onDataChange} markets={resolvedMarkets} />
       )}
     </TxParamGroup>
+
+    {ctx && data && onDataChange && (
+      <TxParamGroup
+        title={t("Derived series")}
+        summary={derivedList.length ? t("{count} selected", { count: derivedList.length }) : t("none")}
+        defaultOpen={derivedList.length > 0}
+      >
+        <DerivedSeriesPicker
+          ctx={ctx}
+          instrumentId={singleInstrumentId}
+          selected={derivedList}
+          busy={false}
+          onChange={nextList => onDataChange({ derivedSeries: nextList.length ? nextList : null })}
+        />
+      </TxParamGroup>
+    )}
   </TxParams>;
 }

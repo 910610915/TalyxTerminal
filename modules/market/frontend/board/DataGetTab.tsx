@@ -57,6 +57,8 @@ export function DataGetTab({
   sources,
   jobs,
   active = true,
+  initialMode,
+  onModeChange,
   initialDownloadSymbol,
   onConsumeInitialDownloadSymbol,
   onViewLibrary,
@@ -67,6 +69,8 @@ export function DataGetTab({
   sources: LiveSourceRow[];
   jobs: JobRow[];
   active?: boolean;
+  initialMode?: GetMode;
+  onModeChange?: (mode: GetMode) => void;
   initialDownloadSymbol?: InitialDownloadSymbol | null;
   onConsumeInitialDownloadSymbol?: () => void;
   onViewLibrary: () => void;
@@ -74,7 +78,10 @@ export function DataGetTab({
   groupExtensions?: DataGetGroupExtensions;
 }) {
   const ctx = useContext(ModuleContextProvider)!;
-  const [mode, setMode] = useState<GetMode>("history");
+  const [mode, setMode] = useState<GetMode>(initialMode ?? "history");
+  useEffect(() => {
+    if (initialMode) setMode(initialMode);
+  }, [initialMode]);
   const [targetTab, setTargetTab] = useState<TargetTab>("lists");
   const [lists, setLists] = useState<GetListsPayload | null>(null);
   const [listsLoading, setListsLoading] = useState(true);
@@ -266,6 +273,7 @@ export function DataGetTab({
   useEffect(() => {
     if (!initialDownloadSymbol) return;
     setMode("history");
+    onModeChange?.("history");
     setTargetTab("symbols");
     setPickedSymbols(prev => (
       prev.some(s => s.instrumentId === initialDownloadSymbol.instrumentId)
@@ -389,7 +397,7 @@ export function DataGetTab({
   return (
     <div className="mkb-dp-get-shell">
       <div className="mkb-dp-modebar">
-        <TxSegmented size="sm" value={mode} onChange={next => { setMode(next); setProblem(null); }} label={t("Mode")} options={[
+        <TxSegmented size="sm" value={mode} onChange={next => { setMode(next); onModeChange?.(next); setProblem(null); }} label={t("Mode")} options={[
           { value: "history" as const, label: t("Download history") },
           { value: "record" as const, label: t("Live recording") },
         ]} />
@@ -482,7 +490,7 @@ export function DataGetTab({
           </section>
         </div>
       ) : (
-        <LiveRecordingTab lists={lists} recordings={recordings} disk={disk} onRefresh={onRefresh} />
+        <LiveRecordingTab lists={lists} recordings={recordings} sources={sources} disk={disk} onRefresh={onRefresh} />
       )}
 
       {download.fetchConfirmProps && (

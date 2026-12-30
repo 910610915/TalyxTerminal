@@ -249,13 +249,43 @@ export interface ProblemRemedy {
 }
 export interface MarketProblem { program?: string | null; code: string; message: string; sourceId?: string | null; status?: number | null; retryAt?: string | null; remedy?: ProblemRemedy | null }
 
+export interface RealizedLiquidationRow {
+  priceLow: number;
+  priceHigh: number;
+  priceMid: number;
+  longUsd: number;
+  shortUsd: number;
+}
+
+export interface RealizedLiquidationColors {
+  long?: string | null;
+  short?: string | null;
+}
+
+export interface HeatmapGridLevel {
+  price: number;
+  longQty: number;
+  shortQty: number;
+}
+
+export interface HeatmapGridColumn {
+  time: number;
+  levels: HeatmapGridLevel[];
+}
+
+export interface HeatmapGridData {
+  colorMode: "bipolar" | "intensity";
+  priceStep: number;
+  columns: HeatmapGridColumn[];
+}
+
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
-  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; liveOnly?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
+  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; replayStep?: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; liveOnly?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }
-  | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; barIndexOffset?: number; behindChart?: boolean; noScale?: boolean }
+  | { type: "indicator"; instanceId: string; op: "replace" | "append" | "update" | "splice"; replay: boolean; start?: number; meta?: PineMeta[]; time: number[]; values: Record<string, (number | null)[]>; colors: Record<string, unknown[]>; drawings?: PineDrawingSet & { t?: string }; drawingChanges?: PineDrawingChanges; barIndexOffset?: number; behindChart?: boolean; noScale?: boolean; statusText?: string | null; statusDetail?: string | null; remedy?: ProblemRemedy | null; profileRows?: RealizedLiquidationRow[] | null; profileDock?: "left" | "right"; profileColors?: RealizedLiquidationColors | null; heatmapGrid?: HeatmapGridData | null }
   | { type: "indicator_error"; instanceId: string; code: string; message: string; line?: number }
   | { type: "comparison"; comparisonId: string; op: "replace" | "append" | "update"; time: number[]; value: (number | null)[]; priceFormat?: PriceFormat }
   | { type: "replay"; active: boolean; at: number | null; end: boolean }

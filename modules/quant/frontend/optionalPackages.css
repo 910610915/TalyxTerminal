@@ -1,0 +1,60 @@
+/* Layout styles for Quant Optional ML packages (Settings page + Signal install dialog).
+   Uses --tx-* tokens only; zero color literals, zero custom scrollbars, zero non-layout overrides on .tx-* classes. */
+
+.qx-opt-ver {
+  font-family: var(--tx-font-mono);
+  font-size: var(--tx-size-xs);
+  font-weight: 400;
+  color: var(--tx-text-3);
+  margin-left: var(--tx-space-1-half);
+}
+
+.qx-opt-progress {
+  padding: 0 var(--tx-space-4) var(--tx-space-3);
+}
+
+.qx-opt-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--tx-space-2);
+}
+
+.qx-opt-dialog-body p {
+  margin: 0;
+  font-size: var(--tx-size-sm);
+  color: var(--tx-text-2);
+}
+
+.qx-opt-dialog-meta {
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.sg-algo-select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sg-opt-pkg-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+  padding: var(--tx-space-1) var(--tx-space-3);
+  font-size: var(--tx-size-xs);
+  color: var(--tx-text-3);
+}
+
+.sg-opt-pkg-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tx-space-1-half);
+  min-width: 0;
+}
+
+.sg-preflight-issue {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--tx-space-2);
+}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 
 import numpy as np
 import pandas as pd
@@ -141,7 +142,29 @@ def test_observation_calendar_and_expiry():
     assert np.isnan(panel.styles()["Volatility"]).all()
 
 
-@pytest.mark.parametrize("model", ["linear", "ridge", "lasso", "catboost", "xgboost", "lightgbm"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "linear",
+        "ridge",
+        "lasso",
+        "lightgbm",
+        pytest.param(
+            "catboost",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("catboost") is None,
+                reason="optional ml-extra 'catboost' not installed",
+            ),
+        ),
+        pytest.param(
+            "xgboost",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("xgboost") is None,
+                reason="optional ml-extra 'xgboost' not installed",
+            ),
+        ),
+    ],
+)
 def test_six_models_rolling_labels_and_source_windows(model):
     panel = SignalPanel.from_bars(*_make_bars_and_info(n_days=43))
     labels = panel.forward_returns(holding=4, delay=1)

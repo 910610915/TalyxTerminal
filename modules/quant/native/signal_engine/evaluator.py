@@ -19,7 +19,7 @@ import pandas as pd
 from .. import metrics as M
 from .. import styles as S
 from ..i18n import t
-from .panel import SignalPanel
+from .panel import SignalPanel, normalize_return_clock
 from .portfolios import diagnostics, groups_for, simulate
 
 MIN_NAMES = 3
@@ -53,6 +53,35 @@ def _format_bar_dates(panel: SignalPanel) -> list[str]:
     return [ts.strftime("%Y-%m-%d") for ts in panel.dates]
 
 
+def _equal_weight_benchmark(panel: SignalPanel, return_clock: str, active_mask: np.ndarray) -> np.ndarray:
+    """Bar-by-bar equal-weight return across eligible/member instruments aligned to active portfolio bars."""
+    close, opened, cash, held = panel.economic_prices()
+    at_open = normalize_return_clock(return_clock) == "next_open_to_next_open"
+    px = opened if at_open else held
+    t_len = len(panel.labels)
+    out = np.full(t_len, np.nan, dtype=np.float64)
+    if t_len == 0:
+        return out
+    if active_mask[0]:
+        out[0] = 0.0
+    if t_len < 2:
+        return out
+    with np.errstate(divide="ignore", invalid="ignore"):
+        step_ret = (px[1:] + cash[1:] - cash[:-1]) / px[:-1] - 1.0
+    elig_mask = panel.eligible[:-1] if panel.eligible is not None else panel.member[:-1]
+    valid_names = elig_mask & np.isfinite(px[:-1]) & (px[:-1] > 0.0) & np.isfinite(step_ret)
+    row_has_elig = valid_names.any(axis=1)
+    if not row_has_elig.all():
+        fallback = panel.member[:-1] & np.isfinite(px[:-1]) & (px[:-1] > 0.0) & np.isfinite(step_ret)
+        valid_names = np.where(row_has_elig[:, None], valid_names, fallback)
+    counts = valid_names.sum(axis=1)
+    sums = np.where(valid_names, step_ret, 0.0).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bar_ew = np.where(counts > 0, sums / counts, np.nan)
+    out[1:] = np.where(active_mask[1:], bar_ew, np.nan)
+    return out
+
+
 def evaluate_signal(
     panel: SignalPanel,
     signal: np.ndarray,
@@ -64,6 +93,10 @@ def evaluate_signal(
     n_groups: int = 5,
     cost_bps: float = M.DEFAULT_TRADE_BPS,
     borrow_pct: float = M.DEFAULT_BORROW_PCT,
+    portfolio_mode: str = "auto",
+    include_funding: bool = True,
+    include_stamp_duty: bool = True,
+    enforce_price_limits: bool = True,
     generator_extra: dict[str, Any] | None = None,
     settings_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -106,34 +139,112 @@ def evaluate_signal(
     ic_finite = daily_ic[np.isfinite(daily_ic)]
     ic_std = float(ic_finite.std(ddof=1)) if len(ic_finite) >= 2 else None
     icir = _clean_float(mean_ic / ic_std) if (mean_ic is not None and ic_std and ic_std > 0.0) else None
-    nw_t = M.newey_west_t(daily_ic, max(int(holding) - 1, 0))
+    nw_t = M.newey_west_t(daily_ic, M.newey_west_lags(valid_ic_days, holding))
     ic_pos_rate = float((ic_finite > 0.0).mean()) if len(ic_finite) else None
 
-    # ---- Quantile portfolios & long-short ----
+    # ---- Quantile portfolios, long-short & pure long-only ----
+    req_mode = str(portfolio_mode or "auto").strip().lower()
+    if req_mode not in ("auto", "long_short", "long_only"):
+        raise ValueError(f"Unsupported portfolio_mode: {portfolio_mode!r}")
+    short_restricted = panel.is_short_restricted_market()
+    effective_mode = ("long_only" if short_restricted else "long_short") if req_mode == "auto" else req_mode
+
     groups = groups_for(sig, n_groups)
     diagnostic = diagnostics(panel, groups, fwd, n_groups)
-    port = simulate(panel, groups, count=n_groups, holding=holding, delay=delay,
-                    return_clock=return_clock, cost_bps=cost_bps, borrow_pct=borrow_pct)
+    port = simulate(
+        panel,
+        groups,
+        count=n_groups,
+        holding=holding,
+        delay=delay,
+        return_clock=return_clock,
+        cost_bps=cost_bps,
+        borrow_pct=borrow_pct,
+        include_funding=include_funding,
+        include_stamp_duty=include_stamp_duty,
+        enforce_price_limits=enforce_price_limits,
+        portfolio_mode=effective_mode,
+    )
     ls_gross = port["longShortGross"]
     ls_net = port["longShortNet"]
-    daily_to = port["dailyTurnover"]
+    top_gross = port["topGroupGross"]
+    top_net = port["topGroupNet"]
     if not both.any():
-        ls_gross[:] = ls_net[:] = daily_to[:] = np.nan
+        ls_gross[:] = ls_net[:] = top_gross[:] = top_net[:] = np.nan
+        port["dailyTurnover"][:] = port["topGroupTurnover"][:] = np.nan
+        port["tradingCost"][:] = port["borrowCost"][:] = port["fundingCost"][:] = port["stampDutyCost"][:] = np.nan
+        port["topGroupTradingCost"][:] = port["topGroupFundingCost"][:] = port["topGroupStampDutyCost"][:] = np.nan
         port["groupReturns"][:] = np.nan
-    ls_gross_ann = M.annual_mean(_daily(ls_gross, panel), annual)
-    ls_net_ann = M.annual_mean(_daily(ls_net, panel), annual)
-    ls_sharpe = M.sharpe(_daily(ls_net, panel), annual)
+
+    is_long_only = effective_mode == "long_only"
+    daily_to = port["topGroupTurnover"] if is_long_only else port["dailyTurnover"]
+    active_trading_cost = port["topGroupTradingCost"] if is_long_only else port["tradingCost"]
+    active_borrow_cost = np.where(np.isfinite(top_net), 0.0, np.nan) if is_long_only else port["borrowCost"]
+    active_funding_cost = port["topGroupFundingCost"] if is_long_only else port["fundingCost"]
+    active_stamp_cost = port["topGroupStampDutyCost"] if is_long_only else port["stampDutyCost"]
+
+    ew_bench = _equal_weight_benchmark(panel, return_clock, np.isfinite(top_net))
+    excess_ret = np.where(np.isfinite(top_net) & np.isfinite(ew_bench), top_net - ew_bench, np.nan)
+
+    ls_gross_daily = _daily(ls_gross, panel)
+    ls_net_daily = _daily(ls_net, panel)
+    top_gross_daily = _daily(top_gross, panel)
+    top_net_daily = _daily(top_net, panel)
+    ew_bench_daily = _daily(ew_bench, panel)
+    excess_daily = _daily(excess_ret, panel)
+
+    active_daily_ret = top_net_daily if is_long_only else ls_net_daily
+    return_days = int(np.isfinite(active_daily_ret).sum())
+    short_sample = bool(return_days < M.RUN_MINIMUM)
+
+    ls_gross_ann = M.cagr(ls_gross_daily, annual)
+    ls_net_ann = M.cagr(ls_net_daily, annual)
+    ls_sharpe = M.sharpe(ls_net_daily, annual)
     ls_mdd = M.max_drawdown(ls_net) if np.isfinite(ls_net).any() else None
+
+    top_gross_ann = M.cagr(top_gross_daily, annual)
+    top_net_ann = M.cagr(top_net_daily, annual)
+    top_sharpe = M.sharpe(top_net_daily, annual)
+    top_mdd = M.max_drawdown(top_net) if np.isfinite(top_net).any() else None
+    ew_bench_ann = M.cagr(ew_bench_daily, annual)
+    excess_ann = M.cagr(excess_daily, annual)
+    info_ratio = M.sharpe(excess_daily, annual)
+
+    trading_cost_ann = M.annual_mean(_daily(active_trading_cost, panel, compound=False), annual)
+    borrow_cost_ann = M.annual_mean(_daily(active_borrow_cost, panel, compound=False), annual)
+    funding_cost_ann = M.annual_mean(_daily(active_funding_cost, panel, compound=False), annual)
+    stamp_duty_cost_ann = M.annual_mean(_daily(active_stamp_cost, panel, compound=False), annual)
+
     mean_turnover = M.mean(_daily(daily_to, panel, compound=False))
     ann_turnover = _clean_float(mean_turnover * annual) if mean_turnover is not None else None
-    be_bps = M.break_even_bps(ls_gross - port["borrowCost"], daily_to)
+    be_bps = (
+        M.break_even_bps(top_gross - port["topGroupFundingCost"] - port["topGroupStampDutyCost"], daily_to)
+        if is_long_only
+        else M.break_even_bps(ls_gross - port["borrowCost"] - port["fundingCost"] - port["stampDutyCost"], daily_to)
+    )
     group_cum = {f"G{g + 1}": _curve(port["groupReturns"][:, g]) for g in range(n_groups)}
     ls_gross_cum, ls_net_cum = _curve(ls_gross), _curve(ls_net)
+    top_net_cum, ew_bench_cum, excess_cum = _curve(top_net), _curve(ew_bench), _curve(excess_ret)
+
     trading_dates = pd.to_datetime(panel.trading_days, unit="D")
     years_rows = M.signal_years(trading_dates, daily_ic, ls_net, annual, holding)
     for row in years_rows:
-        yearly = np.where(trading_dates.year == row["year"], ls_net, np.nan)
-        row["longShortNet"] = M.annual_mean(_daily(yearly, panel), annual)
+        yr_mask = trading_dates.year == row["year"]
+        row["longShortNet"] = M.cagr(_daily(np.where(yr_mask, ls_net, np.nan), panel), annual)
+        row["topGroupNet"] = M.cagr(_daily(np.where(yr_mask, top_net, np.nan), panel), annual)
+        row["excessReturn"] = M.cagr(_daily(np.where(yr_mask, excess_ret, np.nan), panel), annual)
+
+    funding_mark_fallback_notice = (
+        t("Some funding rate settlements lacked historical mark prices and fell back to bar close prices.")
+        if port.get("fundingMarkFallback")
+        else None
+    )
+    derived_prem_count = sum(1 for v in (getattr(panel, "premium_provenance", None) or {}).values() if v == "derived_from_mark_index")
+    premium_derived_notice = (
+        t("Premium index for {count} instrument(s) was derived from (mark - index) / index.", count=derived_prem_count)
+        if derived_prem_count > 0
+        else None
+    )
 
     # IC decay across horizons 1..min(20, T-2)
     decay_horizons = [h for h in (1, 2, 3, 5, 10, 20) if h + delay < t_len]
@@ -208,7 +319,7 @@ def evaluate_signal(
                 })
         latest_cs.sort(key=lambda r: r["value"], reverse=True)
 
-    # Neutral unified summary (Rank IC, ICIR, Long-short net, Turnover)
+    # Neutral unified summary (Rank IC, ICIR, Long-short net / Top group net, Turnover)
     headline = {
         "rankIc": mean_ic,
         "icir": icir,
@@ -217,6 +328,20 @@ def evaluate_signal(
         "longShortGross": ls_gross_ann,
         "sharpe": ls_sharpe,
         "maxDrawdown": ls_mdd,
+        "effectivePortfolioMode": effective_mode,
+        "requestedPortfolioMode": req_mode,
+        "shortRestrictedMarket": short_restricted,
+        "topGroupNet": top_net_ann,
+        "topGroupGross": top_gross_ann,
+        "topGroupSharpe": top_sharpe,
+        "topGroupMaxDrawdown": top_mdd,
+        "equalWeightBenchmark": ew_bench_ann,
+        "excessReturn": excess_ann,
+        "informationRatio": info_ratio,
+        "tradingCost": trading_cost_ann,
+        "borrowCost": borrow_cost_ann,
+        "fundingCost": funding_cost_ann,
+        "stampDutyCost": stamp_duty_cost_ann,
         "neweyWestT": nw_t,
         "icPositiveRate": ic_pos_rate,
         "breakEvenBps": be_bps,
@@ -225,9 +350,31 @@ def evaluate_signal(
         "pairedPeriods": int(both.any(axis=1).sum()),
         "validIcDays": valid_ic_days,
         "constantPredictionDays": const_count,
+        "returnDays": return_days,
+        "shortSample": short_sample,
         "minNames": MIN_NAMES,
         "returnClock": return_clock,
     }
+
+    cost_breakdown = {
+        "tradingCost": trading_cost_ann,
+        "borrowCost": borrow_cost_ann,
+        "fundingCost": funding_cost_ann,
+        "stampDutyCost": stamp_duty_cost_ann,
+    }
+
+    resolved_markets = list(dict.fromkeys(
+        cap.market for cap in panel.instrument_capabilities() if cap is not None
+    ))
+    missing_rules = set(panel.missing_signal_rules(
+        exclude_st=False,
+        include_stamp_duty=include_stamp_duty,
+        enforce_price_limits=enforce_price_limits,
+        include_funding=include_funding,
+    ))
+    effective_funding = bool(include_funding and "funding" not in missing_rules)
+    effective_stamp_duty = bool(include_stamp_duty and "stamp_duty" not in missing_rules)
+    effective_price_limits = bool(enforce_price_limits and "price_limits" not in missing_rules)
 
     # Build exact 6 common tabs + 1 conditional tab
     tabs: dict[str, Any] = {
@@ -238,11 +385,32 @@ def evaluate_signal(
             "diagnostics": diagnostic,
             "longShortGross": ls_gross_cum,
             "longShortNet": ls_net_cum,
+            "topGroupNet": top_net_cum,
+            "equalWeightCurve": ew_bench_cum,
+            "excessCurve": excess_cum,
             "annual": years_rows,
             "longShortGrossAnnualized": ls_gross_ann,
             "longShortNetAnnualized": ls_net_ann,
             "sharpe": ls_sharpe,
             "maxDrawdown": ls_mdd,
+            "returnDays": return_days,
+            "shortSample": short_sample,
+            "effectivePortfolioMode": effective_mode,
+            "requestedPortfolioMode": req_mode,
+            "shortRestrictedMarket": short_restricted,
+            "topGroupNetAnnualized": top_net_ann,
+            "topGroupGrossAnnualized": top_gross_ann,
+            "topGroupSharpe": top_sharpe,
+            "topGroupMaxDrawdown": top_mdd,
+            "equalWeightBenchmarkAnnualized": ew_bench_ann,
+            "excessReturnAnnualized": excess_ann,
+            "informationRatio": info_ratio,
+            "costBreakdown": cost_breakdown,
+            "includeFunding": effective_funding,
+            "includeStampDuty": effective_stamp_duty,
+            "enforcePriceLimits": effective_price_limits,
+            **({"fundingMarkFallbackNotice": funding_mark_fallback_notice} if funding_mark_fallback_notice else {}),
+            **({"premiumDerivedNotice": premium_derived_notice} if premium_derived_notice else {}),
         },
         "ic": {
             "dates": dates_iso,
@@ -270,6 +438,14 @@ def evaluate_signal(
             "breakEvenBps": be_bps,
             "costBps": float(cost_bps),
             "borrowPct": float(borrow_pct),
+            "effectivePortfolioMode": effective_mode,
+            "tradingCost": trading_cost_ann,
+            "borrowCost": borrow_cost_ann,
+            "fundingCost": funding_cost_ann,
+            "stampDutyCost": stamp_duty_cost_ann,
+            "includeFunding": effective_funding,
+            "includeStampDuty": effective_stamp_duty,
+            "enforcePriceLimits": effective_price_limits,
         },
         "industrySize": {
             "byIndustry": industry_rows,
@@ -288,6 +464,7 @@ def evaluate_signal(
             "latestDate": latest_date,
             "crossSection": latest_cs[:200],
             "settings": settings_snapshot or {},
+            "markets": resolved_markets,
             "staleRemoved": dict(panel.stale_removed),
             "delistedSymbols": sorted(panel.delisted_last_bar.keys()),
             **({"fundamentalsMeta": panel.fundamentals_meta} if panel.fundamentals_meta else {}),
@@ -331,10 +508,15 @@ def evaluate_signal(
         "rankIc": daily_ic,
         "longShortGross": ls_gross,
         "longShortNet": ls_net,
+        "topGroupNet": top_net,
+        "equalWeightBenchmark": ew_bench,
+        "excessReturn": excess_ret,
         "turnover": daily_to,
         "validNames": pair_counts,
-        "tradingCost": port["tradingCost"],
-        "borrowCost": port["borrowCost"],
+        "tradingCost": active_trading_cost,
+        "borrowCost": active_borrow_cost,
+        "fundingCost": active_funding_cost,
+        "stampDutyCost": active_stamp_cost,
     })
 
     return {

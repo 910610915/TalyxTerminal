@@ -1,8 +1,9 @@
-"""Local alert audio engine: built-in & custom PCM WAV library + Windows winmm waveOut playback.
+"""Local alert audio engine: built-in & custom PCM WAV library + native platform playback.
 
 Plays alert sounds directly from Chart's Python backend so alerts work even when TALYX is
 minimized to the tray or no Chart panel is open. Uses only the Python standard library
-(``wave``, ``array``, ``ctypes`` against Windows ``winmm.dll``), with zero extra dependencies.
+(``wave``, ``array``, ``ctypes`` against Windows ``winmm.dll``, and ``/usr/bin/afplay`` on
+macOS), with zero extra dependencies.
 """
 from __future__ import annotations
 
@@ -13,11 +14,13 @@ import json
 import logging
 import math
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -472,6 +475,83 @@ def winmm_play(pcm: PcmWave, frames: bytes, stop_event: threading.Event) -> None
 
 Driver = Callable[[PcmWave, bytes, threading.Event], None]
 
+# ── macOS /usr/bin/afplay driver ──────────────────────────────────────────────
+
+AFPLAY_PATH = "/usr/bin/afplay"
+_AFPLAY_POLL_S = 0.01
+_AFPLAY_WAIT_S = 0.1
+
+
+def _afplay_command(wav_path: Path) -> list[str]:
+    return [AFPLAY_PATH, str(wav_path)]
+
+
+def afplay_play(
+    pcm: PcmWave,
+    frames: bytes,
+    stop_event: threading.Event,
+    *,
+    command_builder: Callable[[Path], Sequence[str]] = _afplay_command,
+    temp_dir: Path | None = None,
+) -> None:
+    """Play 16-bit PCM frames via macOS ``/usr/bin/afplay`` from a short-lived temp WAV.
+
+    Immediately terminates playback (< 20 ms) when ``stop_event`` is set and always
+    removes the temporary WAV file on exit.
+    """
+    if not frames or stop_event.is_set():
+        return
+    wav_payload = encode_wav_bytes(
+        PcmWave(sample_rate=pcm.sample_rate, channels=pcm.channels, frames=frames, sample_width=2)
+    )
+    tmp_path: Path | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="talyx-alert-",
+            suffix=".wav",
+            dir=str(temp_dir) if temp_dir is not None else None,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(wav_payload)
+        if stop_event.is_set():
+            return
+        proc = subprocess.Popen(
+            list(command_builder(tmp_path)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        while proc.poll() is None:
+            if stop_event.wait(timeout=_AFPLAY_POLL_S):
+                break
+        if proc.returncode not in (0, None) and not stop_event.is_set():
+            raise OSError(f"afplay exited with code {proc.returncode}")
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=_AFPLAY_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=_AFPLAY_WAIT_S)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                LOG.warning("Could not terminate alert sound process: %s", exc)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                LOG.warning("Could not remove temp alert WAV %s: %s", tmp_path, exc)
+
+
+def default_driver() -> Driver:
+    """Select the native local audio driver for the current platform."""
+    if sys.platform == "darwin":
+        return afplay_play
+    return winmm_play
+
 
 @dataclass
 class _PlayRequest:
@@ -484,9 +564,9 @@ class _PlayRequest:
 class SoundPlayer:
     """Dedicated background audio worker with immediate preemption, stop(), and fast close()."""
 
-    def __init__(self, library: SoundLibrary, *, driver: Driver = winmm_play):
+    def __init__(self, library: SoundLibrary, *, driver: Driver | None = None):
         self.library = library
-        self._driver = driver
+        self._driver = driver if driver is not None else default_driver()
         self._lock = threading.Lock()
         self._generation = 0
         self._stop_event = threading.Event()

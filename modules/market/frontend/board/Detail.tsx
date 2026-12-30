@@ -14,10 +14,34 @@ import { buildChartObjectId, type PriceBasisOption } from "./dataPanelShared";
 import { closed, closedLabel, halted, sessionOf } from "./day";
 import { compact, dir, fmtPrice, num, pct, priceDp, signed } from "./format";
 import { safeExternalUrl, sanitizePlainText } from "./textSanitize";
+import { isCryptoDerivativeSymbol } from "./screenerModel";
 import type { BoardCandle, BoardInstrument, FilingLinkRow, FinancialSummaryRow, InstrumentKind, IntradayPoint } from "./types";
 
-export const kindOf = (r: BoardInstrument): InstrumentKind =>
-  r.kind ?? (r.crypto ? (/\.P$|perp|:USDT/i.test(r.code || r.name) ? "perp" : "spot") : "equity");
+export const kindOf = (r: BoardInstrument): InstrumentKind => {
+  if (r.kind) return r.kind;
+  const mt = String(r.marketType ?? "").toLowerCase();
+  if (mt === "swap" || mt === "perpetual" || mt === "perp") return "perp";
+  if (mt === "spot" && (r.crypto || r.market === "CR")) return "spot";
+  const ac = String(r.assetClass ?? "").toLowerCase();
+  if (ac === "index") return "index";
+  if (ac === "fx" || ac === "forex" || ac === "precious_metal" || ac === "commodity" || ac === "rate" || r.market === "FX") return "fx";
+  if (r.crypto || r.market === "CR") {
+    return isCryptoDerivativeSymbol(r.symbol || r.code || "") ? "perp" : "spot";
+  }
+  return "equity";
+};
+
+/** Whether an instrument genuinely supports crypto derivative price bases (`last` / `mark` / `index`).
+    Excludes Yahoo futures (`=F`) and spot tokens whose name/ticker happens to contain `"swap"`. */
+export function supportsMultiPriceBasis(r: BoardInstrument): boolean {
+  if (typeof r.supportsPriceBasis === "boolean") return r.supportsPriceBasis;
+  const mt = String(r.marketType ?? "").toLowerCase();
+  if (mt) {
+    const isCryptoVenue = Boolean(r.crypto || r.market === "CR");
+    return isCryptoVenue && (mt === "swap" || mt === "perpetual" || mt === "perp" || mt === "future");
+  }
+  return kindOf(r) === "perp";
+}
 
 export const bp = (v: number) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + "bp";
 
@@ -43,8 +67,7 @@ export function openInstrumentInChart(ctx: ModuleContext | null, r: BoardInstrum
       target = `FX:${target}`;
     }
   }
-  const k = kindOf(r);
-  const multiBasis = k === "perp" || /=F$|\bperp\b|swap/i.test(r.symbol || r.code || "");
+  const multiBasis = supportsMultiPriceBasis(r);
   const effectiveBasis = priceBasis && (priceBasis !== "last" || multiBasis) ? priceBasis : undefined;
   void ctx.platform.panels.openTarget({
     module: "chart",
@@ -144,6 +167,79 @@ interface DetailPayload {
   intraday: IntradayPoint[];
   financials: FinancialSummaryRow[];
   filings: FilingLinkRow[];
+}
+
+export interface PerpExtraStatItem {
+  key: string;
+  label: string;
+  value: string;
+  cls?: string;
+  title?: string;
+}
+
+/** Build honest perpetual derivative stats: basis %, supported ratios (omitting unsupported),
+    honest 24h vs partial recorded liquidations (never faking 24h), and global OI share. */
+export function buildPerpExtraStats(item: BoardInstrument): PerpExtraStatItem[] {
+  const out: PerpExtraStatItem[] = [];
+  if (item.basisPct != null && Number.isFinite(item.basisPct)) {
+    const b = item.basisPct;
+    out.push({
+      key: "basis",
+      label: t("Basis"),
+      value: `${b > 0 ? "+" : b < 0 ? "−" : ""}${Math.abs(b).toFixed(4)}%`,
+      cls: dir(b),
+      title: t("Perpetual mark price premium over index price"),
+    });
+  }
+  const ratios = item.ratios ?? {};
+  const ratioSpecs: Array<[string, number | null | undefined, string]> = [
+    ["ls_acct", ratios.longShortAccountRatio ?? item.longShortAccountRatio ?? item.lsRatio, t("L/S account ratio")],
+    ["tt_pos", ratios.topTraderPositionRatio ?? item.topTraderPositionRatio, t("Top trader pos.")],
+    ["taker", ratios.takerVolumeRatio ?? item.takerVolumeRatio, t("Taker buy/sell")],
+    ["tt_acct", ratios.topTraderAccountRatio ?? item.topTraderAccountRatio, t("Top trader acct.")],
+  ];
+  for (const [key, val, label] of ratioSpecs) {
+    if (val != null && Number.isFinite(val)) {
+      out.push({ key, label, value: num(val, 2) });
+    }
+  }
+  if (item.liq24hUsd != null && Number.isFinite(item.liq24hUsd)) {
+    const longTip = item.liqLong24hUsd != null ? `${t("Long")}: $${compact(item.liqLong24hUsd)}` : "";
+    const shortTip = item.liqShort24hUsd != null ? `${t("Short")}: $${compact(item.liqShort24hUsd)}` : "";
+    const tip = [longTip, shortTip].filter(Boolean).join(" · ") || undefined;
+    out.push({
+      key: "liq24h",
+      label: t("24h liquidations"),
+      value: `$${compact(item.liq24hUsd)}`,
+      title: tip,
+    });
+  } else if (
+    item.liqPartialHours != null
+    && Number.isFinite(item.liqPartialHours)
+    && item.liqPartialHours > 0
+    && item.liqPartialUsd != null
+    && Number.isFinite(item.liqPartialUsd)
+  ) {
+    const hoursStr = num(item.liqPartialHours, item.liqPartialHours >= 10 ? 0 : 1);
+    const longTip = item.liqPartialLongUsd != null ? `${t("Long")}: $${compact(item.liqPartialLongUsd)}` : "";
+    const shortTip = item.liqPartialShortUsd != null ? `${t("Short")}: $${compact(item.liqPartialShortUsd)}` : "";
+    const tip = [longTip, shortTip].filter(Boolean).join(" · ") || undefined;
+    out.push({
+      key: "liq_partial",
+      label: t("Recorded {h}h liq.", { h: hoursStr }),
+      value: `$${compact(item.liqPartialUsd)}`,
+      title: tip,
+    });
+  }
+  if (item.globalOiShare != null && Number.isFinite(item.globalOiShare.sharePct)) {
+    out.push({
+      key: "global_oi_share",
+      label: t("Global OI share"),
+      value: `${item.globalOiShare.sharePct.toFixed(1)}%`,
+      title: `${t("Global OI")}: $${compact(item.globalOiShare.globalOiUsd)} (${t("{n} exchanges", { n: item.globalOiShare.venueCount })})`,
+    });
+  }
+  return out;
 }
 
 function Stat({ label, value, cls = "", title }: { label: string; value: string; cls?: string; title?: string }) {
@@ -368,12 +464,14 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
       const fVal = fundingUnit === "8h" ? item.funding8h : item.fundingAnnual;
       const fStr = fVal == null ? "—" : `${fVal > 0 ? "+" : ""}${fVal.toFixed(fundingUnit === "8h" ? 4 : 2)}%`;
       const mcVal = item.marketCap ?? item.cap;
+      const extraStats = buildPerpExtraStats(item).map(st => SItem(st.key, st.label, st.value, st.cls, st.title));
       return [
         SItem("h", t("24h high"), fmtPx(highPx)),
         SItem("l", t("24h low"), fmtPx(lowPx)),
         SItem("t", t("24h turnover"), compact(item.turnover), undefined, t("24-hour rolling turnover on this venue")),
         SItem("f", fundingUnit === "8h" ? t("Funding (8h)") : t("Funding (ann.)"), fStr, dir(fVal)),
         SItem("o", t("Open interest"), item.oi == null ? "—" : `${item.oiUsd !== false ? "$" : ""}${compact(item.oi)}`),
+        ...extraStats,
         SItem("c", t("Mkt cap"), mcVal != null ? `$${compact(mcVal)}` : "—"),
         ...(item.fdv != null ? [SItem("fdv", t("FDV"), `$${compact(item.fdv)}`)] : []),
         ...vol20,
@@ -428,7 +526,7 @@ export function Detail({ r, w, nav, onClose, onMove, onDownload, place }: {
     ];
   };
 
-  const supportsBasis = k === "perp" || /=F$|\bperp\b|swap/i.test(item.symbol || item.code || "");
+  const supportsBasis = supportsMultiPriceBasis(item);
   const showDetailSkeleton = loadingDetail && !loaded && daily.length === 0 && intraday.length === 0;
   usePanelBack(ctx, () => {
     if (bodyModal) closeFiling();

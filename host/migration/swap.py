@@ -29,7 +29,7 @@ from talyx_sdk.migration import (
 )
 
 from ..module_packages import rename_with_retry, rmtree_with_retry
-from .archive import matches_workspace_light_path, parse_format_version
+from .archive import is_secret_vault_filename, matches_workspace_light_path, parse_format_version
 
 log = logging.getLogger("talyx.migration.swap")
 
@@ -46,6 +46,13 @@ class SwapItem:
     target: Path
     staged: Path | None
     volume: str  # "data" | "user"
+
+
+def is_protected_vault_path(target: Path, data_dir: Path) -> bool:
+    """True if ``target`` is the local machine's ``platform/secrets.enc`` vault or a temp sidecar."""
+    platform_root = (data_dir / "platform").resolve(strict=False)
+    resolved = target.resolve(strict=False)
+    return resolved.is_relative_to(platform_root) and is_secret_vault_filename(resolved.name)
 
 
 def make_rollback_report(
@@ -376,7 +383,11 @@ def _build_swap_items(
             write_json_atomic(staged_mod_fmt, {"version": mod_fmt})
             items.append(SwapItem(target=mod_data_live / upgrade.FILE, staged=staged_mod_fmt, volume="data"))
 
-    return _expand_sqlite_sidecars(items)
+    expanded = _expand_sqlite_sidecars(items)
+    for item in expanded:
+        if is_protected_vault_path(item.target, data_dir):
+            raise ContractError("invalid_input", t("Configuration import cannot modify local secret vault files."))
+    return expanded
 
 
 def execute_atomic_swap(
@@ -460,6 +471,7 @@ def execute_atomic_swap(
         "previousThirdPartyWarningAccepted": bool(previous_third_party_warning_accepted),
         "profile": {
             "schemaVersion": profile.get("schemaVersion", 1),
+            "sourcePlatform": str(profile.get("sourcePlatform") or "win32"),
             "appVersion": profile.get("appVersion", ""),
             "exportedAt": profile.get("exportedAt", ""),
             "platformFormatVersion": profile.get("platformFormatVersion", upgrade.FIRST),
@@ -490,11 +502,15 @@ def rollback_from_journal(journal_path: Path) -> str | None:
 
     backup_path = journal.get("backupPath")
     entries = list(journal.get("entries") or [])
+    data_dir = journal_path.parent.parent
     failures = 0
     for entry in reversed(entries):
         target = Path(entry["target"])
         rb_path = Path(entry["rollback"])
         existed = bool(entry.get("existed"))
+        if is_protected_vault_path(target, data_dir):
+            log.warning("Skipping protected secret vault path during rollback: %s", target)
+            continue
         try:
             if existed and (rb_path.exists() or rb_path.is_symlink()):
                 _remove_path(target)

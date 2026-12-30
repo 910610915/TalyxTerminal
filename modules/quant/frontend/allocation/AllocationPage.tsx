@@ -4,7 +4,7 @@ import { useHistory } from "../shared/history";
 import { t } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ContractError, TxButton, TxFailure, TxIcon, TxSkeleton,
+  ContractError, formatShortcut, TxButton, TxFailure, TxIcon, TxSkeleton,
   type ModuleContext, type TxMenuItem,
 } from "@talyx/sdk";
 import { TxRunButton, TxRunProgress } from "../ui";
@@ -31,6 +31,7 @@ import type { ShellState } from "../QuantShell";
 import {
   allocationApi, groupDisplay,
   DEFAULT_CAPABILITIES,
+  DEFAULTS,
   extractAllocationMode,
   isActive,
   usable,
@@ -50,6 +51,7 @@ import {
   allocationFieldErrors,
   benchmarkSyntaxError,
   buildPoolRows,
+  computeAllocationPoolEligibility,
   COVARIANCE_LABELS,
   FREQUENCY_LABELS,
   listValues,
@@ -123,6 +125,9 @@ const ALLOCATION_DIFF_LABELS: Record<string, string> = {
   capital: t("Capital"),
   long_cap: t("Long cap"),
   short_cap: t("Short cap"),
+  borrow_pct: t("Short borrow rate (%/yr)"),
+  margin_interest_pct: t("Margin interest (%/yr)"),
+  include_funding: t("Include perpetual funding"),
   net: t("Net exposure"),
   align: t("Calendar align"),
   expected_returns: t("Expected returns"),
@@ -136,17 +141,33 @@ const ALLOCATION_DIFF_LABELS: Record<string, string> = {
   cost_aware: t("Count trading costs in objective"),
 };
 
+function effectiveAllocParamValue(key: string, value: unknown, params: Record<string, unknown>): unknown {
+  if (value !== undefined) return value;
+  if (key === "borrow_pct") {
+    return Number(params.short_cap ?? 0) > 0 ? DEFAULTS.borrow_pct : 0;
+  }
+  if (key === "margin_interest_pct") {
+    const longCap = params.long_cap === "" || params.long_cap == null ? Number(DEFAULTS.long_cap) : Number(params.long_cap);
+    const netVal = params.net === "" || params.net == null ? Number(DEFAULTS.net) : Number(params.net);
+    return (Number.isFinite(longCap) && longCap > 100) || (Number.isFinite(netVal) && netVal > 100)
+      ? DEFAULTS.margin_interest_pct
+      : 0;
+  }
+  return (DEFAULTS as Record<string, unknown>)[key];
+}
+
 function formatAllocValue(key: string, value: unknown): string {
   if (value == null || value === "") return "—";
   if (typeof value === "boolean") return value ? t("On") : t("Off");
   const str = String(value);
+  if (key === "borrow_pct" || key === "margin_interest_pct") return `${str}${t("%/yr")}`;
   if (key === "objective" && Object.hasOwn(OBJECTIVE_LABELS, str)) return OBJECTIVE_LABELS[str];
   if ((key === "risk_measure" || key === "risk_cap_measure") && Object.hasOwn(RISK_MEASURE_LABELS, str)) {
     return RISK_MEASURE_LABELS[str];
   }
   if (key === "covariance" && Object.hasOwn(COVARIANCE_LABELS, str)) return COVARIANCE_LABELS[str];
   if (key === "frequency" && Object.hasOwn(FREQUENCY_LABELS, str)) return FREQUENCY_LABELS[str];
-  if (key === "risk_free") return str === "zero" ? t("Zero") : (str === "irx" || str === "tbill") ? t("T-bill (^IRX)") : t("Fixed");
+  if (key === "risk_free") return str === "zero" ? t("Zero") : (str === "irx" || str === "tbill") ? t("USD 13-week T-bill (^IRX)") : t("Fixed");
   if (key === "align") {
     return str === "auto" ? t("Auto (weekly for cross-timezone)")
       : (str === "common" || str === "daily") ? t("Daily")
@@ -217,16 +238,20 @@ export function AllocationPage({
   } = rt;
 
   // ── Options & 14-method capability matrix ──
-  const [options, setOptions] = useState<AllocationOptions | null>(null);
+  const [optionsState, setOptionsState] = useState<{ objectId: string; version: number; value: AllocationOptions } | null>(null);
+  const options = optionsState?.objectId === detail.id ? optionsState.value : null;
+  const freshOptions = optionsState?.objectId === detail.id && optionsState.version === detail.version ? optionsState.value : null;
   const optionsSeq = useRef(0);
   const loadOptions = useCallback(() => {
     const seq = ++optionsSeq.current;
-    void aapi.readOptions(detail.id).then(
-      res => { if (seq === optionsSeq.current) setOptions(res); },
+    const reqObjectId = detail.id;
+    const reqVersion = detail.version;
+    void aapi.readOptions(reqObjectId).then(
+      res => { if (seq === optionsSeq.current) setOptionsState({ objectId: reqObjectId, version: reqVersion, value: res }); },
       reason => { if (seq === optionsSeq.current) fail(reason); },
     );
-  }, [aapi, detail.id, fail]);
-  useEffect(() => { loadOptions(); }, [loadOptions, detail.version, mode]);
+  }, [aapi, detail.id, detail.version, fail]);
+  useEffect(() => { loadOptions(); }, [loadOptions, mode]);
   const capabilities = options?.capabilities ?? DEFAULT_CAPABILITIES;
 
   // ── Local draft params + debounced persistence ──
@@ -241,7 +266,17 @@ export function AllocationPage({
   const pool: PoolRow[] = useMemo(() => buildPoolRows(data, values.pool), [data, values.pool]);
   const costs: CostRow[] = useMemo(() => normalizeGroupCosts(pool, values.costs), [pool, values.costs]);
   const groupNames = useMemo(() => Array.from(new Set(pool.map(r => r.group || "Other"))), [pool]);
-  const hasPool = pool.length > 0 || Boolean(data.list || data.listId || data.index || data.universe === "code");
+  const hasDynamicUniverse = Boolean(data.list || data.listId || data.index || data.universe === "code");
+  const hasPool = pool.length > 0 || hasDynamicUniverse;
+  const { poolEligibility } = useMemo(
+    () => computeAllocationPoolEligibility(pool, {
+      hasDynamicUniverse,
+      universeResolved: Boolean(freshOptions?.universeResolved),
+      resolvedHasPerp: freshOptions?.hasPerpetuals,
+      resolvedHasBorrowEligible: freshOptions?.hasBorrowEligible,
+    }),
+    [pool, hasDynamicUniverse, freshOptions?.universeResolved, freshOptions?.hasPerpetuals, freshOptions?.hasBorrowEligible],
+  );
 
   const commitParams = useCallback((next: Record<string, unknown>, immediate = false) => {
     const active = mode === "standard"
@@ -256,7 +291,7 @@ export function AllocationPage({
     const benchStr = String(next.benchmark ?? "").trim();
     const patch = mode === "code" ? next : buildAllocationParamsPatch(next, savedParamsRef.current, capabilities);
     const benchError = benchStr ? benchmarkSyntaxError(benchStr) : null;
-    const fieldError = mode === "standard" ? allocationFieldErrors(active, capabilities, groupNames).first : null;
+    const fieldError = mode === "standard" ? allocationFieldErrors(active, capabilities, groupNames, poolEligibility).first : null;
     const budget = active.budget as { share: number | string }[] | undefined;
     const total = budget?.reduce((sum, row) => {
       const s = String(row.share ?? "").trim();
@@ -271,7 +306,7 @@ export function AllocationPage({
       : null;
     draft.change({ params: patch }, benchError ?? fieldError ?? budgetError);
     if (immediate) void draft.flush().catch(fail);
-  }, [draft, mode, capabilities, fail, groupNames]);
+  }, [draft, mode, capabilities, fail, groupNames, poolEligibility]);
 
   const editValue = (name: string, value: unknown) => {
     commitParams({ ...values, [name]: value });
@@ -353,8 +388,9 @@ export function AllocationPage({
       { ...values, pool, costs },
       { ...base, pool: originalPool, costs: normalizeGroupCosts(originalPool, base.costs) },
       mode === "standard" ? capabilities : undefined,
+      mode === "standard" ? poolEligibility : undefined,
     );
-  }, [values, pool, costs, compareSourceSettings, mode, capabilities]);
+  }, [values, pool, costs, compareSourceSettings, mode, capabilities, poolEligibility]);
 
   const diffItems = useMemo<DiffEntry[]>(() => {
     if (!finished || finished.id !== selected?.id) return [];
@@ -373,7 +409,11 @@ export function AllocationPage({
       if (key === "pool" || key === "costs" || key === "group_limits" || key === "budget") {
         out.push({ label, detail: t("Setting changed") });
       } else {
-        out.push({ label, before: formatAllocValue(key, baseParams[key]), after: formatAllocValue(key, values[key]) });
+        out.push({
+          label,
+          before: formatAllocValue(key, effectiveAllocParamValue(key, baseParams[key], baseParams)),
+          after: formatAllocValue(key, effectiveAllocParamValue(key, values[key], values)),
+        });
       }
     }
     out.push(...dataDiffEntries(data, compareSourceSettings?.data ?? finished.settings.data));
@@ -583,7 +623,7 @@ export function AllocationPage({
 
   const sweepAxisNames = mode === "code"
     ? ["lookback", "frequency", "align", ...(options?.parameters ?? []).filter(p => ["int", "float", "choice"].includes(p.type)).map(p => p.name)]
-    : buildSweepAxisOptions(groupNames, values);
+    : buildSweepAxisOptions(groupNames, values, poolEligibility);
 
   const poolLabel = pool.length ? pool.slice(0, 3).map(row =>
     (row.name || row.ticker) + (row.version != null ? " v" + row.version : "")).join(", ")
@@ -653,7 +693,7 @@ export function AllocationPage({
                 else void startSingleRun();
               }}
               disabled={!hasPool}
-              title={runBlocked ?? t("Run backtest (Ctrl+Enter)")}
+              title={runBlocked ?? t("Run backtest ({shortcut})", { shortcut: formatShortcut("Ctrl+Enter") })}
             />
           }
           publish={publishable ? () => setPublishOpen(true) : undefined}
@@ -690,6 +730,10 @@ export function AllocationPage({
           values={values}
           pool={pool}
           poolSummary={universeText(data, null)}
+          hasDynamicUniverse={hasDynamicUniverse}
+          universeResolved={Boolean(freshOptions?.universeResolved)}
+          resolvedHasPerp={freshOptions?.hasPerpetuals}
+          resolvedHasBorrowEligible={freshOptions?.hasBorrowEligible}
           capabilities={capabilities}
           changed={changed}
           extraChangedCount={extraChangedCount}
@@ -760,6 +804,7 @@ export function AllocationPage({
                 bundle={cellResults.value}
                 cell={cellRow.cell}
                 readOnly
+                legacyCalc={Boolean(finished.legacyCalc ?? selected?.legacyCalc)}
                 compareBundle={null}
                 activeTab={activeTab}
                 onTab={tab => update({ tab })}
@@ -793,6 +838,9 @@ export function AllocationPage({
                 activeTab={activeTab}
                 onTab={next => update({ tab: next })}
                 onPickPeriod={date => { setPickedDate(date); update({ view: "work" }); }}
+                legacyCalc={Boolean(finished?.legacyCalc ?? selected.legacyCalc)}
+                onRerun={finished != null && finished.editableObjectId !== null ? () => void startSingleRun() : undefined}
+                rerunning={isRunning}
               />
             ) : (
               <div className="al-pad"><TxSkeleton width="60%" /></div>

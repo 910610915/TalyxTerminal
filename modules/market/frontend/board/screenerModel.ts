@@ -54,6 +54,13 @@ export interface ScreenRowObj {
   financing_net_buy?: number | null;
   funding_8h?: number | null;
   oi?: number | null;
+  long_short_account_ratio?: number | null;
+  top_trader_account_ratio?: number | null;
+  top_trader_position_ratio?: number | null;
+  taker_volume?: number | null;
+  liq_long_24h_usd?: number | null;
+  liq_short_24h_usd?: number | null;
+  liq_total_24h_usd?: number | null;
   market_cap?: number | null;
   fdv?: number | null;
   buyVolume?: number | null;
@@ -65,7 +72,7 @@ export interface ScreenRowObj {
 }
 
 export type MarketKind = "cn" | "us" | "hk" | "tw" | "crypto_spot" | "crypto_perp";
-export type ScopeGroup = "equity" | "crypto_all" | "spot" | "perp" | "watchlist" | "custom";
+export type ScopeGroup = "equity" | "crypto_all" | "spot" | "perp" | "future" | "watchlist" | "custom";
 export type CondGroupKey =
   | "price_volume"
   | "valuation"
@@ -82,7 +89,7 @@ export interface ScopeOption {
   scope: Record<string, unknown>;
 }
 
-export type MetricFormatKind = "compact" | "ratio" | "percent" | "multiple" | "price";
+export type MetricFormatKind = "compact" | "usd" | "decimal" | "ratio" | "percent" | "multiple" | "price";
 
 export interface CondFieldOption {
   value: string;
@@ -128,7 +135,7 @@ export const COND_FIELDS: CondFieldOption[] = [
   { value: "pcf_ttm", label: () => t("P/CF (TTM)"), defaultRhs: "15", group: "valuation", markets: ALL_EQUITIES, format: "multiple" },
   { value: "ev_ebitda", label: () => t("EV/EBITDA"), defaultRhs: "12", group: "valuation", markets: ALL_EQUITIES, format: "multiple" },
   { value: "fcf_yield", label: () => t("FCF yield"), defaultRhs: "0.05", group: "valuation", markets: ALL_EQUITIES, format: "ratio" },
-  { value: "dividend_yield", label: () => t("Dividend yield"), defaultRhs: "0.03", group: "valuation", markets: ALL_EQUITIES, format: "ratio" },
+  { value: "dividend_yield", label: () => t("Dividend yield"), defaultRhs: "0.03", group: "valuation", markets: ["cn", "us", "hk"], format: "ratio" },
   { value: "dy", label: () => t("Div yield (%)"), defaultRhs: "5", group: "valuation", markets: ["tw"], format: "percent" },
   { value: "fdv", label: () => t("FDV"), defaultRhs: "1000000000", group: "valuation", markets: ALL_CRYPTO, format: "compact" },
   // Profitability & solvency (#21-#29, decimals)
@@ -166,7 +173,14 @@ export const COND_FIELDS: CondFieldOption[] = [
   // Market-specific
   { value: "financing_net_buy", label: () => t("Net financing bought"), defaultRhs: "50000000", group: "market_specific", markets: ["cn"] },
   { value: "funding_8h", label: () => t("Funding (8h)"), defaultRhs: "0.01", group: "market_specific", markets: ["crypto_perp"] },
-  { value: "oi", label: () => t("Open interest"), defaultRhs: "50000000", group: "market_specific", markets: ["crypto_perp"] },
+  { value: "oi", label: () => t("Open interest"), defaultRhs: "50000000", group: "market_specific", markets: ["crypto_perp"], format: "usd" },
+  { value: "long_short_account_ratio", label: () => t("Long/short account ratio"), defaultRhs: "1.5", group: "market_specific", markets: ["crypto_perp"], format: "decimal" },
+  { value: "top_trader_account_ratio", label: () => t("Top trader account ratio"), defaultRhs: "1.5", group: "market_specific", markets: ["crypto_perp"], format: "decimal" },
+  { value: "top_trader_position_ratio", label: () => t("Top trader position ratio"), defaultRhs: "1.5", group: "market_specific", markets: ["crypto_perp"], format: "decimal" },
+  { value: "taker_volume", label: () => t("Taker buy/sell ratio"), defaultRhs: "1.2", group: "market_specific", markets: ["crypto_perp"], format: "decimal" },
+  { value: "liq_long_24h_usd", label: () => t("24h long liquidations"), defaultRhs: "1000000", group: "market_specific", markets: ["crypto_perp"], format: "usd" },
+  { value: "liq_short_24h_usd", label: () => t("24h short liquidations"), defaultRhs: "1000000", group: "market_specific", markets: ["crypto_perp"], format: "usd" },
+  { value: "liq_total_24h_usd", label: () => t("24h total liquidations"), defaultRhs: "2000000", group: "market_specific", markets: ["crypto_perp"], format: "usd" },
   // Technical indicators
   { value: "rsi(close, 14)", label: () => t("RSI (14)"), defaultRhs: "70", group: "technical", markets: ALL_MARKETS },
   { value: "close", label: () => t("Close vs SMA 20"), defaultRhs: "sma(close, 20)", group: "technical", markets: ALL_MARKETS },
@@ -199,7 +213,11 @@ const EQUITY_ONLY_IDENTIFIERS = [
   "roe_ttm", "roa_ttm", "gross_margin_ttm", "net_margin_ttm", "operating_margin_ttm",
   "rd_to_revenue_ttm", "debt_to_assets", "debt_to_equity", "current_ratio",
 ];
-const PERP_ONLY_IDENTIFIERS = ["funding_8h", "funding", "funding_annual", "oi", "open_interest"];
+const PERP_ONLY_IDENTIFIERS = [
+  "funding_8h", "funding", "funding_annual", "oi", "open_interest",
+  "long_short_account_ratio", "top_trader_account_ratio", "top_trader_position_ratio", "taker_volume",
+  "liq_long_24h_usd", "liq_short_24h_usd", "liq_total_24h_usd",
+];
 const CRYPTO_ONLY_IDENTIFIERS = ["fdv", "circulating_supply", "total_supply"];
 
 export const DEFAULT_SCRIPT = `SCREEN = {"lookback_days": 60, "fields": ["open", "high", "low", "close", "volume"], "adjusted": True}
@@ -213,19 +231,128 @@ def screen(m):
     return out
 `;
 
-export function marketKindOf(scopeKey: string, scopeObj: Record<string, unknown>): MarketKind {
-  const s = scopeKey.toLowerCase();
-  if (s === "cn") return "cn";
-  if (s === "us") return "us";
-  if (s === "hk") return "hk";
-  if (s === "tw") return "tw";
-  if (s.includes(":swap") || s.includes(":perp") || scopeObj.marketType === "swap" || scopeObj.marketType === "perpetual") {
-    return "crypto_perp";
+const CN_VENUE_SET = new Set(["CN", "XSHG", "XSHE", "BJSE", "SSE", "SZSE", "CN_A"]);
+const US_VENUE_SET = new Set(["US", "XNYS", "XNAS", "ARCX", "BATS", "IEXG", "XASE", "NYSE", "NASDAQ", "AMEX"]);
+const HK_VENUE_SET = new Set(["HK", "XHKG", "HKEX"]);
+const TW_VENUE_SET = new Set(["TW", "XTAI", "ROCO", "TWSE", "TPEX"]);
+/** Matches crypto perpetual/futures contract spellings (CCXT `BASE/QUOTE:SETTLE`, `.P`, `-PERP`, `-SWAP`),
+    never matching spot tokens like `PERP/USDT` or `SWAP/USDT` or Yahoo futures (`CL=F`). */
+const CRYPTO_DERIVATIVE_SYMBOL_RE = /\.P$|\/[^/:]+:[A-Z0-9._-]+$|[-_]PERP$|[-_]SWAP$/i;
+
+export function isCryptoDerivativeSymbol(symbol: string | null | undefined): boolean {
+  const raw = String(symbol ?? "").trim();
+  if (!raw) return false;
+  return CRYPTO_DERIVATIVE_SYMBOL_RE.test(raw);
+}
+
+export function inferMarketKindForInstrument(entry: unknown): MarketKind | null {
+  if (typeof entry === "string") {
+    const raw = entry.trim().toUpperCase();
+    if (!raw || raw.startsWith("^") || raw.endsWith("=X") || raw.endsWith("=F")) return null;
+    const colon = raw.indexOf(":");
+    const prefix = colon > 0 && !raw.slice(0, colon).includes("/") ? raw.slice(0, colon) : "";
+    const body = prefix ? raw.slice(colon + 1) : raw;
+    if (!body || body.startsWith("^") || body.endsWith("=X") || body.endsWith("=F")) return null;
+    if (prefix === "FX" || prefix.startsWith("MT5")) return null;
+    if (CN_VENUE_SET.has(prefix) || body.endsWith(".SH") || body.endsWith(".SS") || body.endsWith(".SZ") || body.endsWith(".BJ")) return "cn";
+    if (HK_VENUE_SET.has(prefix) || body.endsWith(".HK")) return "hk";
+    if (TW_VENUE_SET.has(prefix) || body.endsWith(".TW") || body.endsWith(".TWO")) return "tw";
+    if (CRYPTO_SOURCE_IDS.has(prefix.toLowerCase()) || body.includes("/")) {
+      return isCryptoDerivativeSymbol(body) ? "crypto_perp" : "crypto_spot";
+    }
+    if (US_VENUE_SET.has(prefix)) return "us";
+    return null;
   }
-  if (s === "crypto" || s.startsWith("crypto:") || String(scopeObj.market || "").toLowerCase() === "crypto") {
+  if (!entry || typeof entry !== "object") return null;
+  const rec = entry as Record<string, unknown>;
+  const inst = (rec.instrument && typeof rec.instrument === "object" ? rec.instrument : rec) as Record<string, unknown>;
+  const ac = String(inst.assetClass ?? "").toLowerCase();
+  const mt = String(inst.marketType ?? "").toLowerCase();
+  const venue = String(inst.venueId ?? inst.venue ?? "").toUpperCase();
+  const sym = String(inst.symbol ?? inst.displaySymbol ?? inst.code ?? "").trim().toUpperCase();
+  const symColon = sym.indexOf(":");
+  const symBody = symColon > 0 && !sym.slice(0, symColon).includes("/") ? sym.slice(symColon + 1) : sym;
+  if (ac === "index" || ac === "fx" || ac === "forex" || ac === "precious_metal" || ac === "commodity" || ac === "rate" || ac === "fixed_income") {
+    return null;
+  }
+  if (venue === "FX" || venue.startsWith("MT5")) return null;
+  if (symBody && (symBody.startsWith("^") || symBody.endsWith("=X") || symBody.endsWith("=F"))) return null;
+  if (ac === "crypto" || CRYPTO_SOURCE_IDS.has(venue.toLowerCase()) || symBody.includes("/")) {
+    if (mt === "spot") return "crypto_spot";
+    if (mt === "swap" || mt === "perpetual" || mt === "perp" || isCryptoDerivativeSymbol(symBody)) return "crypto_perp";
     return "crypto_spot";
   }
-  return "cn";
+  if (mt === "future" || mt === "option" || mt === "cfd") return null;
+  if (CN_VENUE_SET.has(venue) || symBody.endsWith(".SH") || symBody.endsWith(".SS") || symBody.endsWith(".SZ") || symBody.endsWith(".BJ")) return "cn";
+  if (HK_VENUE_SET.has(venue) || symBody.endsWith(".HK")) return "hk";
+  if (TW_VENUE_SET.has(venue) || symBody.endsWith(".TW") || symBody.endsWith(".TWO")) return "tw";
+  if (US_VENUE_SET.has(venue)) return "us";
+  if (ac === "equity" || ac === "stock" || ac === "etf" || ac === "fund") return "us";
+  return null;
+}
+
+export function inferMarketKindsFromInstruments(entries: readonly unknown[]): MarketKind[] {
+  const seen = new Set<MarketKind>();
+  for (const item of entries) {
+    const k = inferMarketKindForInstrument(item);
+    if (k) seen.add(k);
+  }
+  return [...seen];
+}
+
+/** Resolve all applicable MarketKinds for a Screener scope (supports multi-market "All crypto", watchlists, and custom scopes). */
+export function marketKindsOf(
+  scopeKey: string,
+  scopeObj: Record<string, unknown>,
+  inferredMarkets?: readonly MarketKind[],
+): MarketKind[] {
+  const s = scopeKey.toLowerCase();
+  if (s === "cn") return ["cn"];
+  if (s === "us") return ["us"];
+  if (s === "hk") return ["hk"];
+  if (s === "tw") return ["tw"];
+  const rawMt = String(scopeObj.marketType ?? "").toLowerCase();
+  if (
+    s.includes(":swap") || s.includes(":perp") || s.includes(":future")
+    || rawMt === "swap" || rawMt === "perpetual" || rawMt === "perp" || rawMt === "future"
+  ) {
+    return ["crypto_perp"];
+  }
+  if (s.includes(":spot") || rawMt === "spot") {
+    return ["crypto_spot"];
+  }
+  if (s === "crypto" || s.startsWith("crypto:") || String(scopeObj.market || "").toLowerCase() === "crypto") {
+    return ["crypto_spot", "crypto_perp"];
+  }
+  if (s === "watchlist" || s.startsWith("watchlist:") || s === "custom:instruments" || scopeObj.kind === "watchlist" || scopeObj.kind === "instruments") {
+    if (inferredMarkets && inferredMarkets.length > 0) return [...new Set(inferredMarkets)];
+    if (Array.isArray(scopeObj.symbols) && scopeObj.symbols.length > 0) {
+      return inferMarketKindsFromInstruments(scopeObj.symbols);
+    }
+    return [];
+  }
+  return [];
+}
+
+/** Single-market lookup (returns null when scope spans multiple markets or is an unresolved watchlist/custom scope). */
+export function marketKindOf(
+  scopeKey: string,
+  scopeObj: Record<string, unknown>,
+  inferredMarkets?: readonly MarketKind[],
+): MarketKind | null {
+  const kinds = marketKindsOf(scopeKey, scopeObj, inferredMarkets);
+  return kinds.length === 1 ? kinds[0] : null;
+}
+
+export function allowedCondFieldsForMarkets(kinds: readonly MarketKind[]): CondFieldOption[] {
+  if (kinds.length === 0) {
+    return COND_FIELDS.filter(f => f.markets.length === ALL_MARKETS.length);
+  }
+  const hasNonTwEquity = kinds.some(k => k === "cn" || k === "us" || k === "hk");
+  return COND_FIELDS.filter(f => {
+    if (f.value === "dy" && hasNonTwEquity) return false;
+    return f.markets.some(m => kinds.includes(m));
+  });
 }
 
 export function scopeKeyOf(scope: Record<string, unknown>): string {
@@ -250,33 +377,62 @@ export function scopeKeyOf(scope: Record<string, unknown>): string {
   return mkt;
 }
 
-export function isFormulaCompatibleWithMarket(expr: string, kind: MarketKind): boolean {
+export function isFormulaCompatibleWithMarkets(expr: string, kinds: readonly MarketKind[]): boolean {
   const hasWord = (words: string[]) => words.some(w => new RegExp(`\\b${w}\\b`).test(expr));
-  if (kind !== "cn" && hasWord(CN_ONLY_IDENTIFIERS)) return false;
-  if (!ALL_EQUITIES.includes(kind) && hasWord(EQUITY_ONLY_IDENTIFIERS)) return false;
-  if (kind !== "crypto_perp" && hasWord(PERP_ONLY_IDENTIFIERS)) return false;
-  if (!ALL_CRYPTO.includes(kind) && hasWord(CRYPTO_ONLY_IDENTIFIERS)) return false;
+  if (!kinds.includes("cn") && hasWord(CN_ONLY_IDENTIFIERS)) return false;
+  if (!kinds.some(k => ALL_EQUITIES.includes(k)) && hasWord(EQUITY_ONLY_IDENTIFIERS)) return false;
+  if (!kinds.includes("crypto_perp") && hasWord(PERP_ONLY_IDENTIFIERS)) return false;
+  if (!kinds.some(k => ALL_CRYPTO.includes(k)) && hasWord(CRYPTO_ONLY_IDENTIFIERS)) return false;
+  return true;
+}
+
+export function isFormulaCompatibleWithMarket(expr: string, kind: MarketKind): boolean {
+  return isFormulaCompatibleWithMarkets(expr, [kind]);
+}
+
+export function isSortKeyValidForMarkets(key: string, kinds: readonly MarketKind[]): boolean {
+  if (CN_ONLY_IDENTIFIERS.includes(key)) return kinds.includes("cn");
+  if (EQUITY_ONLY_IDENTIFIERS.includes(key)) return kinds.some(k => ALL_EQUITIES.includes(k));
+  if (PERP_ONLY_IDENTIFIERS.includes(key)) return kinds.includes("crypto_perp");
+  if (CRYPTO_ONLY_IDENTIFIERS.includes(key)) return kinds.some(k => ALL_CRYPTO.includes(k));
   return true;
 }
 
 export function isSortKeyValidForMarket(key: string, kind: MarketKind): boolean {
-  if (CN_ONLY_IDENTIFIERS.includes(key)) return kind === "cn";
-  if (EQUITY_ONLY_IDENTIFIERS.includes(key)) return ALL_EQUITIES.includes(kind);
-  if (PERP_ONLY_IDENTIFIERS.includes(key)) return kind === "crypto_perp";
-  if (CRYPTO_ONLY_IDENTIFIERS.includes(key)) return ALL_CRYPTO.includes(kind);
-  return true;
+  return isSortKeyValidForMarkets(key, [kind]);
+}
+
+/** Prune conditions, formula, and sort state against resolved target markets (shared by direct and async watchlist scope switches). */
+export function pruneScreenStateForMarkets(params: {
+  conditions: CondRow[];
+  formula: string;
+  sort: Sort | null;
+  kinds: readonly MarketKind[];
+}): { conditions: CondRow[]; formula: string; sort: Sort | null } {
+  const allowed = new Set(allowedCondFieldsForMarkets(params.kinds).map(f => f.value));
+  const kept = params.conditions.filter(c => {
+    if (c.op === "expr") return isFormulaCompatibleWithMarkets(c.field, params.kinds);
+    return allowed.has(c.field);
+  });
+  const conditions = kept.length > 0 ? kept : [{ field: "pct", op: ">", rhs: 0 }];
+  const formula = isFormulaCompatibleWithMarkets(params.formula, params.kinds) ? params.formula : "pct > 0";
+  const sort = params.sort?.key && !isSortKeyValidForMarkets(params.sort.key, params.kinds)
+    ? { key: "pct", dir: -1 as const }
+    : params.sort;
+  return { conditions, formula, sort };
 }
 
 /** Resolve the effective sort state when applying a screen or preset definition to a target market scope. */
 export function resolveSortForDefinition(
   def: { scope: Record<string, unknown>; sortBy?: string | null; sortDir?: "asc" | "desc" | null },
   currentSort: Sort | null,
+  inferredMarkets?: readonly MarketKind[],
 ): Sort | null {
   if (def.sortBy) {
     return { key: def.sortBy, dir: def.sortDir === "asc" ? 1 : -1 };
   }
-  const nextKind = marketKindOf(scopeKeyOf(def.scope), def.scope);
-  if (currentSort?.key && !isSortKeyValidForMarket(currentSort.key, nextKind)) {
+  const nextKinds = marketKindsOf(scopeKeyOf(def.scope), def.scope, inferredMarkets);
+  if (currentSort?.key && nextKinds.length > 0 && !isSortKeyValidForMarkets(currentSort.key, nextKinds)) {
     return { key: "pct", dir: -1 };
   }
   return currentSort;
@@ -358,6 +514,20 @@ export function toBoardInst(r: ScreenRowObj): BoardInstrument {
     : (typeof r.currency === "string" && r.currency.trim())
       ? r.currency.trim()
       : null;
+  const hasPerpFields = r.funding_8h != null
+    || r.oi != null
+    || r.long_short_account_ratio != null
+    || r.top_trader_account_ratio != null
+    || r.top_trader_position_ratio != null
+    || r.taker_volume != null
+    || r.liq_total_24h_usd != null
+    || r.liq_long_24h_usd != null
+    || r.liq_short_24h_usd != null;
+  const rowKind: BoardInstrument["kind"] = market === "FX"
+    ? "fx"
+    : market === "CR"
+      ? ((hasPerpFields || isCryptoDerivativeSymbol(canonSym)) ? "perp" : "spot")
+      : undefined;
   return {
     instrumentId: persistedId,
     symbol: canonSym,
@@ -365,6 +535,7 @@ export function toBoardInst(r: ScreenRowObj): BoardInstrument {
     name: r.name || code,
     market,
     venue: v,
+    ...(rowKind ? { kind: rowKind } : {}),
     ccy: explicitCcy || fallbackCcy,
     dp: priceDp(r.last, 2),
     sym: market === "US" || market === "CR",
@@ -376,6 +547,13 @@ export function toBoardInst(r: ScreenRowObj): BoardInstrument {
     industry: r.industry ?? undefined,
     funding8h: r.funding_8h ?? undefined,
     oi: r.oi ?? undefined,
+    longShortAccountRatio: r.long_short_account_ratio ?? undefined,
+    topTraderAccountRatio: r.top_trader_account_ratio ?? undefined,
+    topTraderPositionRatio: r.top_trader_position_ratio ?? undefined,
+    takerVolumeRatio: r.taker_volume ?? undefined,
+    liqLong24hUsd: r.liq_long_24h_usd ?? undefined,
+    liqShort24hUsd: r.liq_short_24h_usd ?? undefined,
+    liq24hUsd: r.liq_total_24h_usd ?? undefined,
   };
 }
 
@@ -410,6 +588,9 @@ export function buildWriteScreenOperation(params: {
   formula: string;
   script: string;
   createNew: boolean;
+  groupBy?: string | null;
+  sort?: Sort | null;
+  columns?: string[] | null;
 }): ContractTypes["write_screen"]["input"]["operation"] {
   const cleanName = params.name.trim() || t("Untitled screen");
   const updateInPlace = !params.createNew && isSavedScreenId(params.activeId);
@@ -417,6 +598,18 @@ export function buildWriteScreenOperation(params: {
     ? { screenId: params.activeId, ...(params.revision != null ? { revision: params.revision } : {}) }
     : {};
   const scope = params.scope as WriteScreenScope;
+  const displayFields: {
+    sortBy?: string;
+    sortDir?: "asc" | "desc";
+    groupBy?: string;
+    columns?: string[];
+  } = {};
+  if (params.sort?.key) {
+    displayFields.sortBy = params.sort.key;
+    displayFields.sortDir = params.sort.dir === 1 ? "asc" : "desc";
+  }
+  if (params.groupBy) displayFields.groupBy = params.groupBy;
+  if (params.columns && params.columns.length > 0) displayFields.columns = [...params.columns];
 
   if (params.mode === "script") {
     return {
@@ -426,6 +619,7 @@ export function buildWriteScreenOperation(params: {
       scope,
       timeframe: "1d",
       script: params.script,
+      ...displayFields,
     };
   }
   return {
@@ -437,6 +631,7 @@ export function buildWriteScreenOperation(params: {
     timeframe: "1d",
     conditions: params.mode === "conditions" ? serializeConditions(params.conditions) : undefined,
     formula: params.mode === "formula" ? params.formula : undefined,
+    ...displayFields,
   };
 }
 
@@ -459,6 +654,7 @@ export function buildScreenRequestPayload(params: {
   script: string;
   groupBy: string | null;
   sort: Sort | null;
+  columns?: string[] | null;
   fill: "none" | "check";
   limit?: number;
 }): ContractTypes["screen"]["input"] {
@@ -476,6 +672,9 @@ export function buildScreenRequestPayload(params: {
   if (params.sort?.key) {
     payload.sortBy = params.sort.key;
     payload.sortDir = params.sort.dir === 1 ? "asc" : "desc";
+  }
+  if (params.columns && params.columns.length > 0) {
+    payload.columns = [...params.columns];
   }
   return payload as ContractTypes["screen"]["input"];
 }

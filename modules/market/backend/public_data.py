@@ -210,6 +210,18 @@ class PublicData(PublicIdentity):
                 conflict_policy="prefer_deeper",
             )
             gaps = data.missing(plan, lo, hi) if plan.source_id else []
+            if gaps and series.capability == "liquidations" and series.timeframe is not None:
+                from . import liquidation_synthesis
+
+                uncovered = liquidation_synthesis.uncovered_periodic_liq_spans(
+                    self.market, record, series.timeframe, lo, hi, request.get("environment", "production")
+                )
+                gaps = [
+                    (max(a, u_a), min(b, u_b))
+                    for a, b in gaps
+                    for u_a, u_b in uncovered
+                    if min(b, u_b) > max(a, u_a)
+                ]
             if gaps:
                 layers = data.layers(plan, now_ns())
                 estimate += layers.requests(layers.units(gaps)) if layers else len(gaps)
@@ -236,20 +248,45 @@ class PublicData(PublicIdentity):
         environment = request.get("environment", "production")
 
         async def fill_one(entry):
-            _, _, plan, gaps, lo, hi, _, actions_missing = entry
+            _, ser, plan, gaps, lo, hi, _, actions_missing = entry
             if gaps:
-                fill = await self.market.data.fill(
-                    plan, lo, hi, limit=READ_REQUEST_LIMIT
-                )
-                if fill.problem:
-                    problem = fill.problem
-                    raise MarketError(
-                        problem["code"],
-                        problem["message"],
-                        source_id=problem.get("sourceId"),
-                        status=problem.get("status"),
-                        details=problem,
+                if ser.capability == "liquidations" and ser.timeframe is not None:
+                    remaining_reqs = READ_REQUEST_LIMIT
+                    for u_lo, u_hi in gaps:
+                        if remaining_reqs <= 0:
+                            raise MarketError(
+                                "fill_too_large",
+                                t(
+                                    "This read needs more than {READ_REQUEST_LIMIT} source requests; run market.fetch first",
+                                    READ_REQUEST_LIMIT=READ_REQUEST_LIMIT,
+                                ),
+                            )
+                        fill = await self.market.data.fill(
+                            plan, u_lo, u_hi, limit=remaining_reqs
+                        )
+                        remaining_reqs -= fill.requests
+                        if fill.problem:
+                            problem = fill.problem
+                            raise MarketError(
+                                problem["code"],
+                                problem["message"],
+                                source_id=problem.get("sourceId"),
+                                status=problem.get("status"),
+                                details=problem,
+                            )
+                else:
+                    fill = await self.market.data.fill(
+                        plan, lo, hi, limit=READ_REQUEST_LIMIT
                     )
+                    if fill.problem:
+                        problem = fill.problem
+                        raise MarketError(
+                            problem["code"],
+                            problem["message"],
+                            source_id=problem.get("sourceId"),
+                            status=problem.get("status"),
+                            details=problem,
+                        )
             if actions_missing or plan.series.adjustment == "split_dividend":
                 await self.market.data.fill_actions(plan, lo, hi, READ_REQUEST_LIMIT, environment)
 
@@ -389,11 +426,18 @@ class PublicData(PublicIdentity):
             names += ["open", "high", "low", "close", "volume"]
         elif data_kind == "derived_value":
             names += ["value"]
+        elif data_kind == "liquidations":
+            if request.get("timeframe"):
+                names += ["longUsd", "shortUsd", "count"]
+            else:
+                names += ["price", "size", "notionalUsd", "side", "eventId"]
         membership_periods = path is not None and "index" in request and not request["index"].get("at")
         if membership_periods:
             names.append("membershipPeriod")
         if data_kind == "derived_value":
             units = {"value": derived.metric_unit_for(self.market, request.get("provider"), request.get("key"))}
+        elif data_kind == "liquidations":
+            units = {"longUsd": "USD", "shortUsd": "USD", "notionalUsd": "USD"}
         else:
             units = {key: "quote currency" for key in ("open", "high", "low", "close")}
             units["volume"] = "per-symbol volume unit"

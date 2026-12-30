@@ -55,7 +55,7 @@
 .qd-opt-row > .tx-btn { flex: 1 1 auto; }
 .qd-opt-row[data-disabled="true"] { cursor: not-allowed; }
 .qd-opt-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qd-opt-label[data-disabled="true"] { color: var(--tx-text-3); opacity: 0.65; }
+.qd-opt-label[data-disabled="true"] { color: var(--tx-text-3); opacity: 0.45; }
 .qd-derived-picker { display: grid; gap: var(--tx-space-1); }
 .qd-derived-row { padding: var(--tx-space-1) var(--tx-space-2) 0; }
 .qd-derived-list { display: grid; gap: 2px; }

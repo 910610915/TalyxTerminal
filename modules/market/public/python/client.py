@@ -38,6 +38,14 @@ class MarketClient:
         """Download what is missing locally for symbols, an index's members, or a whole market over start..end, both Returns a task id."""
         return await self.ctx.call("market.fetch", input, workspace=workspace)
 
+    async def import_community(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Import a verified community screener (conditions, formula, or AST-checked Python script) into the active workspace. Returns the result."""
+        return await self.ctx.call("market.import_community", input, workspace=workspace)
+
+    async def install_mt5_bridge(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Install or update the precompiled TALYXBridge.ex5 MQL5 background service in the target MetaTrader 5 Returns the result."""
+        return await self.ctx.call("market.install_mt5_bridge", input, workspace=workspace)
+
     async def instruments_get(self, input: dict, *, workspace: str | None = None) -> Any:
         """Instrument records for up to 500 symbols or instrumentIds, one item each in input order: found, redirect Returns the result."""
         return await self.ctx.call("market.instruments.get", input, workspace=workspace)
@@ -57,6 +65,14 @@ class MarketClient:
     async def read_coverage(self, input: dict, *, workspace: str | None = None) -> Any:
         """What exists for these symbols: per data kind and timeframe, what is stored locally, what the source offers, Returns the result."""
         return await self.ctx.call("market.read_coverage", input, workspace=workspace)
+
+    async def read_crypto_aggregate_series(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Cross-exchange historical aggregate series for a normalized crypto coin (open_interest, liquidations, or Returns the result."""
+        return await self.ctx.call("market.read_crypto_aggregate_series", input, workspace=workspace)
+
+    async def read_crypto_derivatives_aggregate(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Cross-exchange perpetual derivatives snapshot aggregated per normalized coin (total OI USD/coin, OI-weighted Returns the result."""
+        return await self.ctx.call("market.read_crypto_derivatives_aggregate", input, workspace=workspace)
 
     async def read_data(self, input: dict, *, workspace: str | None = None) -> Any:
         """Candles (data "bars", the default), a derived_value metric (with provider and key; symbols optional for global Returns the result."""
@@ -157,6 +173,9 @@ class MarketClient:
     async def write_watchlist(self, input: dict, *, workspace: str | None = None) -> Any:
         """Create, update (rename, replace sections, or add/remove symbols with revision), delete, or idempotently Returns the result."""
         return await self.ctx.call("market.write_watchlist", input, workspace=workspace)
+
+    async def subscribe_aggregate_session(self, params: dict, *, workspace: str | None = None, cursor=None):
+        return await self.ctx.subscribe("market.aggregate_session", params, workspace=workspace, cursor=cursor)
 
     async def subscribe_footprint_session(self, params: dict, *, workspace: str | None = None, cursor=None):
         return await self.ctx.subscribe("market.footprint_session", params, workspace=workspace, cursor=cursor)

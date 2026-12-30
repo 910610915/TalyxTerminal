@@ -94,6 +94,7 @@ class PostImportContext(Model):
     """Context handed to a module's ``post_import`` hook after Host restart and data-format upgrades."""
 
     schemaVersion: int = 1
+    sourcePlatform: str = "win32"
     sourceAppVersion: str = ""
     sourceDataDir: str = ""
     sourceUserDir: str = ""
@@ -486,24 +487,27 @@ def remap_path_prefix(value: str, replacements: Sequence[tuple[str, Path | str]]
         return None
 
     val_is_win = is_windows_style_path(norm)
+    norm_parts = norm.split("/")
     ordered = sorted(
         ((normalize_path_slash(src), Path(dst)) for src, dst in replacements if src and dst),
-        key=lambda item: len(item[0]),
+        key=lambda item: (len(item[0].split("/")), len(item[0])),
         reverse=True,
     )
     for old_prefix, target_base in ordered:
         src_is_win = is_windows_style_path(old_prefix)
         if val_is_win != src_is_win:
             continue
-        lhs = norm.casefold() if src_is_win else norm
-        rhs = old_prefix.casefold() if src_is_win else old_prefix
-        if lhs == rhs:
-            new_path = target_base.resolve()
-        elif lhs.startswith(rhs + "/"):
-            tail = norm[len(old_prefix) + 1 :]
-            new_path = (target_base.joinpath(*[p for p in tail.split("/") if p])).resolve()
-        else:
+        old_parts = old_prefix.split("/")
+        if len(norm_parts) < len(old_parts):
             continue
+        if src_is_win:
+            matched = [p.casefold() for p in norm_parts[: len(old_parts)]] == [p.casefold() for p in old_parts]
+        else:
+            matched = norm_parts[: len(old_parts)] == old_parts
+        if not matched:
+            continue
+        tail_parts = [p for p in norm_parts[len(old_parts) :] if p]
+        new_path = (target_base.joinpath(*tail_parts) if tail_parts else target_base).resolve()
         if is_file_uri:
             posix = new_path.as_posix()
             return ("file:///" if _DRIVE_RE.match(posix) else "file://") + quote(posix, safe="/:")

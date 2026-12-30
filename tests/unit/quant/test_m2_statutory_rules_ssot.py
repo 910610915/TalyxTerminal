@@ -541,7 +541,10 @@ def test_m2_legacy_freeze_in_memory_hydration_zero_disk_mutation_and_deleted_sym
                     }
                 },
             },
-            extras={"limits": {"kind": "limits", "byInstrument": {inst["instrumentId"]: legacy_term}}},
+            extras={
+                "limits": {"kind": "limits", "byInstrument": {inst["instrumentId"]: legacy_term}},
+                "corporate_actions": {"kind": "corporate_actions", "byInstrument": {}},
+            },
         )
         return row["freezeId"]
 
@@ -1062,7 +1065,10 @@ def test_m2_real_subprocess_legacy_freeze_hydration_single_sweep_wf_and_analyses
                     "2025-08-04": [d2_ms, d2_ms + 6 * 3_600_000],
                 }}},
             },
-            extras={"limits": {"kind": "limits", "byInstrument": {hk_id: legacy_hk}}},
+            extras={
+                "limits": {"kind": "limits", "byInstrument": {hk_id: legacy_hk}},
+                "corporate_actions": {"kind": "corporate_actions", "byInstrument": {}},
+            },
         )
         legacy_hk_fid = legacy_hk_row["freezeId"]
         legacy_hk_dir = services.freeze_store.root / legacy_hk_fid
@@ -1118,7 +1124,10 @@ def test_m2_real_subprocess_legacy_freeze_hydration_single_sweep_wf_and_analyses
                     "2025-08-04": [d2_ms, d2_ms + 6 * 3_600_000],
                 }}},
             },
-            extras={"limits": {"kind": "limits", "byInstrument": {hk_id: full_terms[hk_id]}}},
+            extras={
+                "limits": {"kind": "limits", "byInstrument": {hk_id: full_terms[hk_id]}},
+                "corporate_actions": {"kind": "corporate_actions", "byInstrument": {}},
+            },
         )
         modern_obj = services.store.create(
             {
@@ -1168,7 +1177,10 @@ def test_m2_real_subprocess_legacy_freeze_hydration_single_sweep_wf_and_analyses
                     "2025-08-01": [d1_ms, d1_ms + 6 * 3_600_000],
                 }}},
             },
-            extras={"limits": {"kind": "limits", "byInstrument": {deleted_inst["instrumentId"]: {**legacy_hk, "instrumentId": deleted_inst["instrumentId"]}}}},
+            extras={
+                "limits": {"kind": "limits", "byInstrument": {deleted_inst["instrumentId"]: {**legacy_hk, "instrumentId": deleted_inst["instrumentId"]}}},
+                "corporate_actions": {"kind": "corporate_actions", "byInstrument": {}},
+            },
         )
         del_obj = services.store.create(
             {

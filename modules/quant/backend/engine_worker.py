@@ -12,6 +12,8 @@ from pathlib import Path
 from talyx_sdk import ContractError
 from talyx_sdk.atomic import write_json_atomic
 
+from ..native.ml_runtime import apply_ml_extras_runtime
+
 
 class Computation:
     def __init__(self, root, request, resources):
@@ -48,13 +50,16 @@ async def process(root, request):
         if request["select"]:
             from .code_universe import compute
 
-            return compute(inputs, run)
+            req_args = request.get("args")
+            hydrated = req_args.get("hydratedSignalExtras") if isinstance(req_args, dict) else None
+            return compute(inputs, run, extra_overrides=hydrated)
         if request["analysis"]:
             return await adapter.analyze(request["analysis"], request["args"], run, inputs)
         return await adapter.compute(run, request["args"], inputs)
 
 
 def main():
+    apply_ml_extras_runtime()
     root = Path(sys.argv[1])
     request = json.loads((root / "request.json").read_bytes())
     try:

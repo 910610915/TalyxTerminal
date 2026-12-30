@@ -18,9 +18,17 @@ class ChartClient:
         """Extend an open chart's historical window by bars or back to an ISO date (one required). Read the added Returns the result."""
         return await self.ctx.call("chart.backfill_chart", input, workspace=workspace)
 
+    async def check_community_conflict(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Check whether importing a community indicator conflicts with an existing local user indicator or unsaved edits. Returns the result."""
+        return await self.ctx.call("chart.check_community_conflict", input, workspace=workspace)
+
     async def export_chart(self, input: dict, *, workspace: str | None = None) -> Any:
         """Export all closed bars and computed indicator columns of the open chart window to CSV, JSON or Parquet. Returns the result."""
         return await self.ctx.call("chart.export_chart", input, workspace=workspace)
+
+    async def import_community(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Import a verified community indicator into the local My indicators directory without executing smoke runs. Returns the result."""
+        return await self.ctx.call("chart.import_community", input, workspace=workspace)
 
     async def manage_panel(self, input: dict, *, workspace: str | None = None) -> Any:
         """Manage a mounted Chart panel's multi-chart grid, slot charts, active chart, layout sync switches, chart locks, Returns the result."""

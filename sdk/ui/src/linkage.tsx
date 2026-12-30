@@ -56,6 +56,10 @@ export interface Subscription { close(): Promise<void>; readonly id: string }
 /** `onReopen`: the provider restarted and the stream was opened again (from the last cursor, if it has one); what
     happened meanwhile without a cursor is to be read again. */
 export interface StreamOptions { cursor?: Json; onEnd?: (error?: ErrorValue) => void; onReopen?: () => void }
+export type CommunityOpenTarget =
+  | string
+  | { half?: "discover" | "installed"; moduleId?: string; category?: string }
+  | null;
 export interface PathPickFilter {
   name: string;
   extensions: string[];
@@ -99,7 +103,7 @@ export interface ModuleContext {
   platform: {
     panels: { open(input: { type: string; state?: Json }): Promise<PanelRef>; openTarget(target: { module: string; panelType: string; objectId: string; tabKey?: string }): Promise<PanelRef>; list(type?: string): PanelRef[]; active(type?: string): PanelRef | null; activate(ref: PanelRef): void; close(ref: PanelRef): Promise<void>; setStatus(ref: PanelRef, value: PanelStatus): void };
     settings: { open(section?: string): void };
-    community: { open(moduleId?: string): void };
+    community: { open(target?: CommunityOpenTarget): void };
     files: {
       /** Opens a native file, folder or save dialog in the desktop app; rejects with code "unsupported" in browser dev mode. */
       pickPath(options: PathPickOptions): Promise<string | null>;
@@ -115,6 +119,7 @@ export interface ModuleContext {
 export interface Manifest {
   manifestVersion: 5; id: string; name: string; version: string; description?: string;
   author?: string; homepage?: string; repository?: string; minPlatformVersion?: string;
+  preview?: string | null; previewLight?: string | null;
   entries: { backend?: string; frontend?: string };
   python?: { requirements?: string[] };
   /** The module's dictionaries by language (files inside the module). */
@@ -128,7 +133,7 @@ export interface Manifest {
 /** A module's contract (public/contract.json, generated from its code). */
 export interface Contract {
   contractVersion: string; module: string;
-  actions: Record<string, { description: string; effects: string[]; task: boolean; input: Schema; output: Schema }>;
+  actions: Record<string, { description: string; effects: string[]; task: boolean; callers?: string[]; input: Schema; output: Schema }>;
   streams: Record<string, { description: string; params: Schema; item: Schema; cursor?: boolean; trigger?: boolean }>;
   events: Record<string, { description: string; payload: Schema }>;
   /** A point with neither actions nor streams is a place in the window: what others provide there is a descriptor. */
@@ -210,6 +215,7 @@ export { createLayoutSyncDispatcher, type SyncableBinding, type LayoutSyncOption
 export * from "./drawingBridge";
 export * from "./workspaceContext";
 export * from "./i18n";
+export { formatShortcut, isMacPlatform } from "./shortcuts";
 /** Generic JSON and render fault values shared with the shell. */
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };

@@ -78,6 +78,11 @@ def slice_market_data(data: MarketData, start_bar: int, end_bar: int) -> MarketD
         sell_volume=data.sell_volume[sl] if data.sell_volume is not None else None,
         delta=data.delta[sl] if data.delta is not None else None,
         spread=data.spread[sl] if data.spread is not None else None,
+        liq_long=data.liq_long[sl] if data.liq_long is not None else None,
+        liq_short=data.liq_short[sl] if data.liq_short is not None else None,
+        liq_total=data.liq_total[sl] if data.liq_total is not None else None,
+        liq_net=data.liq_net[sl] if data.liq_net is not None else None,
+        liq_count=data.liq_count[sl] if data.liq_count is not None else None,
         valid=data.valid[sl],
         mp=data.mp[sl],
         mv=data.mv[sl],
@@ -94,6 +99,10 @@ def slice_market_data(data: MarketData, start_bar: int, end_bar: int) -> MarketD
         index_high=data.index_high[sl] if data.index_high is not None else None,
         index_low=data.index_low[sl] if data.index_low is not None else None,
         index_close=data.index_close[sl] if data.index_close is not None else None,
+        premium_open=data.premium_open[sl] if data.premium_open is not None else None,
+        premium_high=data.premium_high[sl] if data.premium_high is not None else None,
+        premium_low=data.premium_low[sl] if data.premium_low is not None else None,
+        premium_close=data.premium_close[sl] if data.premium_close is not None else None,
         lower_limit=data.lower_limit[sl] if data.lower_limit is not None else None,
         upper_limit=data.upper_limit[sl] if data.upper_limit is not None else None,
         impact_vol=data.impact_vol[sl] if data.impact_vol is not None else None,
@@ -196,9 +205,19 @@ def window_rates(data: MarketData, config: EngineConfig, start_bar: int, end_bar
     rates = config.risk_free_per_day
     if np.ndim(rates) == 0:
         return rates
-    ends = np.flatnonzero(data.session_ends) if data.session_ends is not None else np.arange(data.n_bars)
+    rates_arr = np.asarray(rates)
+    if data.session_ends is None:
+        return rates_arr[start_bar:end_bar]
+    ends = np.flatnonzero(data.session_ends)
     lo, hi = np.searchsorted(ends, [start_bar, end_bar])
-    return np.asarray(rates)[lo:hi]
+    if (
+        end_bar > start_bar
+        and end_bar <= len(data.session_ends)
+        and not bool(data.session_ends[end_bar - 1])
+        and hi < len(rates_arr)
+    ):
+        hi = min(len(rates_arr), int(hi) + 1)
+    return rates_arr[lo:hi]
 
 
 def _eval_wf_combo_inproc(
@@ -329,24 +348,28 @@ def _build_wf_window_row(
     daily_open_ns: np.ndarray,
     eff_unit: str,
     pick_by: str,
+    oos_rates: Any = None,
 ) -> dict[str, Any]:
     tr_s, tr_e, te_s, te_e = item["tr_s"], item["tr_e"], item["te_s"], item["te_e"]
     t_start_ns = int(data.open_times_ns[te_s])
     t_end_ns = int(data.open_times_ns[te_e - 1])
     mask = (daily_open_ns >= t_start_ns) & (daily_open_ns <= t_end_ns)
     idxs = np.flatnonzero(mask)
+    win_trades = sum(
+        1 for tr in oos_result.trades
+        if tr.entry_bar is not None and te_s <= tr.entry_bar < te_e
+    )
+    win_closed_pnls = [
+        tr.pnl for tr in oos_result.trades
+        if tr.exit_bar is not None and te_s <= tr.exit_bar < te_e
+    ]
     if len(idxs) > 0:
         first_i, last_i = int(idxs[0]), int(idxs[-1])
         seg_eq = oos_result.daily_equity[first_i : last_i + 2]
-        win_trades = sum(
-            1 for tr in oos_result.trades
-            if tr.entry_bar is not None and te_s <= tr.entry_bar < te_e
-        )
-        win_closed_pnls = [
-            tr.pnl for tr in oos_result.trades
-            if tr.exit_bar is not None and te_s <= tr.exit_bar < te_e
-        ]
-        win_rf = window_rates(data, config, te_s, te_e)
+        if oos_rates is not None and np.ndim(oos_rates) > 0 and len(oos_rates) >= last_i + 1:
+            win_rf: Any = np.asarray(oos_rates)[first_i : last_i + 1]
+        else:
+            win_rf = window_rates(data, config, te_s, te_e)
         if len(seg_eq) <= 2 or eff_unit == "hour":
             from ..runtime import compute_subdaily_stats
 
@@ -360,9 +383,11 @@ def _build_wf_window_row(
                 total_traded_notional=0.0,
                 total_costs=0.0,
                 bar_open_times_ns=data.open_times_ns[te_s:te_e],
+                bar_close_times_ns=data.close_times_ns[te_s:te_e],
                 equity_curve=oos_result.equity_curve[te_s:te_e],
                 trade_from_bar=0,
                 initial_capital=float(oos_result.equity_curve[te_s - 1]) if te_s > 0 else config.initial_capital,
+                specs=data.specs,
             )
         else:
             win_stats = M.run_statistics(
@@ -372,9 +397,30 @@ def _build_wf_window_row(
                 pnls=win_closed_pnls,
                 trades=max(win_trades, len(win_closed_pnls)),
             )
+    elif te_e > te_s:
+        from ..runtime import compute_subdaily_stats
+
+        init_eq = float(oos_result.equity_curve[te_s - 1]) if te_s > 0 else config.initial_capital
+        seg_eq = np.array([init_eq, float(oos_result.equity_curve[te_e - 1])], dtype=np.float64)
+        win_rf = window_rates(data, config, te_s, te_e)
+        win_stats, _, _, _ = compute_subdaily_stats(
+            daily_equity=seg_eq,
+            daily_returns=M.returns_of(seg_eq),
+            annualization=config.annualization,
+            risk_free_per_day=win_rf,
+            closed_pnls=win_closed_pnls,
+            total_trades=max(win_trades, len(win_closed_pnls)),
+            total_traded_notional=0.0,
+            total_costs=0.0,
+            bar_open_times_ns=data.open_times_ns[te_s:te_e],
+            bar_close_times_ns=data.close_times_ns[te_s:te_e],
+            equity_curve=oos_result.equity_curve[te_s:te_e],
+            trade_from_bar=0,
+            initial_capital=init_eq,
+            specs=data.specs,
+        )
     else:
         win_stats = {}
-        win_trades = 0
 
     best_score = item["best_score"]
     train_failures = item["train_failures"]
@@ -598,6 +644,7 @@ def run_walk_forward(
             daily_open_ns=daily_open_ns,
             eff_unit=eff_unit,
             pick_by=pick_by,
+            oos_rates=oos_rates,
         )
         for item in selected_windows
     ]

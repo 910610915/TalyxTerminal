@@ -36,6 +36,18 @@ export function toFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+export interface RunCalcEpochFields {
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
+}
+
+export function normalizeCalcEpoch(raw: Record<string, unknown>): RunCalcEpochFields {
+  return {
+    calcEpoch: typeof raw.calcEpoch === "number" ? raw.calcEpoch : null,
+    legacyCalc: raw.legacyCalc === true,
+  };
+}
+
 export function extractRunMessage(raw: Record<string, unknown>): string | null {
   if (typeof raw.message === "string" && raw.message) return raw.message;
   const errObj = raw.error as Record<string, unknown> | null | undefined;

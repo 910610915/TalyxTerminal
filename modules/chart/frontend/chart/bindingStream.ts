@@ -1,5 +1,5 @@
 /* Per-frame feed event coalescing, indicator/comparison/drawing sync, and feed-flush dispatch for ChartBinding. */
-import type { ChartView } from "../engine/ChartView";
+import type { ChartView, SetBarsOptions } from "../engine/ChartView";
 import { IndicatorView } from "../engine/indicatorView";
 import type { PineLabelHit } from "../engine/pinePrimitives";
 import { ComparisonView } from "../engine/comparisonView";
@@ -8,19 +8,25 @@ import { layerPanes } from "../engine/researchLayer";
 import { chartColorsWith, comparisonColor } from "../engine/theme";
 import type { PriceFormat } from "../engine/precision";
 import type { Drawing } from "../drawings/types";
-import { chartEntry, effectiveCutoff, setAutoScale, type PanelUi } from "../store";
+import { chartEntry, effectiveCutoff, isDrawingEffectivelyHidden, setAutoScale, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
-import { isDrawingVisibleOnTimeframe } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
+
+/** Synchronize programmatic auto-scale state to both the ChartView price scale and the store button state. */
+export function syncAutoScale(view: Pick<ChartView, "setScale">, chartId: string, auto: boolean): void {
+  view.setScale({ auto });
+  setAutoScale(chartId, auto);
+}
 
 export interface PendingFeedBatch {
   replace: boolean;
   replayReplace: boolean;
+  replayJump: boolean;
   bars: boolean;
   replayBars: boolean;
   format: boolean;
-  indicators: Map<string, { rebuild: boolean; drawings: boolean; from: number }>;
+  indicators: Map<string, { rebuild: boolean; drawings: boolean; profile: boolean; heatmap: boolean; from: number }>;
   comparisons: Map<string, { replace: boolean; from: number }>;
 }
 
@@ -28,6 +34,7 @@ export function createPendingFeedBatch(): PendingFeedBatch {
   return {
     replace: false,
     replayReplace: false,
+    replayJump: false,
     bars: false,
     replayBars: false,
     format: false,
@@ -41,7 +48,10 @@ export function recordFeedEvent(pending: PendingFeedBatch, event: FeedEvent): vo
   if (event.kind === "bars") {
     if (event.replace) {
       pending.replace = true;
-      if (event.replay) pending.replayReplace = true;
+      if (event.replay) {
+        pending.replayReplace = true;
+        if (!event.replayStep) pending.replayJump = true;
+      }
     } else {
       pending.bars = true;
       if (event.replay) pending.replayBars = true;
@@ -53,6 +63,8 @@ export function recordFeedEvent(pending: PendingFeedBatch, event: FeedEvent): vo
     pending.indicators.set(event.id, {
       rebuild: event.rebuild || before?.rebuild === true,
       drawings: event.drawings || before?.drawings === true,
+      profile: event.profile === true || before?.profile === true,
+      heatmap: event.heatmap === true || before?.heatmap === true,
       from: Math.min(event.from, before?.from ?? event.from),
     });
   } else {
@@ -218,18 +230,12 @@ export class BindingSeriesManager {
     const entry = chartEntry(this.chartId);
     const chart = entry?.chart;
     if (!view || !chart) return;
-    const timeframe = chart.document.series.timeframe;
-    const cutoff = effectiveCutoff(entry);
     const committed = chart.document.drawings[chart.drawingGroup] ?? [];
     const dropPreview = clearPreview || ui.drawingsHidden || (this.lastCommittedDrawingCount > 0 && committed.length === 0);
     this.lastCommittedDrawingCount = committed.length;
     const drawings: Drawing[] = ui.drawingsHidden
       ? []
-      : committed.filter(item => {
-          if (!isDrawingVisibleOnTimeframe(item.visibility, timeframe)) return false;
-          if (cutoff !== null && item.points.length > 0 && item.points.every(p => p.time > cutoff)) return false;
-          return true;
-        });
+      : committed.filter(item => !isDrawingEffectivelyHidden(entry, ui, item));
     layerPanes(chart.document.panes, visibleLayers).forEach((pane, index) => {
       const paneDrawings = drawings.filter(drawing => drawing.paneId === pane.id);
       if (dropPreview) {
@@ -247,7 +253,6 @@ export interface FeedFlushHost {
   readonly view: ChartView | null;
   readonly document: ChartDocument | null;
   readonly futureFor: string;
-  readonly calendarAnchoredAt: number | null;
   barsSeries: string;
   barsTimeframe: string;
   barsInstrument: string;
@@ -258,13 +263,13 @@ export interface FeedFlushHost {
   readonly keepCenterAt: number | null;
   setKeepCenter?(time: number | null): void;
   clearKeepCenter(): void;
+  consumeAnchorOnNextReplace?(): boolean;
   fetchOlder?(range: { to: number } | { bars: number }): void;
   readonly series: BindingSeriesManager;
   documentChanged(chart: ChartState): void;
   scaleStale(): boolean;
   build(resetAfterBuild?: boolean): void;
   format(): PriceFormat;
-  reloadCalendarAnchored(document: ChartDocument, lastBarTime: number): void;
   ensureFutureCoverage?(lastBarTime?: number): void;
   syncIndicators(all: boolean): void;
   syncComparisons(): void;
@@ -285,7 +290,7 @@ function resolveExitReplayCenter(view: ChartView | null, replayLastBar: number):
 
 /** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
 export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
-  const { replace, replayReplace, bars, replayBars, format, indicators, comparisons } = pending;
+  const { replace, replayReplace, replayJump, bars, replayBars, format, indicators, comparisons } = pending;
   const drawingsChanged = [...indicators.values()].some(change => change.rebuild || change.drawings);
   if (replace || drawingsChanged) host.clearLabelHover?.();
   const viewBefore = host.view;
@@ -299,10 +304,15 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     return;
   }
   const syncCalendarAfterReplace = () => {
-    if (!host.document || host.document.instrument.calendarId === "24_7" || !feed.bars.time.length) return;
-    const lastBarTime = feed.bars.time[feed.bars.time.length - 1];
-    if (host.calendarAnchoredAt === null) host.reloadCalendarAnchored(host.document, lastBarTime);
-    else host.ensureFutureCoverage?.(lastBarTime);
+    if (!host.document || host.document.instrument.calendarId === "24_7") return;
+    if (feed.bars.time.length > 0) {
+      host.ensureFutureCoverage?.(feed.bars.time[feed.bars.time.length - 1]);
+      return;
+    }
+    const entry = chartEntry(host.chartId);
+    if (entry?.replay?.active && entry.replay.at !== null) {
+      host.ensureFutureCoverage?.(entry.replay.at);
+    }
   };
   if (replace && host.view !== viewBefore) {
     // documentChanged already rebuilt the view directly on the replaced feed.bars (including centerOn/resetView/indicators).
@@ -384,33 +394,51 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
       ? (host.keepCenterAt ?? visibleCenterTime(host.view))
       : (pendingCenter ?? exitReplayCenter);
     const newLastBar = hasBars ? feed.bars.time[feed.bars.time.length - 1] : null;
-    const isReplayJumpAnchor = replayReplace && hasBars && (host.replayLastBar == null || host.replayLastBar !== newLastBar);
+    const isReplayJumpAnchor = replayJump && hasBars && (host.replayLastBar == null || host.replayLastBar !== newLastBar);
+    const anchorJumpLatest = hasBars && Boolean(host.consumeAnchorOnNextReplace?.());
     if (replayReplace) {
       host.replayLastBar = newLastBar;
       if (isReplayJumpAnchor) host.clearKeepCenter();
     } else {
+      if (exitReplayCenter !== null && hasBars && !readyWindow && host.keepCenterAt === null) {
+        host.setKeepCenter?.(exitReplayCenter);
+      }
       host.replayLastBar = null;
     }
-    host.view.setFormat(host.format());
-    host.view.setBars(feed.bars, feed.boxSize, isReplayJumpAnchor ? { anchorLatest: true } : undefined);
+    // Resolve a single viewport target BEFORE calling setBars() so ChartView calculates firstRow once accurately.
+    let setBarsOptions: SetBarsOptions | undefined;
     let centered = false;
     let awaitingBackfill = false;
-    if (center !== null && !isReplayJumpAnchor && emptyJumpReady && host.fetchOlder) {
+    let shouldResetView = false;
+    if (isReplayJumpAnchor) {
+      setBarsOptions = { anchorLatest: true };
+    } else if (anchorJumpLatest) {
+      host.clearKeepCenter();
+      setBarsOptions = { anchorLatest: true };
+    } else if (center !== null && emptyJumpReady && host.fetchOlder) {
       host.setKeepCenter?.(center);
       awaitingBackfill = true;
-    } else if (center !== null && !isReplayJumpAnchor && readyWindow) {
+    } else if (center !== null && readyWindow) {
       const earliest = feed.bars.time[0];
       const latest = feed.bars.time[feed.bars.time.length - 1];
       if ((center < earliest && feed.hasMoreBefore || center > latest && feed.hasMoreAfter) && host.fetchOlder) {
         host.setKeepCenter?.(center);
         awaitingBackfill = true;
       } else {
-        centered = host.view.centerOn(Math.min(Math.max(center, earliest), latest), false);
+        setBarsOptions = { centerAt: Math.min(Math.max(center, earliest), latest), interactive: false };
+        centered = true;
         host.clearKeepCenter();
       }
     }
-    if ((seriesChanged || brickChanged) && !centered && !awaitingBackfill && !preservedPartialInteraction && !isReplayJumpAnchor) { host.view.resetView(false); setAutoScale(host.chartId, true); }
-    else if (centered || isReplayJumpAnchor) { setAutoScale(host.chartId, true); }
+    if (!setBarsOptions && (seriesChanged || brickChanged) && !awaitingBackfill && !preservedPartialInteraction) {
+      setBarsOptions = { resetView: true, interactive: false };
+      shouldResetView = true;
+    }
+    host.view.setFormat(host.format());
+    host.view.setBars(feed.bars, feed.boxSize, setBarsOptions);
+    if (shouldResetView || centered || isReplayJumpAnchor) {
+      syncAutoScale(host.view, host.chartId, true);
+    }
     if (readyWindow || (emptyJumpReady && awaitingBackfill)) {
       host.barsSeries = docSeriesId;
       host.barsTimeframe = host.document?.series.timeframe ?? "";
@@ -450,7 +478,12 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (!existing) { host.syncIndicators(false); continue; }
     if (replace) continue;
     if (change.rebuild) existing.view.rebuild();
-    else { if (change.drawings) existing.view.drawingsChanged(); existing.view.changed(change.from); }
+    else {
+      if (change.drawings) existing.view.drawingsChanged();
+      if (change.profile) existing.view.profileChanged();
+      if (change.heatmap) existing.view.heatmapChanged();
+      existing.view.changed(change.from);
+    }
   }
   for (const [id, change] of comparisons) {
     if (change.replace) host.syncComparisons();

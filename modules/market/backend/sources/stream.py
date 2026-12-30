@@ -74,7 +74,10 @@ class _Connection:
         try:
             while True:
                 try:
-                    message = await asyncio.wait_for(self.ws.receive(), self.pool.heartbeat)
+                    if self.pool.allow_silent:
+                        message = await self.ws.receive()
+                    else:
+                        message = await asyncio.wait_for(self.ws.receive(), self.pool.heartbeat)
                 except TimeoutError:
                     logging.getLogger(__name__).info("%s sent nothing for %g s", self.pool.source_id, self.pool.heartbeat)
                     problem = {"code": "source_unavailable", "message": t("Reconnecting…"), "sourceId": self.pool.source_id,
@@ -101,8 +104,15 @@ class _Connection:
                         targets = [stream]
                     else:
                         continue
+                    is_ack = event.get("type") == "subscribed"
                     is_data = event.get("type") not in ("gap", "error")
                     for target_stream in targets:
+                        if is_ack:
+                            self.received.add(target_stream)
+                            if self.pool.ack_subscribe and target_stream not in self.delivered:
+                                self.delivered.add(target_stream)
+                                self.pool.deliver(target_stream, {"type": "subscribed", "mode": "live"})
+                            continue
                         if is_data:
                             self.received.add(target_stream)
                             if target_stream not in self.delivered:
@@ -127,8 +137,11 @@ class _Connection:
     async def ping(self) -> None:
         while True:
             await asyncio.sleep(self.pool.ping_interval)
+            if self.ws is None:
+                continue
             with contextlib.suppress(Exception):
-                await self.ws.send_str(self.pool.ping)
+                payload = self.pool.ping() if callable(self.pool.ping) else self.pool.ping
+                await self.ws.send_str(payload if isinstance(payload, str) else json.dumps(payload))
 
     async def close(self) -> None:
         self.retiring = True
@@ -145,11 +158,13 @@ class WsPool:
     def __init__(self, egress, source_id: str, url: str, *, route: Callable[[Any], list[tuple[str, dict]]],
                  subscribe: Callable[[list[str]], list], unsubscribe: Callable[[list[str]], list],
                  max_streams: int = 200, rotate_after: float | None = None, heartbeat: float = 60.0,
-                 ping: str | None = None, ping_interval: float = 20.0, pong: str | None = None):
+                 ping: str | dict | Callable[[], Any] | None = None, ping_interval: float = 20.0, pong: str | None = None,
+                 ack_subscribe: bool = False, allow_silent: bool = False):
         self.egress, self.source_id, self.url = egress, source_id, url
         self.route, self.subscribe_messages, self.unsubscribe_messages = route, subscribe, unsubscribe
         self.max_streams, self.rotate_after, self.heartbeat = max_streams, rotate_after, heartbeat
         self.ping, self.ping_interval, self.pong = ping, ping_interval, pong
+        self.ack_subscribe, self.allow_silent = ack_subscribe, allow_silent
         self.subscribers: dict[str, set[asyncio.Queue]] = {}
         self.connections: list[_Connection] = []
         self._lock = asyncio.Lock()
@@ -178,8 +193,12 @@ class WsPool:
             listeners.add(queue)
             if len(listeners) > 1:
                 carrier = next((c for c in self.connections if stream in c.streams), None)
-                if carrier is not None and stream in carrier.delivered:
-                    queue.put_nowait({"type": "subscribed", "mode": "live"})
+                if carrier is not None and not carrier.reconnecting:
+                    if stream in carrier.delivered:
+                        queue.put_nowait({"type": "subscribed", "mode": "live"})
+                    elif self.allow_silent and not self.ack_subscribe and carrier.ws is not None and not carrier.ws.closed:
+                        carrier.delivered.add(stream)
+                        queue.put_nowait({"type": "subscribed", "mode": "live"})
                 return queue
             connection = next((c for c in self.connections if not c.retiring and not c.reconnecting
                                and len(c.streams) < self.max_streams and c.ws is not None and not c.ws.closed), None)
@@ -213,6 +232,9 @@ class WsPool:
                     if not listeners:
                         self.subscribers.pop(stream, None)
                     raise
+            if self.allow_silent and not self.ack_subscribe and not connection.reconnecting:
+                connection.delivered.add(stream)
+                queue.put_nowait({"type": "subscribed", "mode": "live"})
         return queue
 
     async def unsubscribe(self, stream: str, queue: asyncio.Queue) -> None:
@@ -278,6 +300,13 @@ class WsPool:
                 fresh.delivered &= fresh.streams
                 self.connections[self.connections.index(connection)] = fresh
                 self.opened_connections += 1
+                if self.allow_silent and not self.ack_subscribe:
+                    # Raw URL streams without subscribe ACK (e.g. Binance !forceOrder@arr) may stay silent after
+                    # reconnect: immediately restore "subscribed" so recording resumes coverage spans without gaps.
+                    for stream_name in sorted(fresh.streams):
+                        if stream_name not in fresh.delivered:
+                            fresh.delivered.add(stream_name)
+                            self.deliver(stream_name, {"type": "subscribed", "mode": "live"})
             await connection.close()
             if self.rotate_after:
                 self._spawn(self._rotate_later(fresh))
@@ -292,7 +321,8 @@ class WsPool:
             fresh.delivered = set(connection.delivered)
             try:
                 await fresh.open()
-                await asyncio.wait_for(fresh.first_message.wait(), self.heartbeat)
+                if not (self.allow_silent and not self.ack_subscribe):
+                    await asyncio.wait_for(fresh.first_message.wait(), self.heartbeat)
             except (MarketError, TimeoutError):
                 await fresh.close()
                 await asyncio.sleep(5)
@@ -315,9 +345,13 @@ class WsPool:
                     fresh.streams = set(connection.streams)
                     if connection.reconnecting:
                         # Old connection died mid-rotation (subscribers saw "gap"): deliver "subscribed" for any
-                        # stream that already got a frame on fresh, and clear delivered for the rest so their next
-                        # frame emits "subscribed" instead of staying stuck in recovering.
-                        already_live = fresh.received & fresh.streams
+                        # stream that already got a frame on fresh (or all streams for silent no-ACK raw URLs),
+                        # and clear delivered for the rest so their next frame emits "subscribed".
+                        already_live = (
+                            set(fresh.streams)
+                            if (self.allow_silent and not self.ack_subscribe)
+                            else (fresh.received & fresh.streams)
+                        )
                         fresh.delivered = set(already_live)
                         for stream_name in sorted(already_live):
                             self.deliver(stream_name, {"type": "subscribed", "mode": "live"})

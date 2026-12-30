@@ -14,25 +14,82 @@ from .market_data import MarketData
 from .report_figures import _humanize_exit, _r
 from .types import EngineConfig, RunResult
 
+_US_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("2018 Q4 sell-off", "2018-10-03", "2018-12-24"),
+    ("COVID crash", "2020-02-19", "2020-03-23"),
+    ("2022 rate hikes", "2022-01-03", "2022-10-12"),
+    ("2023 regional banks", "2023-03-08", "2023-03-17"),
+    ("Aug 2024 yen carry unwind", "2024-07-16", "2024-08-05"),
+    ("2025 tariff shock", "2025-02-19", "2025-04-08"),
+)
+
+_CRYPTO_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("COVID crash", "2020-03-08", "2020-03-13"),
+    ("May 2021 crash", "2021-05-10", "2021-05-23"),
+    ("LUNA collapse", "2022-05-05", "2022-05-18"),
+    ("FTX collapse", "2022-11-06", "2022-11-21"),
+    ("Aug 2024 unwind", "2024-08-01", "2024-08-05"),
+    ("2025 tariff shock", "2025-01-21", "2025-04-08"),
+    ("Oct 2025 deleveraging", "2025-10-06", "2025-11-21"),
+)
+
+_CN_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("2015 A-share deleveraging", "2015-06-12", "2015-08-26"),
+    ("2018 trade war sell-off", "2018-01-29", "2018-12-28"),
+    ("COVID crash", "2020-01-20", "2020-03-23"),
+    ("2022 Shanghai lockdown", "2022-03-01", "2022-04-27"),
+    ("2024 small-cap liquidity shock", "2024-01-02", "2024-02-05"),
+    ("2025 tariff shock", "2025-04-02", "2025-04-09"),
+)
+
+_HK_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("2018 trade war sell-off", "2018-01-29", "2018-10-30"),
+    ("COVID crash", "2020-01-20", "2020-03-23"),
+    ("2021-2022 China tech & rate shock", "2021-02-18", "2022-10-31"),
+    ("2025 tariff shock", "2025-04-02", "2025-04-09"),
+)
+
+_TW_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("COVID crash", "2020-01-30", "2020-03-19"),
+    ("2022 semiconductor & rate sell-off", "2022-01-05", "2022-10-25"),
+    ("Aug 2024 yen carry unwind", "2024-07-11", "2024-08-05"),
+    ("2025 tariff shock", "2025-04-02", "2025-04-09"),
+)
+
+_GLOBAL_CRISES: tuple[tuple[str, str, str], ...] = (
+    ("COVID crash", "2020-02-19", "2020-03-23"),
+    ("2022 global rate hikes", "2022-01-03", "2022-10-12"),
+    ("Aug 2024 yen carry unwind", "2024-07-16", "2024-08-05"),
+    ("2025 tariff shock", "2025-02-19", "2025-04-08"),
+)
+
 CRISES: dict[str, tuple[tuple[str, str, str], ...]] = {
-    "stocks": (
-        ("2018 Q4 sell-off", "2018-10-03", "2018-12-24"),
-        ("COVID crash", "2020-02-19", "2020-03-23"),
-        ("2022 rate hikes", "2022-01-03", "2022-10-12"),
-        ("2023 regional banks", "2023-03-08", "2023-03-17"),
-        ("Aug 2024 yen carry unwind", "2024-07-16", "2024-08-05"),
-        ("2025 tariff shock", "2025-02-19", "2025-04-08"),
-    ),
-    "crypto": (
-        ("COVID crash", "2020-03-08", "2020-03-13"),
-        ("May 2021 crash", "2021-05-10", "2021-05-23"),
-        ("LUNA collapse", "2022-05-05", "2022-05-18"),
-        ("FTX collapse", "2022-11-06", "2022-11-21"),
-        ("Aug 2024 unwind", "2024-08-01", "2024-08-05"),
-        ("2025 tariff shock", "2025-01-21", "2025-04-08"),
-        ("Oct 2025 deleveraging", "2025-10-06", "2025-11-21"),
-    ),
+    "US": _US_CRISES,
+    "CN": _CN_CRISES,
+    "HK": _HK_CRISES,
+    "TW": _TW_CRISES,
+    "GLOBAL": _GLOBAL_CRISES,
+    "stocks": _US_CRISES,
+    "crypto": _CRYPTO_CRISES,
 }
+
+
+def crisis_bucket_for_markets(markets: list[str]) -> str:
+    """Select market-appropriate crisis regime (never evaluates CN/HK/TW/FX/CFD on US regional banks)."""
+    unique = {str(m or "").upper() for m in markets if m}
+    if not unique:
+        return "GLOBAL"
+    if unique <= {"CRYPTO_SPOT", "CRYPTO_PERP"}:
+        return "crypto"
+    if unique == {"US"}:
+        return "US"
+    if unique == {"CN"}:
+        return "CN"
+    if unique == {"HK"}:
+        return "HK"
+    if unique == {"TW"}:
+        return "TW"
+    return "GLOBAL"
 
 
 def _build_benchmark_returns(
@@ -48,29 +105,36 @@ def _build_benchmark_returns(
     if benchmark_mode == "none":
         return None, None, "No benchmark"
 
-    if benchmark_prices is not None and len(benchmark_prices) >= 2:
-        idx = pd.DatetimeIndex(benchmark_prices.index)
-        if idx.tz is None:
-            idx = idx.tz_localize("UTC").normalize()
-        else:
-            idx = idx.tz_convert("UTC").normalize()
+    if benchmark_prices is not None and len(benchmark_prices) >= 2 and len(daily_index) > 0:
+        idx_raw: Any = pd.DatetimeIndex(benchmark_prices.index)
+        idx = idx_raw.tz_localize("UTC").floor("D") if idx_raw.tz is None else idx_raw.tz_convert("UTC").floor("D")
         norm_prices = pd.Series(benchmark_prices.to_numpy(dtype=np.float64), index=idx)
-        norm_prices = norm_prices[~norm_prices.index.duplicated(keep="last")].sort_index()
+        norm_prices = norm_prices.loc[~norm_prices.index.duplicated(keep="last")].sort_index()
         aligned = norm_prices.reindex(norm_prices.index.union(daily_index)).ffill().reindex(daily_index)
         first = aligned.dropna()
         if len(first) == len(aligned) and len(first) and (first > 0).all():
-            level = aligned / float(first.iloc[0])
-            rets = level.pct_change(fill_method=None).fillna(0.0)
+            prior_slice = norm_prices[norm_prices.index < daily_index[0]].dropna()
+            if len(prior_slice) > 0 and float(prior_slice.iloc[-1]) > 0.0:
+                base_price = float(prior_slice.iloc[-1])
+            else:
+                base_price = float(first.iloc[0])
+            level = aligned / base_price
+            rets = pd.Series(
+                M.returns_of(np.concatenate(([1.0], level.to_numpy(dtype=np.float64)))),
+                index=daily_index,
+            )
             return rets, level, benchmark_label or "Benchmark"
 
     if benchmark_mode == "symbol":
         return None, None, benchmark_label or "Benchmark"
-    if data.n_bars == 0 or len(daily_index) == 0:
+    if data.n_bars == 0 or len(daily_index) == 0 or data.session_ends is None:
         return None, None, "No benchmark"
     day_col = data.daily_day_ids
+    first_trade_bar = max(0, int(trade_from_bar))
     ends = data.session_ends.copy()
-    ends[:max(0, int(trade_from_bar))] = False
-    bwd_c = (data.total_return_close if data.total_return_close is not None else data.bwd_close)[ends]
+    ends[:first_trade_bar] = False
+    tr_close_full = data.total_return_close if data.total_return_close is not None else data.bwd_close
+    bwd_c = tr_close_full[ends]
     if data.fx_rates is not None:
         bwd_c = bwd_c * data.fx_rates[ends]
     tz = getattr(daily_index, "tz", None)
@@ -86,17 +150,47 @@ def _build_benchmark_returns(
         else:
             raw_ser = pd.Series(bwd_c[:, s], index=end_days)
             if raw_ser.index.has_duplicates:
-                raw_ser = raw_ser[~raw_ser.index.duplicated(keep="last")]
+                raw_ser = raw_ser.loc[~raw_ser.index.duplicated(keep="last")]
             col = raw_ser.reindex(daily_index).to_numpy(dtype=np.float64)
         fin = np.flatnonzero(np.isfinite(col) & (col > 0.0))
         if len(fin):
-            first_v = float(col[fin[0]])
-            s_ser = pd.Series(col / first_v, index=daily_index).ffill().fillna(1.0)
+            base_v: float | None = None
+            if first_trade_bar > 0:
+                prev_c = tr_close_full[:first_trade_bar, s]
+                prev_fin = np.flatnonzero(np.isfinite(prev_c) & (prev_c > 0.0))
+                if len(prev_fin):
+                    p_bar = int(prev_fin[-1])
+                    fx_p = float(data.fx_rates[p_bar, s]) if data.fx_rates is not None else 1.0
+                    cand = float(tr_close_full[p_bar, s]) * fx_p
+                    if math.isfinite(cand) and cand > 0.0:
+                        base_v = cand
+            if base_v is None:
+                post_c = tr_close_full[first_trade_bar:, s]
+                post_fin = np.flatnonzero(np.isfinite(post_c) & (post_c > 0.0))
+                if len(post_fin):
+                    b0 = first_trade_bar + int(post_fin[0])
+                    raw_o0 = float(data.raw_open[b0, s])
+                    raw_c0 = float(data.raw_close[b0, s])
+                    tr_c0 = float(tr_close_full[b0, s])
+                    fx0 = float(data.fx_rates[b0, s]) if data.fx_rates is not None else 1.0
+                    if (
+                        math.isfinite(raw_o0) and raw_o0 > 0.0
+                        and math.isfinite(raw_c0) and raw_c0 > 0.0
+                        and math.isfinite(tr_c0) and tr_c0 > 0.0
+                        and math.isfinite(fx0) and fx0 > 0.0
+                    ):
+                        base_v = raw_o0 * (tr_c0 / raw_c0) * fx0
+            if base_v is None or not math.isfinite(base_v) or base_v <= 0.0:
+                base_v = float(col[fin[0]])
+            s_ser = pd.Series(col / base_v, index=daily_index).ffill().fillna(1.0)
             levels.append(s_ser)
     if not levels:
         return None, None, "No benchmark"
     level = pd.concat(levels, axis=1).mean(axis=1)
-    rets = level.pct_change(fill_method=None).fillna(0.0)
+    rets = pd.Series(
+        M.returns_of(np.concatenate(([1.0], level.to_numpy(dtype=np.float64)))),
+        index=daily_index,
+    )
     lbl = f"{data.specs[0].symbol} hold" if data.n_symbols == 1 else f"Equal-weight hold ({data.n_symbols} symbols)"
     return rets, level, benchmark_label or lbl
 
@@ -139,11 +233,31 @@ def _return_stats_table(
     annualization: int,
     *,
     rf_per_bar: Any = 0.0,
+    subdaily_returns: np.ndarray | None = None,
 ) -> dict[str, Any]:
     if returns is None or len(returns) == 0:
         return {}
     vals = returns.to_numpy(dtype=np.float64)
-    shape = M.moments(vals - rf_per_bar)
+    use_subdaily = (
+        stats is not None
+        and stats.get("subdailyAnnualization") is not None
+        and subdaily_returns is not None
+        and len(subdaily_returns) > 1
+        and len(vals) <= 1
+    )
+    if use_subdaily and stats is not None:
+        sub_ann = float(stats["subdailyAnnualization"])
+        if np.ndim(rf_per_bar) > 0:
+            rf_arr = np.asarray(rf_per_bar, dtype=np.float64)
+            rf_scalar = float(np.nanmean(rf_arr)) if rf_arr.size > 0 and np.isfinite(rf_arr).any() else 0.0
+        elif isinstance(rf_per_bar, (int, float)) and math.isfinite(float(rf_per_bar)):
+            rf_scalar = float(rf_per_bar)
+        else:
+            rf_scalar = 0.0
+        eff_rf = rf_scalar * (float(annualization) / sub_ann) if sub_ann > 0.0 else 0.0
+        shape = M.moments(np.asarray(subdaily_returns, dtype=np.float64) - eff_rf)
+    else:
+        shape = M.moments(vals - rf_per_bar)
     if stats is None:
         eq = np.concatenate(([1.0], np.cumprod(1.0 + vals)))
         grow = M.cagr(vals, annualization)
@@ -158,7 +272,7 @@ def _return_stats_table(
             "probabilisticSharpe": _r(M.probabilistic_sharpe(shape["perPeriod"], shape["observations"], shape["skew"], shape["kurtosis"])),
             "maxDrawdown": _r(dd),
         }
-    var95, cvar95 = M.value_at_risk(vals, 0.95)
+    var95, cvar95 = M.value_at_risk(vals, 0.95) if len(vals) >= 2 else (None, None)
     return {
         "Total return": stats.get("totalReturn"),
         "CAGR": stats.get("cagr"),
@@ -469,11 +583,11 @@ def _build_crisis_section(
     returns: pd.Series,
     bench_ret: pd.Series | None,
 ) -> dict[str, Any]:
-    is_crypto = bool(data.specs) and data.specs[0].market in ("CRYPTO_SPOT", "CRYPTO_PERP")
+    bucket = crisis_bucket_for_markets([sp.market for sp in data.specs])
     crisis_rows = []
     if len(daily_index):
         first_d, last_d = daily_index[0], daily_index[-1]
-        for cname, cstart, cend in CRISES["crypto" if is_crypto else "stocks"]:
+        for cname, cstart, cend in CRISES[bucket]:
             b_ts, e_ts = pd.Timestamp(cstart, tz="UTC"), pd.Timestamp(cend, tz="UTC")
             if e_ts < first_d or b_ts > last_d:
                 crisis_rows.append({"name": cname, "from": cstart, "to": cend, "covered": False})
@@ -482,7 +596,7 @@ def _build_crisis_section(
             if len(inside) == 0:
                 crisis_rows.append({"name": cname, "from": cstart, "to": cend, "covered": False})
                 continue
-            path = np.cumprod(1.0 + inside.to_numpy())
+            path = np.cumprod(1.0 + np.asarray(inside, dtype=np.float64))
             b_in = bench_ret[(bench_ret.index >= b_ts) & (bench_ret.index <= e_ts)] if bench_ret is not None else None
             crisis_rows.append({
                 "name": cname,
@@ -490,7 +604,7 @@ def _build_crisis_section(
                 "to": cend,
                 "covered": True,
                 "return": _r(float(path[-1] - 1.0)),
-                "benchmark": _r(float(np.prod(1.0 + b_in.to_numpy()) - 1.0)) if b_in is not None and len(b_in) else None,
+                "benchmark": _r(float(np.prod(1.0 + np.asarray(b_in, dtype=np.float64)) - 1.0)) if b_in is not None and len(b_in) else None,
                 "maxDrawdown": _r(float(M.drawdown_path(path, 1.0).min())),
                 "partial": bool(b_ts < first_d or e_ts > last_d),
             })

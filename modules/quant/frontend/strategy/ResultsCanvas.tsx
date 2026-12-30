@@ -34,6 +34,7 @@ export interface ResultsCanvasProps {
     section: string | undefined;
     parameters: Parameter[];
     firstLines: FirstLine[];
+    isRunning?: boolean;
   };
   analyses: {
     byYear: ByYearResult | null;
@@ -61,6 +62,7 @@ export interface ResultsCanvasProps {
     onTrade(id: number): void;
     onDrawdown(span: Stretch): void;
     onUse(run: StrategyRun): void;
+    onRerun?(): void;
   };
 }
 
@@ -164,6 +166,8 @@ export function ResultsCanvas({ api, runContext, analyses, slots, actions }: Res
           onTrade={actions.onTrade}
           onDrawdown={actions.onDrawdown}
           onUse={() => actions.onUse(run)}
+          onRerun={run.kind === "single" && run.editableObjectId !== null ? actions.onRerun : undefined}
+          rerunning={runContext.isRunning}
           byYear={analyses.byYear}
           byYearBusy={analyses.byYearBusy}
           onRunByYear={analyses.onRunByYear}

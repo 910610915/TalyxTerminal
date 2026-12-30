@@ -1,6 +1,10 @@
 """Clock and identity rules shared by consumers of frozen Market facts."""
 from __future__ import annotations
 
+import math
+from bisect import bisect_right
+from typing import Any
+
 import numpy as np
 import pandas as pd
 
@@ -98,7 +102,10 @@ class MarketFactsView:
             dtype=bool,
         )
         self.fx = pd.Series(
-            [float(fx.get(iid, 1.0)) for iid in self._visible_ids],
+            [
+                float(fx[iid]) if (iid in fx and fx[iid] is not None and math.isfinite(float(fx[iid]))) else np.nan
+                for iid in self._visible_ids
+            ],
             index=list(self._visible_ids),
             dtype=np.float64,
         )
@@ -186,14 +193,13 @@ def _parse_extra_series(
         if not rows:
             continue
         if exclude_float_share_kinds:
-            non_float = [
+            rows = [
                 r for r in rows
                 if isinstance(r, dict) and str(r.get("kind") or "").strip().lower() not in _FLOAT_SHARE_KINDS
             ]
-            if non_float:
-                rows = non_float
-        known_list: list[int] = []
-        val_list: list[float] = []
+            if not rows:
+                continue
+        parsed: list[tuple[int, int, float]] = []
         invert = bool(item.get("invert")) if isinstance(item, dict) else False
         for row in rows:
             if not isinstance(row, dict):
@@ -202,6 +208,10 @@ def _parse_extra_series(
             k_ms = instant_ms(k_raw)
             if k_ms is None:
                 continue
+            d_raw = row.get("date") or row.get("effectiveAt") or row.get("closeAt") or row.get("label") or k_raw
+            d_ms = instant_ms(d_raw)
+            if d_ms is None:
+                d_ms = k_ms
             val = None
             for vk in value_keys:
                 if vk in row and row[vk] is not None:
@@ -217,13 +227,112 @@ def _parse_extra_series(
                 continue
             if invert and fval > 0.0:
                 fval = 1.0 / fval
-            known_list.append(int(k_ms))
-            val_list.append(fval)
-        if not known_list:
+            parsed.append((int(d_ms), int(k_ms), fval))
+        if not parsed:
             continue
-        sorted_k, best = _release_table(np.asarray(known_list, dtype=np.int64))
-        vals_arr = np.asarray(val_list, dtype=np.float64)
+        parsed.sort(key=lambda entry: (entry[0], entry[1]))
+        known_arr = np.asarray([entry[1] for entry in parsed], dtype=np.int64)
+        vals_arr = np.asarray([entry[2] for entry in parsed], dtype=np.float64)
+        sorted_k, best = _release_table(known_arr)
         out[str(key)] = (sorted_k, best, vals_arr)
+    return out
+
+
+def _compile_shares_schedules(
+    shares_extra: dict | None,
+    info: dict,
+    ca_extra: dict | None,
+) -> dict[str, Any]:
+    """Compile causal split-forward PIT total-shares schedules per instrument."""
+    from .fundamentals import (
+        ShareObservation,
+        _extract_actions_maps,
+        _inst_timezone,
+        _parse_ts_ns,
+        compile_effective_shares_schedule,
+    )
+
+    if not isinstance(shares_extra, dict):
+        return {}
+    by_inst = (
+        shares_extra.get("byInstrument")
+        if isinstance(shares_extra.get("byInstrument"), dict)
+        else shares_extra
+    )
+    if not isinstance(by_inst, dict):
+        return {}
+
+    instruments = [inst for inst in (info.get("instruments") or ()) if isinstance(inst, dict)]
+    calendars = info.get("calendars") or {}
+    inst_tz_by_id: dict[str, str] = {}
+    alias_to_iid: dict[str, str] = {}
+    for inst in instruments:
+        iid = str(inst.get("instrumentId") or "")
+        if not iid:
+            continue
+        inst_tz_by_id[iid] = _inst_timezone(inst, calendars)
+        for field in ("instrumentId", "column", "displaySymbol", "symbol"):
+            val = inst.get(field)
+            if isinstance(val, str) and val:
+                alias_to_iid[val] = iid
+        for raw_in in inst.get("inputs") or ():
+            if isinstance(raw_in, str) and raw_in:
+                alias_to_iid[raw_in] = iid
+
+    splits_map, _ = _extract_actions_maps(ca_extra, info.get("factors"), inst_tz_by_id)
+    out: dict[str, Any] = {}
+    for key, item in by_inst.items():
+        rows = item.get("rows") if isinstance(item, dict) else (item if isinstance(item, list) else None)
+        if not rows:
+            continue
+        key_s = str(key)
+        iid = alias_to_iid.get(key_s, key_s)
+        tz_name = inst_tz_by_id.get(iid, "UTC")
+        obs_list: list[ShareObservation] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            kind_raw = str(row.get("kind") or "total").strip()
+            if kind_raw.lower() in _FLOAT_SHARE_KINDS:
+                continue
+            val = None
+            for vk in ("shares", "totalShares", "value"):
+                if vk in row and row[vk] is not None:
+                    val = row[vk]
+                    break
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fval) or fval <= 0.0:
+                continue
+            d_raw = row.get("date") or row.get("effectiveAt") or row.get("knownAt") or row.get("closeAt") or row.get("label")
+            k_raw = row.get("knownAt") or row.get("effectiveAt") or row.get("closeAt") or row.get("date") or row.get("label")
+            dt_ns = _parse_ts_ns(d_raw, tz_name=tz_name)
+            k_ns = _parse_ts_ns(k_raw, tz_name=tz_name)
+            if dt_ns is None or k_ns is None:
+                continue
+            obs_list.append(
+                ShareObservation(
+                    date_ns=dt_ns,
+                    shares=fval,
+                    kind=kind_raw or "total",
+                    known_at_ns=k_ns,
+                )
+            )
+        if not obs_list:
+            continue
+        sched = compile_effective_shares_schedule(
+            obs_list,
+            splits_map.get(iid, ()),
+            tz_name=tz_name,
+            reporting_cadence=None,
+        )
+        if sched.starts_ns:
+            out[key_s] = sched
+            out.setdefault(iid, sched)
     return out
 
 
@@ -244,14 +353,14 @@ class CandidateHistory:
             ordered = frame.sort_values(["time", "knownAt"]).reset_index(drop=True)
             self._series[iid] = (*_release_table(ordered["knownAt"]), ordered)
         extras_map = extras or {}
-        self._shares = _parse_extra_series(
+        self._shares_schedules = _compile_shares_schedules(
             extras_map.get("shares"),
-            value_keys=("shares", "totalShares", "floatShares", "value"),
-            exclude_float_share_kinds=True,
+            info,
+            extras_map.get("corporate_actions"),
         )
         self._st = _parse_extra_series(
             extras_map.get("st"),
-            value_keys=("isSt", "is_st", "st", "value"),
+            value_keys=("isST", "isSt", "is_st", "st", "value"),
         )
         self._fx = _parse_extra_series(
             extras_map.get("fx"),
@@ -274,21 +383,51 @@ class CandidateHistory:
                 return self._latest_from_table(store[str(key)], as_of_ms)
         return None
 
-    def _fx_rate_for(self, inst: dict, as_of_ms: int) -> float:
-        ccy = str(inst.get("currency") or inst.get("quote") or self._base_currency).upper()
-        if ccy in ("USDT", "USDC") and self._base_currency == "USD":
+    def _lookup_shares(self, iid: str, inst: dict, as_of_ms: int) -> float | None:
+        as_of_ns = int(as_of_ms) * 1_000_000
+        for key in (iid, inst.get("column"), inst.get("displaySymbol"), inst.get("symbol")):
+            if key and str(key) in self._shares_schedules:
+                sched = self._shares_schedules[str(key)]
+                pos = bisect_right(sched.starts_ns, as_of_ns) - 1
+                if pos < 0:
+                    return None
+                val = float(sched.eff_shares[pos])
+                return val if math.isfinite(val) else None
+        return None
+
+    def _direct_fx_pair(self, src: str, dst: str, as_of_ms: int) -> float | None:
+        src_aliases = (src, "CNY") if src == "CNH" else ((src, "CNH") if src == "CNY" else (src,))
+        dst_aliases = (dst, "CNY") if dst == "CNH" else ((dst, "CNH") if dst == "CNY" else (dst,))
+        for s in src_aliases:
+            for d in dst_aliases:
+                for cand in (f"FX:{s}_{d}", f"{s}{d}", f"{s}/{d}"):
+                    val = self._latest_from_table(self._fx.get(cand), as_of_ms)
+                    if val is not None and math.isfinite(val) and val > 0.0:
+                        return val
+                for cand in (f"FX:{d}_{s}", f"{d}{s}", f"{d}/{s}"):
+                    val = self._latest_from_table(self._fx.get(cand), as_of_ms)
+                    if val is not None and math.isfinite(val) and val > 0.0:
+                        return 1.0 / val
+        return None
+
+    def _fx_rate_for(self, inst: dict, as_of_ms: int) -> float | None:
+        ccy = str(inst.get("currency") or inst.get("quote") or self._base_currency).upper().strip()
+        base = self._base_currency
+        if ccy in ("USDT", "USDC"):
             ccy = "USD"
-        if not ccy or ccy == self._base_currency:
+        if base in ("USDT", "USDC"):
+            base = "USD"
+        if not ccy or ccy == base:
             return 1.0
-        for cand in (f"FX:{ccy}_{self._base_currency}", f"{ccy}{self._base_currency}", f"{ccy}/{self._base_currency}"):
-            val = self._latest_from_table(self._fx.get(cand), as_of_ms)
-            if val is not None and val > 0.0:
-                return val
-        for cand in (f"FX:{self._base_currency}_{ccy}", f"{self._base_currency}{ccy}", f"{self._base_currency}/{ccy}"):
-            val = self._latest_from_table(self._fx.get(cand), as_of_ms)
-            if val is not None and val > 0.0:
-                return 1.0 / val
-        return 1.0
+        direct = self._direct_fx_pair(ccy, base, as_of_ms)
+        if direct is not None:
+            return direct
+        if ccy != "USD" and base != "USD":
+            to_usd = self._direct_fx_pair(ccy, "USD", as_of_ms)
+            usd_to_base = self._direct_fx_pair("USD", base, as_of_ms)
+            if to_usd is not None and usd_to_base is not None:
+                return to_usd * usd_to_base
+        return None
 
     def facts_at(self, as_of_ms: int, visible_ids: tuple[str, ...]) -> MarketFactsView:
         bar_frames: dict[str, pd.DataFrame] = {}
@@ -301,12 +440,13 @@ class CandidateHistory:
                 _sorted_k, _best, frame = self._series[iid]
                 causal = frame[frame["knownAt"] <= as_of_ms]
                 bar_frames[iid] = causal
-            sh = self._lookup_extra(self._shares, iid, inst, as_of_ms)
+            sh = self._lookup_shares(iid, inst, as_of_ms)
             if sh is not None:
                 shares_map[iid] = sh
             st_val = self._lookup_extra(self._st, iid, inst, as_of_ms)
             st_map[iid] = bool(st_val and st_val > 0.5)
-            fx_map[iid] = self._fx_rate_for(inst, as_of_ms)
+            fx_val = self._fx_rate_for(inst, as_of_ms)
+            fx_map[iid] = fx_val if fx_val is not None else np.nan
         return MarketFactsView(
             as_of_ms=as_of_ms,
             visible_ids=visible_ids,

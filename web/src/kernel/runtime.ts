@@ -8,6 +8,22 @@ import { BridgeClient } from "./bridge";
 /** The platform's actions as the window itself calls them (the user, in the workspace this window shows). */
 export type PlatformClient = ReturnType<typeof Platform.createClient>;
 
+const PANEL_NOT_CAPTURABLE_PREFIX = "PanelNotCapturable: ";
+
+function panelNotCapturableMessage(error: unknown): string | null {
+  if (error === null || typeof error !== "object") return null;
+  const name = (error as { name?: unknown }).name;
+  const rawMessage = (error as { message?: unknown }).message;
+  const message = typeof rawMessage === "string" ? rawMessage : "";
+  if (message.startsWith(PANEL_NOT_CAPTURABLE_PREFIX)) {
+    return message.slice(PANEL_NOT_CAPTURABLE_PREFIX.length);
+  }
+  if (name === "PanelNotCapturable") {
+    return typeof rawMessage === "string" ? rawMessage : String(rawMessage ?? "");
+  }
+  return null;
+}
+
 /** Whether a module's frontend should run here: it is enabled, its backend did not fail, and it has a frontend. */
 const runs = (definition: ModuleDefinition) => definition.id !== "platform" && definition.enabled && definition.state !== "failed"
   && definition.state !== "stopped" && Boolean(definition.manifest.entries.frontend);
@@ -66,8 +82,13 @@ export class PlatformRuntime {
         if (!desktop || !caller.workspaceId) throw failure("unavailable", t("Open the workspace in the desktop window to capture its panel."));
         try { return await desktop.capturePanel(caller.workspaceId, panel.panelId); }
         catch (error) {
-          // The desktop names the cases the user can fix (host/desktop/capture.py); anything else is a fault.
-          if (error instanceof Error && error.name === "PanelNotCapturable") throw failure("unavailable", error.message);
+          // The desktop names the cases the user can fix (desktop/src/capture.ts); anything else is a fault.
+          // Handle both structured `PanelNotCapturable` error names and the `"PanelNotCapturable: "` prefix
+          // preserved across Electron's contextBridge (which resets custom `Error.name` to `"Error"`).
+          const userMessage = panelNotCapturableMessage(error);
+          if (userMessage !== null) {
+            throw failure("unavailable", userMessage);
+          }
           console.error("Panel capture failed", error);
           throw error;
         }

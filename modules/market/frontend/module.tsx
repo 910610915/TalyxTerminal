@@ -10,6 +10,17 @@ import { marketPanelStyles } from "./panel/styles";
 import { marketStyles } from "./styles";
 import { SourcesSettings } from "./SourcesSettings";
 
+export function acceptMarketTarget(
+  objectId: string,
+  deps: { isScreenerDirty: () => boolean; onRoute: ((route: MarketRoute) => void) | null },
+): boolean {
+  const route = parseMarketTarget(objectId);
+  if (!route) return false;
+  if (route.tab === "screener" && deps.isScreenerDirty()) return false;
+  deps.onRoute?.(route);
+  return true;
+}
+
 export async function activate(ctx: ModuleContext): Promise<void> {
   ctx.views.provide("search_box", (element, view) => {
     const root = createRoot(element);
@@ -69,6 +80,7 @@ export async function activate(ctx: ModuleContext): Promise<void> {
     const root = createRoot(element);
     element.style.height = "100%";
     let onRoute: ((route: MarketRoute) => void) | null = null;
+    let screenerDirty = false;
     let currentState: Json = panel.initialState;
     const initialRoute = explicitMarketRoute(panel.initialState);
     const onStateChange = (next: Json, notify: boolean) => {
@@ -79,16 +91,12 @@ export async function activate(ctx: ModuleContext): Promise<void> {
       <TxToastProvider>
         <Board start={boardStart(panel.initialState)} initialRoute={initialRoute}
           registerRoute={handler => { onRoute = handler; }}
-          onStateChange={onStateChange} />
+          onStateChange={onStateChange}
+          onScreenerDirtyChange={dirty => { screenerDirty = dirty; }} />
       </TxToastProvider>
     </TxRoot></ModuleContextProvider.Provider>);
     return {
-      acceptTarget: (objectId: string) => {
-        const route = parseMarketTarget(objectId);
-        if (!route) return false;
-        onRoute?.(route);
-        return true;
-      },
+      acceptTarget: (objectId: string) => acceptMarketTarget(objectId, { isScreenerDirty: () => screenerDirty, onRoute }),
       captureState: (): Json => currentState,
       dispose: () => root.unmount(),
     };

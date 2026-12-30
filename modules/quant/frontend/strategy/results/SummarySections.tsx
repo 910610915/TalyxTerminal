@@ -75,7 +75,13 @@ export function Summary({
   const first = compared[0];
   const period = run?.settings.data.since ? `${dataToText(run.settings.data.since)} – ${dataToText(run.dataTo ?? run.settings.data.until)}, ` : "";
   const rawRate = data.riskFree?.label;
-  const rate = !rawRate || rawRate === "zero" ? t("zero") : rawRate === "13-week T-bill" ? t("13-week T-bill") : rawRate;
+  const rate = !rawRate || rawRate === "zero"
+    ? t("zero")
+    : rawRate === "USD 13-week T-bill (^IRX)"
+      ? t("USD 13-week T-bill (^IRX)")
+      : rawRate === "13-week T-bill" || rawRate === "13-week T-bill (^IRX)"
+        ? t("USD 13-week T-bill (^IRX)")
+        : rawRate;
   const label = run ? `#${run.number}` : t("This run");
   const extra = [
     [t("Win rate"), run?.stats?.winRate ?? tiles.winRate, (value: number) => pct(value, 1)],
@@ -389,6 +395,13 @@ const crisisNames: Record<string, string> = {
   "FTX collapse": t("FTX collapse"),
   "Aug 2024 unwind": t("Aug 2024 unwind"),
   "Oct 2025 deleveraging": t("Oct 2025 deleveraging"),
+  "2015 A-share deleveraging": t("2015 A-share deleveraging"),
+  "2018 trade war sell-off": t("2018 trade war sell-off"),
+  "2022 Shanghai lockdown": t("2022 Shanghai lockdown"),
+  "2024 small-cap liquidity shock": t("2024 small-cap liquidity shock"),
+  "2021-2022 China tech & rate shock": t("2021-2022 China tech & rate shock"),
+  "2022 semiconductor & rate sell-off": t("2022 semiconductor & rate sell-off"),
+  "2022 global rate hikes": t("2022 global rate hikes"),
 };
 
 export function CrisisSection({ data, run, bench }: { data: any; run?: StrategyRun; bench?: string | null }) {

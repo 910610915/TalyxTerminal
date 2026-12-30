@@ -6,7 +6,7 @@ use crate::bar_data::BarMatrixData;
 use crate::driver::snapshots::DailySnapshotRecorder;
 use crate::driver::{flush_callbacks, CoreCell, StrategyHost};
 use crate::event_clock::{MmapTickReader, ParquetTickStream};
-use crate::types::{IntrabarMode, OrderRs, TickRecord};
+use crate::types::{EventMode, IntrabarMode, OrderRs, TickRecord};
 
 pub struct BarRangeOutput {
     pub equity_slice: Vec<f64>,
@@ -59,7 +59,12 @@ pub fn run_bar_range<H: StrategyHost>(
     let mut daily = DailySnapshotRecorder::new();
 
     let (lightweight, trade_from_bar, intrabar_tick, cancel_flag, has_on_timer, has_strat_bar_cb) = {
-        let core = core_cell.borrow();
+        let mut core = core_cell.borrow_mut();
+        if core.config.event_mode == EventMode::Bars
+            && core.config.intrabar_mode == IntrabarMode::Ohlc
+        {
+            core.config.latency_ns = 0;
+        }
         (
             core.config.lightweight,
             core.config.trade_from_bar,

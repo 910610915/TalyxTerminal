@@ -5,10 +5,10 @@
    - Attribution & Styles: Day-0 net-of-cost Brinson attribution (with clean degraded fallback) + 7 Price Styles v1 exposures
    - Cost Sensitivity: on-demand millisecond read_run(part="cost_sensitivity")
    - Settings: frozen run settings snapshot. */
-import { ChapterBody, Report, useReportVisit } from "../shared/Report";
+import { ChapterBody, LegacyCalcBar, Report, useReportVisit } from "../shared/Report";
 import { KeyValueTable, ReportCard, ReportFigure, ReportNotice } from "../shared/ReportPrimitives";
 import { t } from "../i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxInput, TxKeyNumbers, TxSegmented, TxSelect } from "@talyx/sdk";
 import { TxRegionHead } from "../ui";
 import { dayText, nf, pc, pct, toneClass } from "../shared/format";
@@ -29,7 +29,7 @@ import {
   type PoolRow,
   type ShockScenarioRow,
 } from "./api";
-import { COVARIANCE_LABELS, FREQUENCY_LABELS, OBJECTIVE_LABELS, RISK_MEASURE_LABELS } from "./Settings";
+import { COVARIANCE_LABELS, FREQUENCY_LABELS, OBJECTIVE_LABELS, RISK_MEASURE_LABELS, poolHasBorrowEligible, poolHasPerpetual } from "./Settings";
 import { intervalName } from "../DataSettings";
 import { symbolEntryDisplay, type SymbolEntry } from "../objects";
 
@@ -92,6 +92,9 @@ const ALLOCATION_SETTING_LABELS: Record<string, () => string> = {
   l2: () => t("L2 regularization"),
   long_cap: () => t("Long cap"),
   short_cap: () => t("Short cap"),
+  borrow_pct: () => t("Short borrow rate (%/yr)"),
+  margin_interest_pct: () => t("Margin interest (%/yr)"),
+  include_funding: () => t("Include perpetual funding"),
   net: () => t("Net exposure"),
   max_turnover: () => t("Turnover cap"),
   max_tracking: () => t("Tracking error cap"),
@@ -125,7 +128,7 @@ function formatAllocationSettingValue(key: string, v: unknown): string {
   if (key === "covFreq") return covariancePeriod(String(v));
   if (key === "data.timeframe") return intervalName(String(v));
   if ((key === "data.until" || key === "data.end") && v === "latest") return t("Latest close");
-  if (key === "risk_free") return v === "zero" ? t("Zero") : (v === "irx" || v === "tbill") ? t("T-bill (^IRX)") : t("Fixed");
+  if (key === "risk_free") return v === "zero" ? t("Zero") : (v === "irx" || v === "tbill") ? t("USD 13-week T-bill (^IRX)") : t("Fixed");
   if (key === "expected_returns") {
     return v === "historical" ? t("Historical") : v === "shrunk" ? t("Shrunk") : v === "equilibrium" ? t("Equilibrium") : String(v);
   }
@@ -142,6 +145,7 @@ function formatAllocationSettingValue(key: string, v: unknown): string {
       : v === "complete" ? t("Complete")
       : v === "average" ? t("Average") : String(v);
   }
+  if (key === "borrow_pct" || key === "margin_interest_pct") return `${v}%/yr`;
   if (key === "align") {
     return v === "auto" ? t("Auto (weekly for cross-timezone)")
       : (v === "common" || v === "daily") ? t("Daily")
@@ -151,13 +155,51 @@ function formatAllocationSettingValue(key: string, v: unknown): string {
   return String(v);
 }
 
-export function flattenAllocationSettings(obj: Record<string, unknown>, prefix = ""): [string, string][] {
+export function flattenAllocationSettings(
+  obj: Record<string, unknown>,
+  prefix = "",
+  context?: {
+    hasPool: boolean;
+    hasPerp: boolean;
+    hasBorrowEligible: boolean;
+    hasShortCap: boolean;
+    shortCap: number;
+    hasLeverageCfg: boolean;
+    leveragedLong: boolean;
+  },
+): [string, string][] {
+  const ctx = context ?? (() => {
+    const rawPool = Array.isArray(obj.pool)
+      ? (obj.pool as PoolRow[])
+      : (obj.params && typeof obj.params === "object" && Array.isArray((obj.params as Record<string, unknown>).pool))
+        ? ((obj.params as Record<string, unknown>).pool as PoolRow[])
+        : [];
+    const paramsObj = (obj.params && typeof obj.params === "object" ? (obj.params as Record<string, unknown>) : obj);
+    const hasShortCap = "short_cap" in paramsObj && paramsObj.short_cap !== undefined && paramsObj.short_cap !== null && paramsObj.short_cap !== "";
+    const shortCap = hasShortCap ? Number(paramsObj.short_cap) : 0;
+    const hasLongCap = "long_cap" in paramsObj && paramsObj.long_cap !== undefined && paramsObj.long_cap !== null && paramsObj.long_cap !== "";
+    const hasNet = "net" in paramsObj && paramsObj.net !== undefined && paramsObj.net !== null && paramsObj.net !== "";
+    const longCap = hasLongCap ? Number(paramsObj.long_cap) : 100;
+    const netVal = hasNet ? Number(paramsObj.net) : 100;
+    return {
+      hasPool: rawPool.length > 0,
+      hasPerp: rawPool.length > 0 ? poolHasPerpetual(rawPool) : true,
+      hasBorrowEligible: rawPool.length > 0 ? poolHasBorrowEligible(rawPool) : true,
+      hasShortCap,
+      shortCap: Number.isFinite(shortCap) ? shortCap : 0,
+      hasLeverageCfg: hasLongCap || hasNet,
+      leveragedLong: (Number.isFinite(longCap) && longCap > 100) || (Number.isFinite(netVal) && netVal > 100),
+    };
+  })();
   const out: [string, string][] = [];
   for (const [k, v] of Object.entries(obj)) {
     if (v === null || v === undefined || v === "") continue;
     const key = prefix ? `${prefix}.${k}` : k;
     const stripped = key.replace(/^params\./, "");
     if (ALLOCATION_SKIP_KEYS.has(k) || ALLOCATION_SKIP_KEYS.has(key) || ALLOCATION_SKIP_KEYS.has(stripped)) continue;
+    if (stripped === "include_funding" && ctx.hasPool && !ctx.hasPerp) continue;
+    if (stripped === "borrow_pct" && ((ctx.hasShortCap && ctx.shortCap <= 0) || (ctx.hasPool && !ctx.hasBorrowEligible))) continue;
+    if (stripped === "margin_interest_pct" && ((ctx.hasLeverageCfg && !ctx.leveragedLong && Number(v) <= 0) || (ctx.hasPool && !ctx.hasBorrowEligible))) continue;
     if (stripped === "data.start" && obj.since !== undefined && obj.since !== "") continue;
     if (stripped === "data.end" && obj.until !== undefined && obj.until !== "") continue;
     if (stripped === "data.listId" && obj.list !== undefined && obj.list !== "") continue;
@@ -200,7 +242,7 @@ export function flattenAllocationSettings(obj: Record<string, unknown>, prefix =
         const at = rec.at ? ` (${String(rec.at)})` : "";
         if (name) out.push([label, `${name}${at}`]);
       } else {
-        out.push(...flattenAllocationSettings(v as Record<string, unknown>, key));
+        out.push(...flattenAllocationSettings(v as Record<string, unknown>, key, ctx));
       }
     } else {
       out.push([label, formatAllocationSettingValue(stripped, v)]);
@@ -216,6 +258,11 @@ export function BrinsonBlock({ brinson, benchmarkLabel, pool }: { pool: PoolRow[
   if (brinson.outOfPool) {
     const grpEntries = Object.entries(brinson.groupContributions ?? {});
     const assetEntries = Object.entries(brinson.assetContributions ?? {});
+    const hasBorrowDrag = brinson.total.borrowCostDrag != null && Math.abs(brinson.total.borrowCostDrag) > 1e-9;
+    const hasMarginDrag = brinson.total.marginInterestDrag != null && Math.abs(brinson.total.marginInterestDrag) > 1e-9;
+    const txCostDrag = brinson.total.costDrag
+      - (hasBorrowDrag ? brinson.total.borrowCostDrag! : 0)
+      - (hasMarginDrag ? brinson.total.marginInterestDrag! : 0);
     return (
       <section className="al-card">
         <TxRegionHead title={title} sub={t("Out-of-pool benchmark (net-of-cost contribution breakdown)")} />
@@ -223,7 +270,19 @@ export function BrinsonBlock({ brinson, benchmarkLabel, pool }: { pool: PoolRow[
           <div className="al-brinson-summary">
             <span>{t("Net return")}: <b className={`fx-num ${toneClass(brinson.total.netReturn) ?? ""}`}>{pc(brinson.total.netReturn, 2)}</b></span>
             <span>{t("Benchmark")}: <b className="fx-num">{pc(brinson.total.benchmarkReturn, 2)}</b></span>
-            <span>{t("Cost drag")}: <b className="fx-num tx-down">{pc(brinson.total.costDrag, 2)}</b></span>
+            {hasBorrowDrag || hasMarginDrag ? (
+              <>
+                <span>{t("Transaction cost drag")}: <b className={`fx-num ${toneClass(txCostDrag) ?? ""}`}>{pc(txCostDrag, 2)}</b></span>
+                {hasBorrowDrag && (
+                  <span>{t("Short borrow drag")}: <b className={`fx-num ${toneClass(brinson.total.borrowCostDrag) ?? ""}`}>{pc(brinson.total.borrowCostDrag, 2)}</b></span>
+                )}
+                {hasMarginDrag && (
+                  <span>{t("Margin interest drag")}: <b className={`fx-num ${toneClass(brinson.total.marginInterestDrag) ?? ""}`}>{pc(brinson.total.marginInterestDrag, 2)}</b></span>
+                )}
+              </>
+            ) : (
+              <span>{t("Cost drag")}: <b className={`fx-num ${toneClass(brinson.total.costDrag) ?? ""}`}>{pc(brinson.total.costDrag, 2)}</b></span>
+            )}
             <span>{t("Net excess")}: <b className={`fx-num ${toneClass(brinson.total.excess) ?? ""}`}>{pc(brinson.total.excess, 2)}</b></span>
           </div>
           {grpEntries.length > 0 && (
@@ -298,11 +357,36 @@ export function BrinsonBlock({ brinson, benchmarkLabel, pool }: { pool: PoolRow[
                 <td className={toneClass(row.total)}>{pc(row.total, 2)}</td>
               </tr>
             ))}
-            <tr>
-              <td className="l fx-t3">{t("Transaction cost drag")}</td>
-              <td colSpan={3} />
-              <td className={toneClass(brinson.total.costDrag)}>{pc(brinson.total.costDrag, 2)}</td>
-            </tr>
+            {(() => {
+              const hasBorrowDrag = brinson.total.borrowCostDrag != null && Math.abs(brinson.total.borrowCostDrag) > 1e-9;
+              const hasMarginDrag = brinson.total.marginInterestDrag != null && Math.abs(brinson.total.marginInterestDrag) > 1e-9;
+              const txDrag = brinson.total.costDrag
+                - (hasBorrowDrag ? brinson.total.borrowCostDrag! : 0)
+                - (hasMarginDrag ? brinson.total.marginInterestDrag! : 0);
+              return (
+                <>
+                  <tr>
+                    <td className="l fx-t3">{t("Transaction cost drag")}</td>
+                    <td colSpan={3} />
+                    <td className={toneClass(txDrag)}>{pc(txDrag, 2)}</td>
+                  </tr>
+                  {hasBorrowDrag && (
+                    <tr>
+                      <td className="l fx-t3">{t("Short borrow drag")}</td>
+                      <td colSpan={3} />
+                      <td className={toneClass(brinson.total.borrowCostDrag)}>{pc(brinson.total.borrowCostDrag, 2)}</td>
+                    </tr>
+                  )}
+                  {hasMarginDrag && (
+                    <tr>
+                      <td className="l fx-t3">{t("Margin interest drag")}</td>
+                      <td colSpan={3} />
+                      <td className={toneClass(brinson.total.marginInterestDrag)}>{pc(brinson.total.marginInterestDrag, 2)}</td>
+                    </tr>
+                  )}
+                </>
+              );
+            })()}
             <tr className="al-subtotal">
               <td className="l">{t("Net excess")}</td>
               <td className={toneClass(brinson.total.allocation)}>{brinson.total.allocation != null ? pc(brinson.total.allocation, 2) : "—"}</td>
@@ -328,9 +412,15 @@ export function AllocationResults({
   onPickPeriod,
   cell,
   readOnly,
+  legacyCalc,
+  onRerun,
+  rerunning,
 }: {
   readOnly?: boolean;
   cell?: number;
+  legacyCalc?: boolean;
+  onRerun?(): void;
+  rerunning?: boolean;
   aapi: AllocationApi;
   bundle: AllocationResultsBundle;
   compareBundle: AllocationResultsBundle | null;
@@ -468,18 +558,100 @@ export function AllocationResults({
 
   const brinson = bundle.sections.brinson ?? bundle.sections.style?.groups;
   const styleRows = bundle.sections.style?.rows ?? [];
+  const hasCarryBreakdown =
+    bundle.metrics.borrowCostTotal != null
+    || bundle.metrics.marginInterestTotal != null
+    || bundle.metrics.fundingPnlTotal != null;
+  const hasSummaryMeta =
+    (bundle.metrics.cashWeight != null && Math.abs(bundle.metrics.cashWeight) > 1e-4)
+    || hasCarryBreakdown;
+  const carryRows: [string, ReactNode][] = [];
+  if (hasCarryBreakdown) {
+    if (bundle.metrics.costDrag != null) {
+      carryRows.push([
+        t("Trading fee drag"),
+        <span className="fx-num tx-down">{pc(-bundle.metrics.costDrag, 2)} {t("a year")}</span>,
+      ]);
+    }
+    if (bundle.metrics.borrowCostTotal != null) {
+      const bTot = bundle.metrics.borrowCostTotal;
+      const bAnn = bundle.metrics.borrowCostAnnual;
+      carryRows.push([
+        t("Short borrow cost"),
+        <span className={`fx-num ${bTot > 0 ? "tx-down" : ""}`}>
+          {bTot > 0 ? pc(-bTot, 2) : "0.00%"}
+          {bAnn != null && bTot > 0 ? ` (${pc(-bAnn, 2)} ${t("a year")})` : ""}
+        </span>,
+      ]);
+    }
+    if (bundle.metrics.marginInterestTotal != null) {
+      const mTot = bundle.metrics.marginInterestTotal;
+      const mAnn = bundle.metrics.marginInterestAnnual;
+      carryRows.push([
+        t("Margin interest"),
+        <span className={`fx-num ${mTot > 0 ? "tx-down" : ""}`}>
+          {mTot > 0 ? pc(-mTot, 2) : "0.00%"}
+          {mAnn != null && mTot > 0 ? ` (${pc(-mAnn, 2)} ${t("a year")})` : ""}
+        </span>,
+      ]);
+    }
+    if (bundle.metrics.fundingPnlTotal != null) {
+      const fTot = bundle.metrics.fundingPnlTotal;
+      const fAnn = bundle.metrics.fundingPnlAnnual;
+      carryRows.push([
+        t("Perpetual funding P&L"),
+        <span className={`fx-num ${toneClass(fTot) ?? ""}`}>
+          {pc(fTot, 2)}
+          {fAnn != null ? ` (${pc(fAnn, 2)} ${t("a year")})` : ""}
+        </span>,
+      ]);
+    }
+  }
 
   return (
-    <Report key={`${bundle.runId}:${cell ?? ""}`} items={ALLOCATION_RESULT_TABS} section={activeTab} onSection={onTab} label={t("Allocation result tabs")}>
+    <Report
+      key={`${bundle.runId}:${cell ?? ""}`}
+      items={ALLOCATION_RESULT_TABS}
+      section={activeTab}
+      onSection={onTab}
+      label={t("Allocation result tabs")}
+      header={legacyCalc ? <LegacyCalcBar onRerun={onRerun} rerunning={rerunning} /> : undefined}
+    >
       <ChapterBody items={ALLOCATION_RESULT_TABS} content={{
         summary: (
           <>
             <TxKeyNumbers items={allocationKeyNumbers(bundle.metrics, compareBundle?.metrics, compareNumber)} />
-            {bundle.metrics.cashWeight != null && Math.abs(bundle.metrics.cashWeight) > 1e-4 && (
+            {hasSummaryMeta && (
               <div className="al-meta-line">
-                <span>
-                  {t("Cash")}: <b className="fx-num">{pct(bundle.metrics.cashWeight, 1)}</b> ({cashRateLabel(bundle.metrics.cashRateBasis)})
-                </span>
+                {bundle.metrics.cashWeight != null && Math.abs(bundle.metrics.cashWeight) > 1e-4 && (
+                  <span>
+                    {t("Cash")}: <b className="fx-num">{pct(bundle.metrics.cashWeight, 1)}</b> ({cashRateLabel(bundle.metrics.cashRateBasis)})
+                  </span>
+                )}
+                {bundle.metrics.borrowCostTotal != null && (
+                  <span>
+                    {t("Short borrow cost")}:{" "}
+                    <b className={`fx-num ${bundle.metrics.borrowCostTotal > 0 ? "tx-down" : ""}`}>
+                      {bundle.metrics.borrowCostTotal > 0 ? pc(-bundle.metrics.borrowCostTotal, 2) : "0.00%"}
+                    </b>
+                  </span>
+                )}
+                {bundle.metrics.marginInterestTotal != null && (
+                  <span>
+                    {t("Margin interest")}:{" "}
+                    <b className={`fx-num ${bundle.metrics.marginInterestTotal > 0 ? "tx-down" : ""}`}>
+                      {bundle.metrics.marginInterestTotal > 0 ? pc(-bundle.metrics.marginInterestTotal, 2) : "0.00%"}
+                    </b>
+                  </span>
+                )}
+                {bundle.metrics.fundingPnlTotal != null && (
+                  <span>
+                    {t("Perpetual funding")}:{" "}
+                    <b className={`fx-num ${toneClass(bundle.metrics.fundingPnlTotal) ?? ""}`}>
+                      {pc(bundle.metrics.fundingPnlTotal, 2)}
+                    </b>
+                  </span>
+                )}
               </div>
             )}
             <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Portfolio equity & drawdown")} sub={t("Compounded, net of costs")}>
@@ -700,7 +872,13 @@ export function AllocationResults({
           </>
         ),
         costs: (
-          <section ref={costs.ref} className="al-card">
+          <>
+            {carryRows.length > 0 && (
+              <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Execution & carry costs")}>
+                <KeyValueTable valueAlign="right" rows={carryRows} />
+              </ReportCard>
+            )}
+            <section ref={costs.ref} className="al-card">
             <TxRegionHead title={t("Post-hoc cost sensitivity")} sub={t("Instant recalculation from stored gross returns & daily costs")}>
               <div className="al-cost-bar">
                 <TxInput
@@ -744,6 +922,7 @@ export function AllocationResults({
               )}
             </div>
           </section>
+          </>
         ),
         settings: (
           <ReportCard className="al-card" bodyClassName="al-card-pad" title={t("Settings snapshot")}>

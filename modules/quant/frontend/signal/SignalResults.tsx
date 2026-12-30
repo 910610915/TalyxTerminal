@@ -6,7 +6,7 @@
    5. Styles & similarity (styles — Price Styles v1, correlation matrix, feature importance)
    6. Price overlay & settings (overlay — RunPrice chart.layer_chart, cross-section values table, settings snapshot)
    7. Conditional (windows — Rolling windows & baseline / multi-factor weights). */
-import { ChapterBody, Report, useReportVisit } from "../shared/Report";
+import { ChapterBody, LegacyCalcBar, Report, useReportVisit } from "../shared/Report";
 import { KeyValueTable, ReportCard, ReportFigure, SignedCell } from "../shared/ReportPrimitives";
 import { FundamentalsDataNotes, StatutoryLagNoticeLine } from "../shared/FundamentalsControls";
 import { t } from "../i18n";
@@ -19,6 +19,8 @@ import { Plot } from "../chart/Plot";
 import { RunPrice } from "../shared/RunPrice";
 import { nf, pc, pct, sgn, toneClass } from "../shared/format";
 import { CorrelationTable } from "./SignalWork";
+import { signalUniverseFlags } from "./SignalSetup";
+import type { DataSettings } from "../objects";
 import {
   buildFeatureImportanceFigure,
   portfolioBasis,
@@ -69,6 +71,7 @@ const SIGNAL_SETTING_LABELS: Record<string, () => string> = {
   "data.freezeId": () => t("Pinned snapshot"),
   "data.filingDateMode": () => t("Filing dates"),
   "data.rawFinancials": () => t("Raw financial fields"),
+  "data.derivedSeries": () => t("Derived series"),
   freezeId: () => t("Pinned snapshot"),
   minNames: () => t("Min names"),
   libraryInputs: () => t("Library inputs"),
@@ -78,10 +81,15 @@ const SIGNAL_SETTING_LABELS: Record<string, () => string> = {
   groups: () => t("Quantiles"),
   costBps: () => t("Trade cost"),
   borrowPct: () => t("Short borrow"),
+  portfolioMode: () => t("Portfolio mode"),
+  includeFunding: () => t("Funding rate settlement"),
+  includeStampDuty: () => t("Exchange stamp duty"),
+  enforcePriceLimits: () => t("Price limit locks"),
   extremes: () => t("Extremes"),
   scale: () => t("Scale"),
   neutralize: () => t("Neutralize"),
   "filters.halted": () => t("Exclude halted bars"),
+  "filters.excludeSt": () => t("Exclude ST / *ST stocks"),
   "filters.newListingDays": () => t("Min listing age"),
   "filters.illiquidPercentile": () => t("Drop bottom liquidity"),
   inputs: () => t("Inputs"),
@@ -130,6 +138,9 @@ function formatSignalSettingValue(key: string, v: unknown): string {
   if (key === "algorithm") return ALGO_LABELS[String(v)] ?? String(v);
   if (key === "featureSet") return FEATURE_SETS.find(item => item.value === String(v))?.label ?? String(v);
   if (key === "returnClock") return v === "next_open_to_next_open" ? t("Next open → Next open") : t("Close → Close");
+  if (key === "portfolioMode") {
+    return v === "long_only" ? t("Long only") : v === "long_short" ? t("Long / Short") : t("Auto");
+  }
   if (key === "extremes") return v === "mad3" ? t("MAD × 3") : v === "pct1" ? t("1% / 99% winsorize") : t("None");
   if (key === "scale" || key === "postScale") return v === "zscore" ? t("Z-score") : v === "rank" ? t("Rank [0, 1]") : t("None");
   if (key === "neutralize") {
@@ -145,13 +156,39 @@ function formatSignalSettingValue(key: string, v: unknown): string {
   return String(v);
 }
 
-export function flattenSignalSettings(settings: Record<string, unknown>, prefix = ""): [string, string][] {
+export function costBreakdownSubtitle(hasFunding: boolean): string {
+  return hasFunding
+    ? t("Positive = cost, negative = funding income")
+    : t("Annualized drag on portfolio return");
+}
+
+export function flattenSignalSettings(
+  settings: Record<string, unknown>,
+  prefix = "",
+  universeFlags?: ReturnType<typeof signalUniverseFlags>,
+  effectivePortfolioMode?: string,
+): [string, string][] {
+  const flags = universeFlags ?? (prefix === "" ? signalUniverseFlags(settings.data as DataSettings | undefined) : undefined);
+  const runRec = prefix === "" && settings.run && typeof settings.run === "object"
+    ? (settings.run as Record<string, unknown>)
+    : null;
+  const pMode = effectivePortfolioMode ?? (runRec ? String(runRec.portfolioMode ?? "") : undefined);
   const rows: [string, string][] = [];
   for (const [k, v] of Object.entries(settings)) {
     const path = prefix ? `${prefix}.${k}` : k;
     if (v === null || v === undefined || v === "") continue;
     const stripped = path.replace(/^(run|params)\./, "");
     if (SIGNAL_SKIP_KEYS.has(stripped) || SIGNAL_SKIP_KEYS.has(path)) continue;
+    if (flags) {
+      if (stripped === "includeFunding" && !flags.hasPerp) continue;
+      if (stripped === "includeStampDuty" && !flags.hasStampDutyMarket) continue;
+      if (stripped === "enforcePriceLimits" && !flags.hasPriceLimitMarket) continue;
+      if (stripped === "filters.excludeSt" && !flags.hasCn) continue;
+      if (stripped === "borrowPct" && (pMode === "long_only" || flags.isPurePerp)) continue;
+      if (stripped === "data.adjustment" && flags.isPureCryptoOrFx) continue;
+    } else if (stripped === "borrowPct" && pMode === "long_only") {
+      continue;
+    }
     if (stripped === "data.start" && settings.since !== undefined && settings.since !== "") continue;
     if (stripped === "data.end" && settings.until !== undefined && settings.until !== "") continue;
     if (stripped === "data.listId" && settings.list !== undefined && settings.list !== "") continue;
@@ -204,7 +241,7 @@ export function flattenSignalSettings(settings: Record<string, unknown>, prefix 
         const entries = Object.entries(v as Record<string, unknown>).filter(([, val]) => Boolean(val));
         if (entries.length) rows.push([label, t("{count} items", { count: entries.length })]);
       } else {
-        rows.push(...flattenSignalSettings(v as Record<string, unknown>, path));
+        rows.push(...flattenSignalSettings(v as Record<string, unknown>, path, flags, pMode));
       }
     } else {
       rows.push([label, formatSignalSettingValue(stripped, v)]);
@@ -221,6 +258,9 @@ export function SignalResults({
   compareNumber,
   activeTab,
   onTab,
+  legacyCalc,
+  onRerun,
+  rerunning,
 }: {
   sapi: SignalApi;
   bundle: SignalResultsBundle;
@@ -229,8 +269,26 @@ export function SignalResults({
   compareNumber?: number;
   activeTab: SignalTabId;
   onTab(tab: SignalTabId): void;
+  legacyCalc?: boolean;
+  onRerun?(): void;
+  rerunning?: boolean;
 }) {
-  const tabs = useMemo(() => signalResultTabs(bundle.sections), [bundle.sections]);
+  const runUniverseFlags = useMemo(() => {
+    const overlayData = bundle.sections.overlay?.settings?.data as DataSettings | undefined;
+    const overlayMarkets = bundle.sections.overlay?.markets;
+    if (Array.isArray(overlayMarkets) && overlayMarkets.length > 0) {
+      return signalUniverseFlags(overlayData, overlayMarkets);
+    }
+    const workInstruments = bundle.work?.symbols?.instruments;
+    if (Array.isArray(workInstruments) && workInstruments.length > 0) {
+      return signalUniverseFlags({ symbols: workInstruments as never });
+    }
+    return signalUniverseFlags(overlayData);
+  }, [bundle.sections.overlay?.markets, bundle.sections.overlay?.settings, bundle.work?.symbols?.instruments]);
+  const tabs = useMemo(
+    () => signalResultTabs(bundle.sections, { hasEquity: runUniverseFlags.hasEquity }),
+    [bundle.sections, runUniverseFlags.hasEquity],
+  );
   const tab: SignalTabId = tabs.some(item => item.value === activeTab) ? activeTab : defaultSignalTab(bundle);
 
   const [icChartKind, setIcChartKind] = useState<"cumulative" | "daily">("cumulative");
@@ -269,73 +327,158 @@ export function SignalResults({
   }, [history.value, csFilter]);
 
   return (
-    <Report key={bundle.runId} items={tabs} section={tab} onSection={onTab} label={t("Signal result tabs")}>
+    <Report
+      key={bundle.runId}
+      items={tabs}
+      section={tab}
+      onSection={onTab}
+      label={t("Signal result tabs")}
+      header={legacyCalc ? <LegacyCalcBar onRerun={onRerun} rerunning={rerunning} /> : undefined}
+    >
       <ChapterBody items={tabs} content={{
-        returns: retTab && (
-          <>
-            <TxKeyNumbers
-              columns={4}
-              items={[
-                { label: t("Long-short net"), value: retTab.longShortNetAnnualized != null ? pc(retTab.longShortNetAnnualized, 2) : "—", unit: t("a year"), tone: retTab.longShortNetAnnualized == null ? undefined : retTab.longShortNetAnnualized >= 0 ? "up" : "down" },
-                { label: t("Long-short gross"), value: retTab.longShortGrossAnnualized != null ? pc(retTab.longShortGrossAnnualized, 2) : "—", unit: t("a year") },
-                { label: t("Sharpe"), value: retTab.sharpe != null ? nf(retTab.sharpe, 2) : "—" },
-                { label: t("Max drawdown"), value: retTab.maxDrawdown != null ? pc(retTab.maxDrawdown, 1) : "—" },
-              ]}
-            />
-            <StatutoryLagNoticeLine notice={retTab.fundamentalsNotice} />
-            <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Quantile & long-short cumulative returns")} sub={portfolioBasis(retTab)}>
-              <ReportFigure figure={quantileFig} size="l" ariaLabel={t("Quantile cumulative returns")} empty={t("No quantile return series available.")} />
-            </ReportCard>
-            {retTab.diagnostics && <>
-              <ReportCard className="sg-card" bodyClassName="fx-rtable sg-card-pad" title={t("Forward returns by score group")} sub={t("Fixed holding period · before costs")}>
-                <table className="fx-g">
-                  <thead><tr><th className="l">{t("Group")}</th><th>{t("Mean return")}</th><th>{t("Periods")}</th></tr></thead>
-                  <tbody>
-                    {retTab.diagnostics.forward.map(row => <tr key={row.group}>
-                      <td className="l">{row.group}</td><td>{row.mean == null ? "—" : pc(row.mean, 2)}</td><td>{row.observations}</td>
-                    </tr>)}
-                    <tr><td className="l">{t("Highest minus lowest")}</td>
-                      <td>{retTab.diagnostics.spread == null ? "—" : pc(retTab.diagnostics.spread, 2)}</td>
-                      <td>{retTab.diagnostics.pairedSpreads}</td></tr>
-                  </tbody>
-                </table>
+        returns: retTab && (() => {
+          const isLongOnly = retTab.effectivePortfolioMode === "long_only";
+          const isShortSample = Boolean(retTab.shortSample ?? bundle.metrics.shortSample);
+          const returnDays = retTab.returnDays ?? bundle.metrics.returnDays;
+          const cb = retTab.costBreakdown;
+          const costRows: [string, string][] = [];
+          if (cb?.tradingCost != null) costRows.push([t("Trading cost"), pc(cb.tradingCost, 2)]);
+          if (cb?.borrowCost != null && ((!isLongOnly && !runUniverseFlags.isPurePerp) || Math.abs(cb.borrowCost) > 1e-9)) {
+            costRows.push([t("Short borrow"), pc(cb.borrowCost, 2)]);
+          }
+          if (cb?.fundingCost != null && Math.abs(cb.fundingCost) > 1e-9) {
+            const fundingLabel = cb.fundingCost < 0 ? t("Funding rate (net income)") : t("Funding rate (net cost)");
+            costRows.push([fundingLabel, pc(cb.fundingCost, 2)]);
+          }
+          if (cb?.stampDutyCost != null && Math.abs(cb.stampDutyCost) > 1e-9) {
+            costRows.push([t("Stamp duty"), pc(cb.stampDutyCost, 2)]);
+          }
+          return (
+            <>
+              {isLongOnly ? (
+                <TxKeyNumbers
+                  columns={4}
+                  items={[
+                    { label: t("Top group net"), value: retTab.topGroupNetAnnualized != null ? pc(retTab.topGroupNetAnnualized, 2) : "—", unit: t("a year"), tone: retTab.topGroupNetAnnualized == null ? undefined : retTab.topGroupNetAnnualized >= 0 ? "up" : "down" },
+                    { label: t("Excess return"), value: retTab.excessReturnAnnualized != null ? pc(retTab.excessReturnAnnualized, 2) : "—", unit: t("vs equal-weight"), tone: retTab.excessReturnAnnualized == null ? undefined : retTab.excessReturnAnnualized >= 0 ? "up" : "down" },
+                    { label: t("Information ratio"), value: retTab.informationRatio != null ? nf(retTab.informationRatio, 2) : "—" },
+                    { label: t("Top group Sharpe"), value: retTab.topGroupSharpe != null ? nf(retTab.topGroupSharpe, 2) : "—" },
+                  ]}
+                />
+              ) : (
+                <TxKeyNumbers
+                  columns={4}
+                  items={[
+                    { label: t("Long-short net"), value: retTab.longShortNetAnnualized != null ? pc(retTab.longShortNetAnnualized, 2) : "—", unit: t("a year"), tone: retTab.longShortNetAnnualized == null ? undefined : retTab.longShortNetAnnualized >= 0 ? "up" : "down" },
+                    { label: t("Long-short gross"), value: retTab.longShortGrossAnnualized != null ? pc(retTab.longShortGrossAnnualized, 2) : "—", unit: t("a year") },
+                    { label: t("Sharpe"), value: retTab.sharpe != null ? nf(retTab.sharpe, 2) : "—" },
+                    { label: t("Max drawdown"), value: retTab.maxDrawdown != null ? pc(retTab.maxDrawdown, 1) : "—" },
+                  ]}
+                />
+              )}
+              {isLongOnly && (
+                <p className="fx-t3 sg-inline-note">
+                  {retTab.shortRestrictedMarket
+                    ? t("Short-restricted market · theoretical long-short net {val} shown for reference only", {
+                        val: retTab.longShortNetAnnualized != null ? pc(retTab.longShortNetAnnualized, 2) : "—",
+                      })
+                    : t("Theoretical long-short net {val} shown for reference", {
+                        val: retTab.longShortNetAnnualized != null ? pc(retTab.longShortNetAnnualized, 2) : "—",
+                      })}
+                </p>
+              )}
+              <StatutoryLagNoticeLine notice={retTab.fundamentalsNotice} />
+              {isShortSample && (
+                <p className="fx-t3 sg-inline-note" role="status">
+                  {returnDays != null
+                    ? t("Short sample ({days} days < 60): annualized metrics are less stable.", { days: returnDays })
+                    : t("Short sample (< 60 days): annualized metrics are less stable.")}
+                </p>
+              )}
+              {retTab.fundingMarkFallbackNotice && (
+                <p className="fx-t3 sg-inline-note" role="status">{retTab.fundingMarkFallbackNotice}</p>
+              )}
+              {retTab.premiumDerivedNotice && (
+                <p className="fx-t3 sg-inline-note" role="status">{retTab.premiumDerivedNotice}</p>
+              )}
+              <ReportCard
+                className="sg-card"
+                bodyClassName="sg-card-pad"
+                title={isLongOnly ? t("Top group, benchmark & quantile returns") : t("Quantile & long-short cumulative returns")}
+                sub={portfolioBasis(retTab)}
+              >
+                <ReportFigure figure={quantileFig} size="l" ariaLabel={t("Quantile cumulative returns")} empty={t("No quantile return series available.")} />
               </ReportCard>
-              <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Event study")} sub={t("5 bars before to 20 bars after the signal close")}>
-                <ReportFigure figure={eventFigure(retTab.diagnostics)} size="m" ariaLabel={t("Event study")} empty={t("No quantile return series available.")} />
-              </ReportCard>
-            </>}
-            {retTab.annual?.length > 0 && (
-              <ReportCard className="sg-card" bodyClassName="fx-rtable sg-card-pad" title={t("By year")} sub={t("Annual Rank IC and long-short net return")}>
-                <table className="fx-g">
-                  <thead>
-                    <tr>
-                      <th className="l">{t("Year")}</th>
-                      <th>{t("Rank IC")}</th>
-                      <th>{t("Long-short net")}</th>
-                      <th>{t("Newey-West t")}</th>
-                      <th>{t("Valid periods")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {retTab.annual.map(row => {
-                      const nwT = row.t ?? row.sharpe;
-                      const days = row.days ?? row.validDays;
-                      return (
-                        <tr key={row.year}>
-                          <td className="l">{row.year}</td>
-                          <SignedCell value={row.rankIc} format={v => sgn(v, 4)} />
-                          <SignedCell value={row.longShortNet} format={v => pc(v, 2)} />
-                          <td>{nwT != null ? nf(nwT, 2) : "—"}</td>
-                          <td>{days != null ? String(days) : "—"}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </ReportCard>
-            )}
-          </>
-        ),
+              {costRows.length > 0 && (
+                <ReportCard
+                  className="sg-card"
+                  bodyClassName="sg-card-pad"
+                  title={t("Annualized cost breakdown")}
+                  sub={costBreakdownSubtitle(Boolean(cb?.fundingCost != null && Math.abs(cb.fundingCost) > 1e-9))}
+                >
+                  <KeyValueTable rows={costRows} />
+                </ReportCard>
+              )}
+              {retTab.diagnostics && <>
+                <ReportCard className="sg-card" bodyClassName="fx-rtable sg-card-pad" title={t("Forward returns by score group")} sub={t("Fixed holding period · before costs")}>
+                  <table className="fx-g">
+                    <thead><tr><th className="l">{t("Group")}</th><th>{t("Mean return")}</th><th>{t("Periods")}</th></tr></thead>
+                    <tbody>
+                      {retTab.diagnostics.forward.map(row => <tr key={row.group}>
+                        <td className="l">{row.group}</td><td>{row.mean == null ? "—" : pc(row.mean, 2)}</td><td>{row.observations}</td>
+                      </tr>)}
+                      <tr><td className="l">{t("Highest minus lowest")}</td>
+                        <td>{retTab.diagnostics.spread == null ? "—" : pc(retTab.diagnostics.spread, 2)}</td>
+                        <td>{retTab.diagnostics.pairedSpreads}</td></tr>
+                    </tbody>
+                  </table>
+                </ReportCard>
+                <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Event study")} sub={t("5 bars before to 20 bars after the signal close")}>
+                  <ReportFigure figure={eventFigure(retTab.diagnostics)} size="m" ariaLabel={t("Event study")} empty={t("No quantile return series available.")} />
+                </ReportCard>
+              </>}
+              {retTab.annual?.length > 0 && (
+                <ReportCard
+                  className="sg-card"
+                  bodyClassName="fx-rtable sg-card-pad"
+                  title={t("By year")}
+                  sub={isLongOnly ? t("Annual Rank IC, top group net and excess return") : t("Annual Rank IC and long-short net return")}
+                >
+                  <table className="fx-g">
+                    <thead>
+                      <tr>
+                        <th className="l">{t("Year")}</th>
+                        <th>{t("Rank IC")}</th>
+                        {isLongOnly && <th>{t("Top group net")}</th>}
+                        {isLongOnly && <th>{t("Excess return")}</th>}
+                        <th>{t("Long-short net")}</th>
+                        <th>{t("Newey-West t")}</th>
+                        <th>{t("Valid periods")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {retTab.annual.map(row => {
+                        const nwT = row.t ?? row.sharpe;
+                        const days = row.days ?? row.validDays;
+                        return (
+                          <tr key={row.year}>
+                            <td className="l">{row.year}</td>
+                            <SignedCell value={row.rankIc} format={v => sgn(v, 4)} />
+                            {isLongOnly && <SignedCell value={row.topGroupNet ?? null} format={v => pc(v, 2)} />}
+                            {isLongOnly && <SignedCell value={row.excessReturn ?? null} format={v => pc(v, 2)} />}
+                            <SignedCell value={row.longShortNet} format={v => pc(v, 2)} />
+                            <td>{nwT != null ? nf(nwT, 2) : "—"}</td>
+                            <td>{days != null ? String(days) : "—"}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </ReportCard>
+              )}
+            </>
+          );
+        })(),
         ic: icTab && (
           <>
             <TxKeyNumbers
@@ -411,9 +554,41 @@ export function SignalResults({
                 { label: t("Annualized turnover"), value: toTab.annualizedTurnover != null ? pct(toTab.annualizedTurnover, 0) : "—" },
                 { label: t("Mean daily turnover"), value: toTab.meanDailyTurnover != null ? pct(toTab.meanDailyTurnover, 2) : "—" },
                 { label: t("Break-even cost"), value: toTab.breakEvenBps != null ? `${nf(toTab.breakEvenBps, 1)} bps` : "—" },
-                { label: t("Assumed cost"), value: `${nf(toTab.costBps, 1)} bps`, unit: toTab.borrowPct ? t("+ {borrow}% borrow", { borrow: nf(toTab.borrowPct, 1) }) : undefined },
+                {
+                  label: t("Assumed cost"),
+                  value: `${nf(toTab.costBps, 1)} bps`,
+                  unit: toTab.borrowPct
+                    && toTab.effectivePortfolioMode !== "long_only"
+                    && !runUniverseFlags.isPurePerp
+                    && !(toTab.fundingCost != null && Math.abs(toTab.fundingCost) > 1e-9 && (toTab.borrowCost == null || Math.abs(toTab.borrowCost) <= 1e-9))
+                    ? t("+ {borrow}% borrow", { borrow: nf(toTab.borrowPct, 1) })
+                    : undefined,
+                },
               ]}
             />
+            {(toTab.tradingCost != null || toTab.borrowCost != null || toTab.fundingCost != null || toTab.stampDutyCost != null) && (
+              <ReportCard
+                className="sg-card"
+                bodyClassName="sg-card-pad"
+                title={t("Annualized cost breakdown")}
+                sub={costBreakdownSubtitle(Boolean(toTab.fundingCost != null && Math.abs(toTab.fundingCost) > 1e-9))}
+              >
+                <KeyValueTable
+                  rows={[
+                    ...(toTab.tradingCost != null ? [[t("Trading cost"), pc(toTab.tradingCost, 2)] as [string, string]] : []),
+                    ...(toTab.borrowCost != null && ((toTab.effectivePortfolioMode !== "long_only" && !runUniverseFlags.isPurePerp) || Math.abs(toTab.borrowCost) > 1e-9)
+                      ? [[t("Short borrow"), pc(toTab.borrowCost, 2)] as [string, string]]
+                      : []),
+                    ...(toTab.fundingCost != null && Math.abs(toTab.fundingCost) > 1e-9
+                      ? [[toTab.fundingCost < 0 ? t("Funding rate (net income)") : t("Funding rate (net cost)"), pc(toTab.fundingCost, 2)] as [string, string]]
+                      : []),
+                    ...(toTab.stampDutyCost != null && Math.abs(toTab.stampDutyCost) > 1e-9
+                      ? [[t("Stamp duty"), pc(toTab.stampDutyCost, 2)] as [string, string]]
+                      : []),
+                  ]}
+                />
+              </ReportCard>
+            )}
             <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Gross traded value / portfolio equity")}>
               <ReportFigure figure={turnoverFig} size="m" ariaLabel={t("Turnover by period")} empty={t("No turnover series available.")} />
             </ReportCard>
@@ -617,7 +792,7 @@ export function SignalResults({
               <ReportCard className="sg-card" bodyClassName="sg-card-pad" title={t("Settings snapshot")}>
                 <KeyValueTable
                   valueAlign="left"
-                  rows={flattenSignalSettings(ovTab.settings).map(([k, v]) => [k, <span className="fx-num">{v}</span>])}
+                  rows={flattenSignalSettings(ovTab.settings, "", runUniverseFlags, retTab?.effectivePortfolioMode).map(([k, v]) => [k, <span className="fx-num">{v}</span>])}
                 />
                 <FundamentalsDataNotes meta={ovTab.fundamentalsMeta} />
               </ReportCard>

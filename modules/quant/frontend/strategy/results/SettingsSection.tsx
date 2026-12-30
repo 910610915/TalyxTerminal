@@ -34,8 +34,8 @@ const SETTING_VALUE_LABELS: Record<string, Record<string, () => string>> = {
   "costs.feeSource": { exchange: () => t("Exchange default"), custom: () => t("Custom") },
   "riskFree.basis": {
     zero: () => t("Zero"),
-    irx: () => t("13-week T-bill (^IRX)"),
-    tbill: () => t("13-week T-bill (^IRX)"),
+    irx: () => t("USD 13-week T-bill (^IRX)"),
+    tbill: () => t("USD 13-week T-bill (^IRX)"),
     fixed: () => t("Fixed"),
   },
   eventMode: { quotes: () => t("Quote ticks"), trades: () => t("Trade ticks"), bars: () => t("Bars") },

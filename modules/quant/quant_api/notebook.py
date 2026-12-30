@@ -475,6 +475,7 @@ def data(
     index: dict[str, Any] | None = None,
     adjustment: str = "split_dividend",
     extras: list[str] | None = None,
+    derived_series: list[dict[str, Any]] | None = None,
     filing_date: str = "strict",
     raw_financials: list[dict[str, Any]] | None = None,
     poll_interval: float = 0.25,
@@ -511,6 +512,10 @@ def data(
     if end is not None:
         payload["end"] = _iso_date_or_instant(end, field="end")
     eff_extras = [str(e) for e in extras] if extras is not None else []
+    if derived_series:
+        payload["derivedSeries"] = [dict(spec) for spec in derived_series]
+        if "derived_value" not in eff_extras:
+            eff_extras.append("derived_value")
     wants_fin = ("financials" in eff_extras) or bool(raw_financials)
     if wants_fin:
         for req_extra in ("financials", "shares", "corporate_actions"):
@@ -582,7 +587,7 @@ class _InMemoryFreezeStore:
         val = self._extras.get(kind)
         if kind in ("financials", "shares") and not isinstance(val, dict):
             return None
-        if val is not None and kind in ("mark", "index", "fx") and isinstance(val, dict) and "byInstrument" not in val:
+        if val is not None and kind in ("mark", "index", "premium", "fx") and isinstance(val, dict) and "byInstrument" not in val:
             return {"byInstrument": val}
         return val
 
@@ -609,6 +614,20 @@ class _InMemoryFreezeStore:
             return tbl
         return self.read_extra(_freeze_id, "shares")
 
+    def read_liquidations_extra(self, _freeze_id: str) -> dict[str, Any] | None:
+        if __package__ and "." in __package__:
+            from ..native.signal_engine.panel import normalize_liquidations_extra
+        else:
+            from native.signal_engine.panel import normalize_liquidations_extra
+
+        tbl = self._extras.get("__table__:liquidations")
+        if tbl is not None:
+            return normalize_liquidations_extra(tbl)
+        raw = self._extras.get("liquidations")
+        if raw is not None:
+            return normalize_liquidations_extra(raw)
+        return None
+
 
 _ADJUSTMENT_ELIGIBLE_CLASSES = frozenset({"equity", "stock", "etf", "fund"})
 
@@ -621,7 +640,8 @@ def _is_adjustment_eligible(inst: dict[str, Any]) -> bool:
 
 def _is_crypto_perp_item(item: Any) -> bool:
     if isinstance(item, dict):
-        inst = item.get("instrument") if isinstance(item.get("instrument"), dict) else item
+        raw_inst = item.get("instrument")
+        inst: dict[str, Any] = raw_inst if isinstance(raw_inst, dict) else item
         mt = str(inst.get("marketType") or "").strip().lower()
         if mt in ("swap", "perpetual", "perp"):
             return True
@@ -651,17 +671,21 @@ def _needs_perp_reference_extras(symbols: Any, run_settings: dict[str, Any] | No
 def _bars_have_factor_changes(bars: pd.DataFrame | None) -> bool:
     if bars is None or bars.empty:
         return False
+    import numpy as np
+
     for factor_col in ("mp", "mv"):
         if factor_col not in bars.columns:
             continue
         if "column" in bars.columns:
             for _, group in bars.groupby("column"):
-                vals = pd.to_numeric(group[factor_col], errors="coerce").dropna()
-                if len(vals) >= 2 and float(vals.max() - vals.min()) > 1e-12:
+                arr = np.asarray(pd.to_numeric(group[factor_col], errors="coerce"), dtype=np.float64)
+                vals = arr[np.isfinite(arr)]
+                if vals.size >= 2 and float(vals.max() - vals.min()) > 1e-12:
                     return True
         else:
-            vals = pd.to_numeric(bars[factor_col], errors="coerce").dropna()
-            if len(vals) >= 2 and float(vals.max() - vals.min()) > 1e-12:
+            arr = np.asarray(pd.to_numeric(bars[factor_col], errors="coerce"), dtype=np.float64)
+            vals = arr[np.isfinite(arr)]
+            if vals.size >= 2 and float(vals.max() - vals.min()) > 1e-12:
                 return True
     return False
 
@@ -991,7 +1015,9 @@ def _run_inprocess_strategy(
 
     signals_frames: dict[str, pd.DataFrame] | None = None
     if temp_signal is not None:
-        if isinstance(temp_signal, dict) and temp_signal.get("path"):
+        if isinstance(temp_signal, dict):
+            if not temp_signal.get("path"):
+                raise ValueError("temp_signal dict must include 'path'.")
             sig_path = Path(temp_signal["path"])
             raw_sig = pd.read_parquet(sig_path) if sig_path.suffix.lower() == ".parquet" else pd.read_csv(sig_path)
             sig_df = _attach_available_at(
@@ -1037,6 +1063,34 @@ def _run_inprocess_strategy(
     }
     strat_name = strategy.__name__ if isinstance(strategy, type) else type(strategy).__name__
     run_id = f"nb-{uuid4().hex[:12]}"
+    merged_warnings: list[Any] = [
+        *inprocess_warnings,
+        *((report_doc.get("work") or {}).get("warnings") or ()),
+    ]
+    seen_warn_codes: set[str] = {
+        str(w.get("code") or w.get("kind") or "")
+        for w in merged_warnings
+        if isinstance(w, dict) and (w.get("code") or w.get("kind"))
+    }
+    seen_warn_msgs: set[str] = {
+        str(w.get("message") or "")
+        for w in merged_warnings
+        if isinstance(w, dict) and w.get("message")
+    }
+    for fw in (research_data.info.get("warnings") or ()):
+        if not isinstance(fw, dict):
+            continue
+        w_code = str(fw.get("code") or fw.get("kind") or "")
+        w_msg = str(fw.get("message") or "")
+        if not w_msg and not w_code:
+            continue
+        if (w_code and w_code in seen_warn_codes) or (not w_code and w_msg in seen_warn_msgs):
+            continue
+        if w_code:
+            seen_warn_codes.add(w_code)
+        if w_msg:
+            seen_warn_msgs.add(w_msg)
+        merged_warnings.append(dict(fw))
     summary = {
         "runId": run_id,
         "objectId": "",
@@ -1047,7 +1101,7 @@ def _run_inprocess_strategy(
         "name": strat_name,
         "freezeId": research_data.info.get("freezeId"),
         "metrics": dict((report_doc.get("work") or {}).get("stats") or {}),
-        "warnings": [*inprocess_warnings, *((report_doc.get("work") or {}).get("warnings") or ())],
+        "warnings": merged_warnings,
         "resolvedUntil": str(research_data.info.get("end") or ""),
     }
     return RunHandle(
@@ -1196,9 +1250,14 @@ def evaluate_signal(
     delay: int = 1,
     return_clock: str = "close_to_close",
     groups: int = 5,
-    cost_bps: float = 5.0,
-    borrow_pct: float = 0.0,
+    cost_bps: float | None = None,
+    borrow_pct: float | None = None,
+    portfolio_mode: str = "auto",
+    include_funding: bool = True,
+    include_stamp_duty: bool = True,
+    enforce_price_limits: bool = True,
     filter_halted: bool = True,
+    exclude_st: bool = True,
     new_listing_days: int = 0,
     illiquid_percentile: float = 0.0,
     name: str | None = None,
@@ -1207,22 +1266,27 @@ def evaluate_signal(
     import numpy as np
 
     if __package__ and "." in __package__:
+        from ..native import metrics as M
+        from ..native.fundamentals import align_fundamentals_panel, build_fundamentals_dataset
         from ..native.signal_engine.evaluator import evaluate_signal as _eval_native
         from ..native.signal_engine.panel import (
             SignalPanel,
-            parse_industry_extra,
-            parse_shares_extra,
+            attach_panel_extras,
         )
     else:
+        from native import metrics as M
+        from native.fundamentals import align_fundamentals_panel, build_fundamentals_dataset
         from native.signal_engine.evaluator import evaluate_signal as _eval_native
         from native.signal_engine.panel import (
             SignalPanel,
-            parse_industry_extra,
-            parse_shares_extra,
+            attach_panel_extras,
         )
 
     if not isinstance(research_data, ResearchData):
         raise TypeError("research_data must be a ResearchData instance returned by q.data(...).")
+
+    eff_cost_bps = M.DEFAULT_TRADE_BPS if cost_bps is None else float(cost_bps)
+    eff_borrow_pct = M.DEFAULT_BORROW_PCT if borrow_pct is None else float(borrow_pct)
 
     extras = dict(getattr(research_data, "_extras", None) or {})
     panel = SignalPanel.from_bars(
@@ -1230,44 +1294,61 @@ def evaluate_signal(
         research_data.info,
         adjustment=research_data.adjustment,
     )
-    if extras.get("industry") is not None:
-        raw_ind = extras["industry"]
-        if isinstance(raw_ind, pd.DataFrame):
-            panel.industry = raw_ind.reindex(index=panel.dates, columns=panel.columns)
-        else:
-            panel.industry = parse_industry_extra(
-                raw_ind,
-                panel.dates,
-                panel.columns,
-                panel.info,
-                close_times=panel.close_times,
-            )
-    raw_sh = extras.get("__table__:shares")
-    if raw_sh is None:
-        raw_sh = extras.get("shares")
-    if raw_sh is not None:
-        if isinstance(raw_sh, np.ndarray):
-            panel.shares = raw_sh
-        else:
-            panel.shares = parse_shares_extra(
-                raw_sh,
-                panel.dates,
-                panel.columns,
-                panel.info,
-                close_times=panel.close_times,
-                ca_extra=extras.get("corporate_actions"),
-            )
     if extras.get("fx"):
         fx_df = research_data._fx_frame() if hasattr(research_data, "_fx_frame") else None
         if fx_df is not None:
             col_map = fx_df.attrs.get("column_map") if isinstance(getattr(fx_df, "attrs", None), dict) else None
             if isinstance(col_map, dict) and col_map:
                 fx_df = fx_df.rename(columns=col_map)
-            aligned_fx = fx_df.reindex(index=panel.dates, columns=panel.columns).ffill().fillna(1.0)
+            aligned_fx = fx_df.reindex(index=panel.dates, columns=panel.columns)
             panel.fx = aligned_fx.to_numpy(dtype=np.float64)
+
+    # Normalize extras dict for unified attach_panel_extras (handles shares table, derivatives, funding, mark/index/premium, limits, st, margin, derived_value).
+    panel_extras: dict[str, Any] = {}
+    for k, v in extras.items():
+        if k.startswith("__table__:"):
+            continue
+        panel_extras[k] = v
+    raw_sh = extras.get("__table__:shares")
+    if raw_sh is not None:
+        panel_extras["shares"] = raw_sh
+    raw_liq = extras.get("__table__:liquidations")
+    if raw_liq is not None:
+        panel_extras["liquidations"] = raw_liq
+    attach_panel_extras(panel, panel_extras)
+
+    # Attach PIT financials when frozen alongside ResearchData.
+    fin_tbl = extras.get("__table__:financials")
+    if fin_tbl is None:
+        fin_raw = extras.get("financials")
+        if hasattr(fin_raw, "column_names") and hasattr(fin_raw, "to_pydict"):
+            fin_tbl = fin_raw
+        elif isinstance(fin_raw, pd.DataFrame):
+            import pyarrow as pa
+
+            fin_tbl = pa.Table.from_pandas(fin_raw, preserve_index=False)
+    if fin_tbl is not None:
+        fin_ds = build_fundamentals_dataset(
+            financials_table=fin_tbl,
+            info=research_data.info,
+            shares_extra=panel_extras.get("shares"),
+            ca_extra=extras.get("corporate_actions") if isinstance(extras.get("corporate_actions"), dict) else None,
+            fx_extra=extras.get("fx") if isinstance(extras.get("fx"), dict) else None,
+        )
+        fin_grids, fin_meta = align_fundamentals_panel(
+            fin_ds,
+            columns=panel.columns,
+            bar_closes_ms=panel.bar_closes,
+            close_times_ms=panel.close_times,
+            raw_close=panel.fields["raw_close"],
+        )
+        for key, grid in fin_grids.items():
+            panel.fields[key] = grid
+        panel.fundamentals_meta = fin_meta
 
     elig, _ = panel.filter_mask(
         filter_halted=filter_halted,
+        exclude_st=exclude_st,
         new_listing_days=int(new_listing_days),
         illiquid_percentile=float(illiquid_percentile),
         min_keep=max(3, int(groups)),
@@ -1288,6 +1369,15 @@ def evaluate_signal(
     else:
         raise TypeError("signal must be a pandas DataFrame or Series.")
 
+    sig_col_map = wide.attrs.get("column_map") if isinstance(getattr(wide, "attrs", None), dict) else None
+    if isinstance(sig_col_map, dict) and sig_col_map:
+        wide = wide.rename(columns=sig_col_map)
+    elif research_data.readable:
+        ref_close = research_data.raw_close
+        ref_map = ref_close.attrs.get("column_map") if isinstance(getattr(ref_close, "attrs", None), dict) else None
+        if isinstance(ref_map, dict) and ref_map and any(c in ref_map and c not in panel.columns for c in wide.columns):
+            wide = wide.rename(columns=ref_map)
+
     if isinstance(wide.index, pd.DatetimeIndex):
         if wide.index.tz is None:
             wide = wide.copy()
@@ -1306,8 +1396,12 @@ def evaluate_signal(
         delay=int(delay),
         return_clock=return_clock,
         n_groups=int(groups),
-        cost_bps=float(cost_bps),
-        borrow_pct=float(borrow_pct),
+        cost_bps=eff_cost_bps,
+        borrow_pct=eff_borrow_pct,
+        portfolio_mode=portfolio_mode,
+        include_funding=include_funding,
+        include_stamp_duty=include_stamp_duty,
+        enforce_price_limits=enforce_price_limits,
     )
     return SignalEvaluation({
         "name": name or "Signal",

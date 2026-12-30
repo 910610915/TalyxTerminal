@@ -254,7 +254,7 @@ class _SessionDispatcher:
     def __init__(self, engine: RustClockEngine, strategy: Any, hooks: dict[str, bool]) -> None:
         self.engine = engine
         self.strategy = strategy
-        self.ctx = engine.ctx
+        self.ctx: StrategyContext = engine.ctx
         self._hooks = hooks
         self.on_tick_direct = getattr(strategy, "on_tick", None) if hooks["on_tick"] else None
         self.on_trade_direct = getattr(strategy, "on_trade", None) if hooks["on_trade"] else None
@@ -519,6 +519,7 @@ class RustClockEngine:
 
         cancel_tok = self.config.cancel_token
         out_dir = self.config.output_tables_dir
+        self._session: Any
         if data is not None:
             self._rust_matrix = (
                 rust_matrix if rust_matrix is not None else build_rust_bar_matrix(data, magnifier_bars=magnifier_bars)
@@ -569,7 +570,7 @@ class RustClockEngine:
         self._order_handles: weakref.WeakValueDictionary[int, Order] = weakref.WeakValueDictionary()
         self.capture_bar: int = -1
         self.order_snapshot: list[tuple[Any, ...]] | None = None
-        self.ctx = StrategyContext(self, self.config.params)
+        self.ctx: StrategyContext = StrategyContext(self, self.config.params)  # type: ignore[arg-type]
         self._dispatcher = _SessionDispatcher(self, strategy, self._hooks)
 
     def dispose(self) -> None:
@@ -611,8 +612,8 @@ class RustClockEngine:
         self._cache.bars_slice = None
         self._cache.bar_views = []
         self._order_handles.clear()
-        self._session = None
-        self.strategy = None
+        self._session = None  # type: ignore[assignment]
+        self.strategy = None  # type: ignore[assignment]
 
     def _set_bar_step_cache(self, bar: int, vis: int, ev_ns: int) -> None:
         self._cache.cached_bar = bar
@@ -1032,7 +1033,7 @@ class RustClockEngine:
 
     @_with_strategy_context
     def _run_on_start_if_needed(self, bar_mode: bool) -> None:
-        if self._hooks["on_start"]:
+        if self._hooks["on_start"] and self.strategy is not None:
             self.strategy.on_start(self.ctx)
             self._session.finish_on_start(self._dispatcher, bar_mode)
 
@@ -1057,7 +1058,7 @@ class RustClockEngine:
         self._session.update_hooks(self._hooks)
 
         prev_plots, prev_stats, prev_logs = self.ctx._plots, self.ctx._stats, self.ctx._logs
-        self.ctx = StrategyContext(self, seg_params)
+        self.ctx = StrategyContext(self, seg_params)  # type: ignore[arg-type]
         self.ctx._plots, self.ctx._stats, self.ctx._logs = prev_plots, prev_stats, prev_logs
         self._dispatcher = _SessionDispatcher(self, strat, self._hooks)
 
@@ -1065,11 +1066,13 @@ class RustClockEngine:
         eff_warmup = max(seg_warm, int(self.ctx.indicators.max_lookback if self.ctx.indicators else 0))
         w_start = max(0, te_s - eff_warmup)
         if w_start < te_s and (self._hooks["on_bars"] or self._hooks["on_bar"]) and not self.bankrupt:
+            known_ns = self.data.known_times_ns
+            assert known_ns is not None
             self._warmup_mode = True
             self._session.begin_warmup_isolation()
             try:
                 for wb in range(w_start, te_s):
-                    self._session.set_cursor(wb, wb, int(self.data.known_times_ns[wb]))
+                    self._session.set_cursor(wb, wb, int(known_ns[wb]))
                     self._dispatcher.on_bar_step(wb)
             finally:
                 self._warmup_mode = False
@@ -1212,17 +1215,53 @@ class RustClockEngine:
         if 0 < last_te_e < data.n_bars:
             equity_curve[last_te_e:] = last_eq
 
+        d_times = _concat_parts(buckets["d_times"], np.int64)
+        d_close = _concat_parts(buckets["d_close"], np.int64)
+        d_known = _concat_parts(buckets["d_known"], np.int64)
+        d_sess = _concat_parts(buckets["d_sess"], np.int32)
+        d_eq = _concat_parts(buckets["d_eq"], np.float64)
+
+        keep_arr: np.ndarray | None = None
+        if len(d_sess) > 1:
+            keep_idx: list[int] = []
+            last_sid: int | None = None
+            for i, sid_raw in enumerate(d_sess.tolist()):
+                sid = int(sid_raw)
+                if last_sid is not None and sid == last_sid:
+                    keep_idx[-1] = i
+                else:
+                    keep_idx.append(i)
+                    last_sid = sid
+            if len(keep_idx) < len(d_sess):
+                keep_arr = np.asarray(keep_idx, dtype=np.intp)
+                d_times = d_times[keep_arr]
+                d_close = d_close[keep_arr]
+                d_known = d_known[keep_arr]
+                d_sess = d_sess[keep_arr]
+                d_eq = d_eq[keep_arr]
+
         seg_extras: dict[str, Any] = {}
         if not light:
+            gross_arr = _concat_parts(buckets["gross"], np.float64)
+            net_arr = _concat_parts(buckets["net"], np.float64)
+            margin_arr = _concat_parts(buckets["margin"], np.float64)
+            maint_arr = _concat_parts(buckets["maint"], np.float64)
+            cash_arr = _concat_parts(buckets["cash"], np.float64)
+            hold_mat = np.vstack(buckets["hold"]) if buckets["hold"] else np.empty((0, n_syms), dtype=np.float64)
+            if keep_arr is not None:
+                gross_arr = gross_arr[keep_arr]
+                net_arr = net_arr[keep_arr]
+                margin_arr = margin_arr[keep_arr]
+                maint_arr = maint_arr[keep_arr]
+                cash_arr = cash_arr[keep_arr]
+                hold_mat = hold_mat[keep_arr]
             seg_extras = {
-                "gross_exposure": _concat_parts(buckets["gross"], np.float64),
-                "net_exposure": _concat_parts(buckets["net"], np.float64),
-                "margin_used": _concat_parts(buckets["margin"], np.float64),
-                "maint_margin": _concat_parts(buckets["maint"], np.float64),
-                "cash_series": _concat_parts(buckets["cash"], np.float64),
-                "holdings_daily": (
-                    np.vstack(buckets["hold"]).ravel() if buckets["hold"] else np.empty(0, dtype=np.float64)
-                ),
+                "gross_exposure": gross_arr,
+                "net_exposure": net_arr,
+                "margin_used": margin_arr,
+                "maint_margin": maint_arr,
+                "cash_series": cash_arr,
+                "holdings_daily": hold_mat.ravel(),
             }
 
         summary = self._session.finalize_and_collect(last_te_e - 1)
@@ -1230,11 +1269,11 @@ class RustClockEngine:
             self,
             summary=summary,
             equity_curve=equity_curve,
-            daily_times_ns=_concat_parts(buckets["d_times"], np.int64),
-            daily_close_times_ns=_concat_parts(buckets["d_close"], np.int64),
-            daily_known_times_ns=_concat_parts(buckets["d_known"], np.int64),
-            daily_session_ids=_concat_parts(buckets["d_sess"], np.int32),
-            daily_equity_pts=_concat_parts(buckets["d_eq"], np.float64),
+            daily_times_ns=d_times,
+            daily_close_times_ns=d_close,
+            daily_known_times_ns=d_known,
+            daily_session_ids=d_sess,
+            daily_equity_pts=d_eq,
             seg_extras=seg_extras,
             last_bar=last_te_e - 1,
         )

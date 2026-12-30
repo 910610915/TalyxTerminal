@@ -31,7 +31,7 @@ class ChannelCredentials(Model):
     webhook: Annotated[str, Field(min_length=1)] | None = None
     secret: Annotated[str, Field(min_length=1)] | None = None
     headers: dict[str, str] | None = None
-    """Custom webhook only: optional HTTP request headers stored in Windows Credential Manager."""
+    """Custom webhook only: optional HTTP request headers stored in the system credential store."""
 
 
 class LastDelivery(Model):
@@ -124,7 +124,7 @@ class Toast(Model):
     navigation: Navigation | None = None
     """Where clicking it leads (notifications.activated reports the click)."""
     silent: bool = False
-    """Suppress Windows' default notification sound."""
+    """Suppress the system's default notification sound."""
 
 
 class Activated(Model):
@@ -190,7 +190,7 @@ async def notifications_read_delivery(input: NotificationId, call) -> Delivery:
 
 @module.action("notifications.toast", effects=["write"], examples=[{"title": "Daily report", "message": "Your report is ready."}])  # i18n: ignore (AI contract)
 async def notifications_toast(input: Toast, call) -> Empty:
-    """Show a Windows toast and, when enabled, an in-app notification banner."""
+    """Show a desktop notification and, when enabled, an in-app notification banner."""
     await s.HOST.toast(call.caller, input.model_dump(exclude_none=True))
     return {}
 

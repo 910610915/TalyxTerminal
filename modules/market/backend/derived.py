@@ -17,13 +17,16 @@ from vocabulary.identity import normalize_timeframe
 from vocabulary.instruments import MarketInstrument, derived_value_instrument, derived_value_series
 
 from .common import MarketError
+from .crypto_aggregate import (
+    DEFAULT_MULTIPLIER_PREFIXES as DEFAULT_MULTIPLIER_PREFIXES,
+)
+from .crypto_aggregate import (
+    strip_multiplier_prefix as strip_multiplier_prefix,
+)
 
 DERIVED_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 ASSET_CODE_RE = re.compile(r"^[A-Z0-9_-]{1,32}$")
 ASSET_CLASS_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-
-# Longest prefixes first so 1000000 is stripped before 10000 before 1000.
-DEFAULT_MULTIPLIER_PREFIXES: tuple[str, ...] = ("1000000", "10000", "1000", "1M")
 
 ASSET_STORAGE_PREFIX = "asset__"
 GLOBAL_STORAGE_PREFIX = "global__"
@@ -104,15 +107,6 @@ def is_derived_storage_id(inst_id: str) -> bool:
     return is_asset_storage_id(inst_id) or is_global_storage_id(inst_id)
 
 
-def strip_multiplier_prefix(raw_base: str) -> str | None:
-    """Strip common crypto contract multiplier prefixes (1000000, 10000, 1000, 1M) when followed by a letter."""
-    upper = raw_base.strip().upper()
-    for prefix in DEFAULT_MULTIPLIER_PREFIXES:
-        if upper.startswith(prefix) and len(upper) > len(prefix) and upper[len(prefix)].isalpha():
-            return upper[len(prefix):]
-    return None
-
-
 def _extract_raw_base(instrument: dict) -> str | None:
     raw = (instrument.get("base") or "").strip().upper()
     if raw:
@@ -161,7 +155,11 @@ def normalize_asset_code(
                 alias_map[k.strip().upper()] = v.strip().upper()
 
     aliased = alias_map.get(raw_base)
-    stripped = strip_multiplier_prefix(raw_base)
+    stripped = strip_multiplier_prefix(
+        raw_base,
+        venue_id=instrument.get("venueId"),
+        native_id=instrument.get("nativeId"),
+    )
 
     allowed_assets = {
         str(item).strip().upper()
@@ -348,7 +346,11 @@ def candidate_storage_ids(instrument: dict, provider: str, key: str) -> list[str
         if ac and ac not in EXCLUDED_ASSET_BINDING_CLASSES:
             raw_base = _extract_raw_base(instrument)
             if raw_base:
-                stripped = strip_multiplier_prefix(raw_base)
+                stripped = strip_multiplier_prefix(
+                    raw_base,
+                    venue_id=instrument.get("venueId"),
+                    native_id=instrument.get("nativeId"),
+                )
                 for code in (stripped, raw_base):
                     if code and ASSET_CODE_RE.fullmatch(code) and ASSET_CLASS_RE.fullmatch(ac):
                         sid = asset_storage_id(ac, code)

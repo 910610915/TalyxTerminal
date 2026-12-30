@@ -16,6 +16,7 @@ from .common_code import CommonCode
 from .data_freeze import DataFreezeStore, FreezeService
 from .domain_registry import AdapterRegistry
 from .library import Library
+from .ml_extras import MlExtrasManager
 from .object_store import ObjectStore
 from .packages import UserPackages
 from .public_objects import register_object_actions
@@ -43,7 +44,16 @@ class Services:
         self.store = ObjectStore(ctx, records, self.registry, self.library)
         self.common = CommonCode(ctx, records)
         self.packages = UserPackages(ctx, records, self.common, self.store)
-        self.run_store = RunStore(records, queue=self.queue, packages=self.packages, common_root=self.common.root)
+        self.ml_extras = MlExtrasManager(ctx, records.root, self.packages, records=records)
+        self.run_store = RunStore(
+            records,
+            queue=self.queue,
+            packages=self.packages,
+            common_root=self.common.root,
+            ml_extras=self.ml_extras,
+        )
+        self.ml_extras.run_store = self.run_store
+        self.ml_extras.run_controller = self.run_store.jobs
         self.run_store.jobs.recover(self.library.store, self.freeze_store)
         self.materials = RunMaterials(self.run_store, self.freeze_store)
         self.notifications = self.run_store.jobs.notifications
@@ -67,7 +77,7 @@ class Services:
 
 
 def handle_actions(ctx, services: Services) -> None:
-    """Register all 26 public Quant actions onto ``ctx.handlers``."""
+    """Register all 29 public Quant actions onto ``ctx.handlers``."""
     register_object_actions(ctx, services)
     register_run_and_library_actions(ctx, services)
 

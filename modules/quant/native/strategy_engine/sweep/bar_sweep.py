@@ -24,9 +24,8 @@ else:
 from ..clock import ClockEngine
 from ..loader import instantiate_strategy_from_source
 from ..market_data import MarketData, market_data_arrays, market_data_from_shared, market_data_meta
-from ..types import EngineConfig
+from ..types import EngineConfig, trading_day_ns_for_specs
 from .grid import (
-    _DAY_NS_SWEEP,
     _chunk_combos,
     _peak_rss_bytes,
     _scalarize_rf_for_worker,
@@ -241,7 +240,8 @@ async def run_sweep(
     )
     eff_rf_bar_sweep: Any = config.risk_free_per_day
     if sub_cell_bar is not None:
-        buckets_per_day = max(1.0, float(_DAY_NS_SWEEP) / float(int(sub_cell_bar["bucketNs"])))
+        day_ns = trading_day_ns_for_specs(data.specs, annualization=config.annualization)
+        buckets_per_day = max(1.0, float(day_ns) / float(int(sub_cell_bar["bucketNs"])))
         rf_scalar = _scalarize_rf_for_worker(eff_rf_bar_sweep)
         eff_rf_bar_sweep = (rf_scalar / buckets_per_day) if rf_scalar is not None else None
     return _summarize_sweep_cells(

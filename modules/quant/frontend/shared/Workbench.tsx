@@ -91,6 +91,34 @@ const ADJUSTMENT_LABELS: Record<"split_dividend" | "split" | "raw", string> = {
   raw: t("Raw"),
 };
 
+const normDerivedSeries = (list: DataSettings["derivedSeries"]) =>
+  (list ?? [])
+    .map(item => ({
+      provider: item.provider ?? "",
+      key: item.key ?? "",
+      ...(item.timeframe ? {timeframe: item.timeframe} : {}),
+      ...(item.scope && item.scope !== "instrument" ? {scope: item.scope} : {}),
+      ...(item.alias ? {alias: item.alias} : {}),
+    }))
+    .sort((x, y) => `${x.provider}.${x.key}.${x.alias ?? ""}`.localeCompare(`${y.provider}.${y.key}.${y.alias ?? ""}`));
+
+const normExtras = (list: DataSettings["extras"]) =>
+  [...new Set((list ?? []).filter((item): item is string => Boolean(item)))].sort();
+
+const extraSeriesLabel = (id: string): string =>
+  id === "open_interest" ? t("Open interest")
+    : id === "long_short_account_ratio" ? t("Long/short accounts")
+    : id === "top_trader_account_ratio" ? t("Top trader accounts")
+    : id === "top_trader_position_ratio" ? t("Top trader positions")
+    : id === "taker_volume" ? t("Taker volume")
+    : id === "liquidations" ? t("Liquidations")
+    : id === "funding" || id === "funding_rate" ? t("Funding rate")
+    : id === "mark" ? t("Mark price")
+    : id === "index" ? t("Index price")
+    : id === "premium" ? t("Premium index")
+    : id === "financials" ? t("Financials")
+    : id;
+
 /** Compare input identities, independent of cached names, legacy start/end aliases, default adjustment, and object key order. */
 export function dataChanged(current: DataSettings, source?: DataSettings): boolean {
   if (!source) return false;
@@ -105,6 +133,8 @@ export function dataChanged(current: DataSettings, source?: DataSettings): boole
       data.candidates && members(data.candidates),
       data.filingDateMode ?? "strict",
       data.rawFinancials ?? [],
+      normExtras(data.extras),
+      normDerivedSeries(data.derivedSeries),
     ]);
   };
   return key(current) !== key(source);
@@ -150,6 +180,19 @@ export function dataDiffEntries(current: DataSettings, source?: DataSettings, li
   if (JSON.stringify(rawA) !== JSON.stringify(rawB)) {
     const countLabel = (list: unknown[]) => (list.length === 0 ? t("None") : t("{count} items", {count: list.length}));
     out.push({label: t("Raw financial fields"), before: countLabel(rawB), after: countLabel(rawA)});
+  }
+  const exA = normExtras(a.extras);
+  const exB = normExtras(b.extras);
+  if (JSON.stringify(exA) !== JSON.stringify(exB)) {
+    const fmt = (list: string[]) => (list.length === 0 ? t("None") : list.map(extraSeriesLabel).join(", "));
+    out.push({label: t("Extra series"), before: fmt(exB), after: fmt(exA)});
+  }
+  const derA = normDerivedSeries(a.derivedSeries);
+  const derB = normDerivedSeries(b.derivedSeries);
+  if (JSON.stringify(derA) !== JSON.stringify(derB)) {
+    const fmt = (list: ReturnType<typeof normDerivedSeries>) =>
+      list.length === 0 ? t("None") : list.map(item => `${item.provider}.${item.key}`).join(", ");
+    out.push({label: t("Derived series"), before: fmt(derB), after: fmt(derA)});
   }
   return out;
 }

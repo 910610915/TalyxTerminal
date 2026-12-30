@@ -137,6 +137,15 @@
   "PUT /notebooks/{object_id}": {
     "actions": ["quant.write_cell"]
   },
+  "quant.import_community": {
+    "userOnly": "Imports a user-reviewed Community strategy, signal, or allocation into the current workspace; requires explicit user confirmation in Community."
+  },
+  "quant.optional_packages.install": {
+    "userOnly": "Downloads and installs optional ML Python packages (XGBoost or CatBoost) from PyPI into local storage; requires explicit user confirmation."
+  },
+  "quant.optional_packages.uninstall": {
+    "userOnly": "Removes installed optional ML Python packages (XGBoost or CatBoost) from local storage; requires explicit user confirmation."
+  },
   "WS /notebooks/{object_id}/kernel/socket": {
     "actions": ["quant.run_cell", "quant.control_notebook_kernel", "quant.read_object"]
   },

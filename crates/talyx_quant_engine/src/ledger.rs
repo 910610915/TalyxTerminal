@@ -1456,7 +1456,8 @@ impl PortfolioLedger {
         if tv_ccy.is_empty() || acct_ccy.is_empty() || tv_ccy == acct_ccy {
             return Some(1.0);
         }
-        if tv_ccy == norm_ccy(&spec.currency) {
+        let profit_ccy = norm_ccy(&spec.currency);
+        if !profit_ccy.is_empty() && tv_ccy == profit_ccy {
             return Some(fx_row[sym_idx]);
         }
         if let Some(mfx) = margin_fx_row {
@@ -1468,8 +1469,11 @@ impl PortfolioLedger {
                 }
             }
         }
-        if !spec.cfd_currency_base.is_empty()
-            && tv_ccy == norm_ccy(&spec.cfd_currency_base)
+        let base_ccy = norm_ccy(&spec.cfd_currency_base);
+        if !base_ccy.is_empty()
+            && !profit_ccy.is_empty()
+            && tv_ccy == base_ccy
+            && base_ccy != profit_ccy
             && price.is_finite()
             && price > 0.0
         {
@@ -1534,13 +1538,61 @@ impl PortfolioLedger {
                 return v;
             }
         }
-        if !spec.cfd_currency_base.is_empty()
-            && m_ccy == norm_ccy(&spec.cfd_currency_base)
+        let profit_ccy = norm_ccy(&spec.currency);
+        if !profit_ccy.is_empty() && m_ccy == profit_ccy {
+            return fx_rate;
+        }
+        let base_ccy = norm_ccy(&spec.cfd_currency_base);
+        if !base_ccy.is_empty()
+            && m_ccy == base_ccy
+            && base_ccy != profit_ccy
             && price.is_finite()
             && price > 0.0
         {
             return price * fx_rate;
         }
         fx_rate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_margin_fx_rate_distinguishes_cfd_from_fx_direct_pair() {
+        let mut de40 = InstrumentSpecRs::default();
+        de40.symbol = "DE40".to_string();
+        de40.market = MarketKind::Mt5Cfd;
+        de40.currency = "EUR".to_string();
+        de40.cfd_currency_base = "EUR".to_string();
+        de40.cfd_currency_profit = "EUR".to_string();
+        de40.cfd_currency_margin = "EUR".to_string();
+
+        let mut eurusd = InstrumentSpecRs::default();
+        eurusd.symbol = "EURUSD".to_string();
+        eurusd.market = MarketKind::Mt5Cfd;
+        eurusd.currency = "USD".to_string();
+        eurusd.cfd_currency_base = "EUR".to_string();
+        eurusd.cfd_currency_profit = "USD".to_string();
+        eurusd.cfd_currency_margin = "EUR".to_string();
+
+        let ledger = PortfolioLedger::new(
+            vec![de40, eurusd],
+            100_000.0,
+            "USD".to_string(),
+            true,
+            PositionMode::Net,
+            false,
+        )
+        .expect("valid ledger");
+
+        // DE40: margin_ccy == profit_ccy == EUR -> fx_rate (1.10), NOT 18000 * 1.10
+        let mfx_de = ledger.resolve_margin_fx_rate(0, 18000.0, 1.10, None);
+        assert!((mfx_de - 1.10).abs() < 1e-12, "got {mfx_de}");
+
+        // EURUSD: margin_ccy == base_ccy == EUR != profit_ccy (USD) -> price * fx_rate (1.10)
+        let mfx_fx = ledger.resolve_margin_fx_rate(1, 1.10, 1.0, None);
+        assert!((mfx_fx - 1.10).abs() < 1e-12, "got {mfx_fx}");
     }
 }

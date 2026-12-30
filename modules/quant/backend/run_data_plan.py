@@ -40,8 +40,12 @@ _NON_EQUITY_ASSET_CLASSES: frozenset[str] = frozenset({
 })
 _NON_EQUITY_VENUES: frozenset[str] = frozenset({
     "FX", "MT5", "BINANCE", "OKX", "BYBIT", "COINBASE", "KRAKEN",
-    "BITGET", "GATE", "HUOBI", "HTX", "KUCOIN", "DERIBIT", "CRYPTO",
+    "BITGET", "GATE", "HUOBI", "HTX", "KUCOIN", "DERIBIT", "MEXC", "HYPERLIQUID", "BITFINEX", "CRYPTO",
 })
+_MARK_INDEX_DERIVABLE_VENUES: frozenset[str] = frozenset({
+    "OKX", "BYBIT", "BITGET", "GATE", "HTX", "HUOBI", "KUCOIN", "MEXC",
+})
+_NATIVE_PREMIUM_VENUES: frozenset[str] = frozenset({"BINANCE"})
 
 
 def _looks_like_non_equity_symbol(sym: str) -> bool:
@@ -109,7 +113,51 @@ DERIVATIVE_CANONICAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "long_short_account_ratio": ("ratio", "longAccount", "shortAccount"),
     "top_trader_account_ratio": ("ratio", "longAccount", "shortAccount"),
     "top_trader_position_ratio": ("ratio", "longPosition", "shortPosition"),
-    "taker_volume": ("ratio", "buyVol", "sellVol"),
+    "taker_volume": ("ratio",),
+}
+
+# Canonical multi-column signal field mappings per derivative capability.
+# Each entry maps capability -> tuple of (signal_field_name, candidate_source_columns).
+DERIVATIVE_SIGNAL_FIELDS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "open_interest": (
+        ("open_interest", ("value", "openInterest")),
+        ("open_interest_value", ("valueQuote",)),
+    ),
+    "taker_volume": (
+        ("taker_volume", ("ratio", "buySellRatio")),
+    ),
+    "long_short_account_ratio": (
+        ("long_short_account_ratio", ("ratio", "longShortRatio")),
+        ("long_account_ratio", ("longAccount",)),
+        ("short_account_ratio", ("shortAccount",)),
+    ),
+    "top_trader_account_ratio": (
+        ("top_trader_account_ratio", ("ratio", "longShortRatio")),
+        ("top_trader_long_account", ("longAccount",)),
+        ("top_trader_short_account", ("shortAccount",)),
+    ),
+    "top_trader_position_ratio": (
+        ("top_trader_position_ratio", ("ratio", "longShortRatio")),
+        ("top_trader_long_position", ("longPosition",)),
+        ("top_trader_short_position", ("shortPosition",)),
+    ),
+}
+
+LIQUIDATION_SIGNAL_FIELDS: tuple[str, ...] = (
+    "liq_long",
+    "liq_short",
+    "liq_total",
+    "liq_net",
+    "liq_count",
+)
+
+DERIVATIVE_SIGNAL_FIELD_TO_EXTRA: dict[str, str] = {
+    **{
+        field_name: capability
+        for capability, entries in DERIVATIVE_SIGNAL_FIELDS.items()
+        for field_name, _ in entries
+    },
+    **{field_name: "liquidations" for field_name in LIQUIDATION_SIGNAL_FIELDS},
 }
 
 # Exact primary value column per derivative capability for SignalPanel alignment
@@ -124,6 +172,33 @@ DERIVATIVE_SIGNAL_VALUE_KEYS: dict[str, tuple[str, ...]] = {
 
 _PERP_SETTLE_SUFFIXES: tuple[str, ...] = (":USDT", ":USD", ":USDC", ":BUSD", ":BTC", ":ETH")
 _PERP_MARKERS: tuple[str, ...] = ("-SWAP", "_SWAP", "-PERP", "_PERP", ".PERP", "_SWAP_")
+
+
+def _symbol_venue_upper(symbol: str, instrument: dict[str, Any] | None = None) -> str:
+    if isinstance(instrument, dict):
+        venue = str(instrument.get("venueId") or instrument.get("venue") or instrument.get("exchange") or "").strip().upper()
+        if venue:
+            return venue
+    raw = str(symbol or "").strip().upper()
+    if ":" in raw:
+        prefix = raw.split(":", 1)[0].strip()
+        if prefix:
+            return prefix
+    return ""
+
+
+def _is_cn_equity_symbol(symbol: str, instrument: dict[str, Any] | None = None) -> bool:
+    if isinstance(instrument, dict):
+        return CAP.classify_instrument(instrument).market == "CN"
+    upper = str(symbol or "").strip().upper()
+    if not upper:
+        return False
+    if ":" in upper:
+        prefix, body = upper.split(":", 1)
+        if prefix in CAP.CN_VENUES:
+            return True
+        upper = body
+    return upper.endswith((".SH", ".SS", ".SZ", ".BJ"))
 
 
 def is_perpetual_symbol(symbol: str, instrument: dict[str, Any] | None = None) -> bool:
@@ -279,6 +354,12 @@ class ResolvedRunDataPlan:
 
         inst_map = self._instrument_map()
         return tuple(sym for sym in eq_syms if _is_financials_equity(inst_map.get(sym)))
+
+    @property
+    def cn_equity_symbols(self) -> tuple[str, ...]:
+        """CN equity/ETF symbols eligible for A-share margin trading research data."""
+        inst_map = self._instrument_map()
+        return tuple(sym for sym in self.equity_symbols if _is_cn_equity_symbol(sym, inst_map.get(sym)))
 
     @property
     def stock_daily_symbols(self) -> tuple[str, ...]:
@@ -577,17 +658,47 @@ def _perpetual_specs(plan: ResolvedRunDataPlan) -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     wants_funding_extra = any(k in ("funding", "funding_rate") for k in plan.extras)
+    if "mark" in plan.extras:
+        _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "mark"})
+    if "index" in plan.extras:
+        _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "index"})
     if plan.object_kind == "strategy":
         if plan.stop_trigger in ("mark", "index"):
             _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": plan.stop_trigger})
         if plan.liquidation_enabled:
             _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "mark"})
+        if plan.execution_mode.uses_magnifier:
+            mag_tf = plan.execution_mode.magnifier_timeframe or default_magnifier_timeframe(plan.timeframe)
+            if mag_tf and mag_tf != plan.timeframe and resolve_mark_index_timeframe(mag_tf) == mag_tf:
+                if plan.stop_trigger in ("mark", "index"):
+                    _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": mag_tf, "priceBasis": plan.stop_trigger})
+                if plan.liquidation_enabled:
+                    _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": mag_tf, "priceBasis": "mark"})
         if plan.funding_enabled or wants_funding_extra:
             _append_unique_spec(specs, seen, {"kind": "funding_rate"})
             _append_unique_spec(specs, seen, {"kind": "bars", "timeframe": "1h", "priceBasis": "mark"})
     elif wants_funding_extra:
         _append_unique_spec(specs, seen, {"kind": "funding_rate"})
     return specs
+
+
+def _premium_perp_spec_groups(
+    plan: ResolvedRunDataPlan,
+    perp_syms: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Split perpetual symbols into native-premium vs mark/index-derived-premium groups."""
+    if "premium" not in plan.extras or not perp_syms:
+        return [], []
+    inst_map = plan._instrument_map()
+    native_syms: list[str] = []
+    derived_syms: list[str] = []
+    for sym in perp_syms:
+        venue = _symbol_venue_upper(sym, inst_map.get(sym))
+        if not venue or venue in _NATIVE_PREMIUM_VENUES:
+            native_syms.append(sym)
+        elif venue in _MARK_INDEX_DERIVABLE_VENUES:
+            derived_syms.append(sym)
+    return native_syms, derived_syms
 
 
 RESEARCH_LOOKBACK_DAYS = 520
@@ -619,10 +730,27 @@ def _prior_30d_start(start: str) -> str:
     return _prior_days_start(start, 30)
 
 
+def build_liquidations_estimate_request(
+    symbols: list[str] | tuple[str, ...],
+    *,
+    timeframe: str,
+    start: str,
+    end: str | None = None,
+) -> dict[str, Any]:
+    """Build a canonical ``market.estimate_fetch`` request for remote periodic liquidations."""
+    return {
+        "symbols": list(dict.fromkeys(str(s) for s in symbols if str(s).strip())),
+        "data": [{"kind": "liquidations", "timeframe": str(timeframe or "1d")}],
+        "start": start,
+        **({"end": end} if end else {}),
+    }
+
+
 def required_market_specs(
     plan: ResolvedRunDataPlan,
     *,
     verify_tick_kind: str | None = None,
+    liquidation_remote_symbols: list[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Build merged batch request(s) for ``market.estimate_fetch`` matching freeze semantics 1:1."""
     use_index_fallback = not plan.symbols and plan.index is not None and not plan.cache_only
@@ -639,6 +767,33 @@ def required_market_specs(
 
     perp_syms = () if (verify_tick_kind is not None or use_index_fallback) else plan.perpetual_symbols
     perp_specs = _perpetual_specs(plan) if perp_syms else []
+    wants_funding_mark = (
+        plan.object_kind != "strategy"
+        and bool(perp_syms)
+        and any(k in ("funding", "funding_rate") for k in plan.extras)
+    )
+    funding_mark_syms: list[str] = []
+    if wants_funding_mark:
+        inst_map_f = plan._instrument_map()
+        mark_venues = _NATIVE_PREMIUM_VENUES | _MARK_INDEX_DERIVABLE_VENUES
+        for sym in perp_syms:
+            venue = _symbol_venue_upper(sym, inst_map_f.get(sym))
+            if not venue or venue in mark_venues:
+                funding_mark_syms.append(sym)
+    funding_mark_all = wants_funding_mark and len(funding_mark_syms) == len(perp_syms)
+    if funding_mark_all:
+        seen_fm = {(s.get("kind"), s.get("timeframe"), s.get("priceBasis"), s.get("provider"), s.get("key")) for s in perp_specs}
+        _append_unique_spec(perp_specs, seen_fm, {"kind": "bars", "timeframe": "1h", "priceBasis": "mark"})
+    prem_native_syms, prem_derived_syms = _premium_perp_spec_groups(plan, perp_syms)
+    prem_all_native = bool(prem_native_syms) and len(prem_native_syms) == len(perp_syms) and not prem_derived_syms
+    prem_all_derived = bool(prem_derived_syms) and len(prem_derived_syms) == len(perp_syms) and not prem_native_syms
+    if prem_all_native:
+        seen_p = {(s.get("kind"), s.get("timeframe"), s.get("priceBasis"), s.get("provider"), s.get("key")) for s in perp_specs}
+        _append_unique_spec(perp_specs, seen_p, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "premium"})
+    elif prem_all_derived:
+        seen_p = {(s.get("kind"), s.get("timeframe"), s.get("priceBasis"), s.get("provider"), s.get("key")) for s in perp_specs}
+        _append_unique_spec(perp_specs, seen_p, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "mark"})
+        _append_unique_spec(perp_specs, seen_p, {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "index"})
 
     requests: list[dict[str, Any]] = []
     if use_index_fallback:
@@ -653,6 +808,33 @@ def required_market_specs(
         requests.append({"symbols": list(plan.symbols), "data": primary_specs, **window_fields, **source_fields})
         if perp_syms and perp_specs:
             requests.append({"symbols": list(perp_syms), "data": perp_specs, **window_fields, **source_fields})
+
+    if wants_funding_mark and not funding_mark_all and funding_mark_syms:
+        requests.append({
+            "symbols": funding_mark_syms,
+            "data": [{"kind": "bars", "timeframe": "1h", "priceBasis": "mark"}],
+            **window_fields,
+            **source_fields,
+        })
+
+    if not prem_all_native and not prem_all_derived:
+        if prem_native_syms:
+            requests.append({
+                "symbols": prem_native_syms,
+                "data": [{"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "premium"}],
+                **window_fields,
+                **source_fields,
+            })
+        if prem_derived_syms:
+            requests.append({
+                "symbols": prem_derived_syms,
+                "data": [
+                    {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "mark"},
+                    {"kind": "bars", "timeframe": plan.aux_timeframe, "priceBasis": "index"},
+                ],
+                **window_fields,
+                **source_fields,
+            })
 
     if verify_tick_kind is None:
         stock_daily_syms = plan.stock_daily_symbols
@@ -719,4 +901,27 @@ def required_market_specs(
                 "data": [{"kind": "actions"}],
                 **research_win,
             })
+        if "margin" in plan.extras and verify_tick_kind is None:
+            cn_syms = list(plan.cn_equity_symbols)
+            if use_index_for_research or cn_syms:
+                margin_target: dict[str, Any] = {"index": plan.index} if use_index_for_research else {"symbols": cn_syms}
+                requests.append({
+                    **margin_target,
+                    "data": [{"kind": "margin"}],
+                    **window_fields,
+                })
+    if (
+        liquidation_remote_symbols
+        and verify_tick_kind is None
+        and not plan.cache_only
+        and "liquidations" in plan.extras
+    ):
+        liq_req = build_liquidations_estimate_request(
+            liquidation_remote_symbols,
+            timeframe=plan.timeframe,
+            start=plan.start,
+            end=plan.end,
+        )
+        if liq_req["symbols"]:
+            requests.append(liq_req)
     return requests

@@ -6,10 +6,14 @@ code executes, so many runners share one process.
 """
 # ruff: noqa: E501 -- native source lines are preserved verbatim for wheel identity
 
-import hashlib
 from pathlib import Path
 
-ORIGINAL_SCRIPT_RUNNER = "88e6c03f79daa154eacbc0dab8346f55fd2703670c3cd6544a26afea1d67d96a"
+from . import encode_with_eol, verify_and_decode
+
+ORIGINAL_SCRIPT_RUNNER_SHA256 = {
+    "\r\n": "88e6c03f79daa154eacbc0dab8346f55fd2703670c3cd6544a26afea1d67d96a",
+    "\n": "2c81b9cd60739494f8877ef2d3348b53ba2cab943302fb75bcb0490bb56ac5ae",
+}
 RUNNER_CONTEXT = Path(__file__).with_name("runner_context.py")
 
 REPLACEMENTS = [
@@ -68,15 +72,13 @@ REPLACEMENTS = [
 
 
 def patched_script_runner(raw: bytes) -> bytes:
-    if hashlib.sha256(raw).hexdigest() != ORIGINAL_SCRIPT_RUNNER:
-        raise ValueError("The upstream script_runner.py identity differs")
-    source = raw.decode().replace("\r\n", "\n")
+    source, eol = verify_and_decode(raw, ORIGINAL_SCRIPT_RUNNER_SHA256, "upstream script_runner.py")
     for before, after in REPLACEMENTS:
         if source.count(before) != 1:
             raise ValueError("Isolation patch location differs: " + before.splitlines()[0])
         source = source.replace(before, after)
-    return source.replace("\n", "\r\n").encode()
+    return encode_with_eol(source, eol)
 
 
-def runner_context() -> bytes:
-    return RUNNER_CONTEXT.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n").encode()
+def runner_context(*, eol: str = "\r\n") -> bytes:
+    return encode_with_eol(RUNNER_CONTEXT.read_text(encoding="utf-8"), eol)

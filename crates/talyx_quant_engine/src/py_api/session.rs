@@ -24,8 +24,8 @@ use crate::py_bridge::{
 };
 use crate::streaming::QuotePriceBasis;
 use crate::types::{
-    OrderRequest, OrderSide, OrderType, PortfolioSnapshot, PositionMode, PositionSide, TickRecord,
-    TimeInForce, TriggerBasis,
+    EventMode, IntrabarMode, OrderRequest, OrderSide, OrderType, PortfolioSnapshot, PositionMode,
+    PositionSide, TickRecord, TimeInForce, TriggerBasis,
 };
 
 #[pyclass(name = "RustSimulationSession")]
@@ -47,7 +47,10 @@ impl PySimulationSession {
         cancel_token: Option<&PyCancelToken>,
         output_tables_dir: Option<String>,
     ) -> PyResult<Self> {
-        let cfg = extract_config(config)?;
+        let mut cfg = extract_config(config)?;
+        if cfg.event_mode == EventMode::Bars && cfg.intrabar_mode == IntrabarMode::Ohlc {
+            cfg.latency_ns = 0;
+        }
         let hk = parse_hooks(hooks)?;
         let data = matrix.inner.clone();
         let has_ca = data.corporate_actions.iter().any(|v| !v.is_empty());
@@ -122,7 +125,10 @@ impl PySimulationSession {
             sp_vec.push(extract_spec(&item?)?);
         }
         let n_syms = sp_vec.len();
-        let cfg = extract_config(config)?;
+        let mut cfg = extract_config(config)?;
+        if cfg.event_mode == EventMode::Bars && cfg.intrabar_mode == IntrabarMode::Ohlc {
+            cfg.latency_ns = 0;
+        }
         let hk = parse_hooks(hooks)?;
         let cflag = cancel_token
             .map(|c| c.flag.clone())

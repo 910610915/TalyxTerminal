@@ -9,6 +9,7 @@ import {
   ACTIVE_RUN_STATES,
   createRunLifecycleApi,
   isRunActive,
+  normalizeCalcEpoch,
   toFiniteNumber,
   type TablePage,
 } from "../shared/runApi";
@@ -23,6 +24,8 @@ export interface ReportProjection {
   hasFunding?: boolean;
   hasSwap?: boolean;
   hasBorrow?: boolean;
+  hasMargin?: boolean;
+  hasSectors?: boolean;
   hasTPlusOne?: boolean;
   hasContractMultiplier?: boolean;
   fxNoOvernightSwap?: boolean;
@@ -180,6 +183,7 @@ export interface Failure {
 export interface StrategyRun {
   id: string;
   objectId: string;
+  editableObjectId?: string | null;
   number: number;
   kind: "single" | "sweep" | "walk_forward" | "notebook_backtest";
   state: RunState | "queued";
@@ -203,6 +207,8 @@ export interface StrategyRun {
   reportBuilt?: boolean;
   engineBuildId?: string | null;
   projectDigest?: string | null;
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
 }
 
 export interface StrategyRunRow {
@@ -236,6 +242,8 @@ export interface StrategyRunRow {
   } | null;
   message?: string | null;
   reportBuilt?: boolean;
+  calcEpoch?: number | null;
+  legacyCalc?: boolean;
 }
 
 export interface Trade {
@@ -613,6 +621,7 @@ export function normalizeRunRow(raw: Record<string, unknown>): StrategyRunRow {
     sweepSummary: (raw.sweepSummary && typeof raw.sweepSummary === "object" ? raw.sweepSummary : null) as StrategyRunRow["sweepSummary"],
     message: typeof raw.message === "string" ? raw.message : null,
     reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
+    ...normalizeCalcEpoch(raw),
   };
 }
 
@@ -626,6 +635,7 @@ export function normalizeRunSummary(raw: Record<string, unknown>): StrategyRun {
   return {
     id: row.id,
     objectId: String(raw.objectId ?? ""),
+    editableObjectId: typeof raw.editableObjectId === "string" ? raw.editableObjectId : raw.editableObjectId === null ? null : undefined,
     number: row.number,
     kind: row.kind,
     state: row.state,
@@ -649,6 +659,8 @@ export function normalizeRunSummary(raw: Record<string, unknown>): StrategyRun {
     reportBuilt: typeof raw.reportBuilt === "boolean" ? raw.reportBuilt : undefined,
     engineBuildId: typeof raw.engineBuildId === "string" ? raw.engineBuildId : null,
     projectDigest: typeof raw.projectDigest === "string" ? raw.projectDigest : typeof raw.codeDigest === "string" ? raw.codeDigest : null,
+    calcEpoch: row.calcEpoch,
+    legacyCalc: row.legacyCalc,
   };
 }
 

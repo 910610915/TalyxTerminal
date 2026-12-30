@@ -13,6 +13,7 @@ from typing import Any
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import metrics as M
 from . import ai_views, public_pages, run_restore, strategy_ai
 from .object_history import metrics_of
 from .runtime import attach_task_target, finalize_task_activity
@@ -64,10 +65,16 @@ def _run_extra_fields(
     extra: dict[str, Any] = {}
     if run.get("releasedVersions"):
         extra["releasedVersions"] = run["releasedVersions"]
-    for key in ("createdAt", "startedAt", "endedAt", "stage", "objectVersion", "executionId", "engineBuildId", "sweepSummary", "selectedCell"):
+    for key in ("createdAt", "startedAt", "endedAt", "stage", "objectVersion", "executionId", "engineBuildId", "calcEpoch", "sweepSummary", "selectedCell"):
         val = run.get(key)
         if val is not None:
             extra[key] = val
+    calc_epoch = run.get("calcEpoch")
+    epoch_int = calc_epoch if (isinstance(calc_epoch, int) and not isinstance(calc_epoch, bool)) else None
+    extra["legacyCalc"] = (
+        run.get("state") == "completed"
+        and (epoch_int is None or epoch_int < M.CALC_EPOCH)
+    )
     msg = run.get("message")
     if msg:
         extra["message"] = msg if uncompacted else ai_views.head(str(msg), 1000)

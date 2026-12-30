@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from talyx_sdk import ContractError
@@ -14,6 +16,8 @@ from talyx_sdk.i18n import t
 from talyx_sdk.jobs import spawn_detached
 
 PREFIX = "TALYX: "
+MACOS_SYSTEM_CODE = Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+MACOS_USER_CODE_REL = Path("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
 
 
 def jsonc(text: str):
@@ -67,9 +71,36 @@ def module_attach(root: Path, name: str, pid: int) -> dict:
             "justMyCode": True, "pathMappings": [{"localRoot": "${workspaceFolder}", "remoteRoot": str(root)}]}
 
 
-def open_folder(root: Path):
+def find_code_command(
+    *,
+    platform: str | None = None,
+    home: Path | None = None,
+    macos_candidates: Sequence[Path] | None = None,
+) -> str | None:
+    """Locate VS Code's ``code`` CLI on PATH, falling back to standard macOS app bundles on ``darwin``."""
     command = shutil.which("code")
+    if command is not None:
+        return command
+    if (platform or sys.platform) == "darwin":
+        candidates = (
+            tuple(macos_candidates)
+            if macos_candidates is not None
+            else (MACOS_SYSTEM_CODE, (home or Path.home()) / MACOS_USER_CODE_REL)
+        )
+        for candidate in candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def open_folder(root: Path):
+    command = find_code_command()
     if command is None:
+        if sys.platform == "darwin":
+            raise ContractError(
+                "unavailable",
+                t("VS Code was not found. Install Visual Studio Code in Applications, or run 'Shell Command: Install code command in PATH' in VS Code, then retry."),
+            )
         raise ContractError("unavailable", t("VS Code's code command was not found. Install VS Code and enable 'Add to PATH', then retry."))
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     spawn_detached([command, str(root)], **options)

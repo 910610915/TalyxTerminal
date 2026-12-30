@@ -3,7 +3,7 @@ import { t } from "../i18n";
    settings and snapshot on the right. Saving is the workspace's Save, not here. */
 import { useCallback, useEffect, useRef, useState, type ReactNode, type WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
-import { TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
+import { formatShortcut, isMacPlatform, TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
 import { commit, openOverlay, toggleChartLock, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
@@ -127,8 +127,8 @@ export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext;
         }
       }}><ChartGlyph name="replay" />{t("Replay")}</TxButton>
     <span className="chart-tb-divider" />
-    <TxTooltip label={t("Undo (Ctrl+Z)")}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>
-    <TxTooltip label={t("Redo (Ctrl+Y)")}><TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled={!chart.canRedo} onClick={() => void step(true)} /></TxTooltip>
+    <TxTooltip label={t("Undo ({shortcut})", { shortcut: formatShortcut("Ctrl+Z") })}><TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled={!chart.canUndo} onClick={() => void step(false)} /></TxTooltip>
+    <TxTooltip label={t("Redo ({shortcut})", { shortcut: formatShortcut(isMacPlatform() ? "Ctrl+Shift+Z" : "Ctrl+Y") })}><TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled={!chart.canRedo} onClick={() => void step(true)} /></TxTooltip>
     <span className="chart-tb-spacer" />
     <TxTooltip label={locked ? t("Unlock active chart (allow symbol jumps)") : t("Lock active chart (prevent symbol jumps)")}>
       <TxButton variant="tool" size="sm" aria-label={locked ? t("Unlock active chart") : t("Lock active chart")} aria-pressed={locked}

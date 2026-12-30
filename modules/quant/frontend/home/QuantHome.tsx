@@ -164,6 +164,14 @@ export function QuantHome({
           <TxButton variant="quiet" size="sm" onClick={onOpenObjects}>{t("All objects")}</TxButton>
           <TxButton variant="quiet" size="sm" onClick={() => onOpenLibrary()}>{t("Library")}</TxButton>
           <TxButton variant="quiet" size="sm" onClick={onOpenPackages}>{t("Packages")}</TxButton>
+          <TxButton
+            variant="quiet"
+            size="sm"
+            onClick={() => ctx.platform.community.open({ half: "discover", category: "strategy" })}
+          >
+            <span>{t("Community")}</span>
+            <TxIcon name="arrow-up-right" />
+          </TxButton>
         </nav>
       </header>
       {error && (

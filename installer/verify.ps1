@@ -45,7 +45,7 @@ try {
     foreach ($shortcut in @($menu, $desktop)) {
         Write-Host "Opening $shortcut. Verify the chart, then use Settings > Exit TALYX-Fork."
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-        if ($link.TargetPath -ne "$program\.venv\Scripts\pythonw.exe") { throw "Unexpected target: $($link.TargetPath)" }
+        if ($link.TargetPath -ne "$program\electron\TALYX-Fork.exe") { throw "Unexpected target: $($link.TargetPath)" }
         $process = Start-Process -FilePath $shortcut -PassThru
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw "Desktop exited with code $($process.ExitCode)" }

@@ -572,32 +572,35 @@ def fit_period(
         flat_fixed = pd.Series(min_w_flat, index=[a for a in assets if a in flat_cols], dtype=float)
         combined_fixed = pd.concat([fixed, flat_fixed]) if not fixed.empty else flat_fixed
         sub_res, sub_scale = residual_limits(settings, combined_fixed)
-        check_feasible(sub_res, non_flat_assets)
-        sub_prev = None
-        sub_dropped_to = 0.0
-        if previous is not None:
-            prev = pd.Series(previous, index=everyone)
-            sub_prev = prev.loc[non_flat_assets].to_numpy() / max(sub_scale, 1e-12)
-            sub_dropped_to = float(prev.drop([*non_flat_assets, *combined_fixed.index]).abs().sum()) / (2 * max(sub_scale, 1e-12))
-        sub_model = estimator(
-            sub_res,
-            non_flat_assets,
-            previous=sub_prev,
-            benchmark=benchmark,
-            cov_annual=eff_cov_ann,
-            window_obs=len(active_window),
-            dropped_turnover=sub_dropped_to,
-        )
-        try:
-            sub_model.fit(active_window[non_flat_assets], **y)
-            sub_w = pd.Series(np.asarray(sub_model.weights_, dtype=np.float64) * sub_scale, index=non_flat_assets, dtype=float)
-            if not np.isfinite(sub_w).all():
-                raise RuntimeError("non-finite weights")
-        except _solver_failures() as error:
-            if "infeasible" in str(error).lower():
-                raise SettingsError(t("No feasible allocation under the requested limits ({field}).",
-                                      field=str(error)), ["constraints"]) from error
-            raise ValueError(t("Allocation solver failed. {reason}", reason=str(error))) from error
+        if sub_scale <= EPS and not O.SPEC["methods"][objective]["net"]:
+            sub_w = pd.Series(0.0, index=non_flat_assets, dtype=float)
+        else:
+            check_feasible(sub_res, non_flat_assets)
+            sub_prev = None
+            sub_dropped_to = 0.0
+            if previous is not None:
+                prev = pd.Series(previous, index=everyone)
+                sub_prev = prev.loc[non_flat_assets].to_numpy() / max(sub_scale, 1e-12)
+                sub_dropped_to = float(prev.drop([*non_flat_assets, *combined_fixed.index]).abs().sum()) / (2 * max(sub_scale, 1e-12))
+            sub_model = estimator(
+                sub_res,
+                non_flat_assets,
+                previous=sub_prev,
+                benchmark=benchmark,
+                cov_annual=eff_cov_ann,
+                window_obs=len(active_window),
+                dropped_turnover=sub_dropped_to,
+            )
+            try:
+                sub_model.fit(active_window[non_flat_assets], **y)
+                sub_w = pd.Series(np.asarray(sub_model.weights_, dtype=np.float64) * sub_scale, index=non_flat_assets, dtype=float)
+                if not np.isfinite(sub_w).all():
+                    raise RuntimeError("non-finite weights")
+            except _solver_failures() as error:
+                if "infeasible" in str(error).lower():
+                    raise SettingsError(t("No feasible allocation under the requested limits ({field}).",
+                                          field=str(error)), ["constraints"]) from error
+                raise ValueError(t("Allocation solver failed. {reason}", reason=str(error))) from error
         weights = pd.Series(0.0, index=assets, dtype=float)
         weights.loc[non_flat_assets] = sub_w
         weights.loc[flat_fixed.index] = flat_fixed

@@ -33,6 +33,9 @@ PRICE_COLUMNS = ("open", "high", "low", "close")
 FUNDING_COLUMNS = ("time", "rate", "intervalHours")
 OPEN_INTEREST_COLUMNS = ("time", "value", "valueQuote")
 DERIVED_VALUE_COLUMNS = ("time", "value")
+LIQUIDATION_TICK_COLUMNS = ("time", "price", "size", "notionalUsd", "side", "eventId")
+LIQUIDATION_PERIODIC_COLUMNS = ("time", "longUsd", "shortUsd")
+LIQUIDATION_SYNTH_COLUMNS = ("time", "longUsd", "shortUsd", "count")
 RATIO_KINDS = frozenset({
     "long_short_account_ratio",
     "top_trader_account_ratio",
@@ -61,7 +64,7 @@ def empty(columns=BAR_COLUMNS) -> Columns:
     return {name: np.empty(0, dtype=np.int64 if name in ("time", "close_time") else np.float64) for name in columns}
 
 
-def empty_for_kind(kind: str) -> Columns:
+def empty_for_kind(kind: str, *, timeframe: str | None = None) -> Columns:
     """Empty columnar structure with exact dtypes for ``kind``."""
     if kind in ("bars", "ohlcv"):
         return empty(BAR_COLUMNS)
@@ -80,6 +83,21 @@ def empty_for_kind(kind: str) -> Columns:
             "bid": np.empty(0, dtype=np.float64),
             "ask": np.empty(0, dtype=np.float64),
             "flags": np.empty(0, dtype=np.int32),
+        }
+    if kind == "liquidations":
+        if timeframe is None:
+            return {
+                "time": np.empty(0, dtype=np.int64),
+                "price": np.empty(0, dtype=np.float64),
+                "size": np.empty(0, dtype=np.float64),
+                "notionalUsd": np.empty(0, dtype=np.float64),
+                "side": np.empty(0, dtype=object),
+                "eventId": np.empty(0, dtype=object),
+            }
+        return {
+            "time": np.empty(0, dtype=np.int64),
+            "longUsd": np.empty(0, dtype=np.float64),
+            "shortUsd": np.empty(0, dtype=np.float64),
         }
     if kind == "order_book":
         return {"time": np.empty(0, dtype=np.int64), "levels": np.empty(0, dtype=object)}
@@ -559,19 +577,25 @@ def from_wire(columns: dict[str, list]) -> Columns:
     return out
 
 
-def from_wire_for_kind(kind: str, columns: dict[str, list] | None, *, source_id: str = "") -> Columns:
+def from_wire_for_kind(
+    kind: str,
+    columns: dict[str, list] | None,
+    *,
+    source_id: str = "",
+    timeframe: str | None = None,
+) -> Columns:
     """Deserialize wire history columns according to ``kind`` without corrupting non-float columns."""
     if not columns:
-        return empty_for_kind(kind)
+        return empty_for_kind(kind, timeframe=timeframe)
     if not isinstance(columns, dict):
         raise MarketError("source_unavailable", t("History columns must be an object"), source_id=source_id or None)
     if "time" not in columns:
         if not any(columns.values()):
-            return empty_for_kind(kind)
+            return empty_for_kind(kind, timeframe=timeframe)
         raise MarketError("source_unavailable", t("Missing columns for {capability}: {missing}", capability=kind, missing="time"), source_id=source_id or None)
     n = len(columns["time"])
     if n == 0:
-        return empty_for_kind(kind)
+        return empty_for_kind(kind, timeframe=timeframe)
     for col_name, col_vals in columns.items():
         if not isinstance(col_vals, list) or len(col_vals) != n:
             raise MarketError(
@@ -646,6 +670,49 @@ def from_wire_for_kind(kind: str, columns: dict[str, list] | None, *, source_id:
             "bid": _parse_float64(columns["bid"], field="bid", source_id=sid, allow_null=True),
             "ask": _parse_float64(columns["ask"], field="ask", source_id=sid, allow_null=True),
             "flags": flags,
+        }
+
+    if kind == "liquidations":
+        is_periodic = timeframe is not None or ("longUsd" in columns or "shortUsd" in columns)
+        if is_periodic:
+            missing = [c for c in ("longUsd", "shortUsd") if c not in columns]
+            if missing:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Missing columns for {capability}: {missing}", capability="liquidations", missing=", ".join(missing)),
+                    source_id=sid,
+                )
+            return {
+                "time": _parse_int64_times(columns["time"], source_id=sid),
+                "longUsd": _parse_float64(columns["longUsd"], field="longUsd", source_id=sid, allow_null=False),
+                "shortUsd": _parse_float64(columns["shortUsd"], field="shortUsd", source_id=sid, allow_null=False),
+            }
+        missing = [c for c in ("price", "size", "notionalUsd", "side") if c not in columns]
+        if missing:
+            raise MarketError(
+                "source_unavailable",
+                t("Missing columns for {capability}: {missing}", capability="liquidations", missing=", ".join(missing)),
+                source_id=sid,
+            )
+        sides_out: list[str] = []
+        for raw_side in columns["side"]:
+            s_val = str(raw_side).strip().lower()
+            if s_val not in ("long", "short"):
+                raise MarketError(
+                    "source_unavailable",
+                    t("Illegal liquidation side value: {side}", side=str(raw_side)),
+                    source_id=sid,
+                )
+            sides_out.append(s_val)
+        raw_eids = columns.get("eventId")
+        eids = ["" if v is None else str(v) for v in raw_eids] if raw_eids is not None else [""] * n
+        return {
+            "time": _parse_int64_times(columns["time"], source_id=sid),
+            "price": _parse_float64(columns["price"], field="price", source_id=sid, allow_null=False),
+            "size": _parse_float64(columns["size"], field="size", source_id=sid, allow_null=False),
+            "notionalUsd": _parse_float64(columns["notionalUsd"], field="notionalUsd", source_id=sid, allow_null=False),
+            "side": np.asarray(sides_out, dtype=object),
+            "eventId": np.asarray(eids, dtype=object),
         }
 
     if kind == "order_book":

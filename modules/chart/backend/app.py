@@ -823,6 +823,7 @@ class ChartApp:
             await asyncio.gather(self.migration_task, return_exceptions=True)
         await self.alerts.close()
         self.indicators.flush_warm()
+        await self.indicators.derivatives.aclose()
         await self.indicators.derived.close()
         await self.signals.close()
         self.sound_player.close()

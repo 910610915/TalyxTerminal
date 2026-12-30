@@ -140,6 +140,8 @@ def _match_plot_title(token: str) -> str | None:
 
 
 def _lookup_plot_by_title(plots: tuple[PlotValue, ...], title: str) -> PlotValue | None:
+    if not title or not title.strip():
+        return None
     for plot in plots:
         if plot.title == title:
             return plot

@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 /* Bar replay (TradingView): Replay in the top bar arms the active chart; a click on it picks the bar replay starts
-   from (a line follows the pointer, what comes after is shaded). A draggable top-center bar plays, pauses and steps
+   from (a line follows the pointer, what comes after is shaded). A draggable bottom-center bar plays, pauses and steps
    the bars on, sets the speed, picks another bar or date, and exits replay in place. */
 import { useEffect, useRef, useState } from "react";
 import { TxButton, TxIcon, TxIconButton, TxMenu, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
@@ -8,7 +8,7 @@ import { post } from "../api";
 import { chartAction, chartBarZone, message, openOverlay, replaySyncPeersOf, setUi, store, useStore } from "../store";
 import { barTimeText } from "../engine/timeZone";
 import { isDailyOrLonger, isSubMinuteTimeframe } from "./timeframes";
-import { useFloatingBarPosition } from "./floatingBar";
+import { useRelativeFloatingBarPosition } from "./floatingBar";
 import { ChartGlyph } from "./icons";
 import type { ChartBinding } from "./binding";
 import type { ChartView } from "../engine/ChartView";
@@ -174,18 +174,29 @@ export function ReplayBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panel
     const layout = state.layouts[panelId];
     return Boolean(layout?.sync.replay && layout.charts.includes(chartId) && layout.charts.includes(overlay.chartId));
   });
-  const savedPos = useStore(state => state.ui[panelId]?.replayBarPos ?? null);
+  const savedPos = useStore(state => state.ui[panelId]?.replayBarPosByChart?.[chartId] ?? null);
+  const hideFutureDrawings = useStore(state => state.ui[panelId]?.replayHideFutureDrawings !== false);
   const root = useRef<HTMLDivElement>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const active = Boolean(replay?.active);
   const visible = active || picking;
-  const { position, moving, startMove } = useFloatingBarPosition({
+  const { position, moving, startMove } = useRelativeFloatingBarPosition({
     barRef: root,
     active: visible,
     savedPosition: savedPos,
-    onCommit: next => setUi(panelId, { replayBarPos: next }),
+    onCommit: next => {
+      const current = store.getState().ui[panelId]?.replayBarPosByChart ?? {};
+      setUi(panelId, { replayBarPosByChart: { ...current, [chartId]: next } });
+    },
   });
+  const resetPosition = () => {
+    const current = store.getState().ui[panelId]?.replayBarPosByChart;
+    if (!current || !(chartId in current)) return;
+    const next = { ...current };
+    delete next[chartId];
+    setUi(panelId, { replayBarPosByChart: next });
+  };
   const step = (bars: number) => {
     const syncChartIds = replaySyncPeersOf(chartId);
     return chartAction(chartId, () => post(ctx, "/replay/step", syncChartIds.length ? { chartId, bars, syncChartIds } : { chartId, bars }));
@@ -217,29 +228,48 @@ export function ReplayBar({ ctx, panelId, chartId }: { ctx: ModuleContext; panel
     style={position ? { left: position.x, top: position.y } : undefined}
     onPointerDown={startMove}
   >
-    <span className="chart-ft-handle" title={t("Drag to move")} aria-hidden="true"><ChartGlyph name="grip" /></span>
-    <TxTooltip label={t("Select bar")}><TxButton variant="tool" size="sm" aria-label={t("Select bar")} aria-pressed={picking} onClick={() => {
+    <span
+      className="chart-replay-handle"
+      title={t("Drag to move (double-click to reset)")}
+      aria-hidden="true"
+      onDoubleClick={resetPosition}
+    />
+    <TxTooltip label={t("Select bar")}><TxButton variant="tool" size="sm" className="chart-replay-icon-btn chart-replay-pick-btn" aria-label={t("Select bar")} aria-pressed={picking} onClick={() => {
       setPlaying(false);
       toggleReplayPick(panelId, chartId);
     }}><ChartGlyph name="replay" /></TxButton></TxTooltip>
-    <TxTooltip label={t("Select date…")}><TxButton variant="tool" size="sm" aria-label={t("Select date…")} onClick={() => {
+    <TxTooltip label={t("Select date…")}><TxButton variant="tool" size="sm" className="chart-replay-icon-btn" aria-label={t("Select date…")} onClick={() => {
       setPlaying(false);
       openOverlay(panelId, { kind: "replayDate", chartId });
     }}><TxIcon name="calendar" /></TxButton></TxTooltip>
-    <span className="chart-tb-divider" />
-    <TxIconButton variant="tool" size="sm" icon={playing ? "pause" : "play"} label={playing ? t("Pause") : t("Play")} disabled={!active || atEnd} onClick={() => {
+    <span className="chart-replay-sep" />
+    <TxTooltip label={playing ? t("Pause") : t("Play")}><TxButton variant="tool" size="sm" className="chart-replay-icon-btn" aria-label={playing ? t("Pause") : t("Play")} disabled={!active || atEnd} onClick={() => {
       if (picking) setUi(panelId, { replayPick: null });
       setPlaying(value => !value);
-    }} />
-    <TxTooltip label={t("Forward")}><TxButton variant="tool" size="sm" aria-label={t("Forward")} disabled={!active || atEnd || playing} onClick={() => {
+    }}><TxIcon name={playing ? "pause" : "play"} /></TxButton></TxTooltip>
+    <TxTooltip label={t("Forward")}><TxButton variant="tool" size="sm" className="chart-replay-icon-btn" aria-label={t("Forward")} disabled={!active || atEnd || playing} onClick={() => {
       if (picking) setUi(panelId, { replayPick: null });
       void step(1);
     }}><ChartGlyph name="step-forward" /></TxButton></TxTooltip>
     <TxMenu label={t("Replay speed")} items={SPEEDS.map(value => ({ id: String(value), label: value === 1 ? t("1 bar a second") : t("{value} bars a second", { value }), checked: value === speed, onSelect: () => setSpeed(value) }))}
-      trigger={<TxButton variant="tool" size="sm" aria-label={t("Replay speed")}>{speed}×</TxButton>} />
-    {active && atEnd && <span className="chart-muted">{t("No more bars")}</span>}
-    <span className="chart-tb-divider" />
-    <TxButton variant="tool" size="sm" onClick={() => {
+      trigger={<TxButton variant="tool" size="sm" className="chart-replay-speed" aria-label={t("Replay speed")}>{speed}×</TxButton>} />
+    {active && atEnd && <span className="chart-replay-end">{t("No more bars")}</span>}
+    <span className="chart-replay-sep" />
+    <TxTooltip label={hideFutureDrawings ? t("Show pre-existing future drawings") : t("Hide pre-existing future drawings")}>
+      <TxIconButton
+        variant="tool"
+        size="sm"
+        className="chart-replay-icon-btn"
+        icon={hideFutureDrawings ? "eye-off" : "eye"}
+        tone={hideFutureDrawings ? "active" : "default"}
+        aria-pressed={hideFutureDrawings}
+        label={hideFutureDrawings ? t("Show pre-existing future drawings") : t("Hide pre-existing future drawings")}
+        title={undefined}
+        onClick={() => setUi(panelId, { replayHideFutureDrawings: !hideFutureDrawings })}
+      />
+    </TxTooltip>
+    <span className="chart-replay-sep" />
+    <TxButton variant="tool" size="sm" className="chart-replay-exit" onClick={() => {
       setPlaying(false);
       if (active) {
         void stopChartReplay(ctx, chartId);

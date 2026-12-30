@@ -486,7 +486,7 @@ def defaults_for_market(market: str, *, currency: str | None = None) -> dict[str
                 "commissionBps": 3.0,
                 "halfSpreadBps": 0.0,
                 "slippageBps": 2.0,
-                "impact": 0.3,
+                "impact": M.IMPACT_COEFFICIENT,
                 "volumeCapPct": None,
                 "borrowPct": M.DEFAULT_BORROW_PCT,
                 "marginInterestPct": 8.0,

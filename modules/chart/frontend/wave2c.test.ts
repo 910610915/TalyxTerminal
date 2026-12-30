@@ -382,22 +382,31 @@ describe("Wave 2 Block 2C regressions", () => {
     );
     expect(marks).toHaveLength(1);
 
-    // 3. Drawings whose anchors are all strictly after cutoff are hidden during replay.
+    // 3. Drawings whose anchors are all strictly after cutoff are hidden during replay when replayHideFutureDrawings is on,
+    //    shown when toggled off, and session-created/edited drawings are allowed while replay remains active.
     const doc = makeDoc({
       id: "c1",
       drawings: {
         g: [
           { id: "d-past", tool: "trendline", paneId: "price", points: [{ time: t0, price: 100 }, { time: t0 + 1000, price: 101 }], style: {}, visible: true, locked: false } as never,
           { id: "d-future", tool: "trendline", paneId: "price", points: [{ time: t1 + 1000, price: 100 }, { time: t2, price: 105 }], style: {}, visible: true, locked: false } as never,
+          { id: "d-session", tool: "rect", paneId: "price", points: [{ time: t1 + 2000, price: 100 }, { time: t2, price: 108 }], style: {}, visible: true, locked: false } as never,
         ],
       },
     });
     seedEntry("c1", [t0], { replay: { active: true, at: t0, end: false }, doc });
+    store.setState(state => ({
+      charts: { ...state.charts, c1: { ...state.charts.c1, replayAllowedDrawings: ["d-session"] } },
+    }));
     const shown: unknown[] = [];
     const fakeView = { layer: () => ({ show: (items: unknown[]) => shown.push(...items) }) };
     const mgr = new BindingSeriesManager("c1");
-    mgr.showDrawings(fakeView as never, { drawingsHidden: false } as never, []);
-    expect((shown as { id: string }[]).map(d => d.id)).toEqual(["d-past"]);
+    mgr.showDrawings(fakeView as never, { drawingsHidden: false, replayHideFutureDrawings: true } as never, []);
+    expect((shown as { id: string }[]).map(d => d.id)).toEqual(["d-past", "d-session"]);
+
+    shown.length = 0;
+    mgr.showDrawings(fakeView as never, { drawingsHidden: false, replayHideFutureDrawings: false } as never, []);
+    expect((shown as { id: string }[]).map(d => d.id)).toEqual(["d-past", "d-future", "d-session"]);
   });
 
   it("showCrosshairAt hides crosshair and clears readout when target is out of visible range or past closeTime", () => {

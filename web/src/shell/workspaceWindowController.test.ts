@@ -856,4 +856,141 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
       stop();
     }
   });
+
+  it("uses 15s readyMs/replyMs/remoteMs defaults and routes open-target & show-toast across local and remote windows", async () => {
+    const win = Object.assign(new EventTarget(), {
+      postMessage: vi.fn(),
+      open: vi.fn(),
+      talyxDesktop: {
+        openWorkspaceWindow: vi.fn(async () => undefined),
+        onWorkspaceRequested: vi.fn(() => () => undefined),
+      },
+    });
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+
+    const channels: Array<{ onmessage: ((event: MessageEvent) => void) | null; listeners: Set<(event: MessageEvent) => void> }> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      listeners = new Set<(event: MessageEvent) => void>();
+      constructor() { channels.push(this); }
+      addEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.add(fn); }
+      removeEventListener(_type: string, fn: (event: MessageEvent) => void) { this.listeners.delete(fn); }
+      postMessage(data: unknown) {
+        const event = { data } as MessageEvent;
+        for (const peer of channels) {
+          if (peer === this) continue;
+          peer.onmessage?.(event);
+          for (const listener of [...peer.listeners]) listener(event);
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const held = new Set<string>(["talyx-workspace:ws-remote"]);
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((name: string, _opts: unknown, cb: (lock: object | null) => Promise<void> | void) => {
+          if (held.has(name)) { void cb(null); return Promise.resolve(); }
+          held.add(name);
+          void cb({});
+          return Promise.resolve();
+        }),
+        query: vi.fn(async () => ({ held: [...held].map(name => ({ name })) })),
+      },
+    });
+
+    mockPlatform["workspace.list_open"].mockResolvedValue([
+      { workspaceId: "ws-local", name: "Local", snapshotId: null, presentation: null },
+      { workspaceId: "ws-remote", name: "Remote", snapshotId: null, presentation: null },
+    ]);
+
+    const failSpy = vi.fn();
+    const controller = new WorkspaceWindowController({
+      show: vi.fn(),
+      close: vi.fn(),
+      fail: failSpy,
+    });
+    // Assert 15s timeout defaults (including remoteMs!)
+    const timeouts = (controller as unknown as { timeouts: { readyMs: number; replyMs: number; remoteMs: number } }).timeouts;
+    expect(timeouts.readyMs).toBe(15000);
+    expect(timeouts.replyMs).toBe(15000);
+    expect(timeouts.remoteMs).toBe(15000);
+
+    const stop = controller.start();
+    const peer = new FakeBroadcastChannel();
+    const peerReceived: unknown[] = [];
+    peer.onmessage = event => {
+      if (event.data?.id === "ws-remote" && event.data?.request) {
+        peerReceived.push(event.data.request);
+        peer.postMessage({ requestId: event.data.requestId, unsaved: false });
+      }
+    };
+
+    try {
+      const dispatch = (source: unknown, data: unknown) => {
+        win.dispatchEvent(Object.assign(new Event("message"), { origin: "http://127.0.0.1", source, data }));
+      };
+
+      // Local open-target waits for frame ready and dispatches openTarget + notice to frame
+      const localFrameWin = { postMessage: vi.fn() } as unknown as Window;
+      const localFrameReceived: unknown[] = [];
+      let rejectOpenTargetError: string | null = null;
+      (localFrameWin.postMessage as ReturnType<typeof vi.fn>).mockImplementation((msg: { requestId?: string; openTarget?: unknown; showToast?: unknown }) => {
+        if (msg.requestId && (msg.openTarget || msg.showToast)) {
+          localFrameReceived.push(msg);
+          if (msg.openTarget && rejectOpenTargetError) {
+            const err = rejectOpenTargetError;
+            rejectOpenTargetError = null;
+            dispatch(localFrameWin, { channel: workspaceWindowChannel, requestId: msg.requestId, error: err });
+            return;
+          }
+          dispatch(localFrameWin, { channel: workspaceWindowChannel, requestId: msg.requestId, unsaved: false });
+        }
+      });
+      controller.frame("ws-local", { contentWindow: localFrameWin } as unknown as HTMLIFrameElement);
+      dispatch(localFrameWin, { channel: workspaceWindowChannel, requestId: "r-local", command: { kind: "ready", id: "ws-local" } });
+
+      const target = { module: "quant", panelType: "workspace", objectId: "object:str_123" };
+      const notice = {
+        message: "Install extra packages before running.",
+        actionLabel: "Open Packages",
+        actionTarget: { module: "quant", panelType: "workspace", objectId: "packages" },
+      };
+      await controller.openTarget("ws-local", target, notice);
+      expect(localFrameReceived).toContainEqual(expect.objectContaining({ openTarget: target, showToast: notice }));
+
+      // Remote open-target & show-toast route over BroadcastChannel and bring Electron window forward
+      await controller.openTarget("ws-remote", target);
+      await controller.showToast("ws-remote", { message: "Import failed", tone: "failed" });
+      expect(win.talyxDesktop.openWorkspaceWindow).toHaveBeenCalledWith("ws-remote");
+      expect(peerReceived).toEqual([
+        { openTarget: target },
+        { showToast: { message: "Import failed", tone: "failed" } },
+      ]);
+
+      // Failed open-target command replies with error without invoking ui.fail (avoids double toast with caller)
+      rejectOpenTargetError = "Panel rejected";
+      dispatch(win, {
+        channel: workspaceWindowChannel,
+        requestId: "req-ot-fail",
+        command: { kind: "open-target", workspaceId: "ws-local", target },
+      });
+      await vi.waitFor(() => {
+        expect(win.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({ channel: workspaceWindowChannel, requestId: "req-ot-fail", error: "Panel rejected" }),
+          "http://127.0.0.1",
+        );
+      });
+      expect(failSpy).not.toHaveBeenCalled();
+    } finally {
+      peer.close();
+      stop();
+    }
+  });
 });

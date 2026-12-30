@@ -7,10 +7,10 @@ import type { PriceFormat } from "./engine/precision";
 import type { ChartItem } from "./wire";
 
 export type FeedEvent =
-  | { kind: "bars"; replace: boolean; replay?: boolean }
+  | { kind: "bars"; replace: boolean; replay?: boolean; replayStep?: boolean }
   | { kind: "format" }
   /** `from`: the first row that changed (rows may arrive a frame after their bar). */
-  | { kind: "indicator"; id: string; rebuild: boolean; drawings: boolean; from: number }
+  | { kind: "indicator"; id: string; rebuild: boolean; drawings: boolean; profile?: boolean; heatmap?: boolean; from: number }
   /** `from`: the first row that changed (a comparison's rows may come after their bars). */
   | { kind: "comparison"; id: string; replace: boolean; from: number };
 
@@ -115,9 +115,16 @@ export class ChartFeed {
       const drop = this.bars.time.length - MAX_BARS;
       let trimmed = false;
       if (drop > 0) {
-        for (const col of [this.bars.time, this.bars.closeTime, this.bars.open, this.bars.high, this.bars.low, this.bars.close, this.bars.volume]) {
-          col.splice(0, drop);
-        }
+        // Allocate fresh sliced arrays on left-trim so ChartView.setBars() reads pre-trim bar times when saving keptWindow.
+        this.bars = {
+          time: this.bars.time.slice(drop),
+          closeTime: this.bars.closeTime.slice(drop),
+          open: this.bars.open.slice(drop),
+          high: this.bars.high.slice(drop),
+          low: this.bars.low.slice(drop),
+          close: this.bars.close.slice(drop),
+          volume: this.bars.volume.slice(drop),
+        };
         for (const data of this.indicators.values()) {
           for (const col of Object.values(data.values)) col.splice(0, drop);
           for (const col of Object.values(data.colors)) col.splice(0, drop);
@@ -143,9 +150,15 @@ export class ChartFeed {
       let trimmed = false;
       const drop = this.bars.time.length - MAX_BARS;
       if (drop > 0) {
-        for (const col of [this.bars.time, this.bars.closeTime, this.bars.open, this.bars.high, this.bars.low, this.bars.close, this.bars.volume]) {
-          col.splice(0, drop);
-        }
+        this.bars = {
+          time: this.bars.time.slice(drop),
+          closeTime: this.bars.closeTime.slice(drop),
+          open: this.bars.open.slice(drop),
+          high: this.bars.high.slice(drop),
+          low: this.bars.low.slice(drop),
+          close: this.bars.close.slice(drop),
+          volume: this.bars.volume.slice(drop),
+        };
         for (const data of this.indicators.values()) {
           for (const col of Object.values(data.values)) col.splice(0, drop);
           for (const col of Object.values(data.colors)) col.splice(0, drop);
@@ -162,10 +175,12 @@ export class ChartFeed {
       }
       insertedBeforeForming = trimmed || (hadForming && this.hasForming);
     }
+    const replayStep = Boolean(item.replay && (item.op !== "replace" || item.replayStep === true));
     this.emit({
       kind: "bars",
       replace: item.op === "replace" || insertedBeforeForming || !wasComplete && this.completeWindow,
       ...(item.replay ? { replay: true } : {}),
+      ...(replayStep ? { replayStep: true } : {}),
     });
   }
 
@@ -190,7 +205,7 @@ export class ChartFeed {
     this.hasForming = false;
     this.bars = emptyBars();
     this.hasMoreBefore = false; this.hasMoreAfter = false; this.limitReached = false; this.partial = false; this.liveOnly = false; this.loaded = false;
-    for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, barIndexShift: 0, computedBars: 0, received: false });
+    for (const data of this.indicators.values()) Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, barIndexShift: 0, computedBars: 0, statusText: null, statusDetail: null, remedy: null, profileRows: null, profileDock: undefined, profileColors: null, heatmapGrid: null, received: false });
     for (const data of this.comparisons.values()) data.value = [];
     this.emit({ kind: "bars", replace: true });
   }
@@ -250,10 +265,19 @@ export class ChartFeed {
       const next = { meta: item.meta ?? data?.meta ?? [], values, colors, drawings: item.drawings ?? null,
         barIndexOffset, barIndexShift, computedBars,
         behindChart: item.behindChart ?? data?.behindChart ?? false, noScale: item.noScale ?? data?.noScale ?? false,
+        statusText: item.statusText !== undefined ? item.statusText : (data?.statusText ?? null),
+        statusDetail: item.statusDetail !== undefined ? item.statusDetail : (data?.statusDetail ?? null),
+        remedy: item.remedy !== undefined ? item.remedy : (data?.remedy ?? null),
+        profileRows: item.profileRows !== undefined ? item.profileRows : (data?.profileRows ?? null),
+        profileDock: item.profileDock ?? data?.profileDock,
+        profileColors: item.profileColors !== undefined ? item.profileColors : (data?.profileColors ?? null),
+        heatmapGrid: item.heatmapGrid !== undefined ? item.heatmapGrid : (data?.heatmapGrid ?? null),
         received: true };
       // In place, so an indicator view built on this object sees the new rows when it rebuilds.
       if (data) Object.assign(data, next); else this.indicators.set(item.instanceId, next);
-      this.emit({ kind: "indicator", id: item.instanceId, rebuild: true, drawings: false, from: 0 });
+      const hasProfile = item.profileRows !== undefined || item.profileColors !== undefined || item.profileDock !== undefined;
+      const hasHeatmap = item.heatmapGrid !== undefined;
+      this.emit({ kind: "indicator", id: item.instanceId, rebuild: true, drawings: false, ...(hasProfile ? { profile: true } : {}), ...(hasHeatmap ? { heatmap: true } : {}), from: 0 });
       return;
     }
     if (item.op === "splice") {
@@ -272,7 +296,8 @@ export class ChartFeed {
       for (const [id, values] of Object.entries(item.values)) (data.values[id] ??= [])[index] = values[row];
       for (const [id, colors] of Object.entries(item.colors)) (data.colors[id] ??= [])[index] = colors[row];
     }
-    if (!applied && !item.meta && !item.drawings && !item.drawingChanges) return;
+    const hasMetaExtras = item.statusText !== undefined || item.statusDetail !== undefined || item.remedy !== undefined || item.profileRows !== undefined || item.profileDock !== undefined || item.profileColors !== undefined || item.heatmapGrid !== undefined;
+    if (!applied && !item.meta && !item.drawings && !item.drawingChanges && !hasMetaExtras) return;
     if (maxApplied >= 0) {
       data.computedBars = Math.max(data.computedBars ?? 0, maxApplied + 1);
     }
@@ -285,7 +310,16 @@ export class ChartFeed {
     if (item.meta) data.meta = item.meta;
     if (item.drawings) data.drawings = item.drawings;
     if (item.drawingChanges && data.drawings) data.drawings = withDrawingChanges(data.drawings, item.drawingChanges);
-    this.emit({ kind: "indicator", id: item.instanceId, rebuild: item.meta !== undefined, drawings: item.drawings !== undefined || item.drawingChanges !== undefined, from });
+    if (item.statusText !== undefined) data.statusText = item.statusText;
+    if (item.statusDetail !== undefined) data.statusDetail = item.statusDetail;
+    if (item.remedy !== undefined) data.remedy = item.remedy;
+    if (item.profileRows !== undefined) data.profileRows = item.profileRows;
+    if (item.profileDock !== undefined) data.profileDock = item.profileDock;
+    if (item.profileColors !== undefined) data.profileColors = item.profileColors;
+    if (item.heatmapGrid !== undefined) data.heatmapGrid = item.heatmapGrid;
+    const profileChanged = item.profileRows !== undefined || item.profileDock !== undefined || item.profileColors !== undefined;
+    const heatmapChanged = item.heatmapGrid !== undefined;
+    this.emit({ kind: "indicator", id: item.instanceId, rebuild: item.meta !== undefined, drawings: item.drawings !== undefined || item.drawingChanges !== undefined, ...(profileChanged ? { profile: true } : {}), ...(heatmapChanged ? { heatmap: true } : {}), from });
   }
 
   takeComparison(item: ComparisonItem): void {
@@ -318,7 +352,7 @@ export class ChartFeed {
   clearIndicator(id: string): void {
     const data = this.indicators.get(id);
     if (!data) return;
-    Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, barIndexShift: 0, computedBars: 0, received: false });
+    Object.assign(data, { meta: [], values: {}, colors: {}, drawings: null, barIndexOffset: 0, barIndexShift: 0, computedBars: 0, statusText: null, statusDetail: null, remedy: null, profileRows: null, profileDock: undefined, profileColors: null, heatmapGrid: null, received: false });
     this.emit({ kind: "indicator", id, rebuild: true, drawings: true, from: 0 });
   }
 

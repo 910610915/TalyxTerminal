@@ -691,3 +691,62 @@ class RestartIndicatorsInput(Model):
     model_config = ConfigDict(
         extra="forbid",
     )
+
+
+class CommunityPanelTarget(Model):
+    module: str
+    panelType: str
+    objectId: str
+
+
+class CommunityCheckConflictInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    itemId: Annotated[str, Field(min_length=1, max_length=64)]
+    category: Annotated[str, Field(min_length=1, max_length=64)]
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    payload: dict[str, Any] = Field(default_factory=dict)
+    files: dict[str, str] = Field(default_factory=dict)
+
+
+class CommunityCheckConflictOutput(Model):
+    hasConflict: bool
+    existingName: str | None = None
+    hasUnsavedEdits: bool = False
+    message: str | None = None
+
+
+class CommunityConflictInfo(Model):
+    existingName: str
+    hasUnsavedEdits: bool = False
+    message: str
+
+
+class CommunityNoticeInfo(Model):
+    message: str
+    actionLabel: str | None = None
+    actionTarget: CommunityPanelTarget | None = None
+
+
+class CommunityImportInput(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    itemId: Annotated[str, Field(min_length=1, max_length=64)]
+    category: Annotated[str, Field(min_length=1, max_length=64)]
+    title: Annotated[str, Field(min_length=1, max_length=200)]
+    payload: dict[str, Any] = Field(default_factory=dict)
+    files: dict[str, str] = Field(default_factory=dict)
+    extraPackages: list[str] = Field(default_factory=list)
+    conflictResolution: Literal["ask", "overwrite", "copy"] = "ask"
+    openInWorkspace: bool = False
+
+
+class CommunityImportOutput(Model):
+    status: Literal["imported", "conflict"]
+    conflict: CommunityConflictInfo | None = None
+    importedName: str | None = None
+    openTarget: CommunityPanelTarget | None = None
+    missingPackages: list[str] = Field(default_factory=list)
+    notice: CommunityNoticeInfo | None = None

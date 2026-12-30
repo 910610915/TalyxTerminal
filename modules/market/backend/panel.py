@@ -142,13 +142,19 @@ class Panel:
         admin, out = self.market.admin, []
         for source_id in sorted(self.market.registry.entries):
             entry = self.market.registry.entry(source_id)
-            details = admin.details(source_id)
+            details = admin.details(source_id, include_status_detail=False)
+            raw_plan = details["coverage"].get("plan")
+            plan_text = t(raw_plan) if isinstance(raw_plan, str) and raw_plan else raw_plan
+            first_kind = (entry.descriptor.get("kinds") or ["liquidations"])[0]
+            source_note = entry.source.note(source_id, first_kind)
             row = {
                 **admin.row(source_id),
                 "credentials": entry.descriptor["credentials"],
                 "localGateway": bool(entry.descriptor.get("localGateway")),
                 "usageBilled": self.market.registry.is_usage_billed(entry),
                 "held": counts.get(source_id, 0),
+                "plan": plan_text,
+                "note": source_note,
                 "coverage": _dedup_display_coverage(details["coverage"]["rows"]),
                 "settings": details["settings"],
                 "network": None if entry.descriptor.get("localGateway") else self.market.source_network_view(source_id),

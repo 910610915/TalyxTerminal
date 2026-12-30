@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from talyx_sdk.migration import (
     MissingSecretItem,
     PostImportContext,
     PostImportReportPart,
+    UnboundPathItem,
     backup_sqlite,
     copy_safe_tree,
     inspect_import_version,
@@ -283,6 +285,52 @@ def _sanitize_exported_source_settings(dst_db: Path) -> None:
 def _sanitize_exported_workspace_db(dst_db: Path) -> None:
     """Drop local-machine AI undo call history from exported ``workspace.sqlite``."""
     sanitize_exported_sqlite(dst_db, clear_tables=("workspace_changes",), sequence_tables=())
+
+
+def _clear_cross_platform_mt5_terminal_path(data_dir: Path, running=None) -> str | None:
+    """Clear an OS-incompatible ``mt5.terminalPath`` in ``source-settings.sqlite3`` after cross-platform import."""
+    db_path = data_dir / SOURCE_SETTINGS_FILE
+    if not db_path.is_file() or is_symlink_or_junction(db_path):
+        return None
+    cleared_path: str | None = None
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=30.0)) as conn:
+            if "sources" not in sqlite_tables(conn):
+                return None
+            row = conn.execute("SELECT settings FROM sources WHERE id = 'mt5'").fetchone()
+            if row is None:
+                return None
+            parsed = json.loads(row[0])
+            if not isinstance(parsed, dict):
+                return None
+            settings = parsed.get("settings")
+            if not isinstance(settings, dict):
+                return None
+            raw_path = settings.get("terminalPath")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return None
+            cleared_path = raw_path.strip()
+            updated_settings = {k: v for k, v in settings.items() if k != "terminalPath"}
+            updated_record = {**parsed, "settings": updated_settings}
+            with conn:
+                conn.execute(
+                    "UPDATE sources SET settings = ? WHERE id = 'mt5'",
+                    (json.dumps(updated_record),),
+                )
+    except (sqlite3.Error, ValueError):
+        return None
+
+    if cleared_path is not None and running is not None:
+        saved = running.registry.preferences.saved.get("mt5")
+        if isinstance(saved, dict) and isinstance(saved.get("settings"), dict):
+            saved["settings"] = {k: v for k, v in saved["settings"].items() if k != "terminalPath"}
+        mt5_entry = running.registry.entries.get("mt5")
+        if mt5_entry is not None:
+            mt5_entry.source.settings.pop("terminalPath", None)
+            state = getattr(mt5_entry.source, "_state", None)
+            if isinstance(state, dict) and state.get("terminalPath") == cleared_path:
+                state.pop("terminalPath", None)
+    return cleared_path
 
 
 def _read_source_settings_rows(db_path: Path) -> dict[str, dict[str, Any]]:
@@ -728,9 +776,13 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
 
                 series_store = running.store if running is not None else SeriesStore(data_dir)
                 migrate_monthly_to_daily(series_store)
-            from .entry import upgrade_v9_canonical_financials_sync
+            from .entry import (
+                upgrade_v9_canonical_financials_sync,
+                upgrade_v10_recording_scope_sync,
+            )
 
             upgrade_v9_canonical_financials_sync(data_dir, running=running)
+            upgrade_v10_recording_scope_sync(data_dir)
             if exported_path.is_file():
                 with contextlib.suppress(OSError):
                     exported_path.unlink(missing_ok=True)
@@ -742,6 +794,25 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
                 created_identity.close()
 
     warnings = await asyncio.to_thread(_align_and_remap)
+
+    source_platform = getattr(context, "sourcePlatform", None) or "win32"
+    unbound_paths: list[UnboundPathItem] = []
+    if source_platform != sys.platform:
+        cleared_mt5_path = await asyncio.to_thread(_clear_cross_platform_mt5_terminal_path, data_dir, running)
+        if cleared_mt5_path:
+            unbound_paths.append(
+                UnboundPathItem(
+                    owner="market",
+                    label=t("MetaTrader 5 terminal"),
+                    oldPath=cleared_mt5_path,
+                )
+            )
+            warnings.append(
+                t(
+                    "Cleared MetaTrader 5 terminal path ({path}) because it came from another operating system. Re-select your local MetaTrader 5 terminal in Market › Data › Sources.",
+                    path=cleared_mt5_path,
+                )
+            )
 
     saved_sources = await asyncio.to_thread(_read_source_settings_rows, data_dir / SOURCE_SETTINGS_FILE)
     descriptors = _source_descriptors(running)
@@ -795,4 +866,4 @@ async def post_import(ctx, context: PostImportContext) -> PostImportReportPart:
                 )
             )
 
-    return PostImportReportPart(missingSecrets=missing_secrets, warnings=warnings)
+    return PostImportReportPart(missingSecrets=missing_secrets, unboundPaths=unbound_paths, warnings=warnings)

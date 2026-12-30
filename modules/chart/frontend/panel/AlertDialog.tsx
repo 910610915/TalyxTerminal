@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* Create or edit an alert (TradingView's alert dialog): Condition (the symbol's price, an indicator output on the
    chart, or a drawing; against a value or another source), Trigger, Expiration, Message and Notifications. A watchlist
    can stand in for the symbol: one alert watches every member. Delivery is the platform's notifications + local sound. */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform, TxButton, TxCheckbox, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSelect, TxSlider, TxTextarea, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { message, openOverlay, useStore } from "../store";
@@ -227,50 +227,25 @@ function useSources(ctx: ModuleContext, chartId: string, existing: Alert | undef
 const wallOf = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 
 function PlaceholderMenu({ groups, onSelect }: { groups: AlertPlaceholderGroup[]; onSelect: (token: string) => void }) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const [cue, setCue] = useState({ up: false, down: false });
-  const itemCount = groups.reduce((sum, group) => sum + group.items.length, 0);
-  const syncCue = useCallback(() => {
-    const el = listRef.current;
-    if (!el) return;
-    const up = el.scrollTop > 2;
-    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
-    setCue(prev => (prev.up === up && prev.down === down ? prev : { up, down }));
-  }, []);
-  useEffect(() => {
-    syncCue();
-    const el = listRef.current;
-    if (!el) return;
-    const frame = requestAnimationFrame(syncCue);
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncCue) : null;
-    observer?.observe(el);
-    return () => {
-      cancelAnimationFrame(frame);
-      observer?.disconnect();
-    };
-  }, [itemCount, syncCue]);
-  return <div className="chart-placeholder-wrap" data-scroll-up={cue.up ? "" : undefined} data-scroll-down={cue.down ? "" : undefined}>
-    <div ref={listRef} className="chart-placeholder-menu" onScroll={syncCue}>
-      {groups.map(group => (
-        <div key={group.id} className="chart-placeholder-group">
-          <div className="chart-placeholder-head">{group.label}</div>
-          {group.items.map(item => (
-            <div key={`${group.id}:${item.token}:${item.secondaryToken ?? ""}`} className="chart-placeholder-row">
-              <TxButton variant="row" size="sm" type="button" className="chart-placeholder-btn" onClick={() => onSelect(item.token)}>
-                <span className="chart-placeholder-label">{item.label}</span>
-                <code className="chart-placeholder-code">{item.token}</code>
+  return <div className="chart-placeholder-menu">
+    {groups.map(group => (
+      <div key={group.id} className="chart-placeholder-group">
+        <div className="chart-placeholder-head">{group.label}</div>
+        {group.items.map(item => (
+          <div key={`${group.id}:${item.token}:${item.secondaryToken ?? ""}`} className="chart-placeholder-row">
+            <TxButton variant="row" size="sm" type="button" className="chart-placeholder-btn" onClick={() => onSelect(item.token)}>
+              <span className="chart-placeholder-label">{item.label}</span>
+              <code className="chart-placeholder-code">{item.token}</code>
+            </TxButton>
+            {item.secondaryToken && (
+              <TxButton variant="quiet" size="sm" type="button" className="chart-placeholder-alt" onClick={() => onSelect(item.secondaryToken!)}>
+                <code>{item.secondaryToken}</code>
               </TxButton>
-              {item.secondaryToken && (
-                <TxButton variant="quiet" size="sm" type="button" className="chart-placeholder-alt" onClick={() => onSelect(item.secondaryToken!)}>
-                  <code>{item.secondaryToken}</code>
-                </TxButton>
-              )}
-            </div>
-          ))}
-        </div>
-      ))}
-    </div>
-    {cue.down && <span className="chart-placeholder-more" aria-hidden="true"><TxIcon name="chevron-down" width={12} height={12} /></span>}
+            )}
+          </div>
+        ))}
+      </div>
+    ))}
   </div>;
 }
 

@@ -1116,12 +1116,14 @@ def test_aiq01_02_03_options_stubs_docs_and_developer_registration(tmp_path: Pat
         "market-rules",
         "research",
         "migration",
-        "strategy_ma_cross",
-        "strategy_trade_flow_momentum",
+        "read_resources",
         "until:null",
         "ledger",
     ):
         assert required in guide_body, f"GUIDE.md missing required token: {required}"
+    from modules.quant.native import strategy_presets
+    preset_ids = {p["id"] for p in strategy_presets.preset_list()}
+    assert {"strategy_ma_cross", "strategy_trade_flow_momentum"} <= preset_ids
 
     # 4. talyx.module.json declares developer docs & quant_entry._read_quant_doc serves all 4 topics.
     manifest = json.loads(Path("modules/quant/talyx.module.json").read_text(encoding="utf-8"))

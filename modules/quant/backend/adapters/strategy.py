@@ -354,6 +354,15 @@ class StrategyAdapter(DomainAdapter):
         filing_date_mode: str = "strict",
         raw_financials: list[dict[str, Any]] | None = None,
     ):
+        if "liquidations" in (req_extras or ()):
+            raise ContractError(
+                "unsupported",
+                t(
+                    "Liquidations extra is only supported in bar mode (without intrabar tick simulation) in this release; "
+                    "switch to bar mode or remove 'liquidations' from extras."
+                ),
+                details={"code": "liquidations_unsupported_in_tick_mode", "eventMode": event_mode},
+            )
         if selection.get("by_code"):
             raise ContractError(
                 "unsupported",
@@ -407,6 +416,24 @@ class StrategyAdapter(DomainAdapter):
         run_cfg = dict(settings.get("run") or {})
         freeze_id = data_cfg.get("freezeId") or settings.get("freezeId")
         if freeze_id:
+            fstore = getattr(services, "freeze_store", None)
+            if fstore is not None:
+                row = fstore.get(freeze_id)
+                if isinstance(row, dict):
+                    from .. import strategy_inputs
+
+                    read_extra_fn = getattr(fstore, "read_extra", None)
+                    if callable(read_extra_fn):
+                        strategy_inputs.require_corporate_actions_for_freeze(
+                            row,
+                            ca_extra=read_extra_fn(freeze_id, "corporate_actions"),
+                            freeze_id=str(freeze_id),
+                        )
+                    else:
+                        strategy_inputs.require_corporate_actions_for_freeze(
+                            row,
+                            freeze_id=str(freeze_id),
+                        )
             return freeze_id
 
         cache_only = bool(args_dict.get("cacheOnly") or data_cfg.get("cacheOnly"))
@@ -444,6 +471,19 @@ class StrategyAdapter(DomainAdapter):
         if selection.get("by_code"):
             extra_seed.extend(("shares", "st", "fx"))
         req_extras = list(dict.fromkeys(extra_seed))
+        if "liquidations" in req_extras and (mode.is_tick_driven or mode.uses_intrabar_tick):
+            raise ContractError(
+                "unsupported",
+                t(
+                    "Liquidations extra is only supported in bar mode (without intrabar tick simulation) in this release; "
+                    "switch to bar mode or remove 'liquidations' from extras."
+                ),
+                details={
+                    "code": "liquidations_unsupported_in_tick_mode",
+                    "eventMode": mode.event_mode,
+                    "intrabar": mode.intrabar,
+                },
+            )
         skip_cov = bool(args_dict.get("tickCoverageChecked"))
 
         if mode.is_tick_driven:

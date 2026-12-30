@@ -133,6 +133,24 @@ def test_mt5_exchange_and_missing_fields_and_price_only_plot_placeholders():
     assert has_ticker_placeholder("Price broke resistance") is False
 
 
+def test_empty_plot_title_never_matches_untitled_plot_while_plot_index_resolves():
+    bar_time = int(datetime(2026, 12, 11, 8, 40, 0, tzinfo=UTC).timestamp() * 1000)
+    ctx = PlaceholderContext(
+        instrument=_btc_instrument(),
+        interval="15m",
+        bar_time=bar_time,
+        fired_at=bar_time,
+        bar={"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 10.0},
+        price_precision=2,
+        plots=(
+            PlotValue(id="", title="", value=42.5),
+            PlotValue(id="sig", title="Signal", value=77.25),
+        ),
+    )
+    rendered = render_template('empty={{plot("")}}|spaces={{plot("   ")}}|p0={{plot_0}}|p1={{plot_1}}|sig={{plot("Signal")}}', ctx)
+    assert rendered == "empty=|spaces=|p0=42.5|p1=77.25|sig=77.25"
+
+
 def test_alert_fire_renders_title_message_watchlist_ticker_and_indicator_plots(tmp_path):
     async def scenario():
         market = FakeMarket()

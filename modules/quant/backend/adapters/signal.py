@@ -20,7 +20,6 @@ from ...native import capabilities as CAP
 from ...native import formula as F
 from ...native.fundamentals import (
     RAW_FIN_FIELD_PREFIX,
-    STANDARD_FINANCIAL_METRICS,
     raw_financial_aliases,
 )
 from ...native.signal_engine import (
@@ -42,6 +41,7 @@ from ..signal_runs import (
     _upstream,
     analyze_signal_lookahead,
     compute_signal,
+    hydrate_and_validate_signal_rules,
     prepare_signal,
     publish_signal_run,
 )
@@ -51,11 +51,11 @@ from .signal_fields import signal_field_specs
 SIGNAL_MODES: tuple[str, ...] = ("formula", "multi_factor", "tabular_ml", "code")
 SIGNAL_OPERATORS_47: tuple[str, ...] = F.OPERATOR_NAMES
 SIGNAL_FIELDS: tuple[str, ...] = (
-    "$open", "$high", "$low", "$close", "$volume", "$turnover", "$vwap", "$amount", "$industry", "$size", "$shares",
-    "$buy_volume", "$sell_volume", "$delta", "$spread",
-    "$open_interest", "$long_short_account_ratio", "$top_trader_account_ratio",
-    "$top_trader_position_ratio", "$taker_volume",
-    *(f"${m}" for m in STANDARD_FINANCIAL_METRICS),
+    *F.PRICE_FIELDS.keys(),
+    "$industry",
+    "$size",
+    "$shares",
+    *F.FUNDAMENTAL_FIELDS.keys(),
 )
 
 DEFAULT_SIGNAL_CODE = '''"""TALYX Quant custom signal template."""
@@ -239,7 +239,15 @@ class SignalAdapter(DomainAdapter):
         if mode == "code" and obj.get("directory"):
             params, errors = project_parameters(obj["directory"], obj["entry"])
         timeframes = await strategy_capabilities.signal_timeframe_capabilities(obj, services)
-        raw_specs = ((obj.get("settings") or {}).get("data") or {}).get("rawFinancials") or []
+        data_cfg = (obj.get("settings") or {}).get("data") or {}
+        raw_specs = data_cfg.get("rawFinancials") or []
+        derived_specs = data_cfg.get("derivedSeries") or []
+        insts = await strategy_capabilities.resolve_object_instruments(obj, services, include_index_fallback=True)
+        resolved_markets = list(dict.fromkeys(
+            CAP.classify_instrument(item).market
+            for item in insts
+            if isinstance(item, dict)
+        ))
         return {
             "kind": self.kind,
             "mode": mode,
@@ -247,7 +255,9 @@ class SignalAdapter(DomainAdapter):
             "operators": list(SIGNAL_OPERATORS_47),
             "operatorSpecs": F.declared_operators(),
             "fields": list(SIGNAL_FIELDS),
-            "fieldSpecs": signal_field_specs(raw_specs),
+            "fieldSpecs": signal_field_specs(raw_specs, derived_series=derived_specs, markets=resolved_markets or None),
+            "markets": resolved_markets,
+            "universeResolved": bool(resolved_markets),
             "alpha158Count": len(ALPHA158_NAMES),
             "returnClocks": ["close_to_close", "next_open_to_next_open"],
             "algorithms": list(ALGORITHMS),
@@ -269,12 +279,8 @@ class SignalAdapter(DomainAdapter):
             raw_specs = args.get("rawFinancials") if args.get("rawFinancials") is not None else (data_cfg or {}).get("rawFinancials")
             res = {"mode": "formula", **_check_formula_syntax(formula, raw_aliases=raw_financial_aliases(raw_specs))}
             # Capability pre-check against universe instruments if available
-            syms = (data_cfg or {}).get("symbols") or []
-            caps = [
-                CAP.classify_instrument(item["instrument"])
-                for item in syms
-                if isinstance(item, dict) and isinstance(item.get("instrument"), dict)
-            ]
+            insts = await strategy_capabilities.resolve_object_instruments(obj, services, include_index_fallback=True)
+            caps = [CAP.classify_instrument(item) for item in insts if isinstance(item, dict)]
             if caps:
                 res["warnings"] = CAP.check_formula_capabilities(formula, caps)
             return res
@@ -299,6 +305,11 @@ class SignalAdapter(DomainAdapter):
             return_clock, delay, holding = run_cfg["returnClock"], run_cfg["delay"], run_cfg["holding"]
             purge_gap = max(delay, int(return_clock == "next_open_to_next_open")) + holding - 1
             is_ml = obj_mode == "tabular_ml"
+            ml_extras = getattr(services, "ml_extras", None)
+            if is_ml and ml_extras is not None:
+                pkg_issue = ml_extras.validation_issue_for_settings(settings, kind="signal", mode=obj_mode)
+                if pkg_issue is not None:
+                    issues.append(pkg_issue)
             min_required_bars = None
             if is_ml:
                 if params_cfg.get("labelFormula"):
@@ -422,9 +433,38 @@ class SignalAdapter(DomainAdapter):
     prepare = staticmethod(prepare_signal)
     compute = staticmethod(compute_signal)
 
+    async def prepare_evaluation(
+        self,
+        run: dict[str, Any],
+        args: dict[str, Any],
+        services: Any,
+        *,
+        analysis: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-hydrate missing ST/limits/funding rule extras in memory (free/cache only) and block true absence."""
+        del analysis
+        out = dict(args or {})
+        freeze_id = run.get("freezeId")
+        if not freeze_id:
+            return out
+        raw_settings = run.get("settings") or {}
+        mode = raw_settings.get("mode") or self.default_mode
+        resolved = resolve(raw_settings, mode)
+        cache_only = bool(out.get("cacheOnly") or (resolved.get("data") or {}).get("cacheOnly"))
+        hydrated = await hydrate_and_validate_signal_rules(
+            str(freeze_id),
+            resolved["run"],
+            services,
+            cache_only=cache_only,
+            existing_overrides=out.get("hydratedSignalExtras"),
+        )
+        if hydrated:
+            out["hydratedSignalExtras"] = hydrated
+        return out
+
     async def analyze(self, kind, args, run, services):
         if kind == "lookahead":
-            return await analyze_signal_lookahead(run, services, None)
+            return await analyze_signal_lookahead(run, services, None, args=args)
         return await super().analyze(kind, args, run, services)
 
     async def read_run_part(
@@ -522,7 +562,9 @@ class SignalAdapter(DomainAdapter):
         return await publish_signal_run(run, args, services)
 
     def representative_key_numbers(self, run: dict[str, Any]) -> dict[str, Any]:
-        """Neutral unified Signal Research headline numbers (`Rank IC`, `ICIR`, `Long-short net`, `Turnover`)."""
+        """Neutral unified Signal Research headline numbers (`Rank IC`, `ICIR`, `Long-short net` / `Top group net`, `Turnover`)."""
         metrics = run.get("metrics") or {}
         keys = ("rankIc", "icir", "longShortNet", "turnover")
+        if metrics.get("effectivePortfolioMode") == "long_only":
+            keys = ("rankIc", "icir", "topGroupNet", "excessReturn", "longShortNet", "turnover", "effectivePortfolioMode")
         return {k: metrics.get(k) for k in keys if k in metrics}

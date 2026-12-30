@@ -21,6 +21,7 @@ ALGORITHMS = ("lightgbm", "xgboost", "catboost", "ridge", "lasso", "linear")
 
 class Filters(BaseModel):
     halted: bool = True
+    excludeSt: bool = True
     newListingDays: int = Field(DEFAULT_NEW_LISTING_DAYS, ge=0)
     illiquidPercentile: float = Field(DEFAULT_ILLIQUID_PERCENTILE, ge=0, le=1)
 
@@ -32,6 +33,10 @@ class Run(BaseModel):
     groups: int = Field(5, ge=2, le=20)
     costBps: float = Field(M.DEFAULT_TRADE_BPS, ge=0, le=500)
     borrowPct: float = Field(M.DEFAULT_BORROW_PCT, ge=0, le=100)
+    portfolioMode: Literal["auto", "long_short", "long_only"] = "auto"
+    includeFunding: bool = True
+    includeStampDuty: bool = True
+    enforcePriceLimits: bool = True
     extremes: Literal["mad3", "pct1", "none"] = "mad3"
     scale: Literal["none", "zscore", "rank"] = "zscore"
     neutralize: Literal["none", "industry", "size", "industry+size"] = "none"

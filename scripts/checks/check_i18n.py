@@ -39,12 +39,12 @@ SKIP_FILES = {"web/src/shell/DesignSystemPage.tsx", "sdk/ui/src/platform.tsx"}
 PROSE = re.compile(r"[a-z]{2,}")
 ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]*$")
 NOTE_KEYS = {"message", "note", "text", "title", "summary", "label", "detail", "hint"}
-DESCRIPTOR_KEYS = {"title", "name", "label", "placeholder", "help"}
+DESCRIPTOR_KEYS = {"title", "name", "label", "placeholder", "help", "primaryLabel", "openInWorkspaceLabel"}
 
 
 def owner_sources() -> dict[str, list[Path]]:
     owners: dict[str, list[Path]] = {"platform": []}
-    for top in ("web/src", "sdk/ui/src", "host", "kernel", "sdk/talyx_sdk"):
+    for top in ("desktop/src", "web/src", "sdk/ui/src", "host", "kernel", "sdk/talyx_sdk"):
         owners["platform"] += _files(ROOT / top)
     for directory in sorted((ROOT / "modules").iterdir()):
         if (directory / "talyx.module.json").exists():

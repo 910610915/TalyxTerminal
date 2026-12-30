@@ -43,6 +43,15 @@ jobs:
           test -n "$author"
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "author=$author" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$author" != "$mirror" ]]; then
+            marker="<!-- talyx-sync:$base:$author -->"
+            reported=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$base/comments" |
+              jq -sr --arg marker "$marker" 'any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))')
+            if [[ "$reported" == true ]]; then
+              echo "Waiting for review of blocked upstream changes. Dispatch manually to retry." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           if [[ "$author" != "$mirror" || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             git fetch --no-tags origin refs/heads/main refs/heads/upstream-main
             git fetch --no-tags upstream refs/heads/main
@@ -122,11 +131,25 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
-      - name: Check incremental daily bars and windowless desktop startup
+      - name: Check Electron bridge and isolated Fork data paths
+        working-directory: desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build matching Rust strategy engine before testing local trading costs
+        run: uv run --locked --python 3.13 python -B scripts/build_quant_engine.py --build
+      - name: Check incremental bars, install compatibility and update channel
         run: >-
           uv run --locked --python 3.13 python -m pytest
           tests/unit/test_market_cn.py
-          tests/platform/test_desktop.py::test_windowless_desktop_passes_its_log_to_the_owned_host
+          tests/platform/test_desktop.py::test_desktop_assets_and_manifest_exist
+          tests/unit/platform/test_installer_launch.py
+          tests/unit/test_updates.py
+          tests/unit/test_installer_dependencies.py
           tests/platform/test_quant_defaults.py
           tests/platform/test_platform_words.py
           tests/governance/test_boundaries.py

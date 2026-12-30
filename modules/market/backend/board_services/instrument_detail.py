@@ -13,10 +13,11 @@ from talyx_sdk.i18n import t
 
 from vocabulary.instruments import MarketInstrument, ohlcv_series
 
-from .. import bars, calendars
-from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
+from .. import bars, calendars, crypto_aggregate
+from ..common import DAY_NS, NS, MarketError, default_session_scope_for, iso_of_ns, now_ns
 from ..intel import parse_eastmoney_financial_summary
 from ..routing import FREE_BILLING, in_worker
+from ..sources import crypto_derivatives
 from ..sources.precious import (
     canonical_precious_code,
     precious_point_scale,
@@ -54,7 +55,11 @@ class InstrumentDetailService:
         if rec is None:
             return {"found": False, "instrument": None}
 
-        result = await in_worker(self._build_local_payload, rec)
+        result = await in_worker(
+            self._build_local_payload,
+            rec,
+            include_global_oi_share=(rec.get("assetClass") != "crypto"),
+        )
         intraday_fresh = bool(result.pop("_intradayFresh", False))
         venue = str(rec.get("venueId") or "")
         inst = result["instrument"]
@@ -115,23 +120,40 @@ class InstrumentDetailService:
             "calendarId": _MARKET_CALENDAR.get(v, "XNYS"), "name": raw_s,
         }
 
-    def _build_local_payload(self, rec: dict[str, Any]) -> dict[str, Any]:
+    def _build_local_payload(
+        self, rec: dict[str, Any], *, include_global_oi_share: bool = True
+    ) -> dict[str, Any]:
         iid = rec.get("instrumentId")
         summary = self._build_local_summary(rec, iid)
-        session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+        session_scope = default_session_scope_for(rec)
         daily_candles: list[dict[str, Any]] = []
         intra_bars: list[dict[str, Any]] = []
         intraday_fresh = False
         fin_rows: list[dict[str, Any]] = []
         linked_events: list[dict[str, Any]] = []
-        derivs: dict[str, Any] = {"funding8h": None, "fundingAnnual": None, "oi": None, "oiUsd": False}
+        derivs: dict[str, Any] = {
+            "funding8h": None,
+            "fundingAnnual": None,
+            "oi": None,
+            "oiUsd": False,
+            "basisPct": None,
+            "ratios": {},
+            "liq24hUsd": None,
+            "liqLong24hUsd": None,
+            "liqShort24hUsd": None,
+            "liqPartialHours": None,
+            "liqPartialUsd": None,
+            "globalOiShare": None,
+        }
 
         if iid:
             daily_candles, intra_bars, intraday_fresh = self._load_local_candles(rec, iid, session_scope)
             fin_rows = self._load_local_financials(iid)
             linked_events = self._query_local_filings(rec, iid, bool(summary.get("crypto")))
-            if rec.get("marketType") == "swap":
-                derivs = self._load_local_derivatives(iid, summary)
+            if rec.get("marketType") in ("swap", "perpetual"):
+                derivs = self._load_local_derivatives(
+                    iid, summary, rec=rec, include_global_oi_share=include_global_oi_share
+                )
 
         return {
             "found": True,
@@ -163,7 +185,20 @@ class InstrumentDetailService:
         known_label = KNOWN_BENCHMARK_NAMES.get(sym_lookup) or KNOWN_BENCHMARK_NAMES.get(full_lookup)
         if known_label:
             summary["name"] = t(known_label)
+        summary["marketType"] = rec.get("marketType")
+        summary["assetClass"] = rec.get("assetClass")
+        summary["supportsPriceBasis"] = self._supports_price_basis(rec)
         return summary
+
+    def _supports_price_basis(self, rec: dict[str, Any]) -> bool:
+        """True only when Market coverage or derivative contract metadata actually supports mark/index price bases."""
+        mtype = str(rec.get("marketType") or "").lower()
+        registry = getattr(self.board.market, "registry", None)
+        if registry is not None:
+            bases = registry.price_bases(rec, "bars", history=True)
+            if bases:
+                return "mark" in bases or "index" in bases
+        return rec.get("identityVersion") == 1 and mtype in ("swap", "perpetual", "future")
 
     @staticmethod
     def _latest_session_bounds(calendar_id: str, now_t: int) -> tuple[int, np.datetime64 | None]:
@@ -263,7 +298,7 @@ class InstrumentDetailService:
         iid = rec.get("instrumentId")
         if not iid:
             return [], False
-        session_scope = "continuous" if rec.get("identityVersion") == 1 else "regular"
+        session_scope = default_session_scope_for(rec)
         now_t = now_ns()
         cal = str(rec.get("calendarId") or "24_7")
         session_open, _expected_day = self._latest_session_bounds(cal, now_t)
@@ -377,7 +412,85 @@ class InstrumentDetailService:
             kinds=ev_kinds, instrument_ids=[iid], coins=coins, exclude_providers=excl_provs, limit=15
         )
 
-    def _load_local_derivatives(self, iid: str, summary: dict[str, Any]) -> dict[str, Any]:
+    _RATIO_DETAIL_KEYS: tuple[tuple[str, str], ...] = (
+        ("long_short_account_ratio", "longShortAccountRatio"),
+        ("top_trader_account_ratio", "topTraderAccountRatio"),
+        ("top_trader_position_ratio", "topTraderPositionRatio"),
+        ("taker_volume", "takerVolumeRatio"),
+    )
+
+    def _compute_global_oi_share(self, rec: dict[str, Any], venue_oi_override: float | None = None) -> dict[str, Any] | None:
+        """Compute this venue's OI share of total cross-exchange perpetual OI for the same normalized coin."""
+        venue = str(rec.get("venueId") or "").strip().lower()
+        if not venue:
+            return None
+        coin, _scale = crypto_aggregate.normalize_instrument_coin(rec)
+        if not coin:
+            return None
+        entries, oi_cov = crypto_aggregate._snapshot_entries_from_market(
+            self.board.market, "all_perp", include_24h_oi_change=False
+        )
+        if venue_oi_override is not None and venue_oi_override > 0:
+            has_venue = any(e["coin"] == coin and e["venueId"] == venue for e in entries)
+            if has_venue:
+                for e in entries:
+                    if e["coin"] == coin and e["venueId"] == venue and float(e.get("oiUsd") or 0.0) <= 0:
+                        e["oiUsd"] = float(venue_oi_override)
+            else:
+                last_px = None
+                for e in entries:
+                    if e["coin"] == coin and e.get("unitPrice"):
+                        last_px = float(e["unitPrice"])
+                        break
+                if last_px is not None and last_px > 0:
+                    entries.append({
+                        "coin": coin,
+                        "venueId": venue,
+                        "instrumentId": rec.get("instrumentId"),
+                        "unitPrice": last_px,
+                        "oiUsd": float(venue_oi_override),
+                        "turnover24hUsd": 0.0,
+                    })
+        cg_px, cg_mc = crypto_aggregate._coingecko_spot_prices(self.board.market)
+        agg = crypto_aggregate.compute_crypto_derivatives_aggregate(
+            entries,
+            oi_coverage=oi_cov,
+            coingecko_prices=cg_px,
+            coingecko_mcaps=cg_mc,
+            coins=[coin],
+            include_venues=True,
+            limit=5,
+        )
+        rows = agg.get("rows") or []
+        if not rows:
+            return None
+        row_coin = rows[0]
+        global_oi = float(row_coin.get("oiUsd") or 0.0)
+        if global_oi <= 0:
+            return None
+        venues_list = row_coin.get("venues") or []
+        venue_row = next((v for v in venues_list if v.get("venueId") == venue), None)
+        venue_oi = float((venue_row or {}).get("oiUsd") or venue_oi_override or 0.0)
+        if venue_oi <= 0:
+            return None
+        share = min(1.0, venue_oi / global_oi)
+        return {
+            "coin": coin,
+            "venueOiUsd": round(venue_oi, 2),
+            "globalOiUsd": round(global_oi, 2),
+            "share": round(share, 6),
+            "sharePct": round(share * 100.0, 2),
+            "venueCount": len(venues_list),
+        }
+
+    def _load_local_derivatives(
+        self,
+        iid: str,
+        summary: dict[str, Any],
+        *,
+        rec: dict[str, Any] | None = None,
+        include_global_oi_share: bool = True,
+    ) -> dict[str, Any]:
         store = self.board.market.store
         funding_8h: float | None = None
         funding_annual: float | None = None
@@ -386,26 +499,112 @@ class InstrumentDetailService:
         f_cols = store.last_rows(SeriesKey(iid, "funding_rate", "last", "continuous", None), None, 1)
         if f_cols and len(f_cols.get("rate", ())):
             rate = float(f_cols["rate"][-1])
-            iv_h = float(f_cols["intervalHours"][-1]) if "intervalHours" in f_cols and len(f_cols["intervalHours"]) else 8.0
-            funding_8h = round(rate * (8.0 / max(iv_h, 1.0)) * 100.0, 4)
-            funding_annual = round(funding_8h * 3.0 * 365.0, 2)
-        oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", None), None, 1)
-        if oi_cols:
+            iv_h = (
+                float(f_cols["intervalHours"][-1])
+                if "intervalHours" in f_cols and len(f_cols["intervalHours"])
+                else 8.0
+            )
+            if np.isfinite(rate) and np.isfinite(iv_h) and iv_h > 0:
+                funding_8h = round(rate * (8.0 / max(iv_h, 1.0)) * 100.0, 4)
+                funding_annual = round(funding_8h * 3.0 * 365.0, 2)
+
+        # Check 5m (primary OI timeframe) before falling back to 1h / 1d / None.
+        best_oi_t = -1
+        for tf in ("5m", "1h", "1d", None):
+            oi_cols = store.last_rows(SeriesKey(iid, "open_interest", "last", "continuous", tf), None, 1)
+            if not oi_cols or not len(oi_cols.get("time", ())):
+                continue
+            ts_latest = int(oi_cols["time"][-1])
+            if ts_latest < best_oi_t:
+                continue
             vq, vv = oi_cols.get("valueQuote"), oi_cols.get("value")
             if vq is not None and len(vq) and np.isfinite(vq[-1]) and float(vq[-1]) > 0:
-                oi_val, oi_usd = float(vq[-1]), True
+                oi_val, oi_usd, best_oi_t = float(vq[-1]), True, ts_latest
             elif vv is not None and len(vv) and np.isfinite(vv[-1]):
                 raw_oi = float(vv[-1])
                 if summary.get("last") is not None and summary["last"] > 0:
-                    oi_val, oi_usd = raw_oi * summary["last"], True
+                    oi_val, oi_usd, best_oi_t = raw_oi * summary["last"], True, ts_latest
                 else:
-                    oi_val = raw_oi
-        return {"funding8h": funding_8h, "fundingAnnual": funding_annual, "oi": oi_val, "oiUsd": oi_usd}
+                    oi_val, oi_usd, best_oi_t = raw_oi, False, ts_latest
+
+        # Basis % from mark & index prices (snapshot or stored mark/index bars)
+        basis_pct: float | None = None
+        mark_p = _opt_float(summary.get("mark"))
+        idx_p = _opt_float(summary.get("index"))
+        if (mark_p is None or idx_p is None) and store is not None:
+            for tf in ("5m", "1h", "1d", "1m"):
+                if mark_p is None:
+                    mc = store.last_rows(SeriesKey(iid, "ohlcv", "mark", "continuous", tf), None, 1)
+                    if mc and len(mc.get("close", ())) and np.isfinite(mc["close"][-1]):
+                        mark_p = float(mc["close"][-1])
+                if idx_p is None:
+                    ic = store.last_rows(SeriesKey(iid, "ohlcv", "index", "continuous", tf), None, 1)
+                    if ic and len(ic.get("close", ())) and np.isfinite(ic["close"][-1]):
+                        idx_p = float(ic["close"][-1])
+                if mark_p is not None and idx_p is not None:
+                    break
+        if mark_p is not None and idx_p is not None and idx_p > 0:
+            basis_pct = round(((mark_p - idx_p) / idx_p) * 100.0, 4)
+
+        # Supported long/short ratios (strictly omit unsupported ratio kinds for this venue!)
+        venue = str((rec or {}).get("venueId") or summary.get("venue") or "").strip().lower()
+        supported_ratios = set(crypto_derivatives.VENUE_SUPPORTED_RATIOS.get(venue, ()))
+        ratios: dict[str, float] = {}
+        for r_kind, out_key in self._RATIO_DETAIL_KEYS:
+            if r_kind not in supported_ratios or store is None:
+                continue
+            for tf in ("5m", "1h", "1d", None):
+                r_cols = store.last_rows(SeriesKey(iid, r_kind, "last", "continuous", tf), None, 1)
+                if r_cols and len(r_cols.get("ratio", ())):
+                    r_val = float(r_cols["ratio"][-1])
+                    if np.isfinite(r_val):
+                        ratios[out_key] = round(r_val, 6)
+                        break
+
+        # Honest 24h liquidation summary (never fake 24h when coverage < 90%!)
+        liq_fields: dict[str, Any] = {
+            "liq24hUsd": None,
+            "liqLong24hUsd": None,
+            "liqShort24hUsd": None,
+            "liqPartialHours": None,
+            "liqPartialUsd": None,
+        }
+        if rec is not None:
+            liq_sum = crypto_aggregate.summarize_liquidation_24h(self.board.market, rec)
+            if liq_sum["covered24h"]:
+                liq_fields["liq24hUsd"] = liq_sum["totalUsd"]
+                liq_fields["liqLong24hUsd"] = liq_sum["longUsd"]
+                liq_fields["liqShort24hUsd"] = liq_sum["shortUsd"]
+            elif liq_sum["coveredHours"] > 0:
+                liq_fields["liqPartialHours"] = liq_sum["coveredHours"]
+                liq_fields["liqPartialUsd"] = liq_sum["totalUsd"]
+                liq_fields["liqPartialLongUsd"] = liq_sum["longUsd"]
+                liq_fields["liqPartialShortUsd"] = liq_sum["shortUsd"]
+
+        global_oi_share = (
+            self._compute_global_oi_share(rec, oi_val if oi_usd else None)
+            if (include_global_oi_share and rec is not None)
+            else None
+        )
+        out: dict[str, Any] = {
+            "funding8h": funding_8h,
+            "fundingAnnual": funding_annual,
+            "oi": oi_val,
+            "oiUsd": oi_usd,
+            "basisPct": basis_pct,
+            "ratios": ratios,
+            **liq_fields,
+            "globalOiShare": global_oi_share,
+        }
+        # Only expose supported ratio fields that have data at top level too (omit unsupported ones).
+        for out_key, val in ratios.items():
+            out[out_key] = val
+        return out
 
     async def _enrich_crypto_detail(self, rec: dict[str, Any], venue: str, result: dict[str, Any]) -> None:
         b = self.board
         inst = result["instrument"]
-        mtype_c = "swap" if rec.get("marketType") == "swap" else "spot"
+        mtype_c = "swap" if rec.get("marketType") in ("swap", "perpetual") else "spot"
         full_sym_c = f"{venue}:{rec['symbol']}"
         matched_tk = next(
             (r for r in (b._crypto_snapshots.get((venue, mtype_c)) or [])
@@ -413,9 +612,37 @@ class InstrumentDetailService:
             None,
         )
         if matched_tk:
-            for fk in ("last", "prev", "pct", "volume", "turnover", "funding8h", "fundingAnnual"):
+            for fk in ("last", "prev", "pct", "volume", "turnover", "funding8h", "fundingAnnual", "basisPct"):
                 if matched_tk.get(fk) is not None:
                     inst[fk] = matched_tk[fk]
+            if matched_tk.get("oi") is not None and float(matched_tk["oi"]) > 0:
+                inst["oi"] = float(matched_tk["oi"])
+                inst["oiUsd"] = True
+            if (
+                inst.get("basisPct") is None
+                and matched_tk.get("mark") is not None
+                and matched_tk.get("index") is not None
+                and float(matched_tk["index"]) > 0
+            ):
+                inst["basisPct"] = round(
+                    ((float(matched_tk["mark"]) - float(matched_tk["index"])) / float(matched_tk["index"])) * 100.0,
+                    4,
+                )
+            if (
+                mtype_c == "swap"
+                and matched_tk.get("lsRatio") is not None
+                and "long_short_account_ratio" in crypto_derivatives.VENUE_SUPPORTED_RATIOS.get(venue.lower(), ())
+            ):
+                ratios = dict(inst.get("ratios") or {})
+                ratios.setdefault("longShortAccountRatio", round(float(matched_tk["lsRatio"]), 6))
+                inst["ratios"] = ratios
+                inst.setdefault("longShortAccountRatio", ratios["longShortAccountRatio"])
+        if mtype_c == "swap":
+            oi_for_share = float(inst["oi"]) if (inst.get("oi") is not None and inst.get("oiUsd")) else None
+            if inst.get("globalOiShare") is None or (matched_tk and matched_tk.get("oi") is not None):
+                share = await in_worker(self._compute_global_oi_share, rec, oi_for_share)
+                if share is not None:
+                    inst["globalOiShare"] = share
         entry = b.market.registry.entries.get(venue) if b._source_enabled(venue) else None
         if entry is not None and b.market.ctx is not None:
             await self._fetch_ccxt_detail_candles(entry, venue, rec, result)

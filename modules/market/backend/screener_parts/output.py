@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import pyarrow as pa
@@ -15,6 +17,8 @@ from ..common import MarketError
 from ..public_identity import fits
 from ..routing import in_worker
 from ..screener_formula import (
+    CRYPTO_LIQ_24H_FIELDS,
+    CRYPTO_RATIO_FIELDS,
     LIVE_QUOTE_ONLY_FIELDS,
     STANDARD_FINANCIAL_SET,
     _eval_formula_ast,
@@ -33,7 +37,9 @@ if TYPE_CHECKING:
 _BASE_BAR_COLS = frozenset({"open", "high", "low", "close", "volume", "turnover", "buyVolume", "sellVolume"})
 _DEFAULT_BAR_COLS = frozenset({"open", "high", "low", "close", "volume", "turnover"})
 _ORDERFLOW_COLS = frozenset({"buyVolume", "sellVolume", "delta", "poc"})
-_STRING_EXPORT_COLS = frozenset({"symbol", "instrumentId", "name", "venueId", "industry"})
+_STRING_EXPORT_COLS = frozenset({"symbol", "instrumentId", "name", "venueId", "industry", "sector"})
+_AUTO_DISPLAY_DERIV_FIELDS = LIVE_QUOTE_ONLY_FIELDS | CRYPTO_RATIO_FIELDS | CRYPTO_LIQ_24H_FIELDS
+_TREE_LOOPS: WeakKeyDictionary[ast.AST, asyncio.AbstractEventLoop] = WeakKeyDictionary()
 
 
 @dataclass
@@ -51,6 +57,7 @@ class CompiledScreen:
     tree: ast.Expression | None
     cond_trees: list[tuple[dict[str, Any], ast.Expression]]
     extra_col_trees: dict[str, ast.Expression]
+    extra_ratio_fields: frozenset[str] = frozenset()
 
 
 def _merge_requirements(dst: _FormulaRequirements, src: _FormulaRequirements) -> None:
@@ -136,18 +143,23 @@ def _compile_formula_request(
     if "atr" in formula or any("atr" in ec for ec in extra_columns):
         bar_set.update(("high", "low", "close"))
 
+    extra_ratio_names: set[str] = {ec for ec in extra_columns if ec in CRYPTO_RATIO_FIELDS}
+    for et in extra_col_trees.values():
+        extra_ratio_names |= (_ast_names(et) & CRYPTO_RATIO_FIELDS)
+
     return CompiledScreen(
         lookback_days=req_info.lookback_bars,
         needs_history=req_info.needs_history,
         needs_orderflow=req_info.needs_orderflow,
         needs_poc=req_info.needs_poc,
         fin_metrics=set(req_info.financial_metrics),
-        live_quote_cols=(req_info.referenced_names | set(extra_columns)) & LIVE_QUOTE_ONLY_FIELDS,
+        live_quote_cols=(req_info.referenced_names | set(extra_columns)) & _AUTO_DISPLAY_DERIV_FIELDS,
         needed_bar_cols=frozenset(bar_set),
         script=None,
         tree=tree,
         cond_trees=cond_trees,
         extra_col_trees=extra_col_trees,
+        extra_ratio_fields=frozenset(extra_ratio_names),
     )
 
 
@@ -164,11 +176,18 @@ def compile_screen_request(
         if mode == "script"
         else _compile_formula_request(request, loaded_spec, mode, extra_columns)
     )
+    if compiled.tree is not None:
+        try:
+            _TREE_LOOPS[compiled.tree] = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
     if sort_by:
         if sort_by in STANDARD_FINANCIAL_SET or sort_by.startswith(("raw:", "fin_")) or ":" in sort_by:
             compiled.fin_metrics.add(sort_by)
-        if sort_by in LIVE_QUOTE_ONLY_FIELDS:
+        if sort_by in _AUTO_DISPLAY_DERIV_FIELDS:
             compiled.live_quote_cols.add(sort_by)
+        if sort_by in CRYPTO_RATIO_FIELDS:
+            compiled.extra_ratio_fields = frozenset(compiled.extra_ratio_fields | {sort_by})
         if sort_by in _ORDERFLOW_COLS:
             compiled.needs_orderflow = True
             compiled.needs_history = True
@@ -178,12 +197,168 @@ def compile_screen_request(
     return compiled
 
 
+def _ast_names(node: ast.AST) -> set[str]:
+    return {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+
+
+def _flatten_and_clauses(node: ast.AST) -> list[ast.Expression]:
+    """Flatten top-level conjunctive ``and`` clauses so fast non-ratio filters can run before ratio fetches."""
+    if isinstance(node, ast.Expression):
+        return _flatten_and_clauses(node.body)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        out: list[ast.Expression] = []
+        for val in node.values:
+            out.extend(_flatten_and_clauses(val))
+        return out
+    if isinstance(node, ast.expr):
+        return [ast.Expression(body=node)]
+    return []
+
+
+def _select_missing_ratio_candidates(
+    ctx: _EvalContext,
+    tree: ast.Expression,
+    cond_trees: list[tuple[dict[str, Any], ast.Expression]],
+    *,
+    extra_fields: frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], dict[str, int], set[str]]:
+    """Evaluate fast non-ratio clauses first, then rank missing-ratio candidates by 24h turnover desc."""
+    if ctx.is_historical or ctx.n == 0 or ctx._screener is None or not ctx._records:
+        return [], {}, set()
+    all_names = _ast_names(tree) | set(extra_fields)
+    for _c, ct in cond_trees:
+        all_names |= _ast_names(ct)
+    needed_ratios = all_names & CRYPTO_RATIO_FIELDS
+    if not needed_ratios:
+        return [], {}, set()
+
+    clauses = [ct for _c, ct in cond_trees] if cond_trees else _flatten_and_clauses(tree)
+    fast_clauses = [cl for cl in clauses if not (_ast_names(cl) & CRYPTO_RATIO_FIELDS)]
+    surviving = np.ones(ctx.n, dtype=bool)
+    for cl in fast_clauses:
+        surviving &= _to_bool_mask(_eval_formula_ast(cl, ctx))
+
+    surviving_indices = np.flatnonzero(surviving).tolist()
+    if not surviving_indices:
+        return [], {}, set()
+
+    turnover_arr = ctx.snapshots.get("turnover")
+    missing_entries: list[tuple[int, float, dict[str, Any]]] = []
+    idx_by_iid: dict[str, int] = {}
+    missing_fields: set[str] = set()
+    for idx in surviving_indices:
+        rec = ctx._records[idx]
+        if rec.get("marketType") not in ("swap", "perpetual"):
+            continue
+        needs_any = False
+        for rf in needed_ratios:
+            arr = ctx.snapshots.get(rf)
+            if arr is None or not np.isfinite(arr[idx]):
+                missing_fields.add(rf)
+                needs_any = True
+        if needs_any:
+            to_val = float(turnover_arr[idx]) if (turnover_arr is not None and np.isfinite(turnover_arr[idx])) else -1.0
+            missing_entries.append((idx, to_val, rec))
+            idx_by_iid[rec["instrumentId"]] = idx
+
+    if not missing_entries or not missing_fields:
+        return [], {}, set()
+
+    # Sort surviving candidates by 24h turnover descending before max_candidates truncation so active contracts win.
+    missing_entries.sort(key=lambda item: (-item[1], item[0]))
+    return [rec for _idx, _to, rec in missing_entries], idx_by_iid, missing_fields
+
+
+async def hydrate_missing_ratios_post_filter(
+    ctx: _EvalContext,
+    tree: ast.Expression,
+    cond_trees: list[tuple[dict[str, Any], ast.Expression]],
+    *,
+    extra_fields: frozenset[str] = frozenset(),
+    max_candidates: int = 80,
+) -> None:
+    """Async post-filter ratio hydrator called directly on the event loop from ``Screener._evaluate_screen``."""
+    if getattr(ctx, "_ratios_hydrated", False):
+        return
+    ctx._ratios_hydrated = True  # type: ignore[attr-defined]
+    missing_records, idx_by_iid, missing_fields = await in_worker(
+        _select_missing_ratio_candidates, ctx, tree, cond_trees, extra_fields=extra_fields
+    )
+    if not missing_records or not missing_fields:
+        return
+    if len(missing_records) > max_candidates:
+        warns = getattr(ctx, "_warnings", None)
+        if warns is None:
+            warns = []
+            ctx._warnings = warns  # type: ignore[attr-defined]
+        warns.append(
+            t(
+                "On-demand ratio lookup was capped at the top {limit} of {total} matching contracts by turnover; narrow filters to screen all contracts.",
+                limit=max_candidates,
+                total=len(missing_records),
+            )
+        )
+
+    from .snapshots import fetch_missing_ratios_for_candidates
+
+    fetched = await fetch_missing_ratios_for_candidates(
+        ctx._screener, missing_records, missing_fields, max_candidates=max_candidates
+    )
+    for (iid, kind), val in fetched.items():
+        idx = idx_by_iid.get(iid)
+        if idx is not None and kind in ctx.snapshots:
+            ctx.snapshots[kind][idx] = float(val)
+
+
+def _hydrate_missing_ratios_post_filter(
+    ctx: _EvalContext,
+    tree: ast.Expression,
+    cond_trees: list[tuple[dict[str, Any], ast.Expression]],
+    *,
+    extra_fields: frozenset[str] = frozenset(),
+) -> None:
+    """Sync fallback used when ``evaluate_formula_screen`` is called directly outside ``Screener.run()``."""
+    if getattr(ctx, "_ratios_hydrated", False):
+        return
+    ctx._ratios_hydrated = True  # type: ignore[attr-defined]
+    missing_records, idx_by_iid, missing_fields = _select_missing_ratio_candidates(
+        ctx, tree, cond_trees, extra_fields=extra_fields
+    )
+    if not missing_records or not missing_fields:
+        return
+
+    from .snapshots import fetch_missing_ratios_for_candidates
+
+    coro = fetch_missing_ratios_for_candidates(ctx._screener, missing_records, missing_fields)
+    loop = _TREE_LOOPS.get(tree)
+    if loop is not None and loop.is_running():
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            fetched = fut.result(timeout=20.0)
+        except (TimeoutError, RuntimeError, MarketError):
+            fut.cancel()
+            return
+    else:
+        try:
+            fetched = asyncio.run(coro)
+        except (RuntimeError, MarketError):
+            return
+
+    for (iid, kind), val in fetched.items():
+        idx = idx_by_iid.get(iid)
+        if idx is not None and kind in ctx.snapshots:
+            ctx.snapshots[kind][idx] = float(val)
+
+
 def evaluate_formula_screen(
     ctx: _EvalContext,
     tree: ast.Expression,
     cond_trees: list[tuple[dict[str, Any], ast.Expression]],
+    *,
+    extra_fields: frozenset[str] = frozenset(),
 ) -> tuple[list[int], list[int]]:
-    """Evaluate compiled formula AST and progressive condition funnel counts."""
+    """Evaluate compiled formula AST and progressive condition funnel counts (with post-filter ratio hydration)."""
+    _hydrate_missing_ratios_post_filter(ctx, tree, cond_trees, extra_fields=extra_fields)
     mask = _to_bool_mask(_eval_formula_ast(tree, ctx))
     counts: list[int] = []
     if cond_trees:
@@ -210,6 +385,7 @@ def select_output_columns(
     scope: dict[str, Any],
     extra_columns: list[str],
     script_extra: dict[str, dict[str, Any]],
+    group_by: str | None = None,
 ) -> list[str]:
     """Assemble the ordered list of output columns for a screener result table."""
     out_cols = ["symbol", "instrumentId", "name", "venueId", "last", "pct", "volume", "turnover"]
@@ -228,6 +404,8 @@ def select_output_columns(
         _append_unique(out_cols, ("funding_8h", "funding_annual", "oi"))
     if str(scope.get("market") or "").lower() == "crypto":
         _append_unique(out_cols, ("market_cap", "fdv"))
+    if isinstance(group_by, str) and group_by.strip():
+        _append_unique(out_cols, (group_by.strip(),))
     _append_unique(out_cols, extra_columns)
     for ex in script_extra.values():
         _append_unique(out_cols, list(ex.keys()))
@@ -262,7 +440,7 @@ def resolve_column_value(
         return ctx.names[idx]
     if col == "venueId":
         return ctx.venues[idx]
-    if col == "industry":
+    if col in ("industry", "sector"):
         return ctx.industries[idx] or None
     if col in computed_extra:
         return clean_num(computed_extra[col][idx])
@@ -379,6 +557,8 @@ def paginate_rows_result(
     group_by: Any,
     missing_history: dict[str, Any] | None,
     start: int,
+    *,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Pack rows into the contract response while enforcing the 20,000-char ``fits()`` page budget."""
     page_rows: list[list[Any]] = []
@@ -393,6 +573,8 @@ def paginate_rows_result(
         "missingHistory": missing_history,
         "nextCursor": None,
     }
+    if warnings:
+        result["warnings"] = list(warnings)
     for item in row_dicts:
         page_rows.append([item.get(c) for c in out_cols])
         if not fits({**result, "nextCursor": str(start + len(page_rows))}):
@@ -413,6 +595,8 @@ async def export_file_result(
     elapsed_ms: float,
     condition_counts: list[int],
     missing_history: dict[str, Any] | None,
+    *,
+    warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export the full matched screener result table to Parquet via Market handoff."""
 
@@ -431,7 +615,7 @@ async def export_file_result(
 
     tbl = await in_worker(build_table)
     ref = await screener.market.handoff.table(tbl, "screen")
-    return {
+    out: dict[str, Any] = {
         "file": {"path": ref["path"], "sha256": ref["sha256"], "bytes": ref["bytes"]},
         "columns": [{"name": c, "unit": None} for c in out_cols],
         "total": len(row_dicts),
@@ -440,3 +624,6 @@ async def export_file_result(
         "conditionCounts": condition_counts,
         "missingHistory": missing_history,
     }
+    if warnings:
+        out["warnings"] = list(warnings)
+    return out

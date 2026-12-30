@@ -208,11 +208,11 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
           {
             section: t("Lists"),
             label: t("Movers"),
-            more: () => go({ area: "screener", list: "mine" }),
+            more: () => { if (onSelectScreen) onSelectScreen("preset:us_gainers"); else go({ area: "screener" }); },
             tabs: [
-              { label: t("Gainers"), head, rows: (data?.movers.gainers ?? []).slice(0, 7).map(toRow) },
-              { label: t("Losers"), head, rows: (data?.movers.losers ?? []).slice(0, 7).map(toRow) },
-              { label: t("Most active"), head, rows: (data?.movers.active ?? []).slice(0, 7).map(toRow) },
+              { label: t("Gainers"), head, rows: (data?.movers.gainers ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_gainers"); else go({ area: "screener" }); } },
+              { label: t("Losers"), head, rows: (data?.movers.losers ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_losers"); else go({ area: "screener" }); } },
+              { label: t("Most active"), head, rows: (data?.movers.active ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_active"); else go({ area: "screener" }); } },
             ],
           },
         ]} />

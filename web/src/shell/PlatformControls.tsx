@@ -11,10 +11,9 @@ import { NotificationsSection } from "./NotificationSettings";
 import { copyTextToClipboard } from "./clipboard";
 import { ExternalSignalsSection } from "./ExternalSignalsSettings";
 import { MigrationGroup } from "./MigrationSettings";
-import { hasSignalPortConflictAlert } from "./shellChrome";
+import { hasSignalPortConflictAlert, useDesktop } from "./shellChrome";
 import { t } from "./i18n";
 import { VersionGroup } from "./UpdateNotice";
-import type { TalyxDesktop } from "../../../host/desktop/preload";
 import type { Platform } from "@talyx/sdk";
 import "./PlatformUi.css";
 type ExternalStatus = Platform.ExternalStatus;
@@ -42,19 +41,6 @@ function useKernelChange() {
   const [, redraw] = useState(0);
   useEffect(() => kernel.change.watch(redraw), [kernel]);
   return kernel;
-}
-
-/** The desktop API is installed on the top window; workspace frames use it from there. */
-function useDesktop(): TalyxDesktop | undefined {
-  const host = window.top!;
-  const [desktop, setDesktop] = useState(() => host.talyxDesktop);
-  useEffect(() => {
-    const ready = () => setDesktop(host.talyxDesktop);
-    host.addEventListener("talyx-desktop-ready", ready);
-    ready();
-    return () => host.removeEventListener("talyx-desktop-ready", ready);
-  }, [host]);
-  return desktop;
 }
 
 /** Something a module reports that the user should see: a broken module or a status item at warn or error.
@@ -176,7 +162,7 @@ function GeneralSection({
   ];
   return <TxSettingsPage>
     {workspaceId === "global" && <AttentionGroup items={items} />}
-    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications", "Signals"]} />
+    <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications", "Signals", "Community"]} />
     {workspaceId === "global" && <MigrationGroup
       autoOpenImport={autoOpenImport}
       onAutoOpenImportHandled={onAutoOpenImportHandled}

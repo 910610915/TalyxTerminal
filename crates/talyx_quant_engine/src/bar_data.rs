@@ -61,6 +61,36 @@ pub struct SubBarRs {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+    pub mark_open: f64,
+    pub mark_high: f64,
+    pub mark_low: f64,
+    pub mark_close: f64,
+    pub index_open: f64,
+    pub index_high: f64,
+    pub index_low: f64,
+    pub index_close: f64,
+}
+
+impl Default for SubBarRs {
+    fn default() -> Self {
+        Self {
+            open_time_ns: 0,
+            close_time_ns: 0,
+            open: 0.0,
+            high: 0.0,
+            low: 0.0,
+            close: 0.0,
+            volume: 0.0,
+            mark_open: f64::NAN,
+            mark_high: f64::NAN,
+            mark_low: f64::NAN,
+            mark_close: f64::NAN,
+            index_open: f64::NAN,
+            index_high: f64::NAN,
+            index_low: f64::NAN,
+            index_close: f64::NAN,
+        }
+    }
 }
 
 impl BarMatrixData {

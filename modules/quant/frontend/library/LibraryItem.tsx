@@ -477,10 +477,13 @@ export function LibraryItem({
                   variant="quiet"
                   className="lb-vbtn"
                   data-on={selected ? "true" : undefined}
-                  title={t("Published {publishedAt}", { publishedAt: mdy(ver.createdAt) })}
+                  title={ver.legacyCalc
+                    ? `${t("Published {publishedAt}", { publishedAt: mdy(ver.createdAt) })} · ${t("Produced by an earlier calculation engine; recompute to refresh.")}`
+                    : t("Published {publishedAt}", { publishedAt: mdy(ver.createdAt) })}
                   onClick={() => handlers.onVersion(ver.versionId)}
                 >
                   <span className="lb-num">{`v${ver.version}`}</span>
+                  {ver.legacyCalc && <span className="lb-t3">{t("Legacy")}</span>}
                   {refsForVer > 0 && <span className="lb-t3">{`· ${refsForVer}`}</span>}
                 </TxButton>
               );

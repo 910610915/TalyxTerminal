@@ -552,6 +552,10 @@ pub struct OrderRs {
     pub accepted_notified: bool,
     #[serde(default)]
     pub rested_on_book: bool,
+    #[serde(default)]
+    pub requires_trade_through: bool,
+    #[serde(default)]
+    pub trade_through_ref_px: f64,
 }
 
 impl OrderRs {

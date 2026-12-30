@@ -22,10 +22,18 @@ def _native_doc(ind_id: str) -> str:
         for item in spec.get("inputs") or ()
     ]
     alerts_lines = [f"#   - {name}" for name in spec.get("alertConditions") or ()]
+    cat = spec.get("category")
+    kind_label = (
+        "built-in native order-flow indicator"
+        if cat == "Order flow"
+        else "built-in native derivatives indicator"
+        if cat == "Derivatives"
+        else "built-in native indicator"
+    )
     parts = [
-        f'"""{spec["title"]} (built-in native order-flow indicator)\n',
+        f'"""{spec["title"]} ({kind_label})\n',
         f'{spec["description"]}\n',
-        "Implemented natively in Chart's backend over Market's trade and order-book streams.",
+        "Implemented natively in Chart's backend over Market's streams and series APIs.",
         'Read-only reference; not a Pine script."""',
     ]
     if inputs_lines:

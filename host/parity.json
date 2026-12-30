@@ -1,6 +1,10 @@
 {
   "platform.ai.external_disconnect": {"userOnly":"Allows the user in Settings to manually disconnect a specific or all external AI MCP sessions so an AI client cannot disconnect other sessions."},
   "platform.ai.external_status": {"userOnly":"Displays local external AI MCP connection snippets and active connected sessions in Settings for user inspection and management."},
+  "platform.community.catalog": {"userOnly":"Fetches the public Community Discover catalog and local offline cache status for user browsing in the Community UI; not exposed to AI."},
+  "platform.community.check_conflict": {"userOnly":"Pre-checks target modules for name conflicts or unsaved editor buffers before importing a Community item; used only by the manual import wizard."},
+  "platform.community.detail": {"userOnly":"Loads and verifies a Community item's documentation, metadata, and read-only source files for inspection in the Community UI."},
+  "platform.community.import": {"userOnly":"Imports user-reviewed open-source Community works into the local directory or a selected workspace; requires explicit user confirmation in Community."},
   "platform.migration.acknowledge_report": {"userOnly":"Allows the user to personally acknowledge the post-import checklist dialog so an AI client cannot dismiss pending follow-up items."},
   "platform.migration.apply_import": {"userOnly":"Configuration import replaces local settings and workspaces and restarts the host; only the user may confirm and execute it from the Settings wizard."},
   "platform.migration.export": {"userOnly":"Packages and exports local configuration archives to a user-selected path; only the user may invoke it from Settings."},

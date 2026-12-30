@@ -7,6 +7,7 @@ import contextlib
 import heapq
 import json
 import logging
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,9 @@ from .finalize import (
 )
 from .finalize import (
     THIRD_PARTY_READY_TIMEOUT as THIRD_PARTY_READY_TIMEOUT,
+)
+from .finalize import (
+    _incompatible_platforms_for_manifest,
 )
 from .finalize import (
     finalize_pending_import as _finalize_pending_import,
@@ -402,6 +406,19 @@ class MigrationService:
 
             if installed is None and mod_id in bundled_3m_ids:
                 module_specs[mod_id] = _validate_bundled_3m_spec(mod_name, meta)
+                bundled_warnings: list[str] = []
+                staged_manifest = stage_dir / "platform" / "installed-modules" / mod_id / "talyx.module.json"
+                if staged_manifest.is_file():
+                    with contextlib.suppress(OSError, ValueError):
+                        raw_manifest = json.loads(staged_manifest.read_text(encoding="utf-8"))
+                        if isinstance(raw_manifest, dict) and _incompatible_platforms_for_manifest(raw_manifest):
+                            bundled_warnings.append(
+                                t(
+                                    "Third-party module {name} is not compatible with this operating system ({platform}) and will be disabled after import.",
+                                    name=mod_name,
+                                    platform=sys.platform,
+                                )
+                            )
                 module_previews.append({
                     "id": mod_id,
                     "name": mod_name,
@@ -411,8 +428,9 @@ class MigrationService:
                     "willUpgrade": False,
                     "includedExtras": list(meta.get("includedExtras") or []),
                     "summary": str(meta.get("summary") or ""),
-                    "warnings": [],
+                    "warnings": bundled_warnings,
                 })
+                warnings.extend(bundled_warnings)
                 continue
 
             if installed is None:

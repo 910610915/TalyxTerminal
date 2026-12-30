@@ -16,14 +16,18 @@ from talyx_sdk import ContractError
 from modules.chart.backend import feeds as chart_feeds
 from modules.chart.backend.alert_health import inspect_script_outputs
 from modules.chart.backend.alert_sound import (
+    AFPLAY_PATH,
     BUILTIN_SOUNDS,
     PcmWave,
     SoundLibrary,
     SoundPlayer,
+    afplay_play,
     decode_wav_bytes,
+    default_driver,
     encode_wav_bytes,
     render_pcm,
     scale_pcm16,
+    winmm_play,
 )
 from modules.chart.backend.alerting import Notifier
 from modules.chart.backend.orderflow_alerts import FootprintAlertSession
@@ -124,6 +128,149 @@ def test_sound_player_preempts_and_closes_nonblocking(tmp_path):
     assert aborted.is_set()
     assert finished.is_set()
     assert len(played) == 1
+
+
+def test_default_driver_selects_afplay_on_darwin_and_winmm_on_win32(monkeypatch, tmp_path):
+    lib = SoundLibrary(tmp_path / "sounds")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert default_driver() is afplay_play
+    assert SoundPlayer(lib)._driver is afplay_play
+    assert AFPLAY_PATH == "/usr/bin/afplay"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert default_driver() is winmm_play
+    assert SoundPlayer(lib)._driver is winmm_play
+
+
+def test_afplay_driver_writes_valid_wav_terminates_fast_and_cleans_up_temp_file(tmp_path):
+    """Real subprocess playback: validates rendered WAV, rapid stop/preempt termination, and zero leftover WAVs."""
+    import json
+
+    temp_dir = tmp_path / "wav-tmp"
+    temp_dir.mkdir()
+    report_path = tmp_path / "report.json"
+    ready_path = tmp_path / "ready.flag"
+    pcm = decode_wav_bytes(_sine_wav(duration_s=0.15, rate=16_000, amp=0.5))
+    frames = render_pcm(pcm, volume=0.5, duration=0.15)
+
+    # 1. Normal completion: subprocess reads & verifies temp WAV, then temp WAV is unlinked on exit.
+    inspect_script = (
+        "import json, pathlib, sys, wave\n"
+        "wav_path = pathlib.Path(sys.argv[1])\n"
+        "with wave.open(str(wav_path), 'rb') as r:\n"
+        "    info = {'rate': r.getframerate(), 'channels': r.getnchannels(), 'width': r.getsampwidth(), 'bytes': len(r.readframes(r.getnframes()))}\n"
+        "pathlib.Path(sys.argv[2]).write_text(json.dumps(info), encoding='utf-8')\n"
+    )
+    afplay_play(
+        pcm,
+        frames,
+        threading.Event(),
+        command_builder=lambda wav: [sys.executable, "-B", "-c", inspect_script, str(wav), str(report_path)],
+        temp_dir=temp_dir,
+    )
+    info = json.loads(report_path.read_text(encoding="utf-8"))
+    assert info == {"rate": 16_000, "channels": 1, "width": 2, "bytes": len(frames)}
+    assert list(temp_dir.iterdir()) == []
+
+    # 2. Rapid interrupt via stop_event terminates long-running player immediately and removes temp WAV.
+    sleep_script = (
+        "import pathlib, sys, time\n"
+        "assert pathlib.Path(sys.argv[1]).is_file()\n"
+        "pathlib.Path(sys.argv[2]).write_text('started', encoding='utf-8')\n"
+        "time.sleep(30.0)\n"
+    )
+    stop_event = threading.Event()
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def _run_afplay() -> None:
+        try:
+            afplay_play(
+                pcm,
+                frames,
+                stop_event,
+                command_builder=lambda wav: [sys.executable, "-B", "-c", sleep_script, str(wav), str(ready_path)],
+                temp_dir=temp_dir,
+            )
+        except BaseException as exc:  # noqa: BLE001 -- record thread error for assertion
+            errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_run_afplay, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 5.0
+    while not ready_path.is_file() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert ready_path.is_file(), "Playback subprocess did not start in time"
+    assert len(list(temp_dir.glob("talyx-alert-*.wav"))) == 1
+
+    t0 = time.perf_counter()
+    stop_event.set()
+    assert done.wait(timeout=2.0), "afplay_play did not terminate on stop_event"
+    elapsed_s = time.perf_counter() - t0
+    worker.join(timeout=1.0)
+    assert errors == []
+    assert elapsed_s < 0.5, f"afplay termination took too long: {elapsed_s:.3f}s"
+    assert list(temp_dir.iterdir()) == []
+
+    # 3. Pre-set stop_event skips file creation and process spawn altogether.
+    preset = threading.Event()
+    preset.set()
+    spawned = False
+
+    def _never_spawn(_wav):
+        nonlocal spawned
+        spawned = True
+        return [sys.executable, "-c", ""]
+
+    afplay_play(pcm, frames, preset, command_builder=_never_spawn, temp_dir=temp_dir)
+    assert not spawned
+    assert list(temp_dir.iterdir()) == []
+
+    # 4. Non-zero exit raises OSError AND still removes the temp WAV file.
+    with pytest.raises(OSError, match="afplay exited with code 7"):
+        afplay_play(
+            pcm,
+            frames,
+            threading.Event(),
+            command_builder=lambda _wav: [sys.executable, "-B", "-c", "raise SystemExit(7)"],
+            temp_dir=temp_dir,
+        )
+    assert list(temp_dir.iterdir()) == []
+
+    # 5. Teardown failure in finally (TimeoutExpired / OSError on terminate/kill) must NOT leak the temp WAV.
+    import subprocess
+
+    from modules.chart.backend import alert_sound as alert_sound_mod
+
+    class _StubbornProc:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise OSError("process termination denied")
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="afplay", timeout=timeout or 0.1)
+
+        def kill(self):
+            raise OSError("kill failed")
+
+    orig_popen = alert_sound_mod.subprocess.Popen
+    stop_immediately = threading.Event()
+    try:
+        def _fake_popen(*_args, **_kwargs):
+            stop_immediately.set()
+            return _StubbornProc()
+
+        alert_sound_mod.subprocess.Popen = _fake_popen  # type: ignore[assignment]
+        afplay_play(pcm, frames, stop_immediately, temp_dir=temp_dir)
+    finally:
+        alert_sound_mod.subprocess.Popen = orig_popen
+    assert list(temp_dir.iterdir()) == []
 
 
 def test_notifier_delivers_silent_toast_nonblocking_sound_and_isolates_errors(tmp_path):

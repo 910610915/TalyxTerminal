@@ -106,6 +106,10 @@ Built-in crypto derivative suffixes and external `derived_value` metrics (provid
 | `_FR` | Funding rate (settled rates only) |
 | `_MARK` | Mark price (futures/perpetuals only) |
 | `_INDEX` | Index price (futures/perpetuals only) |
+| `_LSAR` | Global long/short account ratio |
+| `_TTAR` | Top trader long/short account ratio |
+| `_TTPR` | Top trader long/short position ratio |
+| `_TVR` | Taker buy/sell volume ratio |
 | `@<provider>/<key>` | External `derived_value` metric: `syminfo.tickerid + "@<provider>/<key>"` for instrument/asset-bound metrics (colon-free, safe on `BINANCE:BTC/USDT:USDT`), or `"@<provider>/<key>"` alone for global metrics |
 
 ```python

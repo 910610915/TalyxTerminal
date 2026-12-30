@@ -31,7 +31,9 @@ import {
   buildPoolRows,
   defaultGroupBps,
   FREQUENCY_LABELS,
+  isPerpetualPoolRow,
   listValues,
+  poolHasPerpetual,
   poolImpact,
   normalizeGroupCosts,
   shownDay,
@@ -39,7 +41,8 @@ import {
   withWorkspaceStrategy,
 } from "./Settings";
 import { flattenAllocationSettings } from "./Results";
-import { axisLabel, buildSweepAxisOptions, DEFAULT_SWEEP_AXIS_NAMES } from "./SweepGrid";
+import { allocationCellLabel, axisLabel, buildSweepAxisOptions, DEFAULT_SWEEP_AXIS_NAMES } from "./SweepGrid";
+import { formatSweepCellSummary } from "../objects";
 import { allocationKeyNumbers } from "./Work";
 import { readAxis } from "./axis";
 
@@ -521,7 +524,7 @@ describe("Slimmed Allocation 14-method capabilities & PoolSheet logic", () => {
       ["Objective", "Minimum risk"],
       ["Frequency", "Daily"],
       ["Covariance", "Ledoit-Wolf"],
-      ["Risk-free", "T-bill (^IRX)"],
+      ["Risk-free", "USD 13-week T-bill (^IRX)"],
       ["Return annualization", "252"],
       ["Covariance annualization", "52"],
       ["Covariance frequency", "Weekly (W-FRI)"],
@@ -529,8 +532,8 @@ describe("Slimmed Allocation 14-method capabilities & PoolSheet logic", () => {
     ]);
 
     // Cash rate labels handle tbill, irx, fixed, and zero cleanly
-    expect(cashRateLabel("tbill")).toBe("T-bill (^IRX)");
-    expect(cashRateLabel("irx")).toBe("T-bill (^IRX)");
+    expect(cashRateLabel("tbill")).toBe("USD 13-week T-bill (^IRX)");
+    expect(cashRateLabel("irx")).toBe("USD 13-week T-bill (^IRX)");
     expect(cashRateLabel("fixed")).toBe("Fixed rate");
     expect(cashRateLabel("zero")).toBe("0% cash rate");
 
@@ -543,5 +546,183 @@ describe("Slimmed Allocation 14-method capabilities & PoolSheet logic", () => {
     expect(allocationFieldErrors({ objective: "hrp", net: 120 }, DEFAULT_CAPABILITIES, ["Stocks"]).net).toContain("0%");
     expect(allocationFieldErrors({ objective: "hrp", net: 70 }, DEFAULT_CAPABILITIES, ["Stocks"]).net).toBeUndefined();
     expect(advancedSummary({ objective: "hrp", net: 70 })).toContain("net 70%");
+  });
+
+  it("handles v0.4.1 short borrow_pct & perpetual include_funding visibility, serialization, diffs, and results metrics", () => {
+    // borrow_pct visibility gated by caps.short && short_cap > 0
+    expect(isFieldVisible("borrow_pct", { objective: "min_risk", short_cap: 0 })).toBe(false);
+    expect(isFieldVisible("borrow_pct", { objective: "min_risk", short_cap: 30 })).toBe(true);
+    expect(isFieldVisible("borrow_pct", { objective: "hrp", short_cap: 30 })).toBe(false);
+    expect(isFieldVisible("include_funding", { objective: "hrp" })).toBe(true);
+
+    // Perpetual pool detection (swap marketType, crypto_perp, symbol suffixes, excluding strategies & spot/equities)
+    expect(isPerpetualPoolRow({ ticker: "BINANCE:BTC/USDT:USDT", group: "Crypto" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "OKX:ETH-USDT-SWAP", group: "Crypto" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "BTCUSDT", group: "Crypto", marketType: "swap" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "BTC", group: "Crypto", assetClass: "crypto_perp" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "US:SPY", group: "Funds", marketType: "spot" })).toBe(false);
+    expect(isPerpetualPoolRow({ ticker: "BINANCE:BTC/USDT", group: "Crypto", marketType: "spot" })).toBe(false);
+    expect(isPerpetualPoolRow({ ticker: "BTC-PERP Strat", group: "Strategies", strategyObjectId: "s1" })).toBe(false);
+    expect(poolHasPerpetual([{ ticker: "US:SPY", group: "Funds" }])).toBe(false);
+    expect(poolHasPerpetual([{ ticker: "US:SPY", group: "Funds" }, { ticker: "BINANCE:BTC/USDT:USDT", group: "Crypto" }])).toBe(true);
+
+    // buildPoolRows preserves marketType & assetClass from data.symbols instruments
+    const perpPool = buildPoolRows(
+      {
+        symbols: [
+          {
+            instrument: {
+              instrumentId: "BINANCE:BTC/USDT:USDT",
+              symbol: "BTC/USDT:USDT",
+              displaySymbol: "BTC/USDT:USDT",
+              venueId: "BINANCE",
+              assetClass: "crypto_perp",
+              marketType: "swap",
+              currency: "USDT",
+            } as never,
+          },
+        ],
+      },
+      [],
+    );
+    expect(perpPool[0]).toMatchObject({ marketType: "swap", assetClass: "crypto_perp" });
+    expect(poolHasPerpetual(perpPool)).toBe(true);
+
+    // Sanitization & patch clearing when short_cap returns to 0 or objective switches to non-short
+    const kept = sanitizeAllocationParams({ objective: "min_risk", short_cap: 40, borrow_pct: 1.5, include_funding: false });
+    expect(kept.borrow_pct).toBe(1.5);
+    expect(kept.include_funding).toBe(false);
+    const cleared = buildAllocationParamsPatch(
+      { objective: "min_risk", short_cap: 0, borrow_pct: 1.5 },
+      { objective: "min_risk", short_cap: 40, borrow_pct: 1.5 },
+    );
+    expect(cleared.borrow_pct).toBeNull();
+
+    // Validation & advanced summary
+    expect(allocationFieldErrors({ objective: "min_risk", short_cap: 40, borrow_pct: -1 }, DEFAULT_CAPABILITIES, ["Stocks"]).borrow_pct).toBeTruthy();
+    expect(allocationFieldErrors({ objective: "min_risk", short_cap: 40, borrow_pct: 101 }, DEFAULT_CAPABILITIES, ["Stocks"]).borrow_pct).toBeTruthy();
+    expect(allocationFieldErrors({ objective: "min_risk", short_cap: 40, borrow_pct: 0 }, DEFAULT_CAPABILITIES, ["Stocks"]).borrow_pct).toBeUndefined();
+    expect(advancedSummary({ objective: "min_risk", short_cap: 40, borrow_pct: 1.5 })).toContain("borrow 1.5%");
+
+    // Zero false diffs on resolved defaults for both short_cap=0 and short_cap>0
+    expect(differsFrom({ objective: "min_risk", short_cap: 0 }, { objective: "min_risk", short_cap: 0, borrow_pct: 0, include_funding: true }).size).toBe(0);
+    expect(differsFrom({ objective: "min_risk", short_cap: 30 }, { objective: "min_risk", short_cap: 30, borrow_pct: 0.3, include_funding: true }).size).toBe(0);
+    expect([...differsFrom({ objective: "min_risk", short_cap: 30, borrow_pct: 1.0 }, { objective: "min_risk", short_cap: 30, borrow_pct: 0.3 })]).toEqual(["borrow_pct"]);
+    expect([...differsFrom({ objective: "min_risk", include_funding: false }, { objective: "min_risk", include_funding: true })]).toEqual(["include_funding"]);
+
+    // Metrics normalization & settings snapshot labels
+    const row = normalizeAllocationRunRow({
+      runId: "r_v041",
+      number: 5,
+      runKind: "single",
+      state: "completed",
+      numbers: {
+        cagr: 0.11,
+        vol: 0.14,
+        sharpe: 0.8,
+        maxDrawdown: -0.09,
+        turnover: 0.5,
+        borrowCostTotal: 0.0045,
+        borrowCostAnnual: 0.0022,
+        fundingPnlTotal: 0.018,
+        fundingPnlAnnual: 0.009,
+      },
+    });
+    expect(row.metrics?.borrowCostTotal).toBeCloseTo(0.0045);
+    expect(row.metrics?.borrowCostAnnual).toBeCloseTo(0.0022);
+    expect(row.metrics?.fundingPnlTotal).toBeCloseTo(0.018);
+    expect(row.metrics?.fundingPnlAnnual).toBeCloseTo(0.009);
+
+    const flat = flattenAllocationSettings({ borrow_pct: 0.3, include_funding: true });
+    expect(flat).toEqual([
+      ["Short borrow rate (%/yr)", "0.3%/yr"],
+      ["Include perpetual funding", "On"],
+    ]);
+
+    // marketType 'perpetual'/'perp' accepted; US equity tickers named PERP/SWAP are NOT misclassified as perpetual
+    expect(isPerpetualPoolRow({ ticker: "BTC", group: "Crypto", marketType: "perpetual" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "BTC", group: "Crypto", marketType: "perp" })).toBe(true);
+    expect(isPerpetualPoolRow({ ticker: "US:PERP", group: "Stocks" })).toBe(false);
+    expect(isPerpetualPoolRow({ ticker: "US:SWAP", group: "Stocks" })).toBe(false);
+
+    // borrow_pct sweep axis visibility, label, and cell formatting
+    expect(axisLabel("borrow_pct")).toBe("Short borrow rate (%/yr)");
+    expect(buildSweepAxisOptions(["Stocks"], { objective: "min_risk", short_cap: 0 })).not.toContain("borrow_pct");
+    expect(buildSweepAxisOptions(["Stocks"], { objective: "min_risk", short_cap: 30 })).toContain("borrow_pct");
+    expect(allocationCellLabel(
+      { axes: ["borrow_pct"], cells: [] },
+      { cell: 0, state: "completed", "param.borrow_pct": 1.5 },
+    )).toBe("Short borrow rate (%/yr) 1.5%/yr");
+    expect(formatSweepCellSummary({
+      sweepSummary: { axes: ["borrow_pct"] },
+      cellSummary: { "param.borrow_pct": 1.5 },
+    })).toBe("Short borrow rate (%/yr) 1.5%/yr");
+  });
+
+  it("handles margin_interest_pct visibility, validation, diffs, sweep axes, metrics, and legacyCalc normalization", () => {
+    // Hidden by default when long_cap=100, net=100; visible ONLY when (caps.short || caps.net) && (long_cap > 100 || net > 100)
+    expect(isFieldVisible("margin_interest_pct", { objective: "min_risk", long_cap: 100, net: 100 })).toBe(false);
+    expect(isFieldVisible("margin_interest_pct", { objective: "min_risk", long_cap: 150, net: 100 })).toBe(true);
+    expect(isFieldVisible("margin_interest_pct", { objective: "min_risk", long_cap: 100, net: 150 })).toBe(true);
+    expect(isFieldVisible("margin_interest_pct", { objective: "benchmark_tracking", long_cap: 150, net: 100 })).toBe(true);
+    expect(isFieldVisible("margin_interest_pct", { objective: "hrp", long_cap: 150, net: 150 })).toBe(false);
+    expect(isFieldVisible("margin_interest_pct", { objective: "risk_parity", long_cap: 150, net: 150 })).toBe(false);
+    // Pure perpetual / non-borrow-eligible pool hides margin_interest_pct
+    expect(isFieldVisible("margin_interest_pct", { objective: "min_risk", long_cap: 150, net: 150 }, DEFAULT_CAPABILITIES, { hasBorrowEligible: false })).toBe(false);
+
+    // Sanitization & patch clearing when leverage returns to <= 100
+    const kept = sanitizeAllocationParams({ objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 7.5 });
+    expect(kept.margin_interest_pct).toBe(7.5);
+    const cleared = buildAllocationParamsPatch(
+      { objective: "min_risk", long_cap: 100, net: 100, margin_interest_pct: 7.5 },
+      { objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 7.5 },
+    );
+    expect(cleared.margin_interest_pct).toBeNull();
+
+    // Validation & advancedSummary
+    expect(allocationFieldErrors({ objective: "min_risk", long_cap: 150, margin_interest_pct: -1 }, DEFAULT_CAPABILITIES, ["Stocks"]).margin_interest_pct).toBeTruthy();
+    expect(allocationFieldErrors({ objective: "min_risk", long_cap: 150, margin_interest_pct: 105 }, DEFAULT_CAPABILITIES, ["Stocks"]).margin_interest_pct).toBeTruthy();
+    expect(allocationFieldErrors({ objective: "min_risk", long_cap: 150, margin_interest_pct: 6.0 }, DEFAULT_CAPABILITIES, ["Stocks"]).margin_interest_pct).toBeUndefined();
+    expect(advancedSummary({ objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 7.5 })).toContain("margin 7.5%");
+    expect(advancedSummary({ objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 6.0 })).not.toContain("margin");
+
+    // Zero false diffs on resolved defaults for both unleveraged and leveraged configs
+    expect(differsFrom({ objective: "min_risk", long_cap: 100, net: 100 }, { objective: "min_risk", long_cap: 100, net: 100, margin_interest_pct: 0 }).size).toBe(0);
+    expect(differsFrom({ objective: "min_risk", long_cap: 150, net: 150 }, { objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 6.0 }).size).toBe(0);
+    expect([...differsFrom({ objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 8.0 }, { objective: "min_risk", long_cap: 150, net: 150, margin_interest_pct: 6.0 })]).toEqual(["margin_interest_pct"]);
+
+    // Metrics & legacyCalc normalization
+    const row = normalizeAllocationRunRow({
+      runId: "r_margin",
+      number: 6,
+      runKind: "single",
+      state: "completed",
+      calcEpoch: 1,
+      legacyCalc: true,
+      numbers: {
+        cagr: 0.14,
+        vol: 0.18,
+        sharpe: 0.78,
+        maxDrawdown: -0.15,
+        turnover: 0.4,
+        marginInterestTotal: 0.032,
+        marginInterestAnnual: 0.016,
+      },
+    });
+    expect(row.calcEpoch).toBe(1);
+    expect(row.legacyCalc).toBe(true);
+    expect(row.metrics?.marginInterestTotal).toBeCloseTo(0.032);
+    expect(row.metrics?.marginInterestAnnual).toBeCloseTo(0.016);
+
+    // Settings snapshot & sweep axis formatting
+    expect(flattenAllocationSettings({ long_cap: 150, net: 150, margin_interest_pct: 6.0 })).toContainEqual(["Margin interest (%/yr)", "6%/yr"]);
+    expect(flattenAllocationSettings({ long_cap: 100, net: 100, margin_interest_pct: 0 })).not.toContainEqual(["Margin interest (%/yr)", "0%/yr"]);
+    expect(axisLabel("margin_interest_pct")).toBe("Margin interest (%/yr)");
+    expect(buildSweepAxisOptions(["Stocks"], { objective: "min_risk", long_cap: 100, net: 100 })).not.toContain("margin_interest_pct");
+    expect(buildSweepAxisOptions(["Stocks"], { objective: "min_risk", long_cap: 150, net: 150 })).toContain("margin_interest_pct");
+    expect(formatSweepCellSummary({
+      sweepSummary: { axes: ["margin_interest_pct"] },
+      cellSummary: { "param.margin_interest_pct": 7.5 },
+    })).toBe("Margin interest (%/yr) 7.5%/yr");
   });
 });

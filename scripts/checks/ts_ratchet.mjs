@@ -109,7 +109,7 @@ function collectFiles(dir, root) {
 export function scan(root, explicitPaths = []) {
   const files = explicitPaths.length
     ? explicitPaths.map(p => resolve(root, p)).filter(p => isProdTs(root, p))
-    : ["web/src", "sdk/ui", "modules", "examples"].flatMap(d => collectFiles(resolve(root, d), root));
+    : ["desktop/src", "web/src", "sdk/ui", "modules", "examples"].flatMap(d => collectFiles(resolve(root, d), root));
 
   const out = {};
   for (const file of files.sort()) {

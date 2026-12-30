@@ -323,7 +323,14 @@ class MarketData:
     delta: np.ndarray | None = None
     spread: np.ndarray | None = None
 
-    # Optional reference price slots (mark / index OHLC for perp trigger & liquidation)
+    # Optional bar-aligned liquidation flow fields (M4A; NaN where uncovered)
+    liq_long: np.ndarray | None = None
+    liq_short: np.ndarray | None = None
+    liq_total: np.ndarray | None = None
+    liq_net: np.ndarray | None = None
+    liq_count: np.ndarray | None = None
+
+    # Optional reference price slots (mark / index / premium OHLC for perp trigger, liquidation & factors)
     mark_open: np.ndarray | None = None
     mark_high: np.ndarray | None = None
     mark_low: np.ndarray | None = None
@@ -332,6 +339,10 @@ class MarketData:
     index_high: np.ndarray | None = None
     index_low: np.ndarray | None = None
     index_close: np.ndarray | None = None
+    premium_open: np.ndarray | None = None
+    premium_high: np.ndarray | None = None
+    premium_low: np.ndarray | None = None
+    premium_close: np.ndarray | None = None
 
     # Optional per-bar daily price limits (CN stocks from Market terms, NaN where unlimited)
     lower_limit: np.ndarray | None = None  # (T, S) float64
@@ -572,6 +583,7 @@ def build_market_data(
     mv: np.ndarray | None = None,
     mark_ohlc: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     index_ohlc: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    premium_ohlc: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     lower_limit: np.ndarray | None = None,
     upper_limit: np.ndarray | None = None,
     corporate_actions: list[list[CorporateAction]] | None = None,
@@ -589,6 +601,11 @@ def build_market_data(
     sell_volume: np.ndarray | None = None,
     delta: np.ndarray | None = None,
     spread: np.ndarray | None = None,
+    liq_long: np.ndarray | None = None,
+    liq_short: np.ndarray | None = None,
+    liq_total: np.ndarray | None = None,
+    liq_net: np.ndarray | None = None,
+    liq_count: np.ndarray | None = None,
     extra_series: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
     fundamentals: Any = None,
 ) -> MarketData:
@@ -692,6 +709,9 @@ def build_market_data(
     io = ih = il = ic = None
     if index_ohlc is not None:
         io, ih, il, ic = (_opt_2d(x) for x in index_ohlc)
+    po = ph = pl = pc = None
+    if premium_ohlc is not None:
+        po, ph, pl, pc = (_opt_2d(x) for x in premium_ohlc)
 
     return MarketData(
         specs=list(specs),
@@ -715,6 +735,11 @@ def build_market_data(
         sell_volume=_opt_2d(sell_volume),
         delta=_opt_2d(delta),
         spread=_opt_2d(spread),
+        liq_long=_opt_2d(liq_long),
+        liq_short=_opt_2d(liq_short),
+        liq_total=_opt_2d(liq_total),
+        liq_net=_opt_2d(liq_net),
+        liq_count=_opt_2d(liq_count),
         valid=valid,
         mp=mp_arr,
         mv=mv_arr,
@@ -731,6 +756,10 @@ def build_market_data(
         index_high=ih,
         index_low=il,
         index_close=ic,
+        premium_open=po,
+        premium_high=ph,
+        premium_low=pl,
+        premium_close=pc,
         lower_limit=_opt_2d(lower_limit),
         upper_limit=_opt_2d(upper_limit),
         impact_vol=impact_vol,
@@ -761,6 +790,11 @@ _SHM_ARRAY_FIELDS = (
     "sell_volume",
     "delta",
     "spread",
+    "liq_long",
+    "liq_short",
+    "liq_total",
+    "liq_net",
+    "liq_count",
     "valid",
     "mp",
     "mv",
@@ -777,6 +811,10 @@ _SHM_ARRAY_FIELDS = (
     "index_high",
     "index_low",
     "index_close",
+    "premium_open",
+    "premium_high",
+    "premium_low",
+    "premium_close",
     "lower_limit",
     "upper_limit",
     "impact_vol",

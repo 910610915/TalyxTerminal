@@ -5,13 +5,14 @@ import { marketPanelStyles } from "../panel/styles";
 import { useContext, useEffect, useMemo, useState, type MutableRefObject } from "react";
 import {
   ModuleContextProvider, ModuleView, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton,
-  TxInput, TxSelect, type Json,
+  TxInput, TxPopover, TxSearch, TxSelect, type Json,
 } from "@talyx/sdk";
 import { createClient, type ContractTypes } from "../../public/ts/types";
 import { t } from "../i18n";
 import {
-  errorText, formatBytes, listOf, marketCall, panelCall, readSeries, tasksOf,
+  errorText, formatBytes, libraryRows, listOf, marketCall, panelCall, readSeries, tasksOf,
   type DatasetRow, type DeleteKinds, type FetchInput, type FetchKind, type JobRow, type Library,
+  type SampleInstrumentRow, type SeriesPage,
 } from "../panel/data";
 import {
   buildChartObjectId, canSwitchDatasetSource, computeLibraryYearAxis, controlDownloadJob, datasetEligibleSources,
@@ -77,6 +78,36 @@ function buildDeleteDatasetOp(entry: LibEntry): Extract<ContractTypes["write_dat
 }
 
 const MAX_SYMBOLS_PER_FETCH = 10_000;
+
+/** Build the Chart openTarget objectId for a Library dataset entry (preserving timeframe, priceBasis, and importId). */
+export function buildLibraryChartObjectId(
+  entry: {
+    venue: string;
+    priceBasis: string;
+    sampleInstrumentId?: string;
+    dataset?: Pick<DatasetRow, "kind" | "timeframe" | "importId">;
+  },
+  allEntries: ReadonlyArray<{
+    venue: string;
+    priceBasis: string;
+    dataset?: Pick<DatasetRow, "kind" | "timeframe" | "importId">;
+  }>,
+  picked?: Pick<SampleInstrumentRow, "instrumentId" | "timeframe"> | null,
+): string | null {
+  const instrumentId = picked?.instrumentId ?? entry.sampleInstrumentId;
+  if (!instrumentId) return null;
+  const hasAltBasis = entry.dataset != null && allEntries.some(
+    other => other.dataset != null
+      && other.venue === entry.venue
+      && other.dataset.kind === entry.dataset!.kind
+      && other.dataset.timeframe === entry.dataset!.timeframe
+      && other.priceBasis !== "last",
+  );
+  const basisArg = entry.priceBasis !== "last" || hasAltBasis ? entry.priceBasis : undefined;
+  const timeframe = picked?.timeframe ?? entry.dataset?.timeframe ?? undefined;
+  const importId = entry.dataset?.importId ?? undefined;
+  return buildChartObjectId(instrumentId, { timeframe, priceBasis: basisArg, importId });
+}
 
 /** Build 1 or more replaceSource=true fetch requests, safely chunking datasets with >10,000 stored symbols. */
 export function buildReplaceSourceRequests(
@@ -173,6 +204,10 @@ export function DataLibraryTab({
   const [switchStart, setSwitchStart] = useState("");
   const [switching, setSwitching] = useState(false);
   const [fetchConfirmProps, setFetchConfirmProps] = useState<Record<string, unknown> | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [remoteInstruments, setRemoteInstruments] = useState<SampleInstrumentRow[] | null>(null);
+  const [pickerLoading, setPickerLoading] = useState(false);
 
   useEffect(() => {
     if (narrow) setDrawerOpen(false);
@@ -193,6 +228,10 @@ export function DataLibraryTab({
   useEffect(() => {
     if (!active) return;
     onEscapeRef.current = () => {
+      if (pickerOpen) {
+        setPickerOpen(false);
+        return true;
+      }
       if (switchEntry && !switching) {
         setSwitchEntry(null);
         return true;
@@ -209,7 +248,7 @@ export function DataLibraryTab({
       return false;
     };
     return () => { onEscapeRef.current = null; };
-  }, [active, narrow, drawerOpen, confirmDelete, switchEntry, switching, onEscapeRef]);
+  }, [active, narrow, drawerOpen, confirmDelete, switchEntry, switching, pickerOpen, onEscapeRef]);
 
   const sourceNames = useMemo(
     () => Object.fromEntries(sources.map(s => [s.source.sourceId, t(s.source.name)])),
@@ -219,11 +258,10 @@ export function DataLibraryTab({
   const entries = useMemo<LibEntry[]>(() => {
     const list: LibEntry[] = [];
     for (const ds of library?.datasets ?? []) {
-      const dsAny = ds as DatasetRow & { priceBasis?: string; sampleInstrumentId?: string };
       list.push({
         id: ds.id,
         venue: ds.dataset,
-        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, dsAny.priceBasis, {
+        kindLabel: datasetKindLabel(ds.kind, ds.timeframe, ds.priceBasis, {
           provider: ds.provider,
           key: ds.key,
           metricLabel: ds.metricLabel,
@@ -236,8 +274,8 @@ export function DataLibraryTab({
         last: (ds.last || "").slice(0, 10),
         gaps: ds.fillableGaps,
         source: ds.sources.map(id => sourceNames[id] ?? marketLabel(id)).join(", ") || "—",
-        priceBasis: dsAny.priceBasis || "last",
-        sampleInstrumentId: dsAny.sampleInstrumentId,
+        priceBasis: ds.priceBasis || "last",
+        sampleInstrumentId: ds.sampleInstrumentId ?? undefined,
         dataset: ds,
       });
     }
@@ -246,7 +284,7 @@ export function DataLibraryTab({
         id: `rec:${rec.id}`,
         venue: rec.venue,
         kindLabel: `${datasetKindLabel(rec.kind, null)} · ${rec.symbol}`,
-        instruments: 1,
+        instruments: rec.scope === "exchange" ? (rec.symbolsCount ?? 0) : 1,
         rows: rec.rows,
         bytes: rec.bytes ?? 0,
         first: (rec.createdAt || "").slice(0, 10),
@@ -254,7 +292,7 @@ export function DataLibraryTab({
         gaps: rec.gaps ?? 0,
         source: t("Live"),
         priceBasis: "last",
-        sampleInstrumentId: rec.instrumentId,
+        sampleInstrumentId: rec.instrumentId ?? undefined,
         recording: rec,
       });
     }
@@ -279,20 +317,96 @@ export function DataLibraryTab({
   const inplaceDetail = narrow && showSide;
   const activeTasks = useMemo(() => tasksOf(jobs).filter(task => task.state !== "done" && task.state !== "cancelled"), [jobs]);
 
-  const openInChart = (entry: LibEntry) => {
-    if (!entry.sampleInstrumentId) return;
-    const hasAltBasis = entry.dataset != null && entries.some(
-      other => other.dataset != null
-        && other.venue === entry.venue
-        && other.dataset.kind === entry.dataset!.kind
-        && other.dataset.timeframe === entry.dataset!.timeframe
-        && other.priceBasis !== "last",
+  const importInstruments = useMemo<SampleInstrumentRow[]>(
+    () => (chosen?.dataset?.importId ? (chosen.dataset.sampleInstruments ?? []) : []),
+    [chosen],
+  );
+  const pickerDatasetId = chosen?.dataset?.id ?? null;
+  const pickerTruncated = Boolean(chosen?.dataset?.sampleInstrumentsTruncated);
+  const isMultiSymbolImport = Boolean(chosen?.dataset?.importId)
+    && (importInstruments.length > 1 || pickerTruncated || (importInstruments.length === 0 && (chosen?.instruments ?? 0) > 1));
+  const needsRemotePickerSearch = pickerOpen && Boolean(pickerDatasetId) && isMultiSymbolImport
+    && (importInstruments.length === 0 || (pickerTruncated && pickerQuery.trim().length > 0));
+
+  useEffect(() => {
+    setPickerOpen(false);
+    setPickerQuery("");
+    setRemoteInstruments(null);
+    setPickerLoading(false);
+  }, [chosen?.id]);
+
+  useEffect(() => {
+    if (!pickerOpen) {
+      setPickerQuery("");
+      setRemoteInstruments(null);
+      setPickerLoading(false);
+    }
+  }, [pickerOpen]);
+
+  useEffect(() => {
+    if (!needsRemotePickerSearch || !pickerDatasetId) {
+      setRemoteInstruments(null);
+      setPickerLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const trimmed = pickerQuery.trim();
+    setPickerLoading(true);
+    const timer = setTimeout(() => {
+      panelCall<SeriesPage>(ctx, "library", { dataset: pickerDatasetId, query: trimmed, offset: 0 }, controller.signal)
+        .then(page => {
+          if (controller.signal.aborted) return;
+          const seen = new Set<string>();
+          const items: SampleInstrumentRow[] = [];
+          for (const row of libraryRows(page)) {
+            if ((row.capability ?? "ohlcv") !== "ohlcv") continue;
+            const key = `${row.instrumentId}:${row.timeframe ?? ""}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({
+              instrumentId: row.instrumentId,
+              symbol: row.symbol,
+              displaySymbol: row.symbol,
+              timeframe: row.timeframe,
+            });
+            if (items.length >= 200) break;
+          }
+          setRemoteInstruments(items);
+          setPickerLoading(false);
+        })
+        .catch(err => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setPickerLoading(false);
+          setProblem(errorText(err));
+        });
+    }, trimmed ? 120 : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [ctx, needsRemotePickerSearch, pickerDatasetId, pickerQuery]);
+
+  const visiblePickerInstruments = useMemo<SampleInstrumentRow[]>(() => {
+    if (needsRemotePickerSearch) return remoteInstruments ?? [];
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return importInstruments;
+    return importInstruments.filter(
+      item => item.symbol.toLowerCase().includes(q) || item.displaySymbol.toLowerCase().includes(q),
     );
-    const basisArg = entry.priceBasis !== "last" || hasAltBasis ? entry.priceBasis : undefined;
+  }, [needsRemotePickerSearch, remoteInstruments, importInstruments, pickerQuery]);
+
+  const hasMixedPickerTimeframes = useMemo(() => {
+    const tfs = new Set(visiblePickerInstruments.map(item => item.timeframe).filter(Boolean));
+    return tfs.size > 1;
+  }, [visiblePickerInstruments]);
+
+  const openInChart = (entry: LibEntry, picked?: Pick<SampleInstrumentRow, "instrumentId" | "timeframe"> | null) => {
+    const objectId = buildLibraryChartObjectId(entry, entries, picked);
+    if (!objectId) return;
     void ctx.platform.panels.openTarget({
       module: "chart",
       panelType: "main",
-      objectId: buildChartObjectId(entry.sampleInstrumentId, basisArg),
+      objectId,
     });
   };
 
@@ -479,9 +593,68 @@ export function DataLibraryTab({
             <span>{t("Stop recording")}</span>
           </TxButton>}
           {chosen.sampleInstrumentId && (!chosen.dataset?.importId || (chosen.dataset.capability ?? "ohlcv") === "ohlcv") && (
-            <TxButton size="sm" variant="quiet" onClick={() => openInChart(chosen)}>
-              <TxIcon name="line-chart" /><span>{t("Open in Chart")}</span>
-            </TxButton>
+            isMultiSymbolImport ? (
+              <TxPopover
+                open={pickerOpen}
+                onOpenChange={setPickerOpen}
+                align="end"
+                flush
+                label={t("Select an instrument")}
+                className="mkb-dp-sym-pop"
+                trigger={
+                  <TxButton size="sm" variant="quiet">
+                    <TxIcon name="line-chart" />
+                    <span>{t("Open in Chart")}</span>
+                    <TxIcon name="chevron-down" />
+                  </TxButton>
+                }
+              >
+                {(importInstruments.length > 8 || pickerTruncated || importInstruments.length === 0) && (
+                  <div className="mkb-dp-sym-search">
+                    <TxSearch
+                      value={pickerQuery}
+                      onValueChange={setPickerQuery}
+                      placeholder={t("Search symbols…")}
+                      autoFocus
+                    />
+                  </div>
+                )}
+                <div className="tx-popover-scroll mkb-dp-sym-list">
+                  {pickerLoading ? (
+                    <div className="mkb-dp-sym-empty">{t("Loading…")}</div>
+                  ) : visiblePickerInstruments.length === 0 ? (
+                    <div className="mkb-dp-sym-empty">{t("No matches")}</div>
+                  ) : (
+                    visiblePickerInstruments.map(item => (
+                      <TxButton
+                        key={`${item.instrumentId}:${item.timeframe ?? ""}`}
+                        size="sm"
+                        variant="quiet"
+                        className="mkb-dp-sym-item"
+                        onClick={() => {
+                          setPickerOpen(false);
+                          openInChart(chosen, item);
+                        }}
+                      >
+                        <span className="mkb-dp-sym-code">{item.displaySymbol || item.symbol}</span>
+                        {hasMixedPickerTimeframes && item.timeframe && (
+                          <span className="mkb-dp-sym-tf">{item.timeframe}</span>
+                        )}
+                      </TxButton>
+                    ))
+                  )}
+                  {pickerTruncated && !pickerQuery.trim() && !pickerLoading && (
+                    <div className="mkb-dp-sym-more">
+                      {t("and {count} more", { count: Math.max(0, chosen.instruments - visiblePickerInstruments.length) })}
+                    </div>
+                  )}
+                </div>
+              </TxPopover>
+            ) : (
+              <TxButton size="sm" variant="quiet" onClick={() => openInChart(chosen)}>
+                <TxIcon name="line-chart" /><span>{t("Open in Chart")}</span>
+              </TxButton>
+            )
           )}
         </div>
         <div className="mkb-f-body">

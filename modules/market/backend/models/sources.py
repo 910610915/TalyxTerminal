@@ -236,6 +236,11 @@ class SourceLiveParams(Model):
         "order_book",
         "funding_rate",
         "open_interest",
+        "liquidations",
+        "long_short_account_ratio",
+        "top_trader_account_ratio",
+        "top_trader_position_ratio",
+        "taker_volume",
         "derived_value",
         "observations",
     ]
@@ -311,6 +316,31 @@ class SourceLiveItem6(Model):
     type: Literal["status"]
     state: Literal["subscribed", "reconnecting", "degraded", "closed"]
     problem: Problem | None
+
+
+class SourceLiveItem7(Model):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    type: Literal["liquidation"]
+    time: Annotated[str, Field(pattern="^(0|[1-9][0-9]*)$")]
+    """
+    Unix epoch nanoseconds as a decimal string
+    """
+    price: Annotated[str, Field(pattern="^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$")]
+    """
+    Exact decimal, no exponent or binary floating point conversion
+    """
+    size: Annotated[str, Field(pattern="^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$")]
+    """
+    Exact decimal, no exponent or binary floating point conversion
+    """
+    notionalUsd: Annotated[str, Field(pattern="^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$")]
+    """
+    Exact decimal, no exponent or binary floating point conversion
+    """
+    side: Literal["long", "short"]
+    eventId: str | None = None
 
 
 class AsOf(Model):

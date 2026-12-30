@@ -20,6 +20,16 @@ export interface Mt5TerminalInfo {
   account?: string | null;
 }
 
+export interface Mt5BridgeStatus {
+  mode: "native" | "service";
+  installed: boolean;
+  running: boolean;
+  protocolVersion?: number | null;
+  expectedProtocolVersion: number;
+  needsUpdate: boolean;
+  servicePath?: string | null;
+}
+
 export interface Mt5CachedStatus {
   running?: boolean;
   path?: string | null;
@@ -35,6 +45,7 @@ export interface Mt5CachedStatus {
   timezoneLabel?: string | null;
   timezoneInferred?: boolean;
   needsTimezoneSelection?: boolean;
+  bridge?: Mt5BridgeStatus;
 }
 
 export interface SourceNetworkConfig {
@@ -53,6 +64,8 @@ export type LiveSourceRow = SourceRow & {
   hasCompetingOverlap?: boolean;
   category?: SourceCategoryId | null;
   held?: number;
+  plan?: string | null;
+  note?: string | null;
   coverage: LiveCoverageRow[];
   problem: (NonNullable<SourceRow["problem"]> & {
     remedy?: { label: string; action: string; input?: Record<string, unknown> };
@@ -63,11 +76,17 @@ export type LiveSourceRow = SourceRow & {
 
 export interface RecordingRow {
   id: string;
-  instrumentId: string;
+  scope?: "exchange" | "instrument";
+  instrumentId?: string | null;
   symbol: string;
   venue: string;
-  kind: "trades" | "order_book";
+  venueId?: string;
+  marketType?: string | null;
+  orientation?: "linear" | "inverse" | null;
+  kind: "trades" | "order_book" | "liquidations";
   active: boolean;
+  connected?: boolean;
+  symbolsCount?: number;
   rows: number;
   bytes?: number;
   gaps?: number;
@@ -132,7 +151,7 @@ export interface DepthConflict {
 }
 
 export interface RecordCapability {
-  id: "trades" | "order_book";
+  id: "trades" | "order_book" | "liquidations";
   label: string;
   sourceId: string;
   sourceName: string;
@@ -331,6 +350,7 @@ export function datasetKindLabel(
       case "order_book": base = t("Order-book snapshots"); break;
       case "funding_rate": base = t("Funding"); break;
       case "open_interest": base = t("Open interest"); break;
+      case "liquidations": base = t("Liquidations"); break;
       case "actions": base = t("Corporate actions"); break;
       case "factors": base = t("Adjustment factors"); break;
       case "financials": base = t.c("download", "Financials"); break;
@@ -465,6 +485,7 @@ export function groupsOfCapabilities(caps: MarketCapabilities): CapabilityGroup[
     if (
       item.id === "funding_rate"
       || item.id === "open_interest"
+      || item.id === "liquidations"
       || item.id.includes("ratio")
       || item.id === "taker_volume"
       || item.id === "option_metrics"
@@ -725,11 +746,31 @@ export function collectPaidSources(downloadKinds: ReadonlyArray<DownloadCapabili
   return names;
 }
 
-/** Build Chart open-target objectId including explicit `;basis=last|mark|index` suffix when provided. */
-export function buildChartObjectId(instrumentId: string, priceBasis?: string | null): string {
-  const basis = priceBasis?.trim();
-  const suffix = basis ? `;basis=${basis}` : "";
-  return `instrument:${instrumentId}${suffix}`;
+export interface ChartObjectIdOptions {
+  timeframe?: string | null;
+  priceBasis?: string | null;
+  importId?: string | null;
+  date?: string | null;
+}
+
+/** Build Chart open-target objectId: `instrument:<id>[/<timeframe>][@YYYY-MM-DD][;basis=last|mark|index][;import=<id>]`. */
+export function buildChartObjectId(
+  instrumentId: string,
+  basisOrOptions?: string | ChartObjectIdOptions | null,
+): string {
+  const opts: ChartObjectIdOptions = typeof basisOrOptions === "string"
+    ? { priceBasis: basisOrOptions }
+    : (basisOrOptions ?? {});
+  const tf = opts.timeframe?.trim();
+  const dt = opts.date?.trim();
+  const basis = opts.priceBasis?.trim();
+  const imp = opts.importId?.trim();
+  let out = `instrument:${instrumentId}`;
+  if (tf) out += `/${tf}`;
+  if (dt) out += `@${dt}`;
+  if (basis && (basis === "last" || basis === "mark" || basis === "index")) out += `;basis=${basis}`;
+  if (imp) out += `;import=${imp}`;
+  return out;
 }
 
 export function effectiveSourceRole(source: Pick<LiveSourceRow, "role" | "enabled" | "defaultRole">): SourceRole {

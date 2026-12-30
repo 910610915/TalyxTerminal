@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use crate::bar_data::BarMatrixData;
 use crate::engine::SimulationCore;
 use crate::ledger::QuoteVal;
-use crate::rules::{execution_price, round_to_tick, tick_size, TickRoundMode};
+use crate::rules::{can_fill_bar, execution_price, round_to_tick, tick_size, TickRoundMode};
 use crate::types::{OrderRequest, OrderSide, OrderType, PositionSide, WarningRs, DAY_NS};
 use crate::venue::{SimulatedVenue, VenueEvent};
 
@@ -103,6 +103,7 @@ impl SimulationCore {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn close_all_for_liquidation(
         &mut self,
         data: Option<&BarMatrixData>,
@@ -110,6 +111,7 @@ impl SimulationCore {
         liq_prices: &[(usize, f64)],
         phase: u8,
         quotes_override: Option<&[QuoteVal]>,
+        respect_price_limits: bool,
     ) -> Result<(), String> {
         let price_map: HashMap<usize, f64> = liq_prices.iter().copied().collect();
         let targets: Vec<(usize, u64, PositionSide, f64, f64)> = self
@@ -148,6 +150,32 @@ impl SimulationCore {
             };
             let qty = qty_signed.abs();
             let spec = self.ledger.specs[s].clone();
+            if respect_price_limits {
+                if let Some(d) = data {
+                    if bar >= 0 && (bar as usize) < d.n_bars {
+                        let b = bar as usize;
+                        if can_fill_bar(
+                            &spec,
+                            side,
+                            false,
+                            d.is_valid(b, s),
+                            d.raw_open_at(b, s),
+                            d.raw_high_at(b, s),
+                            d.raw_low_at(b, s),
+                            d.raw_close_at(b, s),
+                            d.raw_volume_at(b, s),
+                            liq_px,
+                            d.lower_limit_at(b, s),
+                            d.upper_limit_at(b, s),
+                            phase,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
             let oid = self.venue.alloc_order_id();
             let mut req = OrderRequest::new(s, side, OrderType::Market, qty);
             req.position_side = pside;
@@ -234,9 +262,18 @@ impl SimulationCore {
         execution: &[QuoteVal],
     ) -> Result<(), String> {
         if !liq_prices.is_empty() {
-            self.close_all_for_liquidation(data, bar, liq_prices, phase, Some(execution))?;
+            self.close_all_for_liquidation(data, bar, liq_prices, phase, Some(execution), true)?;
             for &(s, _) in liq_prices {
-                self.pending_liquidation_syms.remove(&s);
+                let has_any = self
+                    .ledger
+                    .positions
+                    .iter()
+                    .any(|p| p.symbol_idx == s && p.qty != 0.0);
+                if has_any {
+                    self.pending_liquidation_syms.insert(s);
+                } else {
+                    self.pending_liquidation_syms.remove(&s);
+                }
             }
         }
         for &s in deferred_syms {
@@ -263,8 +300,8 @@ impl SimulationCore {
                 self.trigger_bankruptcy(data, bar, self.ledger.cash, phase)?;
             }
         } else {
-            let eq_now = self.ledger.equity_at(&self.event_quotes, &self.fx_cache);
-            if eq_now <= 0.0 && !self.ledger.has_positions {
+            let eq_now = self.ledger.equity_at(execution, &self.fx_cache);
+            if eq_now <= 0.0 {
                 self.trigger_bankruptcy(data, bar, eq_now, phase)?;
             }
         }
@@ -336,9 +373,10 @@ impl SimulationCore {
             } else {
                 None
             };
-            self.close_all_for_liquidation(data, bar, &liq_prices, phase, q_snap.as_deref())?;
+            self.close_all_for_liquidation(data, bar, &liq_prices, phase, q_snap.as_deref(), false)?;
             raw_equity = raw_equity.min(self.ledger.cash);
         }
+        self.pending_liquidation_syms.clear();
         self.ledger.bankrupt = true;
         self.ledger.bankrupt_bar = Some(bar);
         self.ledger.bankruptcy_deficit = raw_equity.min(0.0);

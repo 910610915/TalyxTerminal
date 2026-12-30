@@ -137,12 +137,21 @@ async def _load_run_inputs(
 ) -> tuple[Any, Any, dict[str, Any], dict[str, Any]]:
     """Load contiguous ``MarketData``, ``EngineConfig``, freeze info, and effective run settings."""
     signals_frames = await _load_signal_frames(freeze_id, settings, bindings, services, temp_signal, allowed_temp_roots)
-    has_store = services.freeze_store is not None and bool(freeze_id)
-    ca_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "corporate_actions") if has_store else None
-    funding_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "funding") if has_store else None
-    limits_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "limits") if has_store else None
-    freeze_row = await asyncio.to_thread(services.freeze_store.get, freeze_id) if has_store else None
+    store = services.freeze_store
+    if store is not None and bool(freeze_id):
+        ca_extra = await asyncio.to_thread(store.read_extra, freeze_id, "corporate_actions")
+        funding_extra = await asyncio.to_thread(store.read_extra, freeze_id, "funding")
+        limits_extra = await asyncio.to_thread(store.read_extra, freeze_id, "limits")
+        freeze_row = await asyncio.to_thread(store.get, freeze_id)
+    else:
+        ca_extra = funding_extra = limits_extra = freeze_row = None
     freeze_instruments = ((freeze_row or {}).get("meta") or {}).get("instruments") or []
+    if store is not None and bool(freeze_id) and isinstance(freeze_row, dict):
+        strategy_inputs.require_corporate_actions_for_freeze(
+            freeze_row.get("meta"),
+            ca_extra=ca_extra,
+            freeze_id=str(freeze_id),
+        )
     terms_by_id = await strategy_specs.hydrate_terms_by_id(
         getattr(services, "ctx", None),
         freeze_instruments,
@@ -153,14 +162,15 @@ async def _load_run_inputs(
     run_cfg = dict(settings.get("run") or {})
     md, cfg, info = await asyncio.to_thread(
         strategy_inputs.load_market_data_from_freeze,
-        services.freeze_store, freeze_id, run_cfg,
+        store, freeze_id, run_cfg,
         terms_by_id=terms_by_id,
         corporate_actions_payload=_extract_extra_by_instrument(ca_extra),
         funding_payload=_extract_extra_by_instrument(funding_extra),
         signals_frames=signals_frames or None,
         adjustment=settings["data"].get("adjustment", "split_dividend"),
+        data_extras=(settings.get("data") or {}).get("extras"),
     )
-    industry = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "industry")
+    industry = await asyncio.to_thread(store.read_extra, freeze_id, "industry") if store is not None else None
     if industry and industry.get("byInstrument"):
         from ..native.signal_engine.panel import parse_industry_extra
 
@@ -170,7 +180,7 @@ async def _load_run_inputs(
         )
         if sectors is not None:
             md.industry = sectors.to_numpy()
-    if (info.get("requested") or {}).get("byCode"):
+    if (info.get("requested") or {}).get("byCode") and md.known_times_ns is not None:
         from .code_universe import membership
 
         md.membership = membership(services.root, md.known_times_ns // 1_000_000, [spec.instrument_id for spec in md.specs])
@@ -192,12 +202,51 @@ def _to_ns_array(col: pa.ChunkedArray | pa.Array) -> np.ndarray:
     return arr
 
 
+def _read_magnifier_basis_map(
+    freeze_store: Any,
+    freeze_id: str,
+    stream_kind: str,
+    specs: list[Any],
+) -> list[dict[int, tuple[float, float, float, float]]]:
+    """Read real sub-timeframe mark/index OHLC stream keyed by ``open_time_ns`` per symbol."""
+    parts, _ = freeze_store.read_stream_files(freeze_id, stream_kind)
+    iid_to_idx = {sp.instrument_id: idx for idx, sp in enumerate(specs)}
+    per_sym: list[dict[int, tuple[float, float, float, float]]] = [{} for _ in range(len(specs))]
+    if not parts:
+        return per_sym
+    for part in parts:
+        tbl = pq.read_table(part["path"])
+        if tbl.num_rows == 0:
+            continue
+        names = set(tbl.column_names)
+        opens_ns = _to_ns_array(tbl.column("time"))
+        o = tbl.column("open").to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        h = tbl.column("high").to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        lo = tbl.column("low").to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        c = tbl.column("close").to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+        if "instrumentId" in names:
+            iids = tbl.column("instrumentId").to_pylist()
+            for i in range(len(opens_ns)):
+                s_idx = iid_to_idx.get(str(iids[i] or ""))
+                if s_idx is not None:
+                    per_sym[s_idx][int(opens_ns[i])] = (float(o[i]), float(h[i]), float(lo[i]), float(c[i]))
+        else:
+            s_idx = iid_to_idx.get(str(part.get("instrumentId") or ""))
+            if s_idx is not None:
+                dest = per_sym[s_idx]
+                for i in range(len(opens_ns)):
+                    dest[int(opens_ns[i])] = (float(o[i]), float(h[i]), float(lo[i]), float(c[i]))
+    return per_sym
+
+
 def _load_magnifier_bars_from_freeze(
     freeze_store: Any,
     freeze_id: str,
     specs: list[Any],
-) -> list[list[tuple[int, int, float, float, float, float, float]]] | None:
-    """Load frozen v3 ``streams['magnifier']`` lower-TF OHLCV bars as per-symbol sorted tuples for Rust."""
+    *,
+    eff_run: dict[str, Any] | None = None,
+) -> list[list[tuple[Any, ...]]] | None:
+    """Load frozen v3 ``streams['magnifier']`` lower-TF OHLCV bars (plus real perp mark/index streams)."""
     parts, _ = freeze_store.read_stream_files(freeze_id, "magnifier")
     if not parts:
         return None
@@ -235,7 +284,59 @@ def _load_magnifier_bars_from_freeze(
                 )
     for rows in per_sym:
         rows.sort(key=lambda item: item[0])
-    return per_sym if any(per_sym) else None
+    if not any(per_sym):
+        return None
+
+    ex_cfg = (eff_run or {}).get("exchange") or {}
+    stop_trigger = str(ex_cfg.get("stopTrigger") or "last")
+    liq_enabled = bool(ex_cfg.get("liquidation", True))
+    perp_indices = [i for i, sp in enumerate(specs) if getattr(sp, "market", "") == "CRYPTO_PERP"]
+    if not perp_indices:
+        return per_sym  # type: ignore[return-value]
+    need_mark = stop_trigger == "mark" or liq_enabled
+    need_index = stop_trigger == "index"
+
+    mark_maps = _read_magnifier_basis_map(freeze_store, freeze_id, "magnifier_mark", specs)
+    index_maps = _read_magnifier_basis_map(freeze_store, freeze_id, "magnifier_index", specs)
+    if not need_mark and not need_index and not any(mark_maps) and not any(index_maps):
+        return per_sym  # type: ignore[return-value]
+
+    nan4 = (float("nan"), float("nan"), float("nan"), float("nan"))
+    enriched: list[list[tuple[Any, ...]]] = [[] for _ in range(len(specs))]
+    for s_idx, rows in enumerate(per_sym):
+        is_perp = s_idx in perp_indices
+        m_map = mark_maps[s_idx]
+        i_map = index_maps[s_idx]
+        for row in rows:
+            t_open = row[0]
+            m_vals = m_map.get(t_open) if is_perp else nan4
+            if is_perp and need_mark:
+                if m_vals is None or not all(np.isfinite(x) and x > 0.0 for x in m_vals):
+                    raise ContractError(
+                        "unavailable",
+                        t(
+                            "Magnifier mode requires real sub-timeframe {basis} bars for perpetual contract {symbol}, "
+                            "which are missing in this frozen dataset. Switch stopTrigger to 'last' or use intrabar='tick'.",
+                            basis="mark",
+                            symbol=specs[s_idx].symbol,
+                        ),
+                        details={"code": "magnifier_basis_unavailable", "basis": "mark", "symbol": specs[s_idx].symbol},
+                    )
+            i_vals = i_map.get(t_open) if is_perp else nan4
+            if is_perp and need_index:
+                if i_vals is None or not all(np.isfinite(x) and x > 0.0 for x in i_vals):
+                    raise ContractError(
+                        "unavailable",
+                        t(
+                            "Magnifier mode requires real sub-timeframe {basis} bars for perpetual contract {symbol}, "
+                            "which are missing in this frozen dataset. Switch stopTrigger to 'last' or use intrabar='tick'.",
+                            basis="index",
+                            symbol=specs[s_idx].symbol,
+                        ),
+                        details={"code": "magnifier_basis_unavailable", "basis": "index", "symbol": specs[s_idx].symbol},
+                    )
+            enriched[s_idx].append((*row, *(m_vals or nan4), *(i_vals or nan4)))
+    return enriched
 
 
 def _resolve_bar_intrabar_inputs(
@@ -248,7 +349,7 @@ def _resolve_bar_intrabar_inputs(
     """Load optional ``magnifier_bars`` or ``tick_parquet_files`` via canonical ``ExecutionMode``."""
     mode = cfg.execution_mode
     if mode.uses_magnifier:
-        mag_bars = _load_magnifier_bars_from_freeze(freeze_store, freeze_id, specs)
+        mag_bars = _load_magnifier_bars_from_freeze(freeze_store, freeze_id, specs, eff_run=eff_run)
         return mag_bars, None, False
     if mode.uses_intrabar_tick:
         tick_kind = mode.tick_kind or str(eff_run.get("tickKind") or "quotes")
@@ -509,7 +610,14 @@ async def _compute_tick_run(
     settings, mode = run_record["settings"], run_record["runKind"]
     run_cfg = dict(settings.get("run") or {})
     limits_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "limits")
+    ca_extra = await asyncio.to_thread(services.freeze_store.read_extra, freeze_id, "corporate_actions")
     freeze_row = await asyncio.to_thread(services.freeze_store.get, freeze_id)
+    if isinstance(freeze_row, dict):
+        strategy_inputs.require_corporate_actions_for_freeze(
+            freeze_row.get("meta"),
+            ca_extra=ca_extra,
+            freeze_id=str(freeze_id),
+        )
     freeze_instruments = ((freeze_row or {}).get("meta") or {}).get("instruments") or []
     terms_by_id = await strategy_specs.hydrate_terms_by_id(
         getattr(services, "ctx", None),
@@ -710,13 +818,36 @@ async def compute_strategy_run(run_record: dict[str, Any], args: dict[str, Any],
         )
         rf_val, rf_info = await strategy_inputs.resolve_risk_free_for_run(services.freeze_store, eff_run["riskFree"], md, cfg.annualization, freeze_id)
         cfg = dataclasses.replace(cfg, risk_free_per_day=rf_val)
-        bench_prices, bench_label, bench_mode = await strategy_inputs.resolve_benchmark_for_run(services.freeze_store, eff_run["benchmark"], md, freeze_id)
+        bench_prices, bench_label, bench_mode = await strategy_inputs.resolve_benchmark_for_run(
+            services.freeze_store, eff_run["benchmark"], md, freeze_id, account_currency=eff_run.get("currency")
+        )
         mag_bars, intrabar_ticks, intrabar_is_trade = await asyncio.to_thread(
             _resolve_bar_intrabar_inputs, services.freeze_store, freeze_id, cfg, eff_run, md.specs
         )
         sym_meta = _build_sym_meta(md.specs)
         tested_span = {"start": info.get("start") or (freeze_meta.get("coverage") or {}).get("start"), "end": info.get("end") or run_record["resolvedUntil"], "bars": md.n_bars}
-        extra_warnings = [{"code": "source_depth_conflict", "severity": "info", "message": str(args["depthConflictNote"])}] if args.get("depthConflictNote") else []
+        extra_warnings: list[dict[str, Any]] = []
+        if args.get("depthConflictNote"):
+            extra_warnings.append({"code": "source_depth_conflict", "severity": "info", "message": str(args["depthConflictNote"])})
+        seen_warn_codes = {str(w.get("code") or "") for w in extra_warnings}
+        for fw in (info.get("warnings") or ()):
+            if isinstance(fw, dict) and fw.get("message"):
+                w_code = str(fw.get("code") or fw.get("kind") or "")
+                if w_code and w_code in seen_warn_codes:
+                    continue
+                if w_code:
+                    seen_warn_codes.add(w_code)
+                extra_warnings.append({
+                    "code": w_code or "freeze_warning",
+                    "severity": str(fw.get("severity") or "warning"),
+                    **{k: v for k, v in fw.items() if k not in ("code", "severity")},
+                })
+        if args.get("liquidationsWarning") and "liquidations_partial_coverage" not in seen_warn_codes:
+            extra_warnings.append({
+                "code": "liquidations_partial_coverage",
+                "severity": "warning",
+                "message": str(args["liquidationsWarning"]),
+            })
 
         spec_footnotes = info.get("specFootnotes") or []
         if mode in ("single", "notebook_backtest"):
@@ -802,6 +933,14 @@ async def _replay_bar_strategy_on_ticks(
 ) -> tuple[Any, int]:
     verify_run_cfg = {**dict(settings.get("run") or {}), "intrabar": "tick", "tickKind": tick_kind}
     verify_run_cfg.pop("magnifierTimeframe", None)
+    from .market_precheck import reject_tick_liquidations
+
+    eff_data_cfg = dict(settings.get("data") or {})
+    freeze_row = services.freeze_store.get(freeze_id) if hasattr(services.freeze_store, "get") else None
+    freeze_extras = ((freeze_row or {}).get("meta") or {}).get("extras") or {}
+    if "liquidations" in freeze_extras and "liquidations" not in (eff_data_cfg.get("extras") or ()):
+        eff_data_cfg["extras"] = [*(eff_data_cfg.get("extras") or ()), "liquidations"]
+    reject_tick_liquidations(eff_data_cfg, verify_run_cfg)
     with services.freeze_store.lease(freeze_id):
         md, bar_cfg, info, eff_run = await _load_run_inputs(
             freeze_id=freeze_id,
@@ -812,6 +951,8 @@ async def _replay_bar_strategy_on_ticks(
             allowed_temp_roots=[services.root] if hasattr(services, "root") else None,
             hydrated_terms=args.get("hydratedTermsById"),
         )
+        if "liquidations" in (info.get("extras") or {}):
+            reject_tick_liquidations({**eff_data_cfg, "extras": ["liquidations"]}, verify_run_cfg)
         md = _slice_verify_bar_window(md, info, args, tick_kind)
         rf_val, _ = await strategy_inputs.resolve_risk_free_for_run(
             services.freeze_store, eff_run["riskFree"], md, bar_cfg.annualization, freeze_id
@@ -886,6 +1027,13 @@ async def _replay_tick_strategy_on_ticks(
         if isinstance(item, dict):
             base_limits[str(iid)] = strategy_specs._merge_hydrated_item(base_limits.get(str(iid)), item)
     verify_row = await asyncio.to_thread(services.freeze_store.get, verify_freeze_id)
+    verify_ca_extra = await asyncio.to_thread(services.freeze_store.read_extra, verify_freeze_id, "corporate_actions")
+    if isinstance(verify_row, dict):
+        strategy_inputs.require_corporate_actions_for_freeze(
+            verify_row.get("meta"),
+            ca_extra=verify_ca_extra,
+            freeze_id=str(verify_freeze_id),
+        )
     verify_instruments = ((verify_row or {}).get("meta") or {}).get("instruments") or []
     terms_by_id = await strategy_specs.hydrate_terms_by_id(
         getattr(services, "ctx", None),
@@ -963,7 +1111,8 @@ def _build_verify_on_ticks_payload(
         if isinstance(verify_metrics.get(k), (int, float)) and isinstance(baseline_metrics.get(k), (int, float))
     }
     verify_meta = (services.freeze_store.get(verify_freeze_id) or {}).get("meta") or {}
-    verify_cov = verify_meta.get("coverage") if isinstance(verify_meta.get("coverage"), dict) else {}
+    raw_verify_cov = verify_meta.get("coverage")
+    verify_cov: dict[str, Any] = raw_verify_cov if isinstance(raw_verify_cov, dict) else {}
     raw_start = args.get("start") or verify_cov.get("start") or orig_meta.get("start")
     raw_end = args.get("end") or verify_cov.get("end") or orig_meta.get("end") or run.get("resolvedUntil")
     payload = {
@@ -1034,7 +1183,9 @@ async def _analyze_expand_cell(args, run, services, settings, md, cfg, eff_run, 
     if cell_info["state"] != "completed":
         raise ContractError("conflict", t("This cell has no completed result and restorable parameters."))
     cell_params = dict(cell_info.get("params") or {})
-    bench_prices, bench_label, bench_mode = await strategy_inputs.resolve_benchmark_for_run(services.freeze_store, eff_run["benchmark"], md, freeze_id)
+    bench_prices, bench_label, bench_mode = await strategy_inputs.resolve_benchmark_for_run(
+        services.freeze_store, eff_run["benchmark"], md, freeze_id, account_currency=eff_run.get("currency")
+    )
 
     def _build_cell_report() -> dict[str, Any]:
         cell_dir = services.run_store.cell_dir(run["id"], cell_idx)

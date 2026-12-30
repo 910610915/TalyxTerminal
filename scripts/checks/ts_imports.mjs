@@ -44,7 +44,7 @@ export function collect(root) {
   const configPath = resolve(root, "web/tsconfig.json");
   const config = existsSync(configPath) ? ts.readConfigFile(configPath, ts.sys.readFile).config : {};
   const options = ts.convertCompilerOptionsFromJson(config.compilerOptions ?? {}, resolve(root, "web")).options;
-  const files = ["web/src", "sdk/ui", "modules", "platform", "vocabulary", "app", "examples"]
+  const files = ["desktop/src", "web/src", "sdk/ui", "modules", "platform", "vocabulary", "app", "examples"]
     .flatMap(dir => sourceFiles(resolve(root, dir)));
   const imports = [];
   const dynamic = [];

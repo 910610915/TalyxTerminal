@@ -13,23 +13,25 @@ import { useContainerWidth } from "./polling";
 import { nextSort, type Sort } from "./QuoteTable";
 import { ScreenerEditor, type MenuSectionItem } from "./ScreenerEditor";
 import {
-  abortableSleep, baseScopes, buildScreenRequestPayload, buildWriteScreenOperation,
-  canonicalScreenSymbol, COND_FIELDS, COND_GROUPS, CRYPTO_SOURCE_IDS, DEFAULT_SCRIPT,
-  isAbortError, isFormulaCompatibleWithMarket, isPresetScreenId, isSavedScreenId,
-  isSortKeyValidForMarket, marketKindOf, parseCondScalar, planScreenSaveAction,
+  abortableSleep, allowedCondFieldsForMarkets, baseScopes, buildScreenRequestPayload, buildWriteScreenOperation,
+  canonicalScreenSymbol, COND_GROUPS, CRYPTO_SOURCE_IDS, DEFAULT_SCRIPT,
+  inferMarketKindsFromInstruments, isAbortError, isPresetScreenId, isSavedScreenId,
+  marketKindsOf, parseCondScalar, planScreenSaveAction, pruneScreenStateForMarkets,
   resolveSortForDefinition, scopeKeyOf, serializeConditions, shouldApplyCatalogDefinition, suggestCopyScreenName,
   toBoardInst,
-  type CondRow, type MissingHistory, type PresetDef, type SavedScreenSummary,
+  type CondRow, type MarketKind, type MissingHistory, type PresetDef, type SavedScreenSummary,
   type ScopeOption, type ScreenOutput, type ScreenRowObj,
 } from "./screenerModel";
 import { ScreenerResults } from "./ScreenerResults";
 import { isEnabledSourceBroken } from "./sourceHealth";
 
-export function Screener({ list, mode: initialMode, keys, selectedId }: {
+export function Screener({ list, mode: initialMode, keys, selectedId, refreshSeq = 0, onDirtyChange }: {
   list: ScreenList;
   mode: ScreenMode;
   keys: Keys;
   selectedId?: string | null;
+  refreshSeq?: number;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const ctx = useContext(ModuleContextProvider)!;
   const [presets, setPresets] = useState<PresetDef[]>([]);
@@ -45,18 +47,26 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     return "preset:cn_gainers";
   });
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
-  const [title, setTitle] = useState<string>(() => (initialMode === "script" && !selectedId ? t("New screen script") : t("A-shares gainers")));
+  const awaitingInitialDef = Boolean(selectedId && selectedId !== "preset:cn_gainers");
+  const [title, setTitle] = useState<string>(() => (
+    awaitingInitialDef
+      ? ""
+      : initialMode === "script" && !selectedId
+        ? t("New screen script")
+        : t("A-shares gainers")
+  ));
   const [mode, setMode] = useState<ScreenMode>(initialMode);
-  const [marketScope, setMarketScope] = useState<string>("CN");
+  const [marketScope, setMarketScope] = useState<string>(() => (awaitingInitialDef ? "" : "CN"));
   const [scopeObj, setScopeObj] = useState<Record<string, unknown>>({ kind: "market", market: "CN" });
   const [conditions, setConditions] = useState<CondRow[]>([{ field: "pct", op: ">", rhs: 0 }]);
   const [formula, setFormula] = useState<string>("pct > 0");
   const [script, setScript] = useState<string>(DEFAULT_SCRIPT);
   const [scriptPath, setScriptPath] = useState<string | null>(null);
   const [groupBy, setGroupBy] = useState<string | null>(null);
+  const [columns, setColumns] = useState<string[] | null>(null);
   const [result, setResult] = useState<ScreenOutput | null>(null);
   const [running, setRunning] = useState(false);
-  const [pendingRun, setPendingRun] = useState(initialMode !== "script");
+  const [pendingRun, setPendingRun] = useState(!awaitingInitialDef && initialMode !== "script");
   const [hasRun, setHasRun] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
@@ -85,34 +95,125 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
   const loadDefReqId = useRef(0);
   const appliedDefIdRef = useRef<string | null>(null);
   const dirtyRef = useRef(false);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+  const setDirty = useCallback((next: boolean) => {
+    if (dirtyRef.current !== next) {
+      dirtyRef.current = next;
+      onDirtyChangeRef.current?.(next);
+    } else {
+      dirtyRef.current = next;
+    }
+  }, []);
   const autoFilledSig = useRef<string | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const sortRef = useRef<Sort | null>(sort);
   sortRef.current = sort;
+  const pendingWatchlistCleanupRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      onDirtyChangeRef.current?.(false);
       runAbortRef.current?.abort();
       fillAbortRef.current?.abort();
       if (savedTimerRef.current != null) window.clearTimeout(savedTimerRef.current);
     };
   }, []);
 
-  // React to external selectedId changes (e.g. from ListBlock or openTarget)
+  const lastSelectedIdRef = useRef<string | null | undefined>(selectedId);
+  const lastRefreshSeqRef = useRef<number>(refreshSeq);
+  const [reloadToken, setReloadToken] = useState(0);
+
+  // React ONLY to external selectedId / refreshSeq prop changes (never overwrite local user edits like scope -> "custom").
+  // Batching activeId + reloadToken prevents the definition-loader effect from firing with a stale activeId closure on the same commit.
   useEffect(() => {
-    if (selectedId && selectedId !== activeId) {
-      dirtyRef.current = false;
+    const seqChanged = refreshSeq !== lastRefreshSeqRef.current;
+    const idChanged = selectedId !== lastSelectedIdRef.current;
+    if (!idChanged && !seqChanged) return;
+    lastSelectedIdRef.current = selectedId;
+    lastRefreshSeqRef.current = refreshSeq;
+    if (selectedId) {
+      setDirty(false);
       appliedDefIdRef.current = null;
       setActiveId(selectedId);
+      setReloadToken(n => n + 1);
     }
-  }, [selectedId, activeId]);
+  }, [selectedId, refreshSeq, setDirty]);
 
-  const activeMarketKind = useMemo(() => marketKindOf(marketScope, scopeObj), [marketScope, scopeObj]);
+  const [watchlistMarketsById, setWatchlistMarketsById] = useState<Record<string, MarketKind[]>>({});
+
+  // Resolve member markets for a watchlist scope so field/formula filtering matches actual watchlist instruments.
+  const activeWatchlistId = scopeObj.kind === "watchlist" && typeof scopeObj.watchlistId === "string"
+    ? scopeObj.watchlistId
+    : marketScope.startsWith("watchlist:")
+      ? marketScope.slice("watchlist:".length)
+      : null;
+
+  useEffect(() => {
+    if (!activeWatchlistId || activeWatchlistId in watchlistMarketsById) return;
+    let cancelled = false;
+    void createClient(ctx).read_watchlist({
+      view: "one",
+      watchlistId: activeWatchlistId,
+      includeQuotes: false,
+      limit: 500,
+    }).then(res => {
+      if (cancelled || res.view !== "one") return;
+      const inferred = inferMarketKindsFromInstruments(res.members.map(m => m.instrument));
+      setWatchlistMarketsById(prev => ({ ...prev, [activeWatchlistId]: inferred }));
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [ctx, activeWatchlistId, watchlistMarketsById]);
+
+  // Complete deferred scope cleanup once an uncached watchlist's member markets finish resolving.
+  useEffect(() => {
+    const pendingId = pendingWatchlistCleanupRef.current;
+    if (!pendingId || pendingId !== activeWatchlistId || !(pendingId in watchlistMarketsById)) return;
+    pendingWatchlistCleanupRef.current = null;
+    const resolvedKinds = watchlistMarketsById[pendingId] ?? [];
+    setConditions(prev => pruneScreenStateForMarkets({
+      conditions: prev, formula: "pct > 0", sort: null, kinds: resolvedKinds,
+    }).conditions);
+    setFormula(prev => pruneScreenStateForMarkets({
+      conditions: [], formula: prev, sort: null, kinds: resolvedKinds,
+    }).formula);
+    const nextSortVal = pruneScreenStateForMarkets({
+      conditions: [], formula: "pct > 0", sort: sortRef.current, kinds: resolvedKinds,
+    }).sort;
+    if (nextSortVal !== sortRef.current) {
+      sortRef.current = nextSortVal;
+      setSort(nextSortVal);
+    }
+  }, [activeWatchlistId, watchlistMarketsById]);
+
+  const resultInferredMarkets = useMemo(() => {
+    if (!result || !result.rows.length) return [] as MarketKind[];
+    const colNames = result.columns.map(c => c.name);
+    const vIdx = colNames.indexOf("venueId");
+    const sIdx = colNames.indexOf("symbol");
+    const mtIdx = colNames.indexOf("marketType");
+    const acIdx = colNames.indexOf("assetClass");
+    const sample = result.rows.slice(0, 200).map(raw => ({
+      venueId: vIdx >= 0 ? raw[vIdx] : undefined,
+      symbol: sIdx >= 0 ? raw[sIdx] : undefined,
+      marketType: mtIdx >= 0 ? raw[mtIdx] : undefined,
+      assetClass: acIdx >= 0 ? raw[acIdx] : undefined,
+    }));
+    return inferMarketKindsFromInstruments(sample);
+  }, [result]);
+
+  const activeMarketKinds = useMemo(() => {
+    const wlMarkets = activeWatchlistId ? watchlistMarketsById[activeWatchlistId] : undefined;
+    const direct = marketKindsOf(marketScope, scopeObj, wlMarkets);
+    if (direct.length > 0) return direct;
+    return resultInferredMarkets;
+  }, [marketScope, scopeObj, activeWatchlistId, watchlistMarketsById, resultInferredMarkets]);
+
   const allowedCondFields = useMemo(
-    () => COND_FIELDS.filter(f => f.markets.includes(activeMarketKind)),
-    [activeMarketKind],
+    () => allowedCondFieldsForMarkets(activeMarketKinds),
+    [activeMarketKinds],
   );
   const groupedCondFields = useMemo(
     () => COND_GROUPS.map(g => ({ ...g, fields: allowedCondFields.filter(f => f.group === g.key) })).filter(g => g.fields.length > 0),
@@ -165,10 +266,11 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
           if (m.id.startsWith("crypto:") && m.venue && !seen.has(m.id)) {
             seen.add(m.id);
             const isPerp = m.marketType === "swap" || m.marketType === "perpetual" || m.id.endsWith(":swap");
+            const isFuture = m.marketType === "future" || m.id.endsWith(":future");
             base.push({
               value: m.id,
               label: m.name,
-              group: isPerp ? "perp" : "spot",
+              group: isPerp ? "perp" : isFuture ? "future" : "spot",
               scope: { kind: "market", market: "crypto", venue: m.venue, ...(m.marketType ? { marketType: m.marketType } : {}) },
             });
           }
@@ -180,7 +282,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     }
   }, [ctx]);
 
-  useEffect(() => { void loadCatalog(); }, [loadCatalog]);
+  useEffect(() => { void loadCatalog(); }, [loadCatalog, reloadToken]);
 
   const cancelRunning = useCallback((showNotice = false) => {
     runAbortRef.current?.abort();
@@ -195,7 +297,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     id: string; name: string; revision?: number | null; mode: ScreenMode; scope: Record<string, unknown>;
     conditions?: CondRow[] | null;
     formula?: string | null; script?: string | null; scriptPath?: string | null; groupBy?: string | null;
-    sortBy?: string | null; sortDir?: "asc" | "desc" | null;
+    sortBy?: string | null; sortDir?: "asc" | "desc" | null; columns?: string[] | null;
   }) => {
     runAbortRef.current?.abort();
     runAbortRef.current = null;
@@ -203,7 +305,8 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     fillAbortRef.current = null;
     runReqId.current += 1;
     appliedDefIdRef.current = def.id;
-    dirtyRef.current = false;
+    setDirty(false);
+    pendingWatchlistCleanupRef.current = null;
 
     const nextMode: ScreenMode = def.mode === "script" ? "script" : def.mode === "conditions" ? "conditions" : "formula";
     setActiveId(def.id);
@@ -218,6 +321,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     if (def.script != null) setScript(def.script);
     setScriptPath(def.scriptPath ?? null);
     setGroupBy(def.groupBy ?? null);
+    setColumns(def.columns && def.columns.length > 0 ? [...def.columns] : null);
     const nextSortVal = resolveSortForDefinition(def, sortRef.current);
     if (nextSortVal !== sortRef.current) {
       sortRef.current = nextSortVal;
@@ -232,21 +336,30 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     setNotice(null);
     setMigrationNotice(null);
     setOpenRow(null);
-  }, []);
+  }, [setDirty]);
 
-  // Load definition ONLY when switching to an unapplied ID — never overwrite unsaved edits on catalog refresh.
+  // Load preset definition ONLY when switching to an unapplied preset ID.
   useEffect(() => {
+    if (!isPresetScreenId(activeId)) return;
     if (!shouldApplyCatalogDefinition({ activeId, appliedId: appliedDefIdRef.current, dirty: dirtyRef.current })) {
       return;
     }
-    if (isPresetScreenId(activeId)) {
-      const p = presets.find(x => x.id === activeId);
-      if (p) applyDefinition(p);
-    } else if (isSavedScreenId(activeId)) {
-      const defSeq = ++loadDefReqId.current;
-      void createClient(ctx).read_screen({ view: "one", screenId: activeId }).then(res => {
-        if (!mountedRef.current || loadDefReqId.current !== defSeq) return;
-        if (dirtyRef.current) return;
+    const p = presets.find(x => x.id === activeId);
+    if (p) applyDefinition(p);
+  }, [activeId, presets, applyDefinition]);
+
+  // Load saved screen definition ONLY when switching to an unapplied saved screen ID (independent of presets updates
+  // so loadCatalog's setPresets never cancels an in-flight read_screen).
+  useEffect(() => {
+    if (!isSavedScreenId(activeId)) return;
+    if (!shouldApplyCatalogDefinition({ activeId, appliedId: appliedDefIdRef.current, dirty: dirtyRef.current })) {
+      return;
+    }
+    const defSeq = ++loadDefReqId.current;
+    void (async () => {
+      try {
+        const res = await createClient(ctx).read_screen({ view: "one", screenId: activeId });
+        if (!mountedRef.current || loadDefReqId.current !== defSeq || dirtyRef.current) return;
         if (res.view === "one") {
           const sc = res.screen;
           applyDefinition({
@@ -259,18 +372,22 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
             formula: sc.formula,
             script: sc.script,
             scriptPath: sc.scriptPath,
+            groupBy: sc.groupBy ?? null,
+            sortBy: sc.sortBy ?? null,
+            sortDir: sc.sortDir ?? null,
+            columns: sc.columns ?? null,
           });
           if (sc.migrationNote) {
             setMigrationNotice(sc.migrationNote);
           }
         }
-      }).catch(err => {
+      } catch (err) {
         if (mountedRef.current && loadDefReqId.current === defSeq) {
           setProblem(errorText(err));
         }
-      });
-    }
-  }, [ctx, activeId, presets, applyDefinition]);
+      }
+    })();
+  }, [ctx, activeId, reloadToken, applyDefinition]);
 
   const runScreen = useCallback(async (fillMode: "none" | "check" = "check", sortOverride?: Sort | null) => {
     const readyConds = mode === "conditions" ? serializeConditions(conditions) : [];
@@ -299,6 +416,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         script,
         groupBy,
         sort: activeSort,
+        columns,
         fill: fillMode,
       });
       const out = (await ctx.actions.call(
@@ -323,7 +441,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         if (runAbortRef.current === ac) runAbortRef.current = null;
       }
     }
-  }, [ctx, mode, scopeObj, conditions, formula, script, groupBy]);
+  }, [ctx, mode, scopeObj, conditions, formula, script, groupBy, columns]);
 
   // Debounced auto-run for Conditions & Formula with pendingRun flag to avoid 220ms empty-state flash.
   useEffect(() => {
@@ -331,10 +449,13 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       setPendingRun(false);
       return;
     }
+    if (shouldApplyCatalogDefinition({ activeId, appliedId: appliedDefIdRef.current, dirty: dirtyRef.current })) {
+      return;
+    }
     setPendingRun(true);
     const timer = window.setTimeout(() => { void runScreen("check"); }, 220);
     return () => { window.clearTimeout(timer); };
-  }, [mode, scopeObj, conditions, formula, runScreen]);
+  }, [activeId, mode, scopeObj, conditions, formula, runScreen]);
 
   useEffect(() => {
     if (!menu) return;
@@ -347,7 +468,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
     if (next === mode) return;
     // Immediately abort any running query, clear stale errors, and unlock Run button on mode switch.
     cancelRunning(false);
-    dirtyRef.current = true;
+    setDirty(true);
     setProblem(null);
     setNotice(null);
     setMode(next);
@@ -365,21 +486,30 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
   const handleScopeChange = (nextKey: string) => {
     const found = dynamicScopes.find(s => s.value === nextKey);
     const nextScope = found ? found.scope : { kind: "market", market: nextKey };
-    const nextKind = marketKindOf(nextKey, nextScope);
-    const nextAllowed = new Set(COND_FIELDS.filter(f => f.markets.includes(nextKind)).map(f => f.value));
+    const nextWlId = nextScope.kind === "watchlist" && typeof nextScope.watchlistId === "string"
+      ? nextScope.watchlistId
+      : nextKey.startsWith("watchlist:")
+        ? nextKey.slice("watchlist:".length)
+        : null;
+    const wlCached = Boolean(nextWlId && nextWlId in watchlistMarketsById);
+    const nextKinds = marketKindsOf(nextKey, nextScope, wlCached && nextWlId ? watchlistMarketsById[nextWlId] : undefined);
+    const hasResolvedNext = nextWlId ? wlCached : nextKinds.length > 0;
+    pendingWatchlistCleanupRef.current = nextWlId && !wlCached ? nextWlId : null;
 
     fillAbortRef.current?.abort();
     fillAbortRef.current = null;
     setFilling(false);
-    dirtyRef.current = true;
+    setDirty(true);
 
     const activePreset = isPresetScreenId(activeId) ? presets.find(p => p.id === activeId) : null;
     const boundKey = activePreset ? scopeKeyOf(activePreset.scope) : marketScope;
-    const boundKind = activePreset ? marketKindOf(boundKey, activePreset.scope) : activeMarketKind;
+    const boundKinds = activePreset ? marketKindsOf(boundKey, activePreset.scope) : activeMarketKinds;
+    const kindsEqual = boundKinds.length === nextKinds.length && boundKinds.every(k => nextKinds.includes(k));
     const scopeChangedMarket = Boolean(
       activePreset?.scope.pool
-      || boundKind !== nextKind
-      || String(scopeObj.market || "").toLowerCase() !== String(nextScope.market || "").toLowerCase(),
+      || !kindsEqual
+      || String(scopeObj.market || "").toLowerCase() !== String(nextScope.market || "").toLowerCase()
+      || String(scopeObj.kind || "") !== String(nextScope.kind || ""),
     );
     if ((isPresetScreenId(activeId) || isSavedScreenId(activeId)) && scopeChangedMarket) {
       setActiveId("custom");
@@ -387,22 +517,22 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       appliedDefIdRef.current = "custom";
       setTitle(t("Custom screen"));
       setGroupBy(null);
-    }
-    if (sort?.key && !isSortKeyValidForMarket(sort.key, nextKind)) {
-      const nextSortVal: Sort = { key: "pct", dir: -1 };
-      sortRef.current = nextSortVal;
-      setSort(nextSortVal);
+      setColumns(null);
     }
 
-    setConditions(prev => {
-      const kept = prev.filter(c => {
-        if (c.op === "expr") return isFormulaCompatibleWithMarket(c.field, nextKind);
-        return nextAllowed.has(c.field);
+    if (hasResolvedNext) {
+      const pruned = pruneScreenStateForMarkets({
+        conditions,
+        formula,
+        sort: sortRef.current,
+        kinds: nextKinds,
       });
-      return kept.length > 0 ? kept : [{ field: "pct", op: ">", rhs: 0 }];
-    });
-    if (!isFormulaCompatibleWithMarket(formula, nextKind)) {
-      setFormula("pct > 0");
+      if (pruned.sort !== sortRef.current) {
+        sortRef.current = pruned.sort;
+        setSort(pruned.sort);
+      }
+      setConditions(pruned.conditions);
+      setFormula(pruned.formula);
     }
 
     setResult(null);
@@ -440,12 +570,12 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
   };
 
   const updateCondition = (index: number, patch: Partial<CondRow>) => {
-    dirtyRef.current = true;
+    setDirty(true);
     setConditions(prev => prev.map((row, i) => (i === index ? { ...row, ...patch, label: undefined } : row)));
   };
 
   const removeCondition = (index: number) => {
-    dirtyRef.current = true;
+    setDirty(true);
     setConditions(prev => prev.filter((_, j) => j !== index));
   };
 
@@ -455,7 +585,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       ?? allowedCondFields.find(f => f.value === "pct")
       ?? allowedCondFields[0];
     if (!pick) return;
-    dirtyRef.current = true;
+    setDirty(true);
     setConditions(prev => [...prev, { field: pick.value, op: ">", rhs: parseCondScalar(pick.defaultRhs) }]);
   };
 
@@ -569,12 +699,15 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         formula,
         script,
         createNew,
+        groupBy,
+        sort: sortRef.current,
+        columns,
       });
       const res = await createClient(ctx).write_screen({ operation });
       if (!mountedRef.current) return;
       if (res.screen) {
         appliedDefIdRef.current = res.screen.id;
-        dirtyRef.current = false;
+        setDirty(false);
         setActiveId(res.screen.id);
         setSavedRevision(res.screen.revision);
         setTitle(res.screen.name);
@@ -660,7 +793,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         label: s.name,
         onPick: () => {
           setMenu(false);
-          dirtyRef.current = false;
+          setDirty(false);
           appliedDefIdRef.current = null;
           setActiveId(s.id);
         },
@@ -716,7 +849,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         setMenu(false);
         cancelRunning(false);
         fillAbortRef.current?.abort();
-        dirtyRef.current = true;
+        setDirty(true);
         appliedDefIdRef.current = "new";
         setActiveId("new");
         setSavedRevision(null);
@@ -724,6 +857,7 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
         setMode("conditions");
         setConditions([{ field: "pct", op: ">", rhs: 0 }]);
         setGroupBy(null);
+        setColumns(null);
         setSort({ key: "pct", dir: -1 });
         setResult(null);
         setHasRun(false);
@@ -734,8 +868,8 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       }}
       onScopeChange={handleScopeChange}
       onModeChange={handleModeChange}
-      onFormulaChange={val => { dirtyRef.current = true; setMigrationNotice(null); setFormula(val); }}
-      onScriptChange={val => { dirtyRef.current = true; setScript(val); }}
+      onFormulaChange={val => { setDirty(true); setMigrationNotice(null); setFormula(val); }}
+      onScriptChange={val => { setDirty(true); setScript(val); }}
       onUpdateCondition={updateCondition}
       onRemoveCondition={removeCondition}
       onAppendCondition={appendCondition}
@@ -746,6 +880,10 @@ export function Screener({ list, mode: initialMode, keys, selectedId }: {
       onStartMissingFetch={mh => void startMissingFetch(mh)}
       onRetryFailedCrypto={() => void retryFailedCrypto()}
       onOpenNetworkSettings={() => ctx.platform?.settings?.open("general")}
+      onOpenCommunityScreeners={() => {
+        setMenu(false);
+        ctx.platform?.community?.open({ half: "discover", category: "screener" });
+      }}
       onSaveDialogNameChange={name => setSaveDialog(prev => ({ ...prev, name }))}
       onSaveDialogClose={() => setSaveDialog(prev => ({ ...prev, open: false }))}
       onSaveDialogConfirm={() => void executeWriteScreen(saveDialog.name, true)}

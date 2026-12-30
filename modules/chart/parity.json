@@ -1,4 +1,6 @@
 {
+  "chart.check_community_conflict": {"userOnly":"Pre-checks existing local indicator names and unsaved editor buffers before importing a Community indicator; triggered only by the Community import flow."},
+  "chart.import_community": {"userOnly":"Writes user-reviewed Community indicator source files into the local user indicator directory; requires explicit user confirmation in Community."},
   "chart.retry_alert_save": {"userOnly":"The status item retries unsaved alert changes in the current workspace, which may include other user-initiated writes."},
   "POST /alerts/check-health": {"userOnly":"Re-checks local indicator digests and live stream health on demand when the Alerts panel opens."},
   "POST /alerts/create": {"actions":["chart.write_alert"]},

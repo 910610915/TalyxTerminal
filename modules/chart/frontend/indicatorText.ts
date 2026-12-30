@@ -4,6 +4,10 @@ import type { CatalogEntry, IndicatorInput, Indicator, IndicatorRef, Scalar } fr
 import { t } from "./i18n";
 
 const builtins: Record<string, { title: string; description: string; daily: string }> = {
+  "top_trader_ratio": { title: t("Top Trader Long/Short Ratio"), description: t("Top trader long/short account ratio and position ratio of the chart's perpetual contract, with derived top-trader long percentages in the data window."), daily: t("Compare daily top trader account ratios and position ratios separately.") },
+  "taker_buy_sell_ratio": { title: t("Taker Buy/Sell Ratio"), description: t("Taker buy/sell volume ratio of the chart's perpetual contract (taker buy volume divided by taker sell volume); values above 1 indicate net aggressive buying."), daily: t("Compare daily aggressive buying with aggressive selling by volume.") },
+  "long_short_account_ratio": { title: t("Long/Short Account Ratio"), description: t("Global long/short account ratio of the chart's perpetual contract (long accounts divided by short accounts), with derived long and short account percentages in the data window."), daily: t("Compare the daily ratio of long to short accounts, not position sizes.") },
+  "book_imbalance": { title: t("Book imbalance"), description: t("Normalized resting order-book depth imbalance (bid - ask) / (bid + ask) across the top N levels."), daily: t("Compare daily bid and ask depth, distinguishing resting orders from trades.") },
   "accumulation_distribution": { title: t("Accumulation/Distribution"), description: t("Cumulative close-location volume (A/D line)."),
     daily: t("A close near the daily high adds more of that day's volume to the line. It can rise even when the stock closes below yesterday.") },
   "atr": { title: t("Average True Range"), description: t("Average True Range (ATR): Wilder-smoothed true range."),
@@ -136,6 +140,24 @@ const labels: Record<string, string> = {
   "Conversion Period": t("Conversion Period"),
   "D smoothing": t("D smoothing"),
   "Deviation": t("Deviation"),
+  "Derivatives": t("Derivatives"),
+  "Book imbalance": t("Book imbalance"),
+  "Book Imb": t("Book Imb"),
+  "Depth levels": t("Depth levels"),
+  "L/S Acc": t("L/S Acc"),
+  "Long/Short ratio": t("Long/Short ratio"),
+  "Long %": t("Long %"),
+  "Short %": t("Short %"),
+  "Top L/S": t("Top L/S"),
+  "Account color": t("Account color"),
+  "Position color": t("Position color"),
+  "Account ratio": t("Account ratio"),
+  "Position ratio": t("Position ratio"),
+  "Top account long %": t("Top account long %"),
+  "Top position long %": t("Top position long %"),
+  "Taker B/S": t("Taker B/S"),
+  "Taker ratio": t("Taker ratio"),
+  "Neutral": t("Neutral"),
   "Di Period": t("Di Period"),
   "Down Trend": t("Down Trend"),
   "Ema Period": t("Ema Period"),
@@ -164,6 +186,49 @@ const labels: Record<string, string> = {
   "Multiplier": t("Multiplier"),
   "OI": t("OI"),
   "Open Interest": t("Open Interest"),
+  "Liq Flow": t("Liq Flow"),
+  "Liquidation Flow": t("Liquidation Flow"),
+  "Liq Profile": t("Liq Profile"),
+  "Realized Liquidations": t("Realized Liquidations"),
+  "Liq Heat": t("Liq Heat"),
+  "Liquidation Heatmap": t("Liquidation Heatmap"),
+  "Lookback": t("Lookback"),
+  "24h": t("24h"),
+  "3d": t("3d"),
+  "7d": t("7d"),
+  "30d": t("30d"),
+  "90d": t("90d"),
+  "Color mode": t("Color mode"),
+  "bipolar": t("Bipolar"),
+  "intensity": t("Intensity"),
+  "Maintenance margin": t("Maintenance margin"),
+  "Scope": t("Scope"),
+  "venue": t("Single venue"),
+  "aggregated": t("All venues"),
+  "Unit": t("Unit"),
+  "coin": t("Coin"),
+  "usd": t("USD"),
+  "Display": t("Display"),
+  "interval": t("Per interval"),
+  "8h": t("8h"),
+  "annual": t("Annual"),
+  "Bar layout": t("Bar layout"),
+  "mirrored": t("Mirrored"),
+  "stacked": t("Stacked"),
+  "Range": t("Range"),
+  "lookback_bars": t("Lookback bars"),
+  "visible": t("Visible range"),
+  "Lookback bars": t("Lookback bars"),
+  "Rows": t("Rows"),
+  "Dock": t("Dock"),
+  "left": t("Left"),
+  "right": t("Right"),
+  "Short liquidations": t("Short liquidations"),
+  "Long liquidations": t("Long liquidations"),
+  "Net liquidations": t("Net liquidations"),
+  "short_liq": t("Short liquidations"),
+  "long_liq": t("Long liquidations"),
+  "net_liq": t("Net liquidations"),
   "Order flow": t("Order flow"),
   "Oscillators": t("Oscillators"),
   "CVD": t("CVD"),
@@ -171,7 +236,7 @@ const labels: Record<string, string> = {
   "Heatmap": t("Heatmap"),
   "Liquidity heatmap": t("Liquidity heatmap"),
   "Mode": t("Mode"),
-  "auto": t("Auto (seamless)"),
+  "auto": t("Auto"),
   "ticks": t("Ticks only"),
   "Reset": t("Reset"),
   "session": t("Session"),
@@ -337,6 +402,22 @@ export function derivedStyleLabel(style: string): string {
   if (style === "histogram") return t("Histogram");
   if (style === "area") return t("Area");
   return style;
+}
+
+const searchAliases: Record<string, string> = {
+  "open_interest": "OI Open Interest 未平仓合约量 未平仓量 未平合约量 持仓量",
+  "funding_rate": "Funding Rate FR 资金费率",
+  "liquidation_flow": "Liquidation Flow Liq Flow 爆仓流 多空爆仓流 清算流",
+  "realized_liquidations": "Realized Liquidations Liq Profile 已实现爆仓分布 爆仓分布",
+  "liquidation_heatmap": "Liquidation Heatmap Liq Heat 清算热力图 爆仓热力图",
+};
+
+/** Searchable text for an indicator catalog entry (localized title/shortTitle plus English id and common aliases). */
+export function indicatorSearchText(entry: CatalogEntry): string {
+  const alias = entry.source === "builtin" ? searchAliases[entry.id] : undefined;
+  return alias
+    ? `${entry.title} ${entry.shortTitle} ${entry.id} ${alias}`
+    : `${entry.title} ${entry.shortTitle} ${entry.id}`;
 }
 
 export function displayIndicator(entry: CatalogEntry): CatalogEntry {

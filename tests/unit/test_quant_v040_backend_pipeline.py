@@ -997,13 +997,14 @@ def test_quant_format_6_to_7_migration_and_25_actions_contract(tmp_path: Path):
     assert sig_after["settings"]["run"] == {}
     assert (tmp_path / "data-freeze" / fid / "info.json").read_bytes() == before_info_bytes
 
-    # Public contract invariant: exact 26 actions, format_version=7, payment_required declared on start_run & analyze_run
+    # Public contract invariant: exact 30 actions (27 AI-callable + 3 user-only actions),
+    # format_version=7, payment_required declared on start_run & analyze_run.
     from modules.quant.backend.entry import module
 
     assert module.format_version == 7
-    assert len(module.actions) == 26
+    assert len(module.actions) == 30
     contract = json.loads((Path(__file__).parents[2] / "modules/quant/public/contract.json").read_text(encoding="utf-8"))
-    assert len(contract["actions"]) == 26
+    assert len(contract["actions"]) == 30
     assert "payment_required" in contract["actions"]["start_run"]["errors"]
     assert "payment_required" in contract["actions"]["analyze_run"]["errors"]
 

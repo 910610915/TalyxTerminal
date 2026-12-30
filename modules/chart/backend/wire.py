@@ -32,6 +32,17 @@ Text = Annotated[str, Field(min_length=1, max_length=4000)]
 MAX_WINDOW = 50_000
 DEFAULT_WINDOW = 10_000
 
+# Generic optional metadata/overlay fields forwarded unchanged from native instances through flows.py.
+GENERIC_INDICATOR_EXTRA_KEYS: tuple[str, ...] = (
+    "statusText",
+    "statusDetail",
+    "remedy",
+    "profileRows",
+    "profileDock",
+    "profileColors",
+    "heatmapGrid",
+)
+
 
 # ── Charts ──
 
@@ -633,6 +644,7 @@ class BarsItem(TypedDict):
     type: Literal["bars"]
     op: Literal["replace", "append", "splice"]
     replay: bool
+    replayStep: NotRequired[bool]           # replay cap-trim / prepend replace that must preserve viewport
     time: list[int]
     closeTime: list[int]
     open: list[float]
@@ -708,6 +720,13 @@ class IndicatorItem(TypedDict):
     drawings: NotRequired[dict]
     drawingChanges: NotRequired[dict]
     barIndexOffset: NotRequired[int]
+    statusText: NotRequired[str | None]
+    statusDetail: NotRequired[str | None]
+    remedy: NotRequired[dict | None]
+    profileRows: NotRequired[list[dict] | None]
+    profileDock: NotRequired[Literal["left", "right"]]
+    profileColors: NotRequired[dict | None]
+    heatmapGrid: NotRequired[dict | None]
 
 
 class IndicatorErrorItem(TypedDict):

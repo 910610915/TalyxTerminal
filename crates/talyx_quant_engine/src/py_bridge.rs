@@ -457,6 +457,7 @@ pub fn extract_bar_matrix(data_obj: &Bound<'_, PyAny>) -> PyResult<Arc<BarMatrix
                 let mut list = Vec::new();
                 for item in sym_mags?.try_iter()? {
                     let row = item?;
+                    let row_len = row.len()?;
                     let open_time_ns: i64 = row.get_item(0)?.extract()?;
                     let close_time_ns: i64 = row.get_item(1)?.extract()?;
                     let open: f64 = row.get_item(2)?.extract()?;
@@ -464,6 +465,18 @@ pub fn extract_bar_matrix(data_obj: &Bound<'_, PyAny>) -> PyResult<Arc<BarMatrix
                     let low: f64 = row.get_item(4)?.extract()?;
                     let close: f64 = row.get_item(5)?.extract()?;
                     let volume: f64 = row.get_item(6)?.extract()?;
+                    let opt_f64 = |idx: usize| -> PyResult<f64> {
+                        if idx < row_len {
+                            let elem = row.get_item(idx)?;
+                            if elem.is_none() {
+                                Ok(f64::NAN)
+                            } else {
+                                elem.extract::<f64>()
+                            }
+                        } else {
+                            Ok(f64::NAN)
+                        }
+                    };
                     list.push(SubBarRs {
                         open_time_ns,
                         close_time_ns,
@@ -472,6 +485,14 @@ pub fn extract_bar_matrix(data_obj: &Bound<'_, PyAny>) -> PyResult<Arc<BarMatrix
                         low,
                         close,
                         volume,
+                        mark_open: opt_f64(7)?,
+                        mark_high: opt_f64(8)?,
+                        mark_low: opt_f64(9)?,
+                        mark_close: opt_f64(10)?,
+                        index_open: opt_f64(11)?,
+                        index_high: opt_f64(12)?,
+                        index_low: opt_f64(13)?,
+                        index_close: opt_f64(14)?,
                     });
                 }
                 magnifier_bars[s] = list;

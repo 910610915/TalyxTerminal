@@ -92,21 +92,51 @@ export function indicatorSources(entry: ChartEntry, catalog: CatalogEntry[] | nu
     const customName = Boolean(indicator.name);
     const name = indicatorDisplayName(indicator, definition);
     const fullTitle = definition ? indicatorLabel(indicator.definition.source, definition.title) : undefined;
-    const rawPlots = (entry.feed.indicators.get(indicator.id)?.meta ?? []).filter(meta => meta.kind === "plot");
-    const plots = rawPlots.length > 0
-      ? rawPlots
-      : (indicator.definition.source === "derived" ? [{ id: "value", kind: "plot" as const, title: name }] : []);
-    for (const meta of plots) {
-      const plotLabel = indicatorLabel(indicator.definition.source, meta.title ?? meta.id);
-      const label = formatConditionSourceLabel(name, plotLabel, {
+    const rawMeta = entry.feed.indicators.get(indicator.id)?.meta ?? [];
+    const seenOutputs = new Set<string>();
+    const plots: { id: string; label: string; sameId: boolean }[] = [];
+    for (const meta of rawMeta) {
+      if (meta.kind === "plot") {
+        if (seenOutputs.has(meta.id)) continue;
+        seenOutputs.add(meta.id);
+        plots.push({
+          id: meta.id,
+          label: indicatorLabel(indicator.definition.source, meta.title ?? meta.id),
+          sameId: meta.id === indicator.definition.id,
+        });
+      } else if (meta.kind === "candle" || meta.kind === "bar") {
+        const baseLabel = indicatorLabel(indicator.definition.source, meta.title ?? meta.id);
+        const ohlcParts: readonly [string, string][] = [
+          ["close", t.c("price", "Close")],
+          ["open", t("Open")],
+          ["high", t("High")],
+          ["low", t("Low")],
+        ];
+        for (const [part, partLabel] of ohlcParts) {
+          const outId = `${meta.id} (${part})`;
+          if (seenOutputs.has(outId)) continue;
+          seenOutputs.add(outId);
+          plots.push({
+            id: outId,
+            label: `${baseLabel} (${partLabel})`,
+            sameId: false,
+          });
+        }
+      }
+    }
+    if (plots.length === 0 && indicator.definition.source === "derived") {
+      plots.push({ id: "value", label: name, sameId: false });
+    }
+    for (const plot of plots) {
+      const label = formatConditionSourceLabel(name, plot.label, {
         singlePlot: plots.length === 1,
-        sameId: meta.id === indicator.definition.id,
+        sameId: plot.sameId,
         customName,
         fullTitle,
       });
-      sources.set(`ind:${indicator.id}:${meta.id}`, {
+      sources.set(`ind:${indicator.id}:${plot.id}`, {
         label,
-        operand: { kind: "indicator", definition: indicator.definition, params: indicator.params, output: meta.id },
+        operand: { kind: "indicator", definition: indicator.definition, params: indicator.params, output: plot.id },
       });
     }
     if (alertConditions) for (const condition of definition?.alertConditions ?? [])

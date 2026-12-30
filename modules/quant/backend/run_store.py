@@ -15,6 +15,7 @@ from uuid import uuid4
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
+from ..native import metrics as M
 from .run_flow import ACTIVE, PREPARING, RUN, next_number
 
 # Strict progress payload keys (host/records.py keeps progress on completed tasks and counts it toward 20k chars).
@@ -69,12 +70,12 @@ class RunFiles:
 
 
 class RunStore(RunFiles):
-    def __init__(self, records, *, queue=None, packages=None, common_root=None):
+    def __init__(self, records, *, queue=None, packages=None, common_root=None, ml_extras=None):
         from .execution import RunController
 
         super().__init__(records.root / "runs")
         self.records = records
-        self.jobs = RunController(self, queue, packages, common_root)
+        self.jobs = RunController(self, queue, packages, common_root, ml_extras=ml_extras)
 
     def create_record(
         self,
@@ -115,6 +116,7 @@ class RunStore(RunFiles):
             "lookaheadBadge": None,
             "metrics": {},
             "warnings": [],
+            "calcEpoch": M.CALC_EPOCH,
             "createdAt": now,
             "updatedAt": now,
             "directory": str(folder),

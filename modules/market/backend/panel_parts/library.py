@@ -8,9 +8,11 @@ from typing import Any
 import numpy as np
 from talyx_sdk.i18n import t
 
+from vocabulary.identity import timeframe_nanoseconds
 from vocabulary.instruments import (
     MarketInstrument,
     MarketSeries,
+    default_session_scope,
     derived_value_series,
     market_data_series,
     ohlcv_series,
@@ -29,6 +31,7 @@ LIBRARY_COLUMNS = (
 )
 LIBRARY_PAGE = 2_000  # series a page: about 0.9 MB of rows, within the bridge's 2 MB frame
 DENSITY_BINS = 120
+SAMPLE_INSTRUMENTS_LIMIT = 200
 
 
 def dataset_of(row: dict) -> str:
@@ -122,13 +125,20 @@ def library_view(panel) -> dict:
             if row["source"]:
                 count, size = held.get(row["source"], (0, 0))
                 held[row["source"]] = (count + 1, size + row["bytes"])
+        is_import = first["kind"].startswith("import:")
+        chart_rows = [
+            row for row in rows
+            if not derived.is_derived_storage_id(row["instrumentId"])
+            and (not is_import or (row.get("capability") or "ohlcv") == "ohlcv")
+        ]
+        sample_row = chart_rows[0] if (is_import and chart_rows) else first
         ds_item = {
             "id": dataset_id, "dataset": first["venue"], "kind": first["kind"],
-            "capability": first.get("capability") or ("ohlcv" if first["kind"].startswith("import:") else first["kind"]),
-            "timeframe": first["timeframe"],
-            "priceBasis": first.get("priceBasis") or "last",
-            "sampleInstrumentId": None if derived.is_derived_storage_id(first["instrumentId"]) else first["instrumentId"],
-            "importId": first["kind"][len("import:"):] if first["kind"].startswith("import:") else None,
+            "capability": sample_row.get("capability") or ("ohlcv" if is_import else first["kind"]),
+            "timeframe": sample_row["timeframe"],
+            "priceBasis": sample_row.get("priceBasis") or "last",
+            "sampleInstrumentId": None if derived.is_derived_storage_id(sample_row["instrumentId"]) else sample_row["instrumentId"],
+            "importId": first["kind"][len("import:"):] if is_import else None,
             "instruments": len(rows), "rows": sum(row["rows"] for row in rows),
             "bytes": sum(row["bytes"] for row in rows), "fillableGaps": sum(row["gaps"] for row in rows),
             "first": first["first"], "last": last["last"],
@@ -143,6 +153,35 @@ def library_view(panel) -> dict:
             "statuses": statuses, "held": [[source, count, size] for source, (count, size) in held.items()],
             "density": density([days[id(row)] for row in rows], axis),
         }
+        if is_import and chart_rows:
+            ordered_chart_rows = sorted(
+                chart_rows,
+                key=lambda r: (
+                    ((r.get("_record") or {}).get("displaySymbol") or r["symbol"]).upper(),
+                    (timeframe_nanoseconds(r["timeframe"]) or 0) if r["timeframe"] else 0,
+                    r["timeframe"] or "",
+                ),
+            )
+            sample_instruments: list[dict[str, Any]] = []
+            seen_pairs: set[tuple[str, str | None]] = set()
+            total_sample_instruments = 0
+            for row in ordered_chart_rows:
+                pair = (row["instrumentId"], row["timeframe"])
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                total_sample_instruments += 1
+                if len(sample_instruments) < SAMPLE_INSTRUMENTS_LIMIT:
+                    rec = row.get("_record") or {}
+                    sample_instruments.append({
+                        "instrumentId": row["instrumentId"],
+                        "symbol": row["symbol"],
+                        "displaySymbol": rec.get("displaySymbol") or row["symbol"],
+                        "timeframe": row["timeframe"],
+                    })
+            ds_item["sampleInstruments"] = sample_instruments
+            if total_sample_instruments > SAMPLE_INSTRUMENTS_LIMIT:
+                ds_item["sampleInstrumentsTruncated"] = True
         if first["kind"] == "derived_value":
             ds_item["provider"] = first.get("provider")
             ds_item["key"] = first.get("key")
@@ -245,7 +284,7 @@ def series_of(record: dict, row: dict) -> dict:
         if cap == "ohlcv":
             return MarketSeries(
                 instrumentId=record["instrumentId"], capability="ohlcv", timeframe=row["timeframe"],
-                sessionScope=row.get("sessionScope") or ("continuous" if record["identityVersion"] == 1 else "regular"),
+                sessionScope=row.get("sessionScope") or default_session_scope(model),
                 adjustment="raw" if record.get("adjustmentEligible") else "not_applicable",
                 importId=import_id,
             ).to_dict()
@@ -430,8 +469,8 @@ async def build_detail(market, value: dict) -> dict:
         "all"
         if capability == "derived_value"
         else "continuous"
-        if (capability in ("quotes", "trades", "order_book") or record["identityVersion"] == 1)
-        else "regular"
+        if capability in ("quotes", "trades", "order_book")
+        else default_session_scope(MarketInstrument.from_wire(record))
     )
     key = SeriesKey(
         storage_inst_id,
@@ -445,6 +484,18 @@ async def build_detail(market, value: dict) -> dict:
     )
     store = market.store
     pointer = store.pointer(key)
+    if pointer is None and key.import_id and key.session_scope == "continuous":
+        legacy_key = SeriesKey(
+            storage_inst_id,
+            capability,
+            key.price_basis,
+            "regular",
+            key.timeframe,
+            key.import_id,
+        )
+        legacy_pointer = store.pointer(legacy_key)
+        if legacy_pointer is not None:
+            key, pointer = legacy_key, legacy_pointer
     if pointer is None:
         raise MarketError("not_found", t("Nothing stored for this series"))
     calendar = record.get("calendarId", "24_7")

@@ -1,13 +1,19 @@
 import { t } from "./i18n";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
-import { failure, type Json, type PanelRef } from "@talyx/sdk";
+import { failure, type CommunityOpenTarget, type Json, type PanelRef } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import type { FrontendKernel, PanelPosition } from "../kernel/registry";
 import type { DockController } from "./ExperienceDockview";
 import { change, hasDerivedChanges, undoFailedOpen, unsaved, type ShellPanel, type WorkspaceState } from "./workspaceChanges";
 import { freshPanel } from "./workspacePersistence";
 import { reloading } from "./workspaceFrameState";
-import { workspaceWindowChannel, type FrameRequest, type PanelNavigation } from "./workspaceWindows";
+import {
+  workspaceWindowChannel,
+  type FrameRequest,
+  type PanelNavigation,
+  type WorkspaceOpenTarget,
+  type WorkspaceToastNotice,
+} from "./workspaceWindows";
 import type { ShellModuleChoice } from "./shellChrome";
 
 type Commit = (next: (current: WorkspaceState) => WorkspaceState) => void;
@@ -16,7 +22,7 @@ export interface FramePanelControls {
   dockControllerRef?: MutableRefObject<DockController | null>;
   saveWorkspace?: (name?: string) => Promise<{ snapshotId: string; workspaceId: string; name: string; savedAt: string; revision: string }>;
   renameWorkspace?: (name: string) => Promise<{ workspaceId: string; name: string }>;
-  openCommunity?: (moduleId?: string | null) => void;
+  openCommunity?: (target?: CommunityOpenTarget) => void;
 }
 
 /** A frame's panels: adding, closing (asking the module first), activating; and the kernel's way to do the same for
@@ -122,7 +128,7 @@ export function useFramePanels(
         if (denied) throw denied;
       },
       settings: section => window.dispatchEvent(new CustomEvent("talyx:settings", { detail: section })),
-      community: moduleId => { openCommunityFn?.(moduleId ?? null); },
+      community: target => { openCommunityFn?.(target ?? null); },
       panelLayout: panelId => dockControllerRef?.current?.panelLayout(panelId) ?? null,
       arrange: input => {
         if (!dockControllerRef?.current) throw failure("unavailable", t("Workspace dock is not ready"));
@@ -171,7 +177,7 @@ export async function navigateNotificationPanel(
   kernel.shell!.activate(ref);
 }
 
-/** Handle one frame request from the home window (`status`, `save`, `save-derived`, `flush`, or notification navigation). */
+/** Handle one frame request from the home window (`status`, `save`, `save-derived`, `flush`, `openTarget`, `showToast`, or notification navigation). */
 export async function answerFrameRequest(
   request: FrameRequest,
   deps: {
@@ -179,6 +185,8 @@ export async function answerFrameRequest(
     current: () => WorkspaceState | null;
     prepareLeave: () => readonly { decision: "allow" | "confirm" | "block"; message?: string }[];
     navigate: (target: PanelNavigation) => Promise<void>;
+    openTarget?: (target: WorkspaceOpenTarget) => Promise<void>;
+    showToast?: (notice: WorkspaceToastNotice) => void;
     save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>;
     flush?: () => Promise<void>;
   },
@@ -189,6 +197,15 @@ export async function answerFrameRequest(
   }
   if (request.notificationNavigation) {
     await deps.navigate(request.notificationNavigation);
+    return false;
+  }
+  if (request.openTarget || request.showToast) {
+    if (request.openTarget) {
+      await deps.openTarget?.(request.openTarget);
+    }
+    if (request.showToast) {
+      deps.showToast?.(request.showToast);
+    }
     return false;
   }
   if (request.workspaceAction === "save") {
@@ -210,25 +227,35 @@ export async function answerFrameRequest(
 }
 
 /** What the home window asks of this frame: whether it has unsaved changes, to save before closing, to go to a
-    notification's panel, or to keep its unsaved changes in the tab before the page reloads for a restarted Host. */
-export function useFrameRequests(workspaceId: string, ref: MutableRefObject<WorkspaceState | null>, ready: boolean,
-  live: (current: WorkspaceState) => WorkspaceState, save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>, flush?: () => Promise<void>) {
+    notification's panel, to open a module target or display a toast notice, or to keep its unsaved changes in the tab
+    before the page reloads for a restarted Host. */
+export function useFrameRequests(
+  workspaceId: string,
+  ref: MutableRefObject<WorkspaceState | null>,
+  ready: boolean,
+  live: (current: WorkspaceState) => WorkspaceState,
+  save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>,
+  flush?: () => Promise<void>,
+  onShowToast?: (notice: WorkspaceToastNotice) => void,
+) {
   useEffect(() => {
     if (!ready) return;
     const kernel = platformRuntime().kernel;
-    const answer = (request: FrameRequest): Promise<boolean> => {
-      if (request.chartTarget) {
-        return kernel.openTarget({ module: "chart", panelType: "main", objectId: request.chartTarget, tabKey: request.chartTarget }).then(() => false);
-      }
-      return answerFrameRequest(request, {
-        workspaceId,
-        current: () => ref.current,
-        prepareLeave: () => kernel.prepareLeave("close"),
-        navigate: target => navigateNotificationPanel(kernel, target, workspaceId),
-        save,
-        flush,
-      });
+    const openTarget = async (target: WorkspaceOpenTarget) => {
+      const panelRef = await kernel.openTarget(target);
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+      kernel.shell?.activate(panelRef);
     };
+    const answer = (request: FrameRequest): Promise<boolean> => answerFrameRequest(request.chartTarget ? { ...request, openTarget: { module: "chart", panelType: "main", objectId: request.chartTarget } } : request, {
+      workspaceId,
+      current: () => ref.current,
+      prepareLeave: () => kernel.prepareLeave("close"),
+      navigate: target => navigateNotificationPanel(kernel, target, workspaceId),
+      openTarget,
+      showToast: onShowToast,
+      save,
+      flush,
+    });
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== window.parent || event.data?.channel !== workspaceWindowChannel || !event.data.requestId || event.data.command) return;
       const { requestId, ...request } = event.data as FrameRequest & { requestId: string };
@@ -240,7 +267,7 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
         }
         return;
       }
-      if (!(request.chartTarget || request.workspaceAction || request.notificationNavigation || request.flush)) return;
+      if (!(request.workspaceAction || request.chartTarget || request.notificationNavigation || request.openTarget || request.showToast || request.flush)) return;
       void answer(request).then(value => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, unsaved: value }, location.origin),
         reason => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, error: reason instanceof Error ? reason.message : String(reason) }, location.origin));
     };
@@ -251,5 +278,5 @@ export function useFrameRequests(workspaceId: string, ref: MutableRefObject<Work
       window.removeEventListener("message", receive);
       window.removeEventListener("talyx:reload-stashed", allowReload);
     };
-  }, [workspaceId, ready, live, ref, save, flush]);
+  }, [workspaceId, ready, live, ref, save, flush, onShowToast]);
 }

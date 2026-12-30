@@ -525,13 +525,49 @@ def test_q2_16_18_research_data_multivenue_display_symbol_collision_vwap_and_fx(
     assert np.allclose(vwap_df["BTC/EUR@BINANCE"].to_numpy(), 50_500.0, atol=1e-9)
     assert vwap_df["BTC/EUR@GATE"].isna().all()
 
-    # FX conversion in _fx_frame & data.size MUST resolve BOTH colliding columns to EUR (1.25), not default 1.0!
-    fx_df = rd._fx_frame()
+    # Single-currency EUR pool keeps local currency (1.0) to match SignalPanel parity.
+    fx_sc = rd._fx_frame()
+    assert np.allclose(fx_sc["BTC/EUR@BINANCE"].to_numpy(), 1.0)
+    assert np.allclose(fx_sc["BTC/EUR@GATE"].to_numpy(), 1.0)
+
+    # Multi-currency pool (EUR + USDT) with colliding displaySymbol "BTC/EUR" across Binance & Gate:
+    # _fx_frame & data.size MUST resolve BOTH colliding columns to EUR (1.25), while USDT stays 1.0!
+    rows_mc = list(rows)
+    for ts in dates:
+        lbl = _ms(ts)
+        rows_mc.append({
+            "label": lbl,
+            "openAt": lbl,
+            "closeAt": lbl + 86_400_000,
+            "knownAt": lbl + 86_400_000,
+            "column": "ETH/USDT@BINANCE",
+            "instrumentId": "id_eth",
+            "open": 3_000.0,
+            "high": 3_100.0,
+            "low": 2_900.0,
+            "close": 3_000.0,
+            "volume": 100.0,
+            "turnover": 300_000.0,
+            "mp": 1.0,
+            "mv": 1.0,
+        })
+    info_mc = {
+        **info,
+        "instruments": [
+            *info["instruments"],
+            {"column": "ETH/USDT@BINANCE", "instrumentId": "id_eth", "displaySymbol": "ETH/USDT", "venueId": "BINANCE", "source": "binance", "assetClass": "crypto", "currency": None, "quote": "USDT"},
+        ],
+    }
+    rd_mc = ResearchData(pd.DataFrame(rows_mc), info_mc, extras={"fx": fx_extra})
+    rd_mc.readable = True
+    fx_df = rd_mc._fx_frame()
     assert np.allclose(fx_df["BTC/EUR@BINANCE"].to_numpy(), 1.25)
     assert np.allclose(fx_df["BTC/EUR@GATE"].to_numpy(), 1.25)
-    size_df = rd.size
+    assert np.allclose(fx_df["ETH/USDT"].to_numpy(), 1.0)
+    size_df = rd_mc.size
     assert np.allclose(size_df["BTC/EUR@BINANCE"].iloc[-1], 505_000.0 * 1.25, rtol=1e-9)
     assert np.allclose(size_df["BTC/EUR@GATE"].iloc[-1], 505_000.0 * 1.25, rtol=1e-9)
+    assert np.allclose(size_df["ETH/USDT"].iloc[-1], 300_000.0, rtol=1e-9)
 
 
 # ── 6. Q2-16 #19: Multi-timezone openAt lookahead & in-process q.backtest ────

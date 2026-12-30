@@ -13,7 +13,7 @@ import type {
   WorkspaceStrategyCandidate,
 } from "../api";
 import { readAxis } from "../axis";
-import { capabilityOf, isMaxTurnoverDisabled } from "../settingsRules";
+import { capabilityOf, isMaxTurnoverDisabled, type AllocationPoolEligibility } from "../settingsRules";
 
 export const OBJECTIVE_LABELS: Record<string, string> = {
   equal_weight: t("Equal weight"),
@@ -94,6 +94,82 @@ export function defaultGroupForInstrument(inst: Instrument): string {
   return map[inst.assetClass ?? ""] ?? "Other";
 }
 
+const PERP_SETTLE_SUFFIXES = [":USDT", ":USD", ":USDC", ":BUSD", ":BTC", ":ETH"];
+const PERP_MARKERS = ["-SWAP", "_SWAP", "-PERP", "_PERP", ".PERP", "_SWAP_"];
+
+export function isPerpetualPoolRow(row: PoolRow): boolean {
+  if (row.versionId || row.strategyObjectId || row.kind === "strategy_returns" || row.kind === "workspace_strategy") {
+    return false;
+  }
+  const mt = String(row.marketType ?? "").trim().toLowerCase();
+  if (mt) return mt === "swap" || mt === "perpetual" || mt === "perp";
+  const ac = String(row.assetClass ?? "").trim().toLowerCase();
+  if (ac === "crypto_perp") return true;
+  const upper = String(row.ticker || row.instrumentId || "").trim().toUpperCase();
+  if (!upper) return false;
+  const colon = upper.indexOf(":");
+  const body = colon > 0 && !upper.slice(0, colon).includes("/") ? upper.slice(colon + 1) : upper;
+  if (body.includes("/") && PERP_SETTLE_SUFFIXES.some(sfx => body.endsWith(sfx))) return true;
+  if (PERP_MARKERS.some(marker => body.includes(marker))) return true;
+  return (body.endsWith("SWAP") || body.endsWith("PERP")) && /[-_:]/.test(body);
+}
+
+export function poolHasPerpetual(pool: PoolRow[]): boolean {
+  return pool.some(isPerpetualPoolRow);
+}
+
+/** Matches native `borrow_eligible_mask`: True for regular equities/ETFs/spot, False for perpetuals and strategy streams. */
+export function isBorrowEligiblePoolRow(row: PoolRow): boolean {
+  if (
+    row.versionId
+    || row.strategyObjectId
+    || row.kind === "strategy_returns"
+    || row.kind === "workspace_strategy"
+    || (row.group || "") === "Strategies"
+  ) {
+    return false;
+  }
+  return !isPerpetualPoolRow(row);
+}
+
+export function poolHasBorrowEligible(pool: PoolRow[]): boolean {
+  return pool.some(isBorrowEligiblePoolRow);
+}
+
+/** Single-source-of-truth pool eligibility combining explicit pool rows with backend-resolved dynamic universes. */
+export function computeAllocationPoolEligibility(
+  pool: PoolRow[],
+  opts?: {
+    hasDynamicUniverse?: boolean;
+    universeResolved?: boolean;
+    resolvedHasPerp?: boolean;
+    resolvedHasBorrowEligible?: boolean;
+  },
+): { hasPerp: boolean; unresolvedDynamic: boolean; showFundingToggle: boolean; hasBorrowEligible: boolean; poolEligibility: AllocationPoolEligibility } {
+  const hasDynamic = Boolean(opts?.hasDynamicUniverse);
+  const resolved = Boolean(opts?.universeResolved);
+  const unresolvedDynamic = hasDynamic && !resolved;
+  const hasPerp = poolHasPerpetual(pool) || Boolean(resolved && opts?.resolvedHasPerp);
+  const showFundingToggle = hasPerp || unresolvedDynamic;
+  let hasBorrowEligible: boolean;
+  if (poolHasBorrowEligible(pool)) {
+    hasBorrowEligible = true;
+  } else if (resolved && opts?.resolvedHasBorrowEligible !== undefined) {
+    hasBorrowEligible = opts.resolvedHasBorrowEligible;
+  } else if (hasDynamic) {
+    hasBorrowEligible = true;
+  } else {
+    hasBorrowEligible = pool.length === 0;
+  }
+  return {
+    hasPerp,
+    unresolvedDynamic,
+    showFundingToggle,
+    hasBorrowEligible,
+    poolEligibility: { hasBorrowEligible, hasPerp: showFundingToggle },
+  };
+}
+
 /** Merge Market symbols from data.symbols and strategy entries (snapshots & workspace strategies) from params.pool into unified PoolRow[]. */
 export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
   const saved = Array.isArray(rawPool) ? (rawPool as PoolRow[]) : [];
@@ -105,6 +181,8 @@ export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
     const ticker = symbolEntryDisplay(sym);
     const existing = byTicker.get(id) ?? byTicker.get(ticker);
     const inst = typeof sym === "string" ? undefined : sym.instrument;
+    const marketType = inst?.marketType ?? existing?.marketType;
+    const assetClass = inst?.assetClass ?? existing?.assetClass;
     rows.push({
       ticker,
       name: inst?.name ?? ticker,
@@ -112,6 +190,8 @@ export function buildPoolRows(data: DataSettings, rawPool: unknown): PoolRow[] {
       group: existing?.group || (inst ? defaultGroupForInstrument(inst) : "Other"),
       currency: existing?.currency || inst?.currency || inst?.quote || "",
       from: existing?.from ?? "",
+      ...(marketType ? { marketType } : {}),
+      ...(assetClass ? { assetClass } : {}),
     });
   }
 
@@ -228,6 +308,8 @@ export interface AllocationFieldErrors {
   min_weight?: string;
   max_weight?: string;
   min_return?: string;
+  borrow_pct?: string;
+  margin_interest_pct?: string;
   net?: string;
   max_turnover?: string;
   max_tracking?: string;
@@ -251,6 +333,7 @@ export function allocationFieldErrors(
   values: Record<string, unknown>,
   capabilities: Record<string, MethodCapability>,
   groups: string[],
+  poolEligibility?: AllocationPoolEligibility,
 ): AllocationFieldErrors {
   const objective = String(values.objective ?? DEFAULTS.objective);
   const caps = capabilityOf(objective, capabilities);
@@ -365,6 +448,28 @@ export function allocationFieldErrors(
         errors.net = t("Must be between 0% and 100%");
       }
       recordFirst(errors.net);
+    }
+  }
+
+  if (caps.short && Number(values.short_cap ?? 0) > 0 && (poolEligibility?.hasBorrowEligible ?? true)) {
+    const parsed = parseOptionalNumber(values.borrow_pct);
+    if (!parsed.empty && (!parsed.ok || parsed.value < 0 || parsed.value > 100)) {
+      errors.borrow_pct = t("Must be between 0% and 100%");
+      recordFirst(errors.borrow_pct);
+    }
+  }
+
+  const longCapNum = values.long_cap === "" || values.long_cap == null ? Number(DEFAULTS.long_cap) : Number(values.long_cap);
+  const netNum = values.net === "" || values.net == null ? Number(DEFAULTS.net) : Number(values.net);
+  if (
+    (caps.short || caps.net)
+    && ((Number.isFinite(longCapNum) && longCapNum > 100) || (Number.isFinite(netNum) && netNum > 100))
+    && (poolEligibility?.hasBorrowEligible ?? true)
+  ) {
+    const parsed = parseOptionalNumber(values.margin_interest_pct);
+    if (!parsed.empty && (!parsed.ok || parsed.value < 0 || parsed.value > 100)) {
+      errors.margin_interest_pct = t("Must be between 0% and 100%");
+      recordFirst(errors.margin_interest_pct);
     }
   }
 

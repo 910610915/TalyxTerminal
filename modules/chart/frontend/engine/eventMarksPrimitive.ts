@@ -277,9 +277,14 @@ export interface EventBucketContext {
   cutoffMs?: number | null;
 }
 
+/** Whether equity corporate events (dividends, splits, earnings) apply to this asset class. */
+export function isEquityEventsAssetClass(assetClass?: string | null): boolean {
+  return assetClass === "equity";
+}
+
 /** Whether 3-star macro (M) marks are shown: off by default on equities, on by default for all other asset classes. */
 export function isMacroEventsEnabled(settings?: EventMarksSettings, assetClass?: string | null): boolean {
-  if (assetClass === "equity") return settings?.macro === true;
+  if (isEquityEventsAssetClass(assetClass)) return settings?.macro === true;
   return settings?.macro !== false;
 }
 
@@ -392,8 +397,9 @@ export function bucketEventsToBars(
   if (!barTimes.length || !events.length || settings?.enabled === false) {
     return { standing: [] };
   }
-  const showCorp = settings?.corporate !== false;
-  const showEarn = settings?.earnings !== false;
+  const isEquity = context?.assetClass == null || isEquityEventsAssetClass(context.assetClass);
+  const showCorp = isEquity && settings?.corporate !== false;
+  const showEarn = isEquity && settings?.earnings !== false;
   const showMacro = isMacroEventsEnabled(settings, context?.assetClass);
   const instrumentId = context?.instrumentId;
   const allowedEconomies = relevantEconomiesForInstrument(context);

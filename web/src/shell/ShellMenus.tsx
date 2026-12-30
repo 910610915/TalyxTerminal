@@ -1,9 +1,12 @@
-import { intlLocale } from "@talyx/sdk";
+import { intlLocale, translator } from "@talyx/sdk";
 import { t } from "./i18n";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
+import { platformRuntime } from "../kernel/runtime";
 import type { ShellModuleChoice } from "./shellChrome";
 import { ModuleIcon } from "./ModuleIcon";
+import { modulePreviewUrl, useIsLightTheme } from "./modulePreview";
+import { computeEffectivePinned, usePinnedModules } from "./pinnedModules";
 import { savedWhen as formatSavedWhen } from "./workspaceSummary";
 import "./ShellMenus.css";
 
@@ -48,7 +51,7 @@ export function WorkspaceMenu({ name, point, onOpenChange, actions }: {
     : undefined;
   const items: TxMenuItem[] = [
     { id: "add", label: t("Add module…"), icon: "plus", onSelect: actions.onAddModule },
-    { id: "save", label: t("Save"), icon: "download", shortcut: "Ctrl S", separated: true, group: lastSavedGroup, disabled: actions.saveBusy, onSelect: actions.onSave },
+    { id: "save", label: t("Save"), icon: "download", shortcut: formatShortcut("Ctrl S"), separated: true, group: lastSavedGroup, disabled: actions.saveBusy, onSelect: actions.onSave },
     { id: "auto-save", label: t("Auto-save"), icon: "clock", checked: actions.autoSave, onSelect: actions.onToggleAutoSave },
     { id: "rename", label: t("Rename…"), icon: "edit", disabled: actions.saveBusy, onSelect: actions.onRename },
     ...(actions.canDuplicate ? [{ id: "duplicate", label: t("Duplicate"), icon: "copy" as const, disabled: actions.saveBusy || actions.duplicateBusy, onSelect: actions.onDuplicate }] : []),
@@ -80,36 +83,189 @@ export function WorkspaceTabMenu({ tab, point, onOpenChange, onSelect, onOpenNew
 
 /* ── Adding a module in place ────────────────────────────────────────────────────────────────── */
 
-/** The modules that can be added, under the control that asked; never leaves the workspace. A list of rows in a
-    library popover rather than the library menu, whose rows can't show a module's own picture. */
-export function ModuleMenu({ anchor, modules, onOpenChange, onPick }: {
+const choiceId = (item: ShellModuleChoice) => item.kind.replace(/^module:/, "");
+
+function choiceDetails(item: ShellModuleChoice): { id: string; description: string; official: boolean; reason: string | null } {
+  const id = choiceId(item);
+  const runtime = platformRuntime();
+  const def = runtime.kernel.definitions.get(id);
+  const rawDesc = def?.description;
+  return {
+    id,
+    description: typeof rawDesc === "string" && rawDesc ? translator(id)(rawDesc) : "",
+    official: def ? def.source === "official" : true,
+    reason: item.failed ? (def?.problem ?? runtime.faults.get(id) ?? null) : null,
+  };
+}
+
+function useSplitModuleChoices(modules: ShellModuleChoice[]): { pinned: ShellModuleChoice[]; extra: ShellModuleChoice[] } {
+  const { rawPinned } = usePinnedModules();
+  return useMemo(() => {
+    const candidates = modules.map(item => {
+      const info = choiceDetails(item);
+      return { id: info.id, name: item.name, official: info.official };
+    });
+    const pinnedOrder = computeEffectivePinned(rawPinned, candidates);
+    const byId = new Map(modules.map(item => [choiceId(item), item]));
+    const pinnedSet = new Set(pinnedOrder);
+    const pinned = pinnedOrder.map(id => byId.get(id)).filter((item): item is ShellModuleChoice => Boolean(item));
+    const extra = modules.filter(item => !pinnedSet.has(choiceId(item)));
+    return { pinned, extra };
+  }, [modules, rawPinned]);
+}
+
+function PopoverModuleRow({ item, light, onPick }: {
+  item: ShellModuleChoice;
+  light: boolean;
+  onPick: (module: ShellModuleChoice) => void;
+}) {
+  const { id, description, reason } = choiceDetails(item);
+  const { src, darkOnly } = modulePreviewUrl(id, light);
+  const failedTitle = reason ? `${t("{name} couldn't start", { name: item.name })}: ${reason}` : t("{name} couldn't start", { name: item.name });
+  const button = (
+    <button
+      type="button"
+      className="talyx-mod-pick-row"
+      disabled={item.failed}
+      title={item.failed ? undefined : description || undefined}
+      onClick={() => onPick(item)}
+    >
+      <span className={`talyx-mod-pick-thumb${darkOnly ? " cm-shot-framed" : ""}`} aria-hidden="true">
+        {src ? <img src={src} alt="" /> : <span className="talyx-mod-pick-fallback"><ModuleIcon module={item.kind} /></span>}
+      </span>
+      <span className="talyx-mod-pick-text">
+        <span className="talyx-mod-pick-name">
+          <span>{item.name}</span>
+          {item.failed && <span className="talyx-mod-failed-tag">{t("Failed")}</span>}
+        </span>
+        {description && <span className="talyx-mod-pick-desc">{description}</span>}
+      </span>
+    </button>
+  );
+  return item.failed
+    ? <span className="talyx-mod-disabled-wrap" title={failedTitle}>{button}</span>
+    : button;
+}
+
+/** The modules that can be added, under the control that asked; never leaves the workspace. */
+export function ModuleMenu({ anchor, modules, onOpenChange, onPick, onManageModules }: {
   anchor: HTMLElement | null;
   modules: ShellModuleChoice[];
   onOpenChange: (open: boolean) => void;
   onPick: (module: ShellModuleChoice) => void;
+  onManageModules?: () => void;
 }) {
+  const light = useIsLightTheme();
+  const { pinned, extra } = useSplitModuleChoices(modules);
+  const [showExtra, setShowExtra] = useState(false);
+  useEffect(() => { if (!anchor) setShowExtra(false); }, [anchor]);
+  const pick = (item: ShellModuleChoice) => { onOpenChange(false); onPick(item); };
+
   return <TxPopover open={anchor !== null} onOpenChange={onOpenChange} anchor={anchor ?? undefined} label={t("Add module")} className="talyx-module-picker">
-    <div role="group" aria-label={t("Modules")}>
-      {modules.map(item => <TxButton key={item.kind} variant="row" disabled={item.failed}
-        title={item.failed ? t("{name} couldn't start", { name: item.name }) : undefined} onClick={() => { onOpenChange(false); onPick(item); }}>
-        <ModuleIcon module={item.kind} /><span className="talyx-launcher-name">{item.name}</span>
-      </TxButton>)}
+    <div className="talyx-module-picker-list" role="group" aria-label={t("Modules")}>
+      {pinned.length > 0
+        ? pinned.map(item => <PopoverModuleRow key={item.kind} item={item} light={light} onPick={pick} />)
+        : <div className="talyx-mod-pick-empty">{t("No pinned modules")}</div>}
+      {extra.length > 0 && <>
+        <div className="talyx-mod-pick-sep" role="separator" />
+        <button type="button" className="talyx-mod-pick-more" aria-expanded={showExtra} onClick={() => setShowExtra(value => !value)}>
+          <span>{t("Other installed modules ({count})", { count: extra.length })}</span>
+          <TxIcon name={showExtra ? "chevron-down" : "chevron"} />
+        </button>
+        {showExtra && extra.map(item => <PopoverModuleRow key={item.kind} item={item} light={light} onPick={pick} />)}
+      </>}
+      {onManageModules && <>
+        <div className="talyx-mod-pick-sep" role="separator" />
+        <button type="button" className="talyx-mod-pick-more" onClick={() => { onOpenChange(false); onManageModules(); }}>
+          <span>{t("Manage pinned modules…")}</span>
+          <TxIcon name="arrow-right" />
+        </button>
+      </>}
     </div>
   </TxPopover>;
 }
 
-/** A workspace with no panels: the modules it can start with, one click each. */
-export function DockEmptyState({ modules, onPick }: { modules: ShellModuleChoice[]; onPick: (module: ShellModuleChoice) => void }) {
-  return <div className="talyx-dock-empty">
-    <div className="talyx-dock-empty-body">
-      <h2 className="talyx-dock-empty-title">{t("Add a module")}</h2>
-      <div className="talyx-dock-empty-modules" role="group" aria-label={t("Modules")}>
-        {modules.map(item => <button key={item.kind} type="button" className="talyx-module-tile" disabled={item.failed}
-          title={item.failed ? t("{name} couldn't start", { name: item.name }) : undefined} onClick={() => onPick(item)}>
-          <ModuleIcon module={item.kind} />
+function EmptyModuleCard({ item, light, onPick }: {
+  item: ShellModuleChoice;
+  light: boolean;
+  onPick: (module: ShellModuleChoice) => void;
+}) {
+  const { id, description, reason } = choiceDetails(item);
+  const { src, darkOnly } = modulePreviewUrl(id, light);
+  const failedTitle = reason ? `${t("{name} couldn't start", { name: item.name })}: ${reason}` : t("{name} couldn't start", { name: item.name });
+  const button = (
+    <button
+      type="button"
+      className="talyx-mod-card"
+      disabled={item.failed}
+      title={item.failed ? undefined : description || undefined}
+      onClick={() => onPick(item)}
+    >
+      <span className={`talyx-mod-card-shot${darkOnly ? " cm-shot-framed" : ""}`} aria-hidden="true">
+        {src
+          ? <img src={src} alt="" />
+          : <span className="talyx-mod-card-fallback"><ModuleIcon module={item.kind} /></span>}
+      </span>
+      <span className="talyx-mod-card-body">
+        <span className="talyx-mod-card-title">
           <span>{item.name}</span>
-        </button>)}
+          {item.failed && <span className="talyx-mod-failed-tag">{t("Failed")}</span>}
+        </span>
+        {description && <span className="talyx-mod-card-desc">{description}</span>}
+      </span>
+    </button>
+  );
+  return item.failed
+    ? <span className="talyx-mod-disabled-wrap" title={failedTitle}>{button}</span>
+    : button;
+}
+
+/** A workspace with no panels: pinned 16:9 module cards plus inline expandable other installed modules. */
+export function DockEmptyState({ modules, onPick, onManageModules }: {
+  modules: ShellModuleChoice[];
+  onPick: (module: ShellModuleChoice) => void;
+  onManageModules?: () => void;
+}) {
+  const light = useIsLightTheme();
+  const { pinned, extra } = useSplitModuleChoices(modules);
+  const [showExtra, setShowExtra] = useState(false);
+
+  return <div className="talyx-dock-empty">
+    <div className="talyx-dock-empty-inner">
+      <div className="talyx-dock-empty-head">
+        <h2 className="talyx-dock-empty-title">{t("Add a module")}</h2>
+        {onManageModules && (
+          <button type="button" className="talyx-dock-more-link" onClick={onManageModules}>
+            <span>{t("Manage pinned modules")}</span>
+            <TxIcon name="arrow-right" />
+          </button>
+        )}
       </div>
+      {pinned.length > 0 ? (
+        <div className="talyx-mod-cards" role="group" aria-label={t("Modules")}>
+          {pinned.map(item => <EmptyModuleCard key={item.kind} item={item} light={light} onPick={onPick} />)}
+        </div>
+      ) : (
+        <div className="talyx-dock-empty-zero">
+          <p>{t("No pinned modules yet")}</p>
+          {onManageModules && (
+            <TxButton size="sm" onClick={onManageModules}>{t("Manage pinned modules in Installed")}</TxButton>
+          )}
+        </div>
+      )}
+      {extra.length > 0 && (
+        <div className="talyx-dock-extra-wrap">
+          <button type="button" className="talyx-dock-extra-toggle" aria-expanded={showExtra} onClick={() => setShowExtra(value => !value)}>
+            <TxIcon name={showExtra ? "chevron-down" : "chevron"} />
+            <span>{t("Other installed modules ({count})", { count: extra.length })}</span>
+          </button>
+          {showExtra && (
+            <div className="talyx-mod-cards" role="group" aria-label={t("Other installed modules")}>
+              {extra.map(item => <EmptyModuleCard key={item.kind} item={item} light={light} onPick={onPick} />)}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   </div>;
 }

@@ -134,11 +134,11 @@ async function openNewWorkspaceFromUi(page) {
 async function runProbeDeclaredPanels(page, watchers) {
   const started = Date.now();
   let frame = await openNewWorkspaceFromUi(page);
-  await frame.locator(".talyx-dock-empty .talyx-module-tile").first().waitFor({ state: "visible", timeout: 30000 });
+  await frame.locator(".talyx-dock-empty .talyx-mod-card").first().waitFor({ state: "visible", timeout: 30000 });
 
-  const discovered = await frame.locator(".talyx-dock-empty .talyx-module-tile").evaluateAll(els =>
+  const discovered = await frame.locator(".talyx-dock-empty .talyx-mod-card").evaluateAll(els =>
     els.map(el => ({
-      name: (el.textContent || "").trim(),
+      name: (el.querySelector(".talyx-mod-card-title")?.textContent || el.textContent || "").trim(),
       disabled: Boolean(el.disabled),
     }))
   );
@@ -155,9 +155,9 @@ async function runProbeDeclaredPanels(page, watchers) {
     const mod = discovered[i];
     if (i > 0) {
       frame = await openNewWorkspaceFromUi(page);
-      await frame.locator(".talyx-dock-empty .talyx-module-tile").first().waitFor({ state: "visible", timeout: 30000 });
+      await frame.locator(".talyx-dock-empty .talyx-mod-card").first().waitFor({ state: "visible", timeout: 30000 });
     }
-    const tile = frame.locator(".talyx-dock-empty .talyx-module-tile").nth(i);
+    const tile = frame.locator(".talyx-dock-empty .talyx-mod-card").nth(i);
     await tile.click();
     await frame.locator(".talyx-dock-empty").waitFor({ state: "hidden", timeout: 30000 });
     await sleep(600);

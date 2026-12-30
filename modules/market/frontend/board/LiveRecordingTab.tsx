@@ -1,9 +1,10 @@
-/* Market Data panel · Live recording tab: real-time trades & order-book capture with MT5 real-trade verification,
-   TW exclusion, real rows/disk bytes/last data time, silent-stall warning, and gap count (no auto-prune switches). */
+/* Market Data panel · Live recording tab: exchange-wide 1-click liquidation recording (Binance UM/CM,
+   OKX, Gate), per-symbol trades / order-book / liquidations capture with MT5 real-trade verification,
+   TW exclusion, real rows/disk bytes/last data time, connection-based liquidation liveness, and gap count. */
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ModuleContextProvider, TxButton, TxCheckbox, TxEmpty, TxIcon, TxIconButton,
-  TxSearch, TxSelect, TxTable, TxTd, TxTh,
+  TxSearch, TxSelect, TxSwitch, TxTable, TxTd, TxTh,
 } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { createClient } from "../../public/ts/types";
@@ -12,9 +13,120 @@ import { errorText, formatBytes, panelCall } from "../panel/data";
 import {
   buildRecordingSearchQueries, capabilitiesFor, capabilitiesForSymbol, datasetKindLabel,
   instrumentToSymbol, marketLabel, marketOfVenue, mergeCapabilities, normalizeMarketType, symbolVenueBadge,
-  type GetListsPayload, type InitialDownloadSymbol, type PickedList, type RecordCapability, type RecordingRow,
+  type GetListsPayload, type InitialDownloadSymbol, type LiveSourceRow, type PickedList, type RecordCapability, type RecordingRow,
 } from "./dataPanelShared";
 import { num } from "./format";
+
+export interface ExchangeLiquidationPreset {
+  id: string;
+  venueId: "binance" | "okx" | "gate";
+  marketType: "swap" | "swap_linear" | "swap_inverse";
+  orientation?: "linear" | "inverse";
+  label: () => string;
+}
+
+export const EXCHANGE_LIQUIDATION_PRESETS: readonly ExchangeLiquidationPreset[] = [
+  { id: "venue__binance__swap_linear__liquidations", venueId: "binance", marketType: "swap_linear", orientation: "linear", label: () => t("Binance · USDT-M") },
+  { id: "venue__binance__swap_inverse__liquidations", venueId: "binance", marketType: "swap_inverse", orientation: "inverse", label: () => t("Binance · COIN-M") },
+  { id: "venue__okx__swap__liquidations", venueId: "okx", marketType: "swap", label: () => t("OKX · Perpetual") },
+  { id: "venue__gate__swap_linear__liquidations", venueId: "gate", marketType: "swap_linear", orientation: "linear", label: () => t("Gate · USDT Perpetual") },
+  { id: "venue__gate__swap_inverse__liquidations", venueId: "gate", marketType: "swap_inverse", orientation: "inverse", label: () => t("Gate · BTC-M") },
+];
+
+/** Check whether an exchange-wide liquidation preset's underlying Market source is currently enabled. */
+export function isExchangePresetEnabled(
+  preset: Pick<ExchangeLiquidationPreset, "venueId">,
+  sources?: ReadonlyArray<Pick<LiveSourceRow, "source" | "enabled" | "state">>,
+): boolean {
+  if (!sources || sources.length === 0) return true;
+  const row = sources.find(s => s.source.sourceId.toLowerCase() === preset.venueId.toLowerCase());
+  if (!row) return false;
+  return Boolean(row.enabled && row.state !== "off");
+}
+
+function normalizeExchangeMarketType(
+  venueId: string,
+  marketType: string | null | undefined,
+  orientation?: string | null,
+): string {
+  const v = venueId.toLowerCase();
+  const raw = (marketType ?? "swap").toLowerCase();
+  const orient = (orientation ?? "").toLowerCase();
+  if (raw === "swap_cm" || raw === "coinm" || raw === "inverse" || raw === "swap_btc") return "swap_inverse";
+  if (raw === "swap_um" || raw === "usdm" || raw === "linear" || raw === "swap_usdt") return "swap_linear";
+  if ((orient === "linear" || orient === "inverse") && (raw === "swap" || raw === "perpetual")) {
+    return `swap_${orient}`;
+  }
+  if ((v === "binance" || v === "gate") && (raw === "swap" || raw === "perpetual")) return "swap_linear";
+  return raw === "perpetual" ? "swap" : raw;
+}
+
+export function findExchangeRecording(
+  recordings: readonly RecordingRow[],
+  preset: Pick<ExchangeLiquidationPreset, "id" | "venueId" | "marketType" | "orientation">,
+): RecordingRow | null {
+  const wantMt = normalizeExchangeMarketType(preset.venueId, preset.marketType, preset.orientation);
+  for (const r of recordings) {
+    if (r.id === preset.id) return r;
+    const scope = r.scope ?? "instrument";
+    const ven = (r.venueId ?? r.venue ?? "").toLowerCase();
+    const mt = normalizeExchangeMarketType(ven, r.marketType, r.orientation);
+    if (scope === "exchange" && r.kind === "liquidations" && ven === preset.venueId && mt === wantMt) {
+      return r;
+    }
+  }
+  return null;
+}
+
+export function exchangeRecordingLabel(
+  rec: Pick<RecordingRow, "id" | "symbol" | "venue" | "venueId" | "marketType" | "orientation">,
+): string {
+  const ven = (rec.venueId ?? rec.venue).toLowerCase();
+  const mt = normalizeExchangeMarketType(ven, rec.marketType, rec.orientation);
+  const matched = EXCHANGE_LIQUIDATION_PRESETS.find(
+    p => p.id === rec.id
+      || (p.venueId === ven && normalizeExchangeMarketType(p.venueId, p.marketType, p.orientation) === mt),
+  );
+  return matched ? matched.label() : rec.symbol;
+}
+
+export interface RecordingStatusView {
+  text: string;
+  tone: "normal" | "error" | "stall" | "muted";
+  title?: string;
+}
+
+/** Resolve truthful recording status: liquidations use WebSocket liveness (never a silent-data false stall). */
+export function recordingStatusInfo(rec: RecordingRow): RecordingStatusView {
+  if (rec.error) {
+    return {
+      text: rec.active ? t("Reconnecting") : t("Failed"),
+      tone: "error",
+      title: rec.error,
+    };
+  }
+  if (rec.kind === "liquidations") {
+    if (!rec.active) return { text: t("Stopped"), tone: "muted" };
+    if (rec.connected === false) {
+      return { text: t("Connecting"), tone: "muted" };
+    }
+    if ((rec.rows ?? 0) === 0) {
+      return { text: t("Listening (awaiting liquidations)"), tone: "normal" };
+    }
+    return { text: t("Recording"), tone: "normal" };
+  }
+  if (rec.stalled) {
+    return {
+      text: t("No data"),
+      tone: "stall",
+      title: t("No data received during trading hours"),
+    };
+  }
+  if (rec.active && rec.marketOpen === false) {
+    return { text: t("Market closed"), tone: "muted" };
+  }
+  return { text: rec.active ? t("Recording") : t("Stopped"), tone: rec.active ? "normal" : "muted" };
+}
 
 function formatLastDataTime(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -30,10 +142,11 @@ function formatLastDataTime(iso: string | null | undefined): string {
 }
 
 export function LiveRecordingTab({
-  lists, recordings, disk, onRefresh,
+  lists, recordings, sources = [], disk, onRefresh,
 }: {
   lists: GetListsPayload | null;
   recordings: RecordingRow[];
+  sources?: LiveSourceRow[];
   disk: { drive: string; free: number } | null;
   onRefresh: () => void;
 }) {
@@ -42,8 +155,13 @@ export function LiveRecordingTab({
   const [recHits, setRecHits] = useState<InitialDownloadSymbol[]>([]);
   const [recSuggestOpen, setRecSuggestOpen] = useState(false);
   const [recSymbols, setRecSymbols] = useState<InitialDownloadSymbol[]>([]);
-  const [recStreams, setRecStreams] = useState<{ trades: boolean; order_book: boolean }>({ trades: true, order_book: false });
+  const [recStreams, setRecStreams] = useState<{ trades: boolean; order_book: boolean; liquidations: boolean }>({
+    trades: true,
+    order_book: false,
+    liquidations: false,
+  });
   const [recBusy, setRecBusy] = useState(false);
+  const [exchangeBusyId, setExchangeBusyId] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [verifiedRecordKinds, setVerifiedRecordKinds] = useState<Record<string, RecordCapability[]>>({});
   const recSearchWrapRef = useRef<HTMLDivElement>(null);
@@ -151,14 +269,51 @@ export function LiveRecordingTab({
   }, [lists, recSymbols, verifiedRecordKinds]);
   const canRecTrades = recCaps ? recCaps.recordKinds.some(r => r.id === "trades") : true;
   const canRecOrderBook = recCaps ? recCaps.recordKinds.some(r => r.id === "order_book") : true;
+  const hasCryptoDerivSelected = recSymbols.length === 0 || recSymbols.some(
+    s => s.market === "crypto" && (s.marketType === "swap" || s.marketType === "future"),
+  );
+  const canRecLiquidations = (recCaps ? recCaps.recordKinds.some(r => r.id === "liquidations") : true) && hasCryptoDerivSelected;
   const chosenRecKinds = useMemo(() => {
-    const out: ("trades" | "order_book")[] = [];
+    const out: ("trades" | "order_book" | "liquidations")[] = [];
     if (recStreams.trades && canRecTrades) out.push("trades");
     if (recStreams.order_book && canRecOrderBook) out.push("order_book");
+    if (recStreams.liquidations && canRecLiquidations) out.push("liquidations");
     return out;
-  }, [recStreams, canRecTrades, canRecOrderBook]);
+  }, [recStreams, canRecTrades, canRecOrderBook, canRecLiquidations]);
   const canStartRecord = recSymbols.length > 0 && chosenRecKinds.length > 0 && !recBusy;
   const recIdSet = useMemo(() => new Set(recSymbols.map(s => s.instrumentId)), [recSymbols]);
+
+  const toggleExchangeLiquidation = async (preset: ExchangeLiquidationPreset, enable: boolean) => {
+    setExchangeBusyId(preset.id);
+    setProblem(null);
+    try {
+      const existing = findExchangeRecording(recordings, preset);
+      if (enable) {
+        await panelCall(ctx, "start_recording", {
+          scope: "exchange",
+          venueId: preset.venueId,
+          marketType: preset.marketType,
+          ...(preset.orientation ? { orientation: preset.orientation } : {}),
+          kind: "liquidations",
+        });
+      } else {
+        await panelCall(ctx, "stop_recording", existing
+          ? { id: existing.id }
+          : {
+              scope: "exchange",
+              venueId: preset.venueId,
+              marketType: preset.marketType,
+              ...(preset.orientation ? { orientation: preset.orientation } : {}),
+              kind: "liquidations",
+            });
+      }
+      onRefresh();
+    } catch (err) {
+      setProblem(errorText(err));
+    } finally {
+      setExchangeBusyId(null);
+    }
+  };
 
   const toggleRecSymbol = (sym: InitialDownloadSymbol) => {
     setRecSymbols(prev => (
@@ -245,6 +400,7 @@ export function LiveRecordingTab({
     setProblem(null);
     try {
       await panelCall(ctx, "start_recording", {
+        scope: "instrument",
         kinds: chosenRecKinds,
         symbols: recSymbols.map(s => s.instrumentId),
       });
@@ -284,27 +440,73 @@ export function LiveRecordingTab({
   };
 
   const renderStatus = (rec: RecordingRow) => {
-    if (rec.error) {
-      return (
-        <span className="mkb-fixing" title={rec.error}>
-          {rec.active ? t("Reconnecting") : t("Failed")}
-        </span>
-      );
+    const view = recordingStatusInfo(rec);
+    if (view.tone === "error") {
+      return <span className="mkb-fixing" title={view.title}>{view.text}</span>;
     }
-    if (rec.stalled) {
-      return (
-        <span className="mkb-dp-rec-stall" title={t("No data received during trading hours")}>
-          {t("No data")}
-        </span>
-      );
+    if (view.tone === "stall") {
+      return <span className="mkb-dp-rec-stall" title={view.title}>{view.text}</span>;
     }
-    if (rec.active && rec.marketOpen === false) {
-      return <span className="mkb-dp-rec-st">{t("Market closed")}</span>;
-    }
-    return <span className="mkb-dp-rec-st">{rec.active ? t("Recording") : t("Stopped")}</span>;
+    return <span className="mkb-dp-rec-st" title={view.title}>{view.text}</span>;
   };
 
   return <div className="mkb-dp-rec-shell">
+    <div className="mkb-dp-ex-liq">
+      <div className="mkb-dp-ex-liq-head">
+        <h3>{t("Exchange-wide liquidation recording")}</h3>
+        <span className="mkb-asof">
+          {t("Single WebSocket connection per exchange · Bybit and Bitget use per-symbol recording below")}
+        </span>
+      </div>
+      <div className="mkb-dp-ex-liq-grid">
+        {EXCHANGE_LIQUIDATION_PRESETS.map(preset => {
+          const rec = findExchangeRecording(recordings, preset);
+          const isOn = Boolean(rec?.active);
+          const sourceEnabled = isExchangePresetEnabled(preset, sources);
+          const busy = exchangeBusyId === preset.id || recBusy;
+          const cardDisabled = !sourceEnabled && !isOn;
+          const status = rec
+            ? recordingStatusInfo(rec)
+            : !sourceEnabled
+              ? { text: t("Source disabled"), tone: "muted" as const }
+              : { text: t("Off"), tone: "muted" as const };
+          const label = preset.label();
+          return (
+            <div
+              key={preset.id}
+              className="mkb-dp-ex-card"
+              data-active={isOn ? "true" : undefined}
+              data-disabled={cardDisabled ? "true" : undefined}
+            >
+              <div className="mkb-dp-ex-card-top">
+                <span className="mkb-dp-ex-card-name">{label}</span>
+                <TxSwitch
+                  hideLabel
+                  label={label}
+                  checked={isOn}
+                  disabled={busy || cardDisabled}
+                  onCheckedChange={next => void toggleExchangeLiquidation(preset, next)}
+                />
+              </div>
+              <div className="mkb-dp-ex-card-meta">
+                <span className={status.tone === "error" ? "mkb-fixing" : "mkb-dp-ex-card-st"} title={status.title}>
+                  {status.text}
+                </span>
+                {rec && (
+                  <span className="mkb-num mkb-dp-ex-card-nums">
+                    {t("{rows} rows", { rows: num(rec.rows, 0) })}
+                    {" · "}
+                    {t("{n} symbols", { n: num(rec.symbolsCount ?? 0, 0) })}
+                    {rec.bytes ? ` · ${formatBytes(rec.bytes)}` : ""}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+
     <div className="mkb-dp-rec-bar">
       <div className="mkb-dp-rec-controls">
         <div className="mkb-dp-rec-search" ref={recSearchWrapRef}>
@@ -377,6 +579,19 @@ export function LiveRecordingTab({
             />
             <span>{t("Order book")}</span>
           </label>
+          <label
+            className="mkb-dp-rec-stream-opt"
+            data-disabled={!canRecLiquidations ? "true" : undefined}
+            title={t("Record real-time forced liquidations to local storage")}
+          >
+            <TxCheckbox
+              checked={recStreams.liquidations && canRecLiquidations}
+              disabled={!canRecLiquidations}
+              name={t("Liquidations")}
+              onCheckedChange={checked => setRecStreams(prev => ({ ...prev, liquidations: checked }))}
+            />
+            <span>{t("Liquidations")}</span>
+          </label>
         </div>
 
         <div className="mkb-dp-rec-end">
@@ -441,27 +656,34 @@ export function LiveRecordingTab({
               </tr>
             </thead>
             <tbody>
-              {recordings.map(rec => (
-                <tr key={rec.id}>
-                  <TxTd>
-                    <span className="mkb-dp-rec-sym">
-                      <b>{rec.symbol}</b>
-                      <span>{marketLabel(rec.venue)}</span>
-                    </span>
-                  </TxTd>
-                  <TxTd>{datasetKindLabel(rec.kind, null)}</TxTd>
-                  <TxTd>{renderStatus(rec)}</TxTd>
-                  <TxTd numeric>{num(rec.rows, 0)}</TxTd>
-                  <TxTd numeric>{rec.bytes ? formatBytes(rec.bytes) : "—"}</TxTd>
-                  <TxTd numeric title={rec.lastAt ?? undefined}>{formatLastDataTime(rec.lastAt)}</TxTd>
-                  <TxTd numeric className={rec.gaps ? "gap" : undefined}>{rec.gaps ? num(rec.gaps, 0) : "–"}</TxTd>
-                  <TxTd align="right">
-                    <TxButton size="sm" variant="quiet" onClick={() => void stopRecording(rec.id)}>
-                      <span>{t("Stop")}</span>
-                    </TxButton>
-                  </TxTd>
-                </tr>
-              ))}
+              {recordings.map(rec => {
+                const isExchange = rec.scope === "exchange";
+                return (
+                  <tr key={rec.id}>
+                    <TxTd>
+                      <span className="mkb-dp-rec-sym">
+                        <b>{isExchange ? exchangeRecordingLabel(rec) : rec.symbol}</b>
+                        <span>
+                          {isExchange
+                            ? t("{n} symbols", { n: num(rec.symbolsCount ?? 0, 0) })
+                            : marketLabel(rec.venueId ?? rec.venue)}
+                        </span>
+                      </span>
+                    </TxTd>
+                    <TxTd>{datasetKindLabel(rec.kind, null)}</TxTd>
+                    <TxTd>{renderStatus(rec)}</TxTd>
+                    <TxTd numeric>{num(rec.rows, 0)}</TxTd>
+                    <TxTd numeric>{rec.bytes ? formatBytes(rec.bytes) : "—"}</TxTd>
+                    <TxTd numeric title={rec.lastAt ?? undefined}>{formatLastDataTime(rec.lastAt)}</TxTd>
+                    <TxTd numeric className={rec.gaps ? "gap" : undefined}>{rec.gaps ? num(rec.gaps, 0) : "–"}</TxTd>
+                    <TxTd align="right">
+                      <TxButton size="sm" variant="quiet" onClick={() => void stopRecording(rec.id)}>
+                        <span>{t("Stop")}</span>
+                      </TxButton>
+                    </TxTd>
+                  </tr>
+                );
+              })}
             </tbody>
           </TxTable>
         )}

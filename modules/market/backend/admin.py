@@ -510,6 +510,15 @@ class SourceAdmin:
         """Declaratively group a source into one of 5 UX categories from its declared metadata."""
         entry = self.registry.entry(source_id)
         desc = entry.descriptor
+        declared_category = desc.get("category")
+        if isinstance(declared_category, str) and declared_category in (
+            "equities",
+            "fx_local",
+            "paid",
+            "crypto",
+            "reference",
+        ):
+            return declared_category
         kinds = set(desc.get("kinds") or ())
         assets = set(desc.get("assetClasses") or ())
         cov_rows = (entry.coverage or desc.get("withKey") or {}).get("rows") or ()
@@ -660,10 +669,10 @@ class SourceAdmin:
             if source_id not in self.registry.entries:
                 raise MarketError("not_found", t("No data source {source_id}", source_id=source_id))
             result["sources"] = [self.row(source_id)]
-            result["details"] = self.details(source_id)
+            result["details"] = await in_worker(self.details, source_id)
         return result
 
-    def details(self, source_id: str) -> dict:
+    def details(self, source_id: str, *, include_status_detail: bool = True) -> dict:
         entry = self.registry.entry(source_id)
         declared = entry.descriptor.get("settings") or []
         secret = {item["name"] for item in declared if item.get("secret")}
@@ -702,9 +711,21 @@ class SourceAdmin:
                 route_via = f"{net['protocol']}://{net['host']}:{net['port']}"
             else:
                 route_via = "global proxy setting"
-        return {"coverage": coverage, "settings": settings, "lastTest": self.last_tests.get(source_id),
-                "route": {"via": route_via},
-                "wouldUse": [], "adds": []}
+        out: dict[str, Any] = {
+            "coverage": coverage,
+            "settings": settings,
+            "lastTest": self.last_tests.get(source_id),
+            "route": {"via": route_via},
+            "wouldUse": [],
+            "adds": [],
+        }
+        if include_status_detail:
+            detail_key = getattr(entry.source, "status_detail_key", None)
+            if detail_key:
+                detail = entry.source.status_detail(source_id)
+                if detail is not None:
+                    out[detail_key] = detail
+        return out
 
     # ── writing ─────────────────────────────────────────────────────────────
 
@@ -781,9 +802,10 @@ class SourceAdmin:
                                      or (kind == "choice" and item not in (spec.get("choices") or ()))):
                 raise MarketError("invalid_input", t("{source_id}.{name} must be a {kind}", source_id=self.market.source_ref(source_id)["name"], name=name, kind=kind))
         result = await entry.source.configure(source_id, values)
-        plain = {k: v for k, v in values.items() if not declared[k].get("secret")}
-        if plain:
-            self.registry.set_settings(source_id, plain, call)
+        plain_keys = [k for k in values if not declared[k].get("secret")]
+        if plain_keys:
+            plain = {k: entry.source.settings[k] for k in plain_keys if k in entry.source.settings}
+            self.registry.set_settings(source_id, plain, call, fields=set(plain_keys))
         self.registry.set_rejected(source_id, None)
         entry.problem = None
         entry.failed = None

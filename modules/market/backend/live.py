@@ -228,19 +228,87 @@ class WindowFill:
         data = session.market.data
         start, end, _latest = data.window(session.instrument, session.series, start, None, None, session.warmup)
         plan = await in_worker(data.plan, session.instrument, session.series, start, environment=session.environment)
+        is_periodic_liq = session.series.capability == "liquidations" and session.series.timeframe is not None
+        uncovered_liq: list[tuple[int, int]] | None = None
+        if is_periodic_liq:
+            from . import liquidation_synthesis
+
+            uncovered_liq = await in_worker(
+                liquidation_synthesis.uncovered_periodic_liq_spans,
+                session.market,
+                session.instrument,
+                session.series.timeframe,
+                start,
+                end,
+                session.environment,
+            )
         # The newest page first, at the opening's priority: the chart waits for its newest bars. What it does not give
         # (the source failing or refusing it) the window fill asks for again and reports.
         newest = Fill("not_needed")
         try:
-            newest = await data.fill_newest(plan, start, end, session.environment)
-            if newest.state in ("done", "partial") and (await in_worker(data.held, plan, start, end))[0].state == "filling":
-                session.broadcast({"type": "_replace"})
+            if not is_periodic_liq:
+                newest = await data.fill_newest(plan, start, end, session.environment)
+                if newest.state in ("done", "partial") and (await in_worker(data.held, plan, start, end))[0].state == "filling":
+                    session.broadcast({"type": "_replace"})
+            elif uncovered_liq:
+                from . import liquidation_synthesis
+
+                tail_lo, tail_hi = uncovered_liq[-1]
+                newest = await data.fill_newest(plan, tail_lo, tail_hi, session.environment)
+                if newest.state in ("done", "partial"):
+                    still_uncovered = await in_worker(
+                        liquidation_synthesis.uncovered_periodic_liq_spans,
+                        session.market,
+                        session.instrument,
+                        session.series.timeframe,
+                        start,
+                        end,
+                        session.environment,
+                    )
+                    if still_uncovered and (
+                        await in_worker(data.held, plan, still_uncovered[0][0], still_uncovered[-1][1])
+                    )[0].state == "filling":
+                        session.broadcast({"type": "_replace"})
         except MarketError as exc:
             newest = Fill("failed", exc.problem())
         token = PRIORITY.set(LIVE)
         try:
             try:
-                result = await data.fill(plan, start, end, limit=WINDOW_FILL_LIMIT)
+                if is_periodic_liq:
+                    from . import liquidation_synthesis
+
+                    uncovered = await in_worker(
+                        liquidation_synthesis.uncovered_periodic_liq_spans,
+                        session.market,
+                        session.instrument,
+                        session.series.timeframe,
+                        start,
+                        end,
+                        session.environment,
+                    )
+                    seg_results: list[Fill] = []
+                    remaining_reqs = WINDOW_FILL_LIMIT
+                    for u_lo, u_hi in uncovered:
+                        if remaining_reqs <= 0:
+                            break
+                        step_fill = await data.fill(plan, u_lo, u_hi, limit=remaining_reqs)
+                        seg_results.append(step_fill)
+                        remaining_reqs -= step_fill.requests
+                    if seg_results:
+                        total_reqs = sum(r.requests for r in seg_results)
+                        first_prob = next((r.problem for r in seg_results if r.problem is not None), None)
+                        any_done = any(r.state in ("done", "partial") for r in seg_results)
+                        any_failed = any(r.state == "failed" or r.problem is not None for r in seg_results)
+                        if any_failed:
+                            result = Fill("partial" if any_done else "failed", first_prob, total_reqs)
+                        elif any_done:
+                            result = Fill("done", None, total_reqs)
+                        else:
+                            result = Fill("not_needed", None, total_reqs)
+                    else:
+                        result = Fill("not_needed")
+                else:
+                    result = await data.fill(plan, start, end, limit=WINDOW_FILL_LIMIT)
                 if session.series.adjustment in ("split", "split_dividend") and plan.kind == "bars":
                     await data.fill_actions(plan, start, end, WINDOW_FILL_LIMIT, session.environment)
             except MarketError as exc:
@@ -433,6 +501,8 @@ class SeriesSession:
 
     def _start_history_only(self) -> None:
         self.set_status("history_only")
+        if self.series.importId:
+            return
         if self._poller is None or self._poller.done():
             self._poller = asyncio.ensure_future(self._poll_history())
         if self._quote_driver is None:
@@ -1345,8 +1415,19 @@ class Sessions:
                     await in_worker(self.market.store.clear_region_refusals, [aux_key])
                 session = None
             if session is None:
-                source_id = live_aux.source_for(self.market, instrument, series.capability, series=series)
-                session = live_aux.AuxSession(self, key, instrument, series, environment, warmup, depth, source_id)
+                live_sid = live_aux.live_source_for(self.market, instrument, series.capability, series=series)
+                source_id = live_sid or live_aux.source_for(self.market, instrument, series.capability, series=series)
+                session = live_aux.AuxSession(
+                    self,
+                    key,
+                    instrument,
+                    series,
+                    environment,
+                    warmup,
+                    depth,
+                    source_id,
+                    live_source_id=live_sid,
+                )
                 self.sessions[key] = session
                 try:
                     await session.begin()

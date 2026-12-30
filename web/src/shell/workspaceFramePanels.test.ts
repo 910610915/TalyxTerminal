@@ -246,4 +246,35 @@ describe("notification panel navigation reuse", () => {
     await expect(answerFrameRequest({ workspaceAction: "save-derived" }, makeDeps(derivedOnly, [{ decision: "confirm" }]))).resolves.toBe(false);
     expect(save).not.toHaveBeenCalled();
   });
+
+  it("handles generic openTarget and showToast frame requests inside the target workspace frame", async () => {
+    const openTarget = vi.fn(async () => undefined);
+    const showToast = vi.fn();
+    const deps = {
+      workspaceId: "w1",
+      current: () => null,
+      prepareLeave: () => [],
+      navigate: vi.fn(async () => undefined),
+      openTarget,
+      showToast,
+      save: vi.fn(async () => undefined),
+    };
+
+    const target = { module: "quant", panelType: "workspace", objectId: "object:str_42" };
+    const notice = {
+      message: "Install extra packages (xgboost) before running it.",
+      actionLabel: "Open Packages",
+      actionTarget: { module: "quant", panelType: "workspace", objectId: "packages" },
+    };
+    await expect(answerFrameRequest({ openTarget: target, showToast: notice }, deps)).resolves.toBe(false);
+    expect(openTarget).toHaveBeenCalledWith(target);
+    expect(showToast).toHaveBeenCalledWith(notice);
+
+    openTarget.mockClear();
+    showToast.mockClear();
+    const errToast = { message: "Import failed: disk full", tone: "failed" as const };
+    await expect(answerFrameRequest({ showToast: errToast }, deps)).resolves.toBe(false);
+    expect(openTarget).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith(errToast);
+  });
 });

@@ -196,6 +196,13 @@ describe("dataPanelShared helpers", () => {
     expect(buildChartObjectId("inst-btc", "last")).toBe("instrument:inst-btc;basis=last");
     expect(buildChartObjectId("inst-btc", "mark")).toBe("instrument:inst-btc;basis=mark");
     expect(buildChartObjectId("inst-btc", "index")).toBe("instrument:inst-btc;basis=index");
+    expect(buildChartObjectId("inst-btc", { timeframe: "1m" })).toBe("instrument:inst-btc/1m");
+    expect(buildChartObjectId("inst-btc", { timeframe: "5m", priceBasis: "mark" })).toBe("instrument:inst-btc/5m;basis=mark");
+    expect(buildChartObjectId("inst-xau", { timeframe: "1m", importId: "xau-abc123" })).toBe("instrument:inst-xau/1m;import=xau-abc123");
+    expect(buildChartObjectId("inst-xau", { timeframe: "1h", date: "2024-01-15", priceBasis: "last", importId: "xau-abc123" })).toBe(
+      "instrument:inst-xau/1h@2024-01-15;basis=last;import=xau-abc123",
+    );
+    expect(buildChartObjectId("inst-btc", { timeframe: "1h", priceBasis: "premium" })).toBe("instrument:inst-btc/1h");
     expect(formatDuration(0)).toBe("< 1 min");
     expect(normalizeMarketType("PERPETUAL")).toBe("swap");
     expect(normalizeMarketType("FUTURES")).toBe("future");

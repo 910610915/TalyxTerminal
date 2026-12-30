@@ -29,6 +29,11 @@ from uuid import uuid4
 
 import numpy as np
 
+if __package__ and "." in __package__:
+    from ..native.ml_runtime import apply_ml_extras_runtime
+else:
+    from native.ml_runtime import apply_ml_extras_runtime  # type: ignore[import-not-found]
+
 
 def load_user_module(file_path: str | Path, *, source_digest: str | None = None):
     """Load a user Python file cleanly without stale ``sys.modules`` caching across edits."""
@@ -64,6 +69,7 @@ def load_user_module(file_path: str | Path, *, source_digest: str | None = None)
 
 def _worker_main(task_queue, result_queue) -> None:
     """Spawned worker loop: imports target callable, attaches shared memory read-only, executes, closes handles."""
+    apply_ml_extras_runtime()
     while True:
         item = task_queue.get()
         if item is None:

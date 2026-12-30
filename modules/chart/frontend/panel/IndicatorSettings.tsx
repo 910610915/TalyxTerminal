@@ -6,6 +6,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { TxButton, TxCheckbox, TxColorInput, TxDialog, TxField, TxInput, TxMenu, TxSelect, TxTabs, type ModuleContext, type Platform } from "@talyx/sdk";
 import { createClient as marketClient, type DerivedCatalogItem } from "../../../market/public/ts/types";
 import { commit, openOverlay, refreshCatalog, refreshSignalChannels, shownZone, useStore } from "../store";
+import { isIndicatorInputApplicable } from "../chart/Legend";
 import { useFeedVersion } from "../chart/feedVersion";
 import { NA_COLOR } from "../engine/pinePrimitives";
 import { findSignalChannel, missingSignalChannelLabel, signalChannelOptionLabel } from "../signalChannels";
@@ -288,6 +289,13 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
     void refreshSignalChannels(ctx);
   }, [ctx, hasSignalChannelInput]);
   const [tab, setTab] = useState<"inputs" | "style">("inputs");
+  const draftParamsRef = useRef<Record<string, Scalar> | null>(null);
+  const lastCommittedParamsKey = useRef<string>("");
+  const currentParamsKey = indicator ? JSON.stringify(indicator.params) : "";
+  if (indicator && currentParamsKey !== lastCommittedParamsKey.current) {
+    lastCommittedParamsKey.current = currentParamsKey;
+    draftParamsRef.current = { ...indicator.params };
+  }
   const close = () => openOverlay(panelId, null);
   const openSignalSettings = () => {
     close();
@@ -296,11 +304,18 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   if (!indicator) return null;
   const patch = (change: { params?: Record<string, Scalar>; styles?: Record<string, PlotStyle> }, field?: string) =>
     void commit(ctx, chartId, [{ type: "indicator.update", id: indicatorId, patch: change }], field === undefined ? undefined : `${indicatorId}.${field}`);
-  // One input's changes waiting to be sent fold into its newest value.
-  const setParam = (id: string, value: Scalar) => patch({ params: { ...indicator.params, [id]: value } }, id);
+  // Fold rapid back-to-back input changes into the latest local draft so changing two selects in one dialog
+  // (e.g. scope + display) never overwrites the first change before its server commit resolves.
+  const setParam = (id: string, value: Scalar) => {
+    const base = draftParamsRef.current ?? indicator.params;
+    const next = { ...base, [id]: value };
+    draftParamsRef.current = next;
+    patch({ params: next }, "params");
+  };
   const setStyle = (id: string, change: PlotStyle) => patch({ styles: { ...indicator.styles, [id]: { ...indicator.styles[id], ...change } } });
   const cancel = () => {
     const before = original.current!;
+    draftParamsRef.current = { ...before.params };
     if (JSON.stringify([before.params, before.styles]) !== JSON.stringify([indicator.params, indicator.styles])) patch({ params: before.params, styles: before.styles });
     close();
   };
@@ -314,6 +329,7 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
   });
   const definitionReady = availability.canReset;
   const inputs = isDerived ? derivedInputs : (definition?.inputs ?? []);
+  const visibleInputs = inputs.filter(input => isIndicatorInputApplicable(input.id, indicator.params, inputs));
   const retryCatalog = () => { void refreshCatalog(ctx, { force: true }).catch(() => undefined); };
   const resetParams = () => {
     if (!definitionReady) return;
@@ -326,9 +342,13 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
         next.timeframe = indicator.params.timeframe;
       }
     }
+    draftParamsRef.current = { ...next };
     patch({ params: next, styles: {} });
   };
-  const plots = meta.filter(item => item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar");
+  const plots = meta.filter(item =>
+    item.display !== "none"
+    && (item.kind === "plot" || item.kind === "hline" || item.kind === "fill" || item.kind === "bgcolor" || item.kind === "candle" || item.kind === "bar"),
+  );
   return <TxDialog open dim={false} onOpenChange={open => { if (!open) cancel(); }} title={indicatorDisplayName(indicator, definition)} draggable
     tabs={<TxTabs value={tab} onChange={setTab} label={t("Indicator settings")} options={[{ value: "inputs", label: t("Inputs") }, { value: "style", label: t("Style") }]} />}
     footer={<>
@@ -341,9 +361,9 @@ export function IndicatorSettings({ ctx, panelId, chartId, indicatorId }: { ctx:
     <div className="chart-form chart-settings-form">
       {tab === "inputs" && (availability.kind !== "ready"
         ? <MissingInputsNote state={availability} onRetry={retryCatalog} />
-        : inputs.length ? inputs.map((input, index) => <Fragment key={input.id}>
+        : visibleInputs.length ? visibleInputs.map((input, index) => <Fragment key={input.id}>
         {/* A group's title above its first input (Pine's input group). */}
-        {input.group && input.group !== inputs[index - 1]?.group && <div className="chart-settings-group">{indicatorLabel(indicator.definition.source, input.group)}</div>}
+        {input.group && input.group !== visibleInputs[index - 1]?.group && <div className="chart-settings-group">{indicatorLabel(indicator.definition.source, input.group)}</div>}
         {input.type === "bool"
           ? <InputControl source={indicator.definition.source} input={input} value={indicator.params[input.id] ?? input.default as Scalar} zone={zone} onChange={value => setParam(input.id, value)} />
           : <TxField label={input.title} hint={input.tooltip ?? undefined} layout="inline">

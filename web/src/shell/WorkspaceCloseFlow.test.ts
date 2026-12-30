@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,7 +94,7 @@ describe("Exiting TALYX", () => {
     await context?.close();
     await browser?.close();
     await server?.close();
-    rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }, 60_000);
 
   it("lists what stops in each workspace as its module reported it, by the module's name; cancel and exit answer the desktop app", async () => {

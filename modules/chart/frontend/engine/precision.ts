@@ -16,7 +16,7 @@ export function shownFormat(market: PriceFormat, decimals: number | null | undef
 
 const PRICE_FORMATTERS = new Map<number, Intl.NumberFormat>();
 
-/** Grouped digits at a fixed precision: `67,213.7`. */
+/** Grouped digits at a fixed precision: `67,213.7` (never emits negative zero `-0.0000`). */
 export function formatPrice(value: number, precision: number): string {
   const digits = Math.max(0, Math.min(20, Math.trunc(precision)));
   let formatter = PRICE_FORMATTERS.get(digits);
@@ -24,7 +24,8 @@ export function formatPrice(value: number, precision: number): string {
     formatter = new Intl.NumberFormat("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
     PRICE_FORMATTERS.set(digits, formatter);
   }
-  return formatter.format(value);
+  const normalized = Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value;
+  return formatter.format(normalized);
 }
 
 /** Volume and other unbounded counts: `1.23K`, `45.6M`, `19.07Q`. */
@@ -114,26 +115,41 @@ export function unitFormat<T>(format: T, unit: number): T | { type: "custom"; mi
   return unit === 1 ? format : { type: "custom", minMove: 1 / unit, formatter: price => formatCompact(price * unit) };
 }
 
-/** An indicator value as its script declares it: `format.volume` in compact notation, anything else at a precision. */
+/** An indicator value as its script declares it: `format.volume` in compact notation, `format.percent` with `%`, anything else at a precision. */
 export function formatValue(value: number, format: string | undefined, precision: number): string {
-  return format === "volume" ? formatCompact(value) : formatPrice(value, precision);
+  if (format === "volume") return formatCompact(value);
+  if (format === "percent") return `${formatPrice(value, precision)}%`;
+  return formatPrice(value, precision);
+}
+
+/** The engine's price format for a plot declared `format.percent`: axis and price labels carry `%`. */
+export function percentFormat(precision: number) {
+  const digits = Math.max(0, Math.min(20, Math.trunc(precision)));
+  return {
+    type: "custom" as const,
+    minMove: 10 ** -digits,
+    formatter: (value: number) => `${formatPrice(value, digits)}%`,
+  };
 }
 
 /** The engine's price format for a plot declared `format.volume`: axis and price labels compact too. */
 export const VOLUME_FORMAT = { type: "custom" as const, minMove: 1, formatter: (value: number) => formatCompact(value) };
 
-/** Dynamic compact format for `format.volume` series (e.g. CVD/Delta) that adapts decimals to the visible range. */
+/** Dynamic compact format for `format.volume` series (e.g. CVD/Delta/Liquidation Flow) that adapts decimals to the visible range. */
 export function dynamicVolumeFormat(
   rangeOf: () => { min: number; max: number } | null,
   unit = 1,
+  options?: { abs?: boolean },
 ) {
+  const abs = options?.abs === true;
   return {
     type: "custom" as const,
     minMove: unit === 1 ? 0.01 : 1 / unit,
     formatter: (price: number) => {
       const range = rangeOf();
       const decimals = range ? compactDecimalsForRange(range.min * unit, range.max * unit) : 2;
-      return formatCompact(price * unit, decimals);
+      const shown = abs ? Math.abs(price * unit) : price * unit;
+      return formatCompact(shown, decimals);
     },
   };
 }

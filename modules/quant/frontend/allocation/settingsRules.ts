@@ -54,11 +54,17 @@ export function capabilityOf(
   return matrix[objective];
 }
 
+export interface AllocationPoolEligibility {
+  hasBorrowEligible?: boolean;
+  hasPerp?: boolean;
+}
+
 /** Whether a field is visible for the active objective + values under the 14-method capability matrix. */
 export function isFieldVisible(
   field: string,
   values: Record<string, unknown>,
   matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+  poolEligibility?: AllocationPoolEligibility,
 ): boolean {
   if (DELETED_ALLOCATION_FIELDS.has(field)) return false;
   const objective = String(values.objective ?? "min_risk");
@@ -78,6 +84,15 @@ export function isFieldVisible(
     case "l2": return caps.regularization;
     case "long_cap":
     case "short_cap": return caps.short;
+    case "borrow_pct": return caps.short && Number(values.short_cap ?? 0) > 0 && (poolEligibility?.hasBorrowEligible ?? true);
+    case "margin_interest_pct": {
+      if (!caps.short && !caps.net) return false;
+      const longCap = values.long_cap === "" || values.long_cap == null ? Number(DEFAULTS.long_cap) : Number(values.long_cap);
+      const netVal = values.net === "" || values.net == null ? Number(DEFAULTS.net) : Number(values.net);
+      return ((Number.isFinite(longCap) && longCap > 100) || (Number.isFinite(netVal) && netVal > 100))
+        && (poolEligibility?.hasBorrowEligible ?? true);
+    }
+    case "include_funding": return poolEligibility?.hasPerp ?? true;
     case "net": return true;
     case "max_turnover": return caps.maxTurnover;
     case "max_tracking": return caps.tracking;
@@ -110,6 +125,7 @@ export function isMaxTurnoverDisabled(
 export function advancedSummary(
   values: Record<string, unknown>,
   matrix: Record<string, MethodCapability> = DEFAULT_CAPABILITIES,
+  poolEligibility?: AllocationPoolEligibility,
 ): string {
   const parts: string[] = [];
   const obj = String(values.objective ?? "min_risk");
@@ -131,6 +147,25 @@ export function advancedSummary(
   const netPct = values.net === "" || values.net == null ? 100 : Number(values.net);
   if ((caps.short && Number(values.short_cap ?? 0) > 0) || (Number.isFinite(netPct) && netPct !== 100)) {
     parts.push(t("net {pct}%", { pct: Number.isFinite(netPct) ? netPct : 100 }));
+  }
+  if (
+    caps.short
+    && Number(values.short_cap ?? 0) > 0
+    && (poolEligibility?.hasBorrowEligible ?? true)
+    && values.borrow_pct != null
+    && Number(values.borrow_pct) !== DEFAULTS.borrow_pct
+  ) {
+    parts.push(t("borrow {pct}%", { pct: Number(values.borrow_pct) }));
+  }
+  const longCapPct = values.long_cap === "" || values.long_cap == null ? Number(DEFAULTS.long_cap) : Number(values.long_cap);
+  if (
+    (caps.short || caps.net)
+    && ((Number.isFinite(longCapPct) && longCapPct > 100) || (Number.isFinite(netPct) && netPct > 100))
+    && (poolEligibility?.hasBorrowEligible ?? true)
+    && values.margin_interest_pct != null
+    && Number(values.margin_interest_pct) !== DEFAULTS.margin_interest_pct
+  ) {
+    parts.push(t("margin {pct}%", { pct: Number(values.margin_interest_pct) }));
   }
   const gl = Array.isArray(values.group_limits)
     ? (values.group_limits as { min?: string; max?: string }[]).filter(r => (r.min ?? "") !== "" || (r.max ?? "") !== "")
@@ -175,6 +210,8 @@ export function sanitizeAllocationParams(
         };
         if (row.name) clean.name = String(row.name);
         if (row.instrumentId) clean.instrumentId = row.instrumentId;
+        if (row.marketType) clean.marketType = String(row.marketType);
+        if (row.assetClass) clean.assetClass = String(row.assetClass);
         if (row.versionId) {
           clean.kind = "strategy_returns";
           clean.versionId = String(row.versionId);
@@ -198,6 +235,8 @@ const REMOVABLE_ALLOCATION_PARAMS = [
   "confidence",
   "cost_aware",
   "short_cap",
+  "borrow_pct",
+  "margin_interest_pct",
   "l1",
   "l2",
   "max_tracking",

@@ -11,7 +11,7 @@
   downloaded into the platform's data (``platform/updates``), with progress, going on from where it stopped when the
   connection broke (also after a restart), and checked against the SHA-256 GitHub publishes for it (the asset's
   ``digest``); one that does not match is deleted, never installed. The desktop then quits, runs it (Inno Setup's own
-  progress window) and opens TALYX again (``host/desktop/install.py``); the installer upgrades in place and keeps the
+  progress window) and opens TALYX again (``desktop/src/updateInstall.ts``); the installer upgrades in place and keeps the
   user's data. An update package that finds other dependencies here installs nothing (``REFUSED``): TALYX opens again
   as it was and downloads the full installer instead. A release without such an installer is downloaded from its
   page, as before.
@@ -28,11 +28,14 @@ import json
 import logging
 import os
 import re
+import shlex
+import sys
 import time
 import tomllib
 import webbrowser
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from talyx_sdk.atomic import write_json_atomic, write_text_atomic
@@ -40,15 +43,19 @@ from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.network import system_route
 
+from .module_packages import ALLOWED_GITHUB_HOSTS
+
 log = logging.getLogger("talyx.updates")
 REPO = "910610915/TalyxTerminal"
 FEED = f"https://api.github.com/repos/{REPO}/releases"
 RELEASES = f"https://github.com/{REPO}/releases"
 INSTALLER = "TALYX-Fork-Setup-x64.exe"
+MACOS_INSTALLER = "TALYX-Fork-macOS-arm64.dmg"
 # The program alone, for an installation whose dependencies' fingerprint begins with these digits (installer/build.py).
 UPDATE_PACKAGE = re.compile(r"^TALYX-Fork-Update-x64-([0-9a-f]{16})\.exe$")
 # A download that stopped: named by its version and its file's SHA-256, so it goes on only with the same file.
-PART = re.compile(r"^TALYX-Fork-(?:Setup|Update)-(.+)\.exe\.[0-9a-f]{16}\.part$")
+PART = re.compile(r"^TALYX-Fork-(?:Setup|Update|macOS-arm64)-(.+)\.(?:exe|dmg)\.[0-9a-f]{16}\.part$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 # The exit code of an update package that found other dependencies than its own here (installer/setup.iss: Inno
 # Setup's code when PrepareToInstall stops it); it changed nothing.
 REFUSED = 7
@@ -95,9 +102,54 @@ def update_folder(data_dir: Path) -> Path:
     return data_dir / "platform" / "updates"
 
 
-def package_of(found: dict, dependencies: str | None) -> dict | None:
-    """What updating downloads, with the SHA-256 GitHub publishes for it: the release's update package when it was built
-    for `dependencies` (the fingerprint installed here), otherwise its full installer; None when it has neither."""
+def build_macos_install_command(url: str, sha256: str) -> str | None:
+    """Build a deterministic SHA-256-verified macOS terminal install/update command for an official GitHub asset."""
+    if not isinstance(url, str) or not isinstance(sha256, str):
+        return None
+    raw_url = url.strip()
+    if not raw_url or any(ch in raw_url for ch in ("\r", "\n", "\x00")):
+        return None
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in ALLOWED_GITHUB_HOSTS or parsed.username or parsed.password:
+        return None
+    digest = sha256.strip().lower()
+    if not SHA256_HEX.match(digest):
+        return None
+    return (
+        "bash -c '"
+        "set -euo pipefail; "
+        'APP="/Applications/TALYX-Fork.app"; '
+        'TMP="$(mktemp -d)"; MNT="$TMP/mnt"; DMG="$TMP/TALYX-macOS-arm64.dmg"; '
+        'STAGE_DIR=""; BACKUP=""; '
+        'cleanup() { '
+        'hdiutil detach "$MNT" -quiet 2>/dev/null || true; '
+        'if [ -n "$BACKUP" ] && [ -e "$BACKUP" ] && [ ! -e "$APP" ]; then mv "$BACKUP" "$APP" 2>/dev/null || true; fi; '
+        'if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR" 2>/dev/null || true; fi; '
+        'rm -rf "$TMP" 2>/dev/null || true; '
+        '}; '
+        'trap cleanup EXIT; '
+        'curl -fsSL "$1" -o "$DMG"; '
+        'printf "%s  %s\\n" "$2" "$DMG" | shasum -a 256 -c -; '
+        'mkdir -p "$MNT"; hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" -quiet; '
+        'STAGE_DIR="$(mktemp -d /Applications/.TALYX-Fork.update.XXXXXX)"; '
+        'STAGE="$STAGE_DIR/TALYX-Fork.app"; BACKUP="$STAGE_DIR/TALYX-Fork.prev.app"; '
+        'ditto "$MNT/TALYX-Fork.app" "$STAGE"; '
+        'hdiutil detach "$MNT" -quiet; '
+        'xattr -cr "$STAGE"; '
+        'codesign --verify --deep --strict "$STAGE"; '
+        'if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi; '
+        'if ! mv "$STAGE" "$APP"; then '
+        'if [ -e "$BACKUP" ] && [ ! -e "$APP" ]; then mv "$BACKUP" "$APP" || true; fi; '
+        'exit 1; fi; '
+        'rm -rf "$BACKUP"'
+        f"' _ {shlex.quote(raw_url)} {digest}"
+    )
+
+
+def package_of(found: dict, dependencies: str | None, *, platform: str | None = None) -> dict | None:
+    """What updating uses for ``platform`` (default ``sys.platform``), with the SHA-256 GitHub publishes for it."""
+    target_platform = platform if platform is not None else sys.platform
     tag = found.get("tag_name")
     if not isinstance(tag, str) or not release(tag) or not tag.startswith("v"):
         return None
@@ -106,21 +158,39 @@ def package_of(found: dict, dependencies: str | None) -> dict | None:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name"))
-        if (name == INSTALLER or UPDATE_PACKAGE.fullmatch(name)) and (
+        if (name in (INSTALLER, MACOS_INSTALLER) or UPDATE_PACKAGE.fullmatch(name)) and (
             asset.get("browser_download_url") == f"{RELEASES}/download/{tag}/{name}"
             and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(asset.get("digest")))
             and asset.get("state", "uploaded") == "uploaded"
             and type(asset.get("size")) is int and asset["size"] > 0
         ):
             published[name] = asset
-    update = next((name for name in published if (match := UPDATE_PACKAGE.match(name))
-                   and dependencies is not None and dependencies.startswith(match[1])), None)
-    name = update or (INSTALLER if INSTALLER in published else None)
-    if name is None:
-        return None
-    asset = published[name]
-    return {"url": asset["browser_download_url"], "size": asset.get("size"), "kind": "Update" if update else "Setup",
-            "sha256": str(asset["digest"]).removeprefix("sha256:").lower()}
+    if target_platform == "win32":
+        update = next((name for name in published if (match := UPDATE_PACKAGE.match(name))
+                       and dependencies is not None and dependencies.startswith(match[1])), None)
+        name = update or (INSTALLER if INSTALLER in published else None)
+        if name is None:
+            return None
+        asset = published[name]
+        return {
+            "url": asset["browser_download_url"],
+            "size": asset.get("size"),
+            "kind": "Update" if update else "Setup",
+            "ext": "exe",
+            "sha256": str(asset["digest"]).removeprefix("sha256:").lower(),
+        }
+    if target_platform == "darwin":
+        asset = published.get(MACOS_INSTALLER)
+        if asset is None:
+            return None
+        return {
+            "url": asset["browser_download_url"],
+            "size": asset.get("size"),
+            "kind": "macOS-arm64",
+            "ext": "dmg",
+            "sha256": str(asset["digest"]).removeprefix("sha256:").lower(),
+        }
+    return None
 
 
 def _hash_into(path: Path, digest) -> int:
@@ -151,10 +221,11 @@ class _UpdateTransport(httpx.AsyncBaseTransport):
 
 class Updates:
     def __init__(self, enabled: Callable[[], bool], folder: Path, *, fresh: bool = False, dependencies: str | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, platform: str | None = None):
         """`folder`: see `update_folder`. `fresh`: this start made the data folder, so no earlier version ran here.
         `dependencies`: the fingerprint installed here (`installed_dependencies`)."""
         self.enabled, self.folder, self.transport, self.dependencies = enabled, folder, transport, dependencies
+        self.platform = platform
         self.state = {"current": fork_version(), "latest": None, "checkedAt": None, "problem": None, "download": None, "notes": None}
         self.asset: dict | None = None
         self.listeners: set[asyncio.Queue] = set()
@@ -345,10 +416,44 @@ class Updates:
             newer = (tag.startswith("v") and not found.get("draft") and not found.get("prerelease")
                      and found.get("html_url") == f"{RELEASES}/tag/{tag}"
                      and release(tag) is not None and release(tag) > release(self.state["current"]))
-            self.asset = package_of(found, None if version == self.refused else self.dependencies) if newer else None
-            latest = {"version": version, "url": found["html_url"], "notes": (found.get("body") or "")[:NOTES_LIMIT],
-                      "publishedAt": found.get("published_at"), "installer": self.asset is not None,
-                      "size": self.asset["size"] if self.asset else None} if newer else None
+            target_platform = self.platform if self.platform is not None else sys.platform
+            matched = package_of(found, None if version == self.refused else self.dependencies, platform=target_platform) if newer else None
+            install_mode = "manual"
+            install_command: str | None = None
+            downloadable: dict | None = None
+            size: int | None = None
+            if matched is not None:
+                if target_platform == "win32":
+                    install_mode = "in_app"
+                    downloadable = matched
+                    size = matched["size"]
+                elif target_platform == "darwin":
+                    if os.environ.get("TALYX_MAC_SIGNED") == "1":
+                        install_mode = "in_app"
+                        downloadable = matched
+                        size = matched["size"]
+                    else:
+                        cmd = build_macos_install_command(matched["url"], matched["sha256"])
+                        if cmd is not None:
+                            install_mode = "command"
+                            install_command = cmd
+                            size = matched["size"]
+                        else:
+                            log.warning(
+                                "Ignoring macOS update asset with disallowed host or invalid SHA-256: %s",
+                                matched.get("url"),
+                            )
+            self.asset = downloadable
+            latest = {
+                "version": version,
+                "url": found["html_url"],
+                "notes": (found.get("body") or "")[:NOTES_LIMIT],
+                "publishedAt": found.get("published_at"),
+                "installer": install_mode == "in_app",
+                "size": size,
+                "installMode": install_mode,
+                "installCommand": install_command,
+            } if newer else None
             changes = {"latest": latest, "problem": self.install_problem}
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             # A proxy configuration error is one of these (ValueError); the settings page names an unusable proxy script.
@@ -378,7 +483,8 @@ class Updates:
 
     async def _fetch(self, latest: dict, asset: dict) -> None:
         version = latest["version"]
-        target = self.folder / f"TALYX-Fork-{asset['kind']}-{version}.exe"
+        ext = asset.get("ext", "exe")
+        target = self.folder / f"TALYX-Fork-{asset['kind']}-{version}.{ext}"
         part = self.folder / f"{target.name}.{asset['sha256'][:16]}.part"
         for item in self.folder.glob("*.part"):   # one stopped download at most: another file's is of no use now
             if item != part:

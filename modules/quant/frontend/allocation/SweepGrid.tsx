@@ -1,7 +1,7 @@
 /* Lightweight 2D Parameter Sweep for Allocation:
    - DELETED @costMultiple / cost_multiple completely (use post-hoc cost_sensitivity instead!).
    - Preserves weightsMove neighbor drift & interactive 2D heatmap + table integrated into Runs. */
-import { isFieldVisible } from "./settingsRules";
+import { isFieldVisible, type AllocationPoolEligibility } from "./settingsRules";
 import { readAxis } from "./axis";
 import { t } from "../i18n";
 import { useMemo, useState } from "react";
@@ -21,6 +21,8 @@ const LABELS: Record<string, string> = {
   frequency: t("Frequency"),
   ew_half_life: t("EW half-life"),
   risk_aversion: t("Risk aversion"),
+  borrow_pct: t("Short borrow rate (%/yr)"),
+  margin_interest_pct: t("Margin interest (%/yr)"),
 };
 
 const UNITS: Record<string, string> = {
@@ -29,6 +31,8 @@ const UNITS: Record<string, string> = {
   min_weight: "%",
   max_turnover: "%",
   ew_half_life: "d",
+  borrow_pct: t("%/yr"),
+  margin_interest_pct: t("%/yr"),
 };
 
 export const DEFAULT_SWEEP_AXIS_NAMES = [
@@ -40,6 +44,8 @@ export const DEFAULT_SWEEP_AXIS_NAMES = [
   "min_weight",
   "max_turnover",
   "frequency",
+  "borrow_pct",
+  "margin_interest_pct",
 ] as const;
 
 export const axisLabel = (name: string) =>
@@ -204,10 +210,14 @@ export function SweepGrid({
 }
 
 /** Allowed sweep axis names (strictly excludes removed @costMultiple / cost_multiple). */
-export function buildSweepAxisOptions(groupNames: string[], values: Record<string, unknown> = {}): string[] {
+export function buildSweepAxisOptions(
+  groupNames: string[],
+  values: Record<string, unknown> = {},
+  poolEligibility?: AllocationPoolEligibility,
+): string[] {
   return [
-    ...DEFAULT_SWEEP_AXIS_NAMES.filter(field => isFieldVisible(field, values)),
-    ...(isFieldVisible("group_limits", values) ? groupNames.map(g => `group_max:${g}`) : []),
+    ...DEFAULT_SWEEP_AXIS_NAMES.filter(field => isFieldVisible(field, values, undefined, poolEligibility)),
+    ...(isFieldVisible("group_limits", values, undefined, poolEligibility) ? groupNames.map(g => `group_max:${g}`) : []),
   ];
 }
 

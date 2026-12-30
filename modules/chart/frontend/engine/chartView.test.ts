@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LineStyle } from "lightweight-charts";
 import { BrokenLineSeries, areAdjacentBrokenPoints, safeBarX, type BrokenLinePoint } from "./brokenLine";
-import { ChartView, chartWindowMoveAction, clampNonNegativeScaleMargins, shouldRestoreNormalBarSpacing } from "./ChartView";
+import { ChartView, chartWindowMoveAction, clampNonNegativeScaleMargins, flushChartBarsWindow, shouldRestoreNormalBarSpacing } from "./ChartView";
+import { resolveChartCellOverlayState } from "../chart/ChartCell";
 import { buildChartOptions, MAIN_SCALE_MARGINS } from "./chartViewScale";
 import { ChartNavigationController } from "./chartViewNavigation";
 import { onScreen } from "./drawingLayer";
@@ -274,6 +275,325 @@ describe("ChartView navigation, barcolor, scale margins, and custom series", () 
     expect(chartWindowMoveAction({ from: 5_500, to: 6_200 }, 6_000, 10_000)).toBe("immediate");
     expect(chartWindowMoveAction({ from: 5_500, to: 6_200 }, 6_000, 10_000, true)).toBe("none");
     expect(chartWindowMoveAction({ from: -10, to: 500 }, 0, 10_000)).toBe("none");
+  });
+
+  it("holds movingWindow=true across setBarColors, setFootprintCanvasMode, and removeSeries to block synchronous LWC followWindow re-entry", () => {
+    const proto = ChartView.prototype as unknown as {
+      withMovingWindow<T>(fn: () => T): T;
+      setBarColors(owner: object, color: ((index: number) => string | null) | null): void;
+      setFootprintCanvasMode(active: boolean): void;
+      removeSeries(series: unknown): void;
+    };
+    const seenMoving: boolean[] = [];
+    const ctx = {
+      type: "footprint",
+      footprintCanvasActive: false,
+      movingWindow: false,
+      barColorSources: new Map(),
+      withMovingWindow: proto.withMovingWindow,
+      applyMainFootprintVisibility: vi.fn(),
+      syncMainPriceLineColor: vi.fn(),
+      allPoints: () => [],
+      main: { setData: () => { seenMoving.push(ctx.movingWindow); } },
+      overlays: { forgetSeries: vi.fn(), updateMainLabels: vi.fn() },
+      priceScale: { forgetSeries: vi.fn() },
+      chart: { removeSeries: () => { seenMoving.push(ctx.movingWindow); } },
+    };
+    proto.setBarColors.call(ctx, {}, () => "#ff0");
+    proto.setFootprintCanvasMode.call(ctx, true);
+    proto.removeSeries.call(ctx, {});
+    expect(seenMoving).toEqual([true, true, true]);
+    expect(ctx.movingWindow).toBe(false);
+  });
+
+  it("prevents LWC baseIndex shrinkage from teleporting the viewport on calendar gap steps and setFuture updates", () => {
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("cancelAnimationFrame", () => undefined);
+
+    // Exact simulator of Lightweight Charts 5.3 `_internal_updateTimeScale` (lines 7174-7189):
+    // stores `rightOffset` relative to `baseIndex` (max time index across main + whitespace),
+    // shifts `rightOffset` ONLY when `newBaseIndex > currentBaseIndex`, NEVER when `newBaseIndex < currentBaseIndex`!
+    const mainTimes = new Set<number>();
+    const wsTimes = new Set<number>();
+    let sortedTimes: number[] = [];
+    let baseIndex = -1;
+    let rightOffset = 0;
+    let visibleSpan = 109;
+    let fixLeftEdge = true;
+    const rangeCbs: ((r: { from: number; to: number } | null) => void)[] = [];
+    const opLog: string[] = [];
+
+    const currentRange = () => {
+      if (baseIndex < 0) return null;
+      const to = baseIndex + rightOffset;
+      return { from: to - visibleSpan, to };
+    };
+
+    const recomputeScale = (reason: string) => {
+      const merged = new Set<number>([...mainTimes, ...wsTimes]);
+      sortedTimes = [...merged].sort((a, b) => a - b);
+      const newBaseIndex = sortedTimes.length - 1;
+      const prevBaseIndex = baseIndex;
+      if (prevBaseIndex >= 0 && newBaseIndex > prevBaseIndex) {
+        // LWC preserves viewport when points are added to the right (`isSeriesPointsAdded`).
+        const delta = newBaseIndex - prevBaseIndex;
+        baseIndex = newBaseIndex;
+        rightOffset -= delta;
+      } else {
+        // LWC BUG: when newBaseIndex < prevBaseIndex, rightOffset is NOT adjusted -> viewport teleports backward!
+        baseIndex = newBaseIndex;
+      }
+      opLog.push(`${reason}:base=${baseIndex}`);
+      const r = currentRange();
+      for (const cb of rangeCbs) cb(r);
+    };
+
+    const timeScale = {
+      getVisibleLogicalRange: () => currentRange(),
+      setVisibleLogicalRange: (next: { from: number; to: number }) => {
+        visibleSpan = next.to - next.from;
+        rightOffset = next.to - baseIndex;
+        opLog.push(`setRange:${next.from.toFixed(1)}..${next.to.toFixed(1)}`);
+        for (const cb of rangeCbs) cb(currentRange());
+      },
+      subscribeVisibleLogicalRangeChange: (cb: (r: { from: number; to: number } | null) => void) => rangeCbs.push(cb),
+      unsubscribeVisibleLogicalRangeChange: () => undefined,
+      options: () => ({ barSpacing: 8, fixLeftEdge }),
+      applyOptions: (opts: { fixLeftEdge?: boolean }) => {
+        if (opts.fixLeftEdge !== undefined) fixLeftEdge = opts.fixLeftEdge;
+      },
+      width: () => 880,
+    };
+
+    const chart = {
+      timeScale: () => timeScale,
+      subscribeCrosshairMove: () => undefined,
+      unsubscribeCrosshairMove: () => undefined,
+    };
+
+    const step5m = 300_000;
+    const t0 = 1_700_000_000_000;
+    const barCount = 500;
+    const bars = {
+      time: Array.from({ length: barCount }, (_, i) => t0 + i * step5m),
+      closeTime: Array.from({ length: barCount }, (_, i) => t0 + (i + 1) * step5m),
+      open: Array(barCount).fill(100),
+      high: Array(barCount).fill(102),
+      low: Array(barCount).fill(99),
+      close: Array(barCount).fill(101),
+      volume: Array(barCount).fill(10),
+    };
+    const lastBefore = bars.time[barCount - 1];
+    // Calendar future buffer holds 350 future 5m slots after `lastBefore`.
+    const futureOpen = Array.from({ length: 350 }, (_, i) => lastBefore + (i + 1) * step5m);
+    const futureClose = futureOpen.map(t => t + step5m);
+    const calendarFuture = { kind: "calendar" as const, open: futureOpen, close: futureClose, coveredUntil: futureClose[futureClose.length - 1] };
+
+    for (const t of bars.time) mainTimes.add(t);
+    for (const t of futureOpen) wsTimes.add(t);
+    recomputeScale("init");
+
+    const element = { addEventListener: () => undefined, removeEventListener: () => undefined, clientWidth: 880 } as unknown as HTMLElement;
+    let applied = barCount;
+    let timeMap = new TimeMap(bars, calendarFuture);
+    const nav = new ChartNavigationController({
+      element,
+      chart: chart as never,
+      getMain: () => ({} as never),
+      getBars: () => bars,
+      getTimeMap: () => timeMap,
+      getType: () => "candles",
+      getBox: () => null,
+      getApplied: () => applied,
+      getPricePaneHeight: () => 200,
+      setAutoScale: () => undefined,
+    });
+
+    const emittedRanges: ({ from: number; to: number } | null)[] = [];
+    nav.onVisibleRange(r => emittedRanges.push(r));
+
+    const view = {
+      bars,
+      future: calendarFuture as ReturnType<typeof Object>,
+      timeMap,
+      type: "candles",
+      firstRow: 0,
+      movingWindow: false,
+      futureFrom: lastBefore,
+      windowListeners: new Set<() => void>(),
+      options: { box: null, snapshot: false, colors: { up: "#0f0", down: "#f00", clear: "rgba(0,0,0,0)" } },
+      nav,
+      overlays: { redrawDrawingLayers: () => undefined, notifyPaint: () => undefined },
+      main: {
+        update: (pt: { time: number }) => {
+          // Verify obsolete future timestamps strictly before the newly appended bar were already cleared!
+          const staleWs = [...wsTimes].filter(t => t <= pt.time && !mainTimes.has(t));
+          expect(staleWs).toEqual([]);
+          mainTimes.add(pt.time);
+          recomputeScale("main.update");
+        },
+        setData: (pts: { time: number }[]) => {
+          mainTimes.clear();
+          for (const pt of pts) mainTimes.add(pt.time);
+          recomputeScale("main.setData");
+        },
+      },
+      whitespace: {
+        setData: (pts: { time: number }[]) => {
+          wsTimes.clear();
+          for (const pt of pts) wsTimes.add(pt.time);
+          recomputeScale("ws.setData");
+        },
+      },
+      get applied() { return applied; },
+      set applied(v: number) { applied = v; },
+      setBars: vi.fn(),
+      point: (index: number) => ({ time: bars.time[index], open: 100, high: 102, low: 99, close: 101 }),
+      allPoints: () => bars.time.map(t => ({ time: t, open: 100, high: 102, low: 99, close: 101 })),
+      syncMainPriceLineColor: () => undefined,
+      extendFuture: ChartView.prototype["extendFuture"],
+      withMutedRange: ChartView.prototype["withMutedRange"],
+      setFuture: ChartView.prototype.setFuture,
+      flushBars: null as unknown as () => void,
+    };
+    const flushBars = () => {
+      const proto = ChartView.prototype as unknown as {
+        withMutedRange(fn: () => void): void;
+        extendFuture(): void;
+      };
+      // Bind flushBars through the real ChartView helper path.
+      (view as { withMutedRange: typeof proto.withMutedRange }).withMutedRange = proto.withMutedRange.bind(view);
+      (view as { extendFuture: typeof proto.extendFuture }).extendFuture = proto.extendFuture.bind(view);
+    };
+    flushBars();
+
+    // 1. FOLLOWING = TRUE: Start viewing bars [400..509] (last bar = 499, 10 bars right margin).
+    timeScale.setVisibleLogicalRange({ from: 400, to: 509 });
+    emittedRanges.length = 0;
+
+    // Step forward 1 bar across a 288-slot gap (e.g. weekend/missing day in 5m calendar)!
+    // Future whitespace shrinks from 350 slots down to 61 slots (baseIndex drops by 288!).
+    const gapTime = futureOpen[288];
+    bars.time.push(gapTime);
+    bars.closeTime.push(gapTime + step5m);
+    bars.open.push(101); bars.high.push(103); bars.low.push(100); bars.close.push(102); bars.volume.push(10);
+
+    // Invoke real flushChartBarsWindow with ChartView's wiring.
+    const invokeFlush = () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (ChartView.prototype as any).flushBars.call(view);
+    };
+    // Because flushBars is an instance arrow field on ChartView, exercise flushChartBarsWindow directly via the same host.
+    void invokeFlush;
+    const runViewFlush = () => {
+      const host = {
+        bars: view.bars,
+        applied: view.applied,
+        firstRow: view.firstRow,
+        box: null,
+        windowListeners: view.windowListeners,
+        setBars: view.setBars,
+        updateBar: (idx: number) => view.main.update(view.point(idx)),
+        replaceSeriesData: () => view.main.setData(view.allPoints()),
+        setApplied: (c: number) => { view.applied = c; },
+        syncMainPriceLineColor: view.syncMainPriceLineColor,
+        isFollowing: () => view.nav.isFollowing(),
+        extendFuture: () => view.extendFuture(),
+        shift: (d: number) => view.nav.shift(d),
+        snapshotRange: () => view.nav.logicalRangeForUpdate(),
+        restoreRange: (r: { from: number; to: number }, d: number) => view.nav.restoreLogicalRange(r, d),
+        withMutedRange: (fn: () => void) => view.withMutedRange(fn),
+      };
+      flushChartBarsWindow(host);
+    };
+
+    runViewFlush();
+    // MUST advance by EXACTLY +1 (401..510), NEVER teleporting backward by -288!
+    expect(timeScale.getVisibleLogicalRange()).toEqual({ from: 401, to: 510 });
+    // Transient teleported range during ws.setData was muted (never emitted to listeners!).
+    expect(emittedRanges).toEqual([{ from: 401, to: 510 }]);
+
+    // 2. FOLLOWING = FALSE: Scroll back to historical bars [150..259], then step past the END of `future.open`
+    // (whitespace shrinks all the way to 0!). Viewport MUST stay at [150..259] (+0), NEVER jumping backward!
+    timeScale.setVisibleLogicalRange({ from: 150, to: 259 });
+    emittedRanges.length = 0;
+    const pastEndTime = futureOpen[futureOpen.length - 1] + 5 * step5m;
+    bars.time.push(pastEndTime);
+    bars.closeTime.push(pastEndTime + step5m);
+    bars.open.push(102); bars.high.push(104); bars.low.push(101); bars.close.push(103); bars.volume.push(10);
+
+    runViewFlush();
+    expect(wsTimes.size).toBe(0);
+    expect(timeScale.getVisibleLogicalRange()).toEqual({ from: 150, to: 259 });
+    expect(emittedRanges).toEqual([{ from: 150, to: 259 }]);
+
+    // 3. setFuture GROWING (0 -> 500) preserves viewport with ZERO redundant setVisibleLogicalRange,
+    //    and SHRINKING (500 -> 100) restores the exact viewport!
+    timeScale.setVisibleLogicalRange({ from: 402, to: 511 });
+    emittedRanges.length = 0;
+    const bigOpen = Array.from({ length: 500 }, (_, i) => pastEndTime + (i + 1) * step5m);
+    view.setFuture({ kind: "calendar", open: bigOpen, close: bigOpen.map(t => t + step5m), coveredUntil: bigOpen[499] + step5m });
+    expect(wsTimes.size).toBe(500);
+    expect(timeScale.getVisibleLogicalRange()).toEqual({ from: 402, to: 511 });
+    expect(emittedRanges).toEqual([]);
+
+    emittedRanges.length = 0;
+    const smallOpen = bigOpen.slice(0, 100);
+    view.setFuture({ kind: "calendar", open: smallOpen, close: smallOpen.map(t => t + step5m), coveredUntil: smallOpen[99] + step5m });
+    expect(wsTimes.size).toBe(100);
+    expect(timeScale.getVisibleLogicalRange()).toEqual({ from: 402, to: 511 });
+    expect(emittedRanges).toEqual([{ from: 402, to: 511 }]);
+
+    // 4. FOLLOWING = FALSE with non-shrinking continuous 24/7 future (e.g. live 1s append while scrolled back):
+    //    MUST NOT call setVisibleLogicalRange or disrupt userDriven!
+    view.setFuture({ kind: "continuous", step: step5m });
+    timeScale.setVisibleLogicalRange({ from: 150, to: 259 });
+    emittedRanges.length = 0;
+    opLog.length = 0;
+    const nextContTime = pastEndTime + step5m;
+    bars.time.push(nextContTime);
+    bars.closeTime.push(nextContTime + step5m);
+    bars.open.push(103); bars.high.push(105); bars.low.push(102); bars.close.push(104); bars.volume.push(10);
+    runViewFlush();
+    expect(timeScale.getVisibleLogicalRange()).toEqual({ from: 150, to: 259 });
+    expect(opLog.filter(entry => entry.startsWith("setRange:"))).toEqual([]);
+    expect(emittedRanges).toEqual([]);
+
+    // 5. While setBars() is placing a new window (nav.placing active, before LWC paints its queued ApplyRange),
+    //    setFuture() MUST NOT snapshot the stale pre-setBars range and overwrite setBars's ApplyRange!
+    const placing = nav.beginPlacing(null);
+    opLog.length = 0;
+    view.setFuture({ kind: "calendar", open: smallOpen.slice(0, 20), close: smallOpen.slice(0, 20).map(t => t + step5m), coveredUntil: smallOpen[19] + step5m });
+    expect(opLog.filter(entry => entry.startsWith("setRange:"))).toEqual([]);
+    nav.finishPlacing(placing);
+
+    nav.dispose();
+  });
+
+  it("suppresses recovery error card and spinner when active replay has 0 closed bars (Plan A shown == 0)", () => {
+    for (const statusState of ["live", "history_only", null]) {
+      const state = resolveChartCellOverlayState({
+        loaded: true,
+        barCount: 0,
+        statusState,
+        hasStreamProblem: false,
+        hasError: false,
+        stalled: true,
+        liveOnly: false,
+        timeframe: "1h",
+        replayActive: true,
+      });
+      expect(state).toEqual({ failed: false, emptyLoaded: false, showRecovery: false, loading: false });
+    }
+    // Non-replay empty loaded chart still shows recovery card, and replay with an explicit error still shows recovery.
+    expect(resolveChartCellOverlayState({
+      loaded: true, barCount: 0, statusState: "history_only", hasStreamProblem: false, hasError: false,
+      stalled: false, liveOnly: false, timeframe: "1h", replayActive: false,
+    }).showRecovery).toBe(true);
+    expect(resolveChartCellOverlayState({
+      loaded: true, barCount: 0, statusState: "live", hasStreamProblem: false, hasError: true,
+      stalled: false, liveOnly: false, timeframe: "1h", replayActive: true,
+    }).showRecovery).toBe(true);
   });
 
   it("wires HLC Area chart type and avoids stale bar.x outside visibleRange", () => {

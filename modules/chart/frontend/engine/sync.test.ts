@@ -3,7 +3,7 @@ import type { ModuleContext } from "@talyx/sdk";
 import { ChartBinding, crosshairPriceKey, type BindingEvents, type CrosshairSync } from "../chart/binding";
 import { fetchOlderHistory, type HistoryHost } from "../chart/bindingHistory";
 import { createPendingFeedBatch, flushFeedBatch, type FeedFlushHost } from "../chart/bindingStream";
-import { createLayoutSyncDispatcher, type SyncableBinding } from "../chart/layoutSync";
+import { clampSyncedDateRange, createLayoutSyncDispatcher, type SyncableBinding } from "../chart/layoutSync";
 import { ChartFeed } from "../feed";
 import { store, type ChartEntry, type PanelUi, type SyncOptions } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
@@ -252,6 +252,51 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     dispatch.jumpToLatest("h1");
     expect(anchorA).toHaveBeenCalledTimes(3);
     expect(anchorB).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves right whitespace margin proportionally across synced replay panes while still blocking future real bars", () => {
+    const t0 = 1_700_000_000_000;
+    const min = 60_000;
+    // Both panes are in replay at cutoff = t0 + 100m - 1 (last closed bar [t0 + 99m, t0 + 100m)).
+    seedFeedChart("r5m", Array.from({ length: 100 }, (_, i) => t0 + i * min));
+    seedFeedChart("r1h", Array.from({ length: 100 }, (_, i) => t0 + i * min));
+    const cutoff = t0 + 100 * min - 1;
+    store.setState(state => ({
+      charts: {
+        ...state.charts,
+        r5m: { ...state.charts.r5m, replay: { active: true, at: t0 + 99 * min, end: false } },
+        r1h: { ...state.charts.r1h, replay: { active: true, at: t0 + 99 * min, end: false } },
+      },
+    }));
+
+    const syncRange1h = vi.fn();
+    const bindings = new Map<string, SyncableBinding>([
+      ["r5m", { view: { syncDateRange: vi.fn() }, syncCrosshair: vi.fn(), syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+      ["r1h", { view: { syncDateRange: syncRange1h }, syncCrosshair: vi.fn(), syncTimeTo: vi.fn(), anchorToLatest: vi.fn() }],
+    ]);
+    const dispatch = createLayoutSyncDispatcher(bindings, () => ({
+      symbol: false, interval: false, crosshair: false, time: false, dateRange: true, drawings: false, replay: true,
+    }));
+
+    // 1. Source pane shows bars [t0 + 10m .. cutoff] plus 10m of normal right whitespace (toTime = cutoff + 10m).
+    // Synced replay pane MUST keep the full right whitespace and NOT yank left or clamp toTime to cutoff!
+    dispatch.visibleRange("r5m", { fromTime: t0 + 10 * min, toTime: cutoff + 10 * min, centerTime: t0 + 60 * min });
+    expect(syncRange1h).toHaveBeenLastCalledWith(t0 + 10 * min, cutoff + 10 * min);
+
+    // 2. Slightly different replay cutoffs (e.g., 5m at 10:15 with 15m right whitespace, 1h closed at 10:00):
+    // preserves the exact 15m proportional right whitespace past 1h's cutoff without revealing future bars 10:00..10:15!
+    expect(clampSyncedDateRange(
+      { fromTime: t0, toTime: t0 + 130 * min },
+      t0 + 100 * min, // target cutoff
+      t0 + 115 * min, // source cutoff -> 15m whitespace past sourceCutoff
+    )).toEqual({ fromTime: t0 - 15 * min, toTime: t0 + 115 * min });
+
+    // 3. Live source pane (sourceCutoff === null) scrolled past target replay cutoff still clamps strictly to cutoff!
+    expect(clampSyncedDateRange(
+      { fromTime: t0 + 50 * min, toTime: t0 + 150 * min },
+      t0 + 100 * min,
+      null,
+    )).toEqual({ fromTime: t0, toTime: t0 + 100 * min });
   });
 
   it("coalesces burst crosshair sync calls to once per animation frame and cancels cleanly on dispose", () => {
@@ -553,7 +598,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       get view() { return currentView as never; },
       document: doc,
       futureFor: doc.series.seriesId,
-      calendarAnchoredAt: null,
       barsSeries: doc.series.seriesId,
       barsTimeframe: "15m",
       barsInstrument: "binance:BTCUSDT",
@@ -571,7 +615,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -589,6 +632,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
   it("ChartBinding.syncTimeTo centers immediately in-window, backfills older history without echo, and clamps when exhausted", () => {
     const syncCenterOn = vi.fn(() => true);
     const centerOn = vi.fn(() => true);
+    const setBars = vi.fn();
+    const setScale = vi.fn();
     const fetchOlder = vi.fn();
 
     // Case 1: target inside loaded window -> direct syncCenterOn, clears any stale keepCenterAt.
@@ -597,7 +642,7 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       chartId: "c2",
       disposed: false,
       keepCenterAt: 5_000 as number | null,
-      view: { syncCenterOn, centerOn, setFormat: vi.fn(), setBars: vi.fn(), resetView: vi.fn() },
+      view: { syncCenterOn, centerOn, setFormat: vi.fn(), setBars, setScale, resetView: vi.fn() },
       fetchOlder,
     };
     ChartBinding.prototype.syncTimeTo.call(fakeBinding, 20_000);
@@ -625,7 +670,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       view: fakeBinding.view as never,
       document: makeDocument("c2", "15m"),
       futureFor: "binance:BTCUSDT:15m",
-      calendarAnchoredAt: null,
       barsSeries: "binance:BTCUSDT:15m",
       barsTimeframe: "15m",
       barsInstrument: "binance:BTCUSDT",
@@ -640,7 +684,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -652,7 +695,9 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     const batch = createPendingFeedBatch();
     batch.replace = true;
     flushFeedBatch(host, batch, null);
-    expect(centerOn).toHaveBeenCalledWith(4_000, false);
+    expect(setBars).toHaveBeenCalledWith(feed.bars, feed.boxSize, { centerAt: 4_000, interactive: false });
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
+    expect(centerOn).not.toHaveBeenCalled();
     expect(fakeBinding.keepCenterAt).toBeNull();
 
     // Case 3: history exhausted (!hasMoreBefore) -> clamps safely to earliest bar;
@@ -689,13 +734,15 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
 
     const centerOn = vi.fn(() => true);
     const syncCenterOn = vi.fn(() => true);
+    const setBars = vi.fn();
+    const setScale = vi.fn();
     const state = {
       chartId: "c3",
       disposed: false,
       backfilling: false,
       backfillToken: 0,
       keepCenterAt: null as number | null,
-      view: { centerOn, syncCenterOn, setFormat: vi.fn(), setBars: vi.fn(), resetView: vi.fn() },
+      view: { centerOn, syncCenterOn, setFormat: vi.fn(), setBars, setScale, resetView: vi.fn() },
       fetchOlder(range: { to: number } | { bars: number }) {
         fetchOlderHistory(historyHost, range);
       },
@@ -742,7 +789,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       view: state.view as never,
       document: doc,
       futureFor: doc.series.seriesId,
-      calendarAnchoredAt: null,
       barsSeries: doc.series.seriesId,
       barsTimeframe: "15m",
       barsInstrument: "binance:BTCUSDT",
@@ -758,7 +804,6 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
       scaleStale: () => false,
       build: vi.fn(),
       format: () => ({ precision: 2, minMove: 0.01 }),
-      reloadCalendarAnchored: vi.fn(),
       syncIndicators: vi.fn(),
       syncComparisons: vi.fn(),
       syncResearch: vi.fn(),
@@ -793,7 +838,9 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     const batch2 = createPendingFeedBatch();
     batch2.replace = true;
     flushFeedBatch(flushHost, batch2, null);
-    expect(centerOn).toHaveBeenCalledWith(10_000, false);
+    expect(setBars).toHaveBeenLastCalledWith(feed.bars, feed.boxSize, { centerAt: 10_000, interactive: false });
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
+    expect(centerOn).not.toHaveBeenCalled();
     expect(state.keepCenterAt).toBeNull();
 
     // Request #2's HTTP response settles -> clears dataLoading cleanly.
@@ -819,13 +866,14 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     } as unknown as ModuleContext;
 
     const centerOn = vi.fn(() => true);
+    const setScale = vi.fn();
     const state = {
       chartId: "c4",
       disposed: false,
       backfilling: false,
       backfillToken: 0,
       keepCenterAt: null as number | null,
-      view: { centerOn, syncCenterOn: vi.fn(() => true) },
+      view: { centerOn, syncCenterOn: vi.fn(() => true), setScale },
       fetchOlder(range: { to: number } | { bars: number }) {
         fetchOlderHistory(historyHost, range);
       },
@@ -865,6 +913,7 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     resolvers[1]({ loaded: false, reachedStart: true, limitReached: false });
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(centerOn).toHaveBeenCalledWith(50_000, false);
+    expect(setScale).toHaveBeenCalledWith({ auto: true });
     expect(state.keepCenterAt).toBeNull();
     expect(state.backfilling).toBe(false);
     expect(store.getState().charts.c4.dataLoading).toBeNull();

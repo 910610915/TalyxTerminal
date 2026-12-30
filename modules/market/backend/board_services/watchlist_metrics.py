@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from ..common import MarketError
+from ..common import MarketError, default_session_scope_for
 from ..routing import in_worker
 from ..sources.precious import canonical_precious_code, precious_price_decimals
 from ..store import SeriesKey
@@ -79,7 +79,7 @@ class WatchlistMetricsService:
                 continue
             recs_by_id[iid] = rec
             is_crypto = rec.get("identityVersion") == 1
-            d_key = SeriesKey(iid, "ohlcv", "last", "continuous" if is_crypto else "regular", "1d")
+            d_key = SeriesKey(iid, "ohlcv", "last", default_session_scope_for(rec), "1d")
             cols = b.market.store.last_rows(d_key, None, 370 if is_crypto else 260)
             item: dict[str, Any] = {"closed": b._is_market_closed(rec)}
             bar_count = 0
@@ -250,7 +250,7 @@ class WatchlistMetricsService:
         self, iid: str, rec: dict[str, Any], is_crypto: bool, item: dict[str, Any]
     ) -> None:
         store = self.board.market.store
-        session_scope = "continuous" if is_crypto else "regular"
+        session_scope = default_session_scope_for(rec)
         for tf in ("1m", "5m", "15m"):
             cols = store.last_rows(SeriesKey(iid, "ohlcv", "last", session_scope, tf), None, 1500)
             if cols and len(cols.get("time", ())):

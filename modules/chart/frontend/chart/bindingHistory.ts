@@ -99,13 +99,17 @@ export function showChartFocus(host: HistoryHost): void {
         t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
       );
     }
-  } else if (count && feed.hasMoreAfter && start > feed.bars.time[count - 1]) {
+  } else if (!entry.replay?.active && count && feed.hasMoreAfter && start > feed.bars.time[count - 1]) {
     host.fetchOlder({ to: start });
     return;
   }
   focusChart(host.chartId, null);
-  if ("at" in focus) view.centerOn(Math.max(focus.at, feed.bars.time[0] ?? focus.at));
-  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[count - 1], focus.research);
+  if ("at" in focus) {
+    const target = Math.max(focus.at, feed.bars.time[0] ?? focus.at);
+    if (!view.centerOn(target) && count > 0) view.centerOn(feed.bars.time[count - 1]);
+  } else {
+    view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[count - 1], focus.research);
+  }
 }
 
 /** Scrolled near the oldest bar: Market's older bars come back as a replace of a sliding window. */
@@ -231,6 +235,8 @@ export interface CalendarLoadOptions {
   minUntilMs?: number | null;
   /** Previously loaded calendar bars to extend incrementally without re-fetching from scratch. */
   existing?: FutureBars | null;
+  /** Anchor timestamp (ms) that `existing` was originally fetched from; discarded if `anchorMs < existingAnchoredAt`. */
+  existingAnchoredAt?: number | null;
   existingZone?: string;
   drawingGroup?: string;
 }
@@ -295,13 +301,22 @@ export async function loadCalendarFuture(
   const seriesId = document.series.seriesId, step = timeframeMs(document.series.timeframe!);
   const entry = chartEntry(chartId), bars = entry?.feed.bars;
   const barLast = bars?.time[bars.time.length - 1];
-  const last = options.anchorMs ?? (entry?.replay?.active && entry.replay.at !== null ? entry.replay.at : barLast ?? Date.now());
-  const anchoredOnBars = options.anchorMs !== undefined || barLast !== undefined;
+  const replayAt = entry?.replay?.active && entry.replay.at !== null ? entry.replay.at : null;
+  const explicitOrBar = options.anchorMs ?? barLast ?? replayAt;
+  const last = explicitOrBar ?? Date.now();
+  const anchoredOnBars = explicitOrBar !== null;
   if (document.instrument.calendarId === "24_7") {
     return { seriesId, zone: "UTC", future: { kind: "continuous", step }, anchoredOnBars, last, exhausted: true };
   }
 
-  const existingCalendar = options.existing?.kind === "calendar" ? options.existing : null;
+  const rawExisting = options.existing?.kind === "calendar" ? options.existing : null;
+  const existingAnchoredAt = options.existingAnchoredAt;
+  // Never reuse a future slice fetched from a later anchor (0-day backward blindspot) or with no remaining slots after `last`.
+  const existingCalendar = rawExisting
+    && (existingAnchoredAt === undefined || (existingAnchoredAt !== null && last >= existingAnchoredAt))
+    && upperBound(rawExisting.open, last) < rawExisting.open.length
+    ? rawExisting
+    : null;
   let zone = options.existingZone ?? "UTC";
   const drawingMax = options.minUntilMs !== undefined
     ? options.minUntilMs

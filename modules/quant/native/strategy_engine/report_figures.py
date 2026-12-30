@@ -81,7 +81,7 @@ def _resolve_risk_free_summary(
             pct = float(rf_cfg.get("pct") or 0.0)
             return {"basis": "fixed", "pct": pct, "label": t("{pct}% fixed", pct=f"{pct:g}")}
         if basis == "irx":
-            return {"basis": "irx", "label": t("13-week T-bill (^IRX)")}
+            return {"basis": "irx", "label": t("USD 13-week T-bill (^IRX)")}
     return {"basis": "zero", "label": "zero"}  # i18n: ignore
 
 
@@ -148,7 +148,10 @@ def _compute_daily_turnover_fig(
 
     with np.errstate(divide="ignore", invalid="ignore"):
         daily_turn = np.where(eq_vals > 0.0, (daily_traded / 2.0 / eq_vals) * float(ann), 0.0)
-    roll_turn = pd.Series(daily_turn).rolling(min(20, max(1, n_days)), min_periods=1).mean().to_numpy(dtype=np.float64)
+    roll_turn = np.asarray(
+        pd.Series(daily_turn).rolling(min(20, max(1, n_days)), min_periods=1).mean(),
+        dtype=np.float64,
+    )
     traces: list[dict[str, Any]] = [F.line(x_iso, F.nums(roll_turn, 3), "main", "turnover", "Turnover")]
     avg_turn = stats.get("turnover")
     if avg_turn is not None and math.isfinite(float(avg_turn)) and n_days >= 2:
@@ -161,7 +164,13 @@ def _compute_legs_fig(
 ) -> dict[str, Any]:
     n_days = len(x_iso)
     unavail = {"key": "strategy.legs", "unavailable": t("Not enough data in this range")}
-    if n_days < 2 or result.holdings_daily is None or result.holdings_daily.shape != (n_days, data.n_symbols) or data.n_bars == 0:
+    if (
+        n_days < 2
+        or result.holdings_daily is None
+        or result.holdings_daily.shape != (n_days, data.n_symbols)
+        or data.n_bars == 0
+        or data.session_ends is None
+    ):
         return unavail
     ends = data.session_ends.copy()
     ends[:max(0, int(trade_from_bar))] = False

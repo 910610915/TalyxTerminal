@@ -206,4 +206,33 @@ describe("ChartFeed", () => {
     });
     expect(feed.indicators.get("volume")?.values.volume).toEqual([100, 200, null]);
   });
+
+  it("replay append past 50,000 bars allocates fresh sliced bars and marks replayStep=true", () => {
+    const feed = new ChartFeed();
+    const events: Array<{ kind: string; replace?: boolean; replay?: boolean; replayStep?: boolean }> = [];
+    feed.listen(ev => {
+      if (ev.kind === "bars") events.push(ev);
+    });
+    const n = 50_000;
+    const arr = Array.from({ length: n }, (_, i) => i * 60_000);
+    feed.takeBars({
+      type: "bars", op: "replace", replay: true,
+      time: [...arr], closeTime: [...arr], open: [...arr], high: [...arr], low: [...arr], close: [...arr], volume: [...arr],
+    });
+    const beforeBars = feed.bars;
+    const beforeTime0 = beforeBars.time[0];
+
+    feed.takeBars({
+      type: "bars", op: "append", replay: true,
+      time: [n * 60_000], closeTime: [(n + 1) * 60_000], open: [1], high: [2], low: [0.5], close: [1.5], volume: [10],
+    });
+
+    // Previous bars snapshot remains unmutated so ChartView.setBars keptWindow() compares pre-trim times accurately.
+    expect(feed.bars).not.toBe(beforeBars);
+    expect(beforeBars.time[0]).toBe(beforeTime0);
+    expect(feed.bars.time.length).toBe(50_000);
+    expect(feed.bars.time[0]).toBe(60_000);
+    expect(feed.bars.time.at(-1)).toBe(n * 60_000);
+    expect(events.at(-1)).toEqual({ kind: "bars", replace: true, replay: true, replayStep: true });
+  });
 });

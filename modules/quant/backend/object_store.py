@@ -293,7 +293,13 @@ class ObjectStore:
             bindings=bindings,
         )
 
-    def create(self, args: dict[str, Any], *, workspace_id: str) -> dict[str, Any]:
+    def create(
+        self,
+        args: dict[str, Any],
+        *,
+        workspace_id: str,
+        extra_files: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         if args.get("writeAsCode") and not args.get("copyOf"):
             raise ContractError("invalid_input", t("Select an object to convert as a copy."))
         kind = args.get("kind")
@@ -397,7 +403,14 @@ class ObjectStore:
         try:
             if copy_dir is not None:
                 changes.copy_project(copy_dir, directory)
-            if args.get("universeCode") is not None:
+            if extra_files:
+                files_map = dict(extra_files)
+                if args.get("universeCode") is not None:
+                    files_map[code_universe.ENTRY] = args["universeCode"]
+                defaults["files"] = files_map
+                if args.get("entry") and isinstance(args["entry"], str):
+                    defaults["entry"] = args["entry"]
+            elif args.get("universeCode") is not None:
                 defaults["files"][code_universe.ENTRY] = args["universeCode"]
             for rel, content in (defaults.get("files") or {}).items():
                 target = edit_files.file_path(directory, rel)

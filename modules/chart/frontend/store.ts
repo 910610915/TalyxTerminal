@@ -7,11 +7,12 @@ import { t } from "./i18n";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { DEFAULT_TERMINAL_STREAM_CODES, ManagedStream } from "./managedStream";
 import { ARRANGEMENTS, arrangement, validTrackWeights } from "./chart/layouts";
-import { canonicalTimeframe, isDailyOrLonger, normalizeTimeframeList, sameTimeframe } from "./chart/timeframes";
+import { canonicalTimeframe, isDailyOrLonger, isDrawingVisibleOnTimeframe, normalizeTimeframeList, sameTimeframe } from "./chart/timeframes";
 import { ChartFeed } from "./feed";
 import type { Magnet } from "./drawings/controller";
 import { clampMagnetRange, DEFAULT_STRONG_RANGE, DEFAULT_WEAK_RANGE, MAX_MAGNET_RANGE } from "./drawings/magnet";
 import type { OverlayType } from "./drawings/registry";
+import type { Drawing } from "./drawings/types";
 import { PRICE_PANE } from "./wire";
 import type { Alert, AlertDefaults, CatalogEntry, ChartItem, ChartMutationState, ChartState, Command, Fired, Health, IndicatorRef, MarketProblem, MarketState, PanelCommand, ProblemRemedy, Template, Watchlist, WorkspaceItem } from "./wire";
 import type { ContractTypes as MarketTypes } from "../../market/public/ts/types";
@@ -25,6 +26,8 @@ export interface InstrumentCapabilities {
   supportsFootprint?: boolean;
   barTimeframes?: string[];
   subMinuteTimeframes?: string[];
+  supportedCapabilities?: ReadonlySet<string>;
+  priceBases?: ReadonlySet<string>;
   loaded: boolean;
 }
 
@@ -55,6 +58,8 @@ export interface ChartEntry {
   retryOperation?: () => void;
   feed: ChartFeed;
   selectedDrawing: string | null;
+  /** Drawing IDs created or edited during the current active replay session (in-memory only, cleared on replay exit). */
+  replayAllowedDrawings?: readonly string[];
   /** Incremented whenever drawings are explicitly cleared so open bindings cancel any active preview/making stroke. */
   drawingsClearedSeq?: number;
   /** What to bring into view once the bars reach it: a time to centre (go to date, a dated open target) or a range
@@ -116,6 +121,8 @@ export interface Layout {
   weakRange?: number;
   strongRange?: number;
   favoriteTools?: FavoriteToolsUi;
+  /** Hide pre-existing drawings anchored strictly after the replay cutoff during bar replay (default true). */
+  replayHideFutureDrawings?: boolean;
   /** Selected global watchlist ID persisted per Chart panel. */
   watchlistId?: string | null;
 }
@@ -185,6 +192,7 @@ export function withLayoutDefaults(layout: Layout): Layout {
     favoriteTools: place && Number.isFinite(place.x) && Number.isFinite(place.y) && place.x >= 0 && place.y >= 0
       ? { x: place.x, y: place.y, hidden: place.hidden === true }
       : { ...DEFAULT_FAVORITE_TOOLS },
+    replayHideFutureDrawings: layout.replayHideFutureDrawings !== false,
   };
 }
 
@@ -205,6 +213,8 @@ export interface PanelUi {
   keepDrawing: boolean;
   drawingsLocked: boolean;
   drawingsHidden: boolean;
+  /** Hide pre-existing drawings anchored strictly after the replay cutoff during bar replay (persisted in Layout). */
+  replayHideFutureDrawings: boolean;
   rightPanel: "watchlist" | "alerts" | "objects" | null;
   /** The bottom panel's open tab (script editor), and its height in pixels. */
   bottomPanel: "editor" | null;
@@ -215,8 +225,8 @@ export interface PanelUi {
   rightWidth: number;
   /** The chart whose replay start is being picked (Replay in the top bar). */
   replayPick: string | null;
-  /** Dragged position of the floating replay toolbar inside its chart cell, or null for default top-center. */
-  replayBarPos: { x: number; y: number } | null;
+  /** Per-chart normalized relative position [0..1] of the floating replay toolbar inside its pane (absent = default bottom-center). */
+  replayBarPosByChart: Record<string, { rx: number; ry: number }>;
   /** Whether the live DOM ladder overlay is shown inside the active chart's price axis. */
   dom: boolean;
   /** The floating favorite-tools toolbar position and visibility. */
@@ -283,13 +293,14 @@ export function newPanelUi(layout?: Layout): PanelUi {
     keepDrawing: false,
     drawingsLocked: false,
     drawingsHidden: false,
+    replayHideFutureDrawings: kept?.replayHideFutureDrawings ?? true,
     rightPanel: null,
     rightWidth: 300,
     bottomPanel: null,
     bottomHeight: 300,
     script: null,
     replayPick: null,
-    replayBarPos: null,
+    replayBarPosByChart: {},
     dom: false,
     favoriteTools: { ...(kept?.favoriteTools ?? DEFAULT_FAVORITE_TOOLS) },
   };
@@ -318,6 +329,52 @@ export function effectiveCutoff(entry: ChartEntry | undefined): number | null {
     return barEnd;
   }
   return entry.replay.at ?? null;
+}
+
+/** Record drawing IDs created or edited during an active replay session so anti-spoiler keeps them visible
+    until replay exits or the chart switches/closes. Pure in-memory state (never persisted to Drawing). */
+export function allowReplaySessionDrawings(chartId: string, ids: readonly string[]): void {
+  if (!ids.length) return;
+  const entry = store.getState().charts[chartId];
+  if (!entry?.replay?.active) return;
+  const existing = entry.replayAllowedDrawings ?? [];
+  const added = ids.filter(id => id && !existing.includes(id));
+  if (!added.length) return;
+  setChart(chartId, current => {
+    if (!current.replay?.active) return {};
+    const cur = current.replayAllowedDrawings ?? [];
+    const merged = [...cur];
+    for (const id of added) {
+      if (!merged.includes(id)) merged.push(id);
+    }
+    return { replayAllowedDrawings: merged };
+  });
+}
+
+/** Whether a drawing is currently hidden by replay anti-spoiler (pre-existing & strictly after replay cutoff). */
+export function isDrawingHiddenByReplay(
+  entry: ChartEntry | undefined,
+  ui: Pick<PanelUi, "replayHideFutureDrawings"> | undefined,
+  drawing: Pick<Drawing, "id" | "points">,
+): boolean {
+  if (ui?.replayHideFutureDrawings === false) return false;
+  const cutoff = effectiveCutoff(entry);
+  if (cutoff === null) return false;
+  if (entry?.replayAllowedDrawings?.includes(drawing.id)) return false;
+  return drawing.points.length > 0 && drawing.points.every(point => point.time > cutoff);
+}
+
+/** Whether a drawing is currently hidden in the chart (explicitly, globally, by timeframe, or by replay anti-spoiler). */
+export function isDrawingEffectivelyHidden(
+  entry: ChartEntry | undefined,
+  ui: Pick<PanelUi, "drawingsHidden" | "replayHideFutureDrawings"> | undefined,
+  drawing: Pick<Drawing, "id" | "points"> & { visible?: boolean; visibility?: Drawing["visibility"] },
+): boolean {
+  if (drawing.visible === false || ui?.drawingsHidden) return true;
+  const timeframe = entry?.chart?.document.series.timeframe;
+  if (!isDrawingVisibleOnTimeframe(drawing.visibility, timeframe)) return true;
+  if (isDrawingHiddenByReplay(entry, ui, drawing)) return true;
+  return false;
 }
 
 /** The zone the chart's times are shown in: the one chosen in its display, else the exchange's. */
@@ -351,25 +408,34 @@ function takeChart(chartId: string, chart: ChartState): void {
       footprintLoading: false,
       heatmapState: null,
       dataLoading: null,
-      ...(instrumentChanged ? { domBook: null, exchangeZone: null } : {}),
+      ...(instrumentChanged ? { domBook: null, exchangeZone: null, replayAllowedDrawings: [] } : {}),
     }));
     entry.feed.reset(chart.revision);
-  } else if (entry.chart && entry.indicatorErrors && Object.keys(entry.indicatorErrors).length > 0) {
-    // Clear stale indicator errors (script_error, missing_data, signal_channel_degraded, etc.) when an indicator is
-    // removed or its params/definition change so the legend returns to "calculating" during recomputation.
+  } else if (entry.chart) {
+    // Clear stale indicator data/status and indicator errors when an indicator is removed or its
+    // params/definition change so the legend immediately returns to "calculating" during recomputation.
     const prevById = new Map((entry.chart.document.indicators ?? []).map(ind => [ind.id, ind]));
     const nextById = new Map((chart.document.indicators ?? []).map(ind => [ind.id, ind]));
     let pruned: Record<string, { code: string; message: string; line?: number }> | null = null;
-    for (const id of Object.keys(entry.indicatorErrors)) {
-      const before = prevById.get(id);
+    for (const [id, before] of prevById.entries()) {
       const after = nextById.get(id);
-      if (
+      const changed =
         !after
-        || JSON.stringify(before?.params ?? null) !== JSON.stringify(after.params)
-        || JSON.stringify(before?.definition ?? null) !== JSON.stringify(after.definition)
-      ) {
+        || JSON.stringify(before.params ?? null) !== JSON.stringify(after.params)
+        || JSON.stringify(before.definition ?? null) !== JSON.stringify(after.definition);
+      if (!changed) continue;
+      entry.feed.clearIndicator(id);
+      if (entry.indicatorErrors && id in entry.indicatorErrors) {
         if (!pruned) pruned = { ...entry.indicatorErrors };
         delete pruned[id];
+      }
+    }
+    if (entry.indicatorErrors) {
+      for (const id of Object.keys(entry.indicatorErrors)) {
+        if (!nextById.has(id)) {
+          if (!pruned) pruned = { ...entry.indicatorErrors };
+          delete pruned[id];
+        }
       }
     }
     if (pruned) setChart(chartId, () => ({ indicatorErrors: pruned! }));
@@ -557,7 +623,14 @@ export function removeChartFromPanels(chartId: string): void {
       };
     });
     const ui = store.getState().ui[panelId];
-    if (ui?.replayPick === chartId) setUi(panelId, { replayPick: null });
+    const uiPatch: Partial<PanelUi> = {};
+    if (ui?.replayPick === chartId) uiPatch.replayPick = null;
+    if (ui?.replayBarPosByChart && chartId in ui.replayBarPosByChart) {
+      const nextPos = { ...ui.replayBarPosByChart };
+      delete nextPos[chartId];
+      uiPatch.replayBarPosByChart = nextPos;
+    }
+    if (Object.keys(uiPatch).length) setUi(panelId, uiPatch);
   }
   for (const panelId of emptyPanels) {
     panelEmptyHandlers.get(panelId)?.();
@@ -597,7 +670,7 @@ export function openChart(ctx: ModuleContext, chartId: string): void {
   }
   lastSyncErrors.delete(chartId);
   const feed = new ChartFeed();
-  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, selectedDrawing: null, focus: null, exchangeZone: null, atStart: false, autoScale: true, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
+  store.setState(state => ({ charts: { ...state.charts, [chartId]: { chart: null, status: null, indicatorErrors: {}, replay: null, error: null, feed, selectedDrawing: null, replayAllowedDrawings: [], focus: null, exchangeZone: null, atStart: false, autoScale: true, footprintDegraded: null, footprintLoading: false, dataLoading: null, heatmapState: null, domBook: null } } }));
   const opened = Promise.resolve().then(async () => {
     try {
       const chart = await post(ctx, "/charts/open", { chartId });
@@ -821,7 +894,18 @@ function receive(ctx: ModuleContext, chartId: string, item: ChartItem): void {
       setChart(chartId, current => ({ indicatorErrors: { ...current.indicatorErrors, [item.instanceId]: { code: item.code, message: item.message, line: item.line } } }));
       break;
     case "comparison": entry.feed.takeComparison(item); break;
-    case "replay": setChart(chartId, () => ({ replay: item.active ? { active: true, at: item.at, end: item.end } : null })); break;
+    case "replay":
+      setChart(chartId, current => {
+        const wasActive = Boolean(current.replay?.active);
+        if (item.active) {
+          return {
+            replay: { active: true, at: item.at, end: item.end },
+            ...(wasActive ? {} : { replayAllowedDrawings: [] }),
+          };
+        }
+        return { replay: null, replayAllowedDrawings: [] };
+      });
+      break;
   }
 }
 
@@ -861,7 +945,50 @@ export function timeZoneSyncPeersOf(chartId: string): string[] {
   return [...peers];
 }
 
-function takeChartMutation(chartId: string, result: ChartMutationState): void {
+function collectReplaySessionDrawingIds(
+  commands: readonly Command[],
+  before: ChartState | null | undefined,
+  after: ChartState,
+  primaryAllowed?: readonly string[],
+): string[] {
+  const ids = new Set<string>();
+  const afterList = after.document.drawings?.[after.drawingGroup] ?? [];
+  const afterIds = new Set(afterList.map(item => item.id));
+  const beforeIds = new Set((before?.document.drawings?.[before.drawingGroup] ?? []).map(item => item.id));
+  for (const cmd of commands) {
+    if (cmd.type === "drawing.add" && afterIds.has(cmd.value.id)) {
+      ids.add(cmd.value.id);
+    } else if (cmd.type === "drawing.update" && afterIds.has(cmd.id)) {
+      if (cmd.patch.points !== undefined || (primaryAllowed?.includes(cmd.id) && !beforeIds.has(cmd.id))) {
+        ids.add(cmd.id);
+      }
+    }
+  }
+  if (commands.some(cmd => cmd.type === "drawing.duplicate")) {
+    for (const id of afterIds) {
+      if (!beforeIds.has(id)) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+function takeChartMutation(chartId: string, result: ChartMutationState, commands?: readonly Command[]): void {
+  if (commands && touchesDrawings(commands)) {
+    const primaryEntry = chartEntry(chartId);
+    if (primaryEntry?.replay?.active) {
+      const primaryIds = collectReplaySessionDrawingIds(commands, primaryEntry.chart, result);
+      allowReplaySessionDrawings(chartId, primaryIds);
+    }
+    if (result.syncedCharts) {
+      const primaryAllowed = chartEntry(chartId)?.replayAllowedDrawings;
+      for (const peer of result.syncedCharts) {
+        const peerEntry = chartEntry(peer.chartId);
+        if (!peerEntry?.replay?.active) continue;
+        const peerIds = collectReplaySessionDrawingIds(commands, peerEntry.chart, peer, primaryAllowed);
+        allowReplaySessionDrawings(peer.chartId, peerIds);
+      }
+    }
+  }
   takeChart(chartId, result);
   if (result.syncedCharts) {
     for (const peer of result.syncedCharts) takeChart(peer.chartId, peer);
@@ -879,7 +1006,7 @@ function loadsAnotherSeries(commands: Command[]): boolean {
       || command.adjustmentAnchor !== undefined));
 }
 
-function touchesDrawings(commands: Command[]): boolean {
+function touchesDrawings(commands: readonly Command[]): boolean {
   return commands.some(command => command.type.startsWith("drawing"));
 }
 
@@ -927,7 +1054,7 @@ export function commit(ctx: ModuleContext, chartId: string, commands: Command[],
         : { chartId, baseRevision: current.revision, commands: change.commands };
       const next = await post(ctx, "/charts/commit", body);
       lastSyncErrors.delete(chartId);
-      takeChartMutation(chartId, next);
+      takeChartMutation(chartId, next, change.commands);
       return true;
     } catch (error) {
       lastSyncErrors.set(chartId, error instanceof Error ? error : new Error(message(error)));
@@ -977,7 +1104,7 @@ export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: 
   const targets = layout.sync.symbol
     ? layout.charts.filter(id => id === layout.active || !layout.lockedCharts?.[id])
     : [layout.active];
-  for (const chartId of targets) void commit(ctx, chartId, [{ type: "selection.set", instrumentId }], "selection.symbol");
+  for (const chartId of targets) void commit(ctx, chartId, [{ type: "selection.set", instrumentId, importId: null }], "selection.symbol");
 }
 
 export function undo(ctx: ModuleContext, chartId: string, redo = false): Promise<void> {
@@ -1174,6 +1301,8 @@ export interface ExecuteChartRemedyOptions {
   onActionSettled?: (succeeded: boolean) => void;
   /** Invoked when a direct remedy action enters or leaves its in-flight busy state. */
   onBusyChange?: (busy: boolean) => void;
+  /** Skip retrying the main chart feed after the remedy action finishes (e.g. navigation remedies on an indicator). */
+  skipRetry?: boolean;
 }
 
 /** Single unified Remedy executor for ChartCell and Legend: opens view overlay or calls direct action with busy guard. */
@@ -1185,6 +1314,7 @@ export async function executeChartRemedy(
   options?: ExecuteChartRemedyOptions,
 ): Promise<boolean> {
   const retryAfter = () => {
+    if (options?.skipRetry) return;
     const latest = chartEntry(chartId);
     if (!options?.fromStreamProblem && latest?.retryOperation) {
       setChart(chartId, () => ({ error: null, errorCode: null, errorRemedy: null, errorRemedyDirection: null }));
@@ -1242,7 +1372,8 @@ export function onlyActiveChanged(before: Layout, next: Layout): boolean {
     && before.magnet === next.magnet
     && before.weakRange === next.weakRange
     && before.strongRange === next.strongRange
-    && before.favoriteTools === next.favoriteTools;
+    && before.favoriteTools === next.favoriteTools
+    && (before.replayHideFutureDrawings !== false) === (next.replayHideFutureDrawings !== false);
 }
 
 export function toggleFavorite(panelId: string, key: keyof Favorites, id: string): void {
@@ -1301,7 +1432,7 @@ export function openOverlay(panelId: string, overlay: Overlay | null): void {
   store.setState(state => ({ overlays: { ...state.overlays, [panelId]: overlay } }));
 }
 
-const KEPT_IN_LAYOUT = ["magnet", "weakRange", "strongRange", "favoriteTools"] as const;
+const KEPT_IN_LAYOUT = ["magnet", "weakRange", "strongRange", "favoriteTools", "replayHideFutureDrawings"] as const;
 
 function samePlace(before: FavoriteToolsUi | undefined, next: FavoriteToolsUi): boolean {
   return before !== undefined && before.x === next.x && before.y === next.y && before.hidden === next.hidden;
@@ -1317,9 +1448,11 @@ export function setUi(panelId: string, change: Partial<PanelUi>): void {
       magnet: magnetOf(next.magnet),
       ...magnetRanges(next.weakRange, next.strongRange),
       favoriteTools: next.favoriteTools ?? { ...DEFAULT_FAVORITE_TOOLS },
+      replayHideFutureDrawings: next.replayHideFutureDrawings !== false,
     };
     if (layout.magnet === kept.magnet && layout.weakRange === kept.weakRange && layout.strongRange === kept.strongRange
-      && samePlace(layout.favoriteTools, kept.favoriteTools)) return ui;
+      && samePlace(layout.favoriteTools, kept.favoriteTools)
+      && (layout.replayHideFutureDrawings !== false) === kept.replayHideFutureDrawings) return ui;
     return { ...ui, layouts: { ...state.layouts, [panelId]: { ...layout, ...kept } } };
   });
 }

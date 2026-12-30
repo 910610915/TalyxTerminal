@@ -11,6 +11,7 @@ without prices; there is no multi-symbol bars endpoint.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -182,6 +183,9 @@ class YahooSource(Source):
             columns = await in_worker(self._daily, data, calendar, events)
             history = History(bars.window(columns, start, end))
             history.extra["actions"] = await in_worker(_actions_rows, events, calendar, columns)
+            first_trade = (data.get("meta") or {}).get("firstTradeDate")
+            if isinstance(first_trade, (int, float)) and not isinstance(first_trade, bool) and math.isfinite(first_trade):
+                history.extra["firstTradeDate"] = max(0, int(first_trade) * NS)
             if not bars.length(history.columns):
                 history.empty_reason = "source_has_none"
             return history
@@ -196,6 +200,9 @@ class YahooSource(Source):
         columns = await in_worker(self._intraday, data, calendar, timeframe, later["events"])
         columns = bars.window(columns, begin, stop)
         history = History(columns, next=stop if stop < end and stop < now else None)
+        first_trade = (data.get("meta") or {}).get("firstTradeDate")
+        if isinstance(first_trade, (int, float)) and not isinstance(first_trade, bool) and math.isfinite(first_trade):
+            history.extra["firstTradeDate"] = max(0, int(first_trade) * NS)
         if not bars.length(columns) and history.next is None:
             history.empty_reason = "source_has_none"
         return history

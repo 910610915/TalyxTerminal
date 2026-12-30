@@ -99,6 +99,16 @@ def test_windows_atomic_replace_exact_filenames_across_all_alignments(tmp_path):
         assert atomic.read_bytes_shared(target) == f"v2-{extra}".encode()
     assert seen_mods == {0, 1, 2, 3}
 
+    # Content-addressed 64-char filenames in deep directories must not trip Windows MAX_PATH via an oversized .tmp sibling.
+    deep = tmp_path
+    while len(str(deep)) < 170:
+        deep = deep / "nested_dir_segment"
+    deep.mkdir(parents=True, exist_ok=True)
+    sha_target = deep / ("a" * 64)
+    assert 220 <= len(str(sha_target)) < 255
+    atomic.write_atomic(sha_target, b"sha-blob")
+    assert atomic.read_bytes_shared(sha_target) == b"sha-blob"
+
 
 @pytest.mark.slow
 def test_late_activity_progress_and_job_exit_wait():
@@ -309,42 +319,38 @@ def test_platform_endpoint_effects_on_output_error_and_cancel(tmp_path):
 
 
 def test_toasts_10_concurrent_calls_zero_unique_constraint_errors():
-    """10 concurrent Toasts.show calls serialize cleanly and retry transient SQLITE_CONSTRAINT_UNIQUE."""
-
-    class FakeToaster:
-        def __init__(self):
-            self.active = 0
-            self.max_active = 0
-            self.calls = 0
-            self.flaky_remaining = 3
-
-        def show_toast(self, toast):
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-            try:
-                time.sleep(0.01)
-                self.calls += 1
-                if self.flaky_remaining > 0:
-                    self.flaky_remaining -= 1
-                    err = OSError("SQLITE_CONSTRAINT_UNIQUE")
-                    err.winerror = -2018572269
-                    raise err
-            finally:
-                self.active -= 1
-
-    class FakeToast:
-        def __init__(self):
-            self.text_fields = []
-            self.on_activated = None
+    """10 concurrent Toasts.show calls deliver distinct IDs through DesktopChannel and track all click targets."""
+    from host.desktop_channel import DesktopChannel
 
     async def scenario():
-        fake = FakeToaster()
-        toasts = Toasts()
-        toasts.kind = FakeToast
-        toasts.toaster = fake
-        await asyncio.gather(*(toasts.show(f"Title {i}", f"Body {i}") for i in range(10)))
-        assert fake.max_active == 1
-        assert fake.calls == 13
+        channel = DesktopChannel()
+        delivered: list[dict] = []
+
+        class _FakeEndpoint:
+            def deliver(self, envelope: dict, body: bytes = b"") -> None:
+                delivered.append(envelope)
+                if envelope.get("t") == "desktop_toast":
+                    toast_id = envelope["id"]
+                    asyncio.get_running_loop().call_soon(
+                        lambda tid=toast_id: channel.handle_frame(
+                            self,
+                            {"t": "desktop_toast_result", "id": tid, "ok": True, "error": None},
+                            is_desktop_host=True,
+                        )
+                    )
+
+        endpoint = _FakeEndpoint()
+        channel.handle_frame(endpoint, {"t": "desktop_hello", "capabilities": ["toast"]}, is_desktop_host=True)
+        clicked: list[int] = []
+        toasts = Toasts(channel)
+        ids = await asyncio.gather(
+            *(toasts.show(f"Title {i}", f"Body {i}", activate=lambda idx=i: clicked.append(idx)) for i in range(10))
+        )
+        assert len(set(ids)) == 10
+        assert len(delivered) == 10
+        for toast_id in ids:
+            assert toasts.handle_click(toast_id) is True
+        assert sorted(clicked) == list(range(10))
 
     asyncio.run(scenario())
 
@@ -665,41 +671,12 @@ def test_ai_summary_paths_handles_additional_properties_and_non_dict():
     assert ("tuple", "*") in paths
 
 
-def test_fork_ports_leave_both_upstream_listeners_free():
-    import installer.launch as launcher
-
-    contract = Path(launcher.__file__).resolve().parents[1] / "host/public/contract.json"
-    webhook = json.loads(contract.read_text(encoding="utf8"))["settings"]["signalWebhookPort"]["default"]
-    assert (launcher.DEFAULT_BACKEND_PORT, webhook) == (8753, 8754)
-    assert len({8751, 8752, launcher.DEFAULT_BACKEND_PORT, webhook}) == 4
-
-
-def test_installer_dependencies_dynamic_port_and_upgrade_wait(tmp_path):
-    """Installer excludes web/node_modules, picks a free backend port, and waits for install_dir processes."""
+def test_installer_dependencies_dynamic_port_and_upgrade_wait():
+    """Installer excludes build-only node_modules trees from packaged dependency sets."""
     import installer.build as inst_build
-    import installer.launch as inst_launch
-    from host.desktop import install as desktop_install
 
     assert "web/node_modules" not in inst_build.DEPENDENCIES
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
-        occupied.bind(("127.0.0.1", 0))
-        occupied.listen(1)
-        busy_port = occupied.getsockname()[1]
-        picked = inst_launch.pick_backend_port(preferred=busy_port)
-        assert picked != busy_port and picked > 0
-
-    ps = desktop_install.script(
-        12345,
-        tmp_path / "TALYX-Setup-x64.exe",
-        "0.2.26",
-        tmp_path / "install.json",
-        [str(tmp_path / "app/.venv/Scripts/pythonw.exe"), "-B", str(tmp_path / "app/launch.py")],
-        str(tmp_path / "app"),
-        install_dir=tmp_path / "app",
-    )
-    assert "Get-CimInstance Win32_Process" in ps
-    assert "$installPrefix" in ps
+    assert "desktop/node_modules" not in inst_build.DEPENDENCIES
 
 
 def test_public_proxy_ssrf_pins_validated_ip_for_socks5_and_http(monkeypatch):

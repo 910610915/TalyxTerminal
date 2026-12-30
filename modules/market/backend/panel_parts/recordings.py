@@ -9,6 +9,7 @@ from talyx_sdk.i18n import t
 
 from .. import calendars, capabilities
 from ..common import NS, MarketError, now_ns
+from ..microstructure_parts import daily_store
 from ..microstructure_parts.storage import trade_session_scope
 from ..routing import in_worker
 from .get_lists import active_member_rows, resolve_screen_matches
@@ -62,31 +63,40 @@ def list_recordings_enriched(market, *, now: int | None = None) -> list[dict[str
     raw_list = market.microstructure.list_recordings()
     out: list[dict[str, Any]] = []
     for rec in raw_list:
-        inst = market.identity.record(rec["instrumentId"]) if rec.get("instrumentId") else None
-        cal_id = str((inst or {}).get("calendarId") or "24_7")
-        market_open = is_calendar_open(cal_id, current_ns)
+        scope = str(rec.get("scope") or "instrument")
         kind = str(rec.get("kind") or "trades")
-        threshold_ns = STALL_SECONDS.get(kind, 120) * NS
-        last_ns = _parse_iso_ns(rec.get("lastAt"))
-        created_ns = _parse_iso_ns(rec.get("createdAt"))
-        ref_ns = last_ns if last_ns is not None else created_ns
-        stalled = bool(
-            rec.get("active")
-            and not rec.get("error")
-            and market_open
-            and ref_ns is not None
-            and (current_ns - ref_ns) >= threshold_ns
-        )
+        inst = market.identity.record(rec["instrumentId"]) if (scope != "exchange" and rec.get("instrumentId")) else None
+        cal_id = str((inst or {}).get("calendarId") or "24_7")
+        market_open = True if scope == "exchange" else is_calendar_open(cal_id, current_ns)
+        if kind == "liquidations":
+            # Liquidations are sparse: liveness is determined by WebSocket connection state, never data silence.
+            stalled = bool(rec.get("active") and not rec.get("connected", True))
+        else:
+            threshold_ns = STALL_SECONDS.get(kind, 120) * NS
+            last_ns = _parse_iso_ns(rec.get("lastAt"))
+            created_ns = _parse_iso_ns(rec.get("createdAt"))
+            ref_ns = last_ns if last_ns is not None else created_ns
+            stalled = bool(
+                rec.get("active")
+                and not rec.get("error")
+                and market_open
+                and ref_ns is not None
+                and (current_ns - ref_ns) >= threshold_ns
+            )
         rec_bytes = int(rec.get("bytes") or 0)
-        if rec_bytes <= 0 and rec.get("instrumentId"):
+        if rec_bytes <= 0 and scope != "exchange" and rec.get("instrumentId"):
             from ..store import SeriesKey
-            scope = trade_session_scope(inst or {"calendarId": cal_id})
+            scope_str = trade_session_scope(inst or {"calendarId": cal_id})
             tf = "1m" if kind == "order_book" else None
-            ptr = market.store.pointer(SeriesKey(rec["instrumentId"], kind, "last", scope, tf))
+            ptr = market.store.pointer(SeriesKey(rec["instrumentId"], kind, "last", scope_str, tf))
             if ptr:
                 rec_bytes = int(ptr.get("bytes") or 0)
         out.append({
             **rec,
+            "scope": scope,
+            "venueId": rec.get("venue"),
+            "connected": bool(rec.get("connected", rec.get("active") and not rec.get("error"))),
+            "symbolsCount": int(rec.get("symbolsCount") or 0),
             "rows": int(rec.get("rows") or 0),
             "bytes": rec_bytes,
             "gaps": int(rec.get("gaps") or 0),
@@ -98,7 +108,21 @@ def list_recordings_enriched(market, *, now: int | None = None) -> list[dict[str
 
 
 async def start_recording_panel(market, value: dict, workspace_id: str | None) -> dict[str, Any]:
-    kinds = [k for k in (value.get("kinds") or []) if k in ("trades", "order_book")]
+    if value.get("scope") == "exchange":
+        venue = str(value.get("venueId") or value.get("venue") or "").strip().lower()
+        if not venue:
+            raise MarketError("invalid_input", t("Give a venue for exchange-wide recording"))
+        raw_orient = value.get("orientation")
+        orientation = str(raw_orient).strip().lower() if raw_orient else None
+        market_type = daily_store.normalize_exchange_market_type(
+            venue,
+            str(value.get("marketType") or "swap"),
+            orientation=orientation,
+        )
+        kind = str(value.get("kind") or "liquidations").strip().lower()
+        started = [await market.microstructure.start_exchange_recording(venue, market_type, kind=kind)]
+        return {"started": started, "recordings": await in_worker(list_recordings_enriched, market)}
+    kinds = [k for k in (value.get("kinds") or []) if k in ("trades", "order_book", "liquidations")]
     if not kinds:
         raise MarketError("invalid_input", t("Pick at least one kind to record"))
     symbols: list[str] = list(value.get("symbols") or [])
@@ -168,6 +192,18 @@ async def start_recording_panel(market, value: dict, workspace_id: str | None) -
 
 async def stop_recording_panel(market, value: dict) -> dict[str, Any]:
     rec_id = value.get("id")
+    if not rec_id and value.get("scope") == "exchange":
+        venue = str(value.get("venueId") or value.get("venue") or "").strip().lower()
+        raw_orient = value.get("orientation")
+        orientation = str(raw_orient).strip().lower() if raw_orient else None
+        mt = daily_store.normalize_exchange_market_type(
+            venue,
+            str(value.get("marketType") or "swap"),
+            orientation=orientation,
+        )
+        kind = str(value.get("kind") or "liquidations").strip().lower()
+        if venue:
+            rec_id = f"venue__{venue}__{mt}__{kind}"
     if not rec_id:
         raise MarketError("invalid_input", t("Give a recording id"))
     await market.microstructure.stop_recording(str(rec_id))

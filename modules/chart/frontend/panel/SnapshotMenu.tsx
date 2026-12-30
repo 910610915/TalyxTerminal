@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 /* Snapshot and export: the chart as an image (download or copy), the bars and every indicator output as a file. */
-import { TxButton, TxIcon, TxMenu, useTxToast, type ModuleContext } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxIcon, TxMenu, useTxToast, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { message, useStore } from "../store";
 import type { ChartBinding } from "../chart/binding";
@@ -37,7 +37,7 @@ export function SnapshotMenu({ ctx, chartId, binding, name }: { ctx: ModuleConte
     items={[
       ...(shown ? [
         { id: "download", label: t("Download image"), icon: "download" as const, onSelect: () => void imageOf(binding()!).then(blob => save(blob, `${name}_${stamp()}.png`), fail) },
-        { id: "copy", label: t("Copy image"), icon: "copy" as const, shortcut: "Ctrl+Shift+S", onSelect: () => void imageOf(binding()!)
+        { id: "copy", label: t("Copy image"), icon: "copy" as const, shortcut: formatShortcut("Ctrl+Shift+S"), onSelect: () => void imageOf(binding()!)
           .then(blob => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])).then(() => toast({ title: t("Image copied") }), fail) },
       ] : []),
       { id: "csv", label: t("Export data as CSV"), separated: Boolean(shown), group: t("Data"), onSelect: () => void exportAs("csv") },

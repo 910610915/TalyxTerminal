@@ -16,11 +16,30 @@ export type OpenWorkspace = Omit<OpenRecord, "presentation"> & { presentation?: 
 /** Where a notification leads: a panel of its sender, in a workspace. */
 export const OpenWorkspacesContext = createContext<OpenWorkspace[]>([]);
 export interface PanelNavigation { workspaceId: string; panel: string; state: Json }
+/** Generic module panel target routed into a workspace frame. */
+export interface WorkspaceOpenTarget { module: string; panelType: string; objectId: string }
+/** Generic toast notice displayed inside a visible workspace frame (zero hardcoded module names). */
+export interface WorkspaceToastNotice {
+  message: string;
+  tone?: "info" | "failed";
+  actionLabel?: string | null;
+  actionTarget?: WorkspaceOpenTarget | null;
+}
 /** What the home window asks of a frame. */
-export type FrameRequest = { chartTarget?: string; workspaceAction?: "status" | "save" | "save-derived"; name?: string; notificationNavigation?: PanelNavigation; stash?: boolean; flush?: boolean };
+export type FrameRequest = { chartTarget?: string;
+  workspaceAction?: "status" | "save" | "save-derived";
+  name?: string;
+  notificationNavigation?: PanelNavigation;
+  openTarget?: WorkspaceOpenTarget;
+  showToast?: WorkspaceToastNotice;
+  stash?: boolean;
+  flush?: boolean;
+};
 export type Command = { kind: "open"; snapshotId: string | null; name: string; presentation: WorkspaceState | null }
   | { kind: "select" | "new-window" | "close" | "detach"; id: string }
   | { kind: "reorder"; workspaceIds: string[] }
+  | { kind: "open-target"; workspaceId: string; target: WorkspaceOpenTarget; notice?: WorkspaceToastNotice | null }
+  | { kind: "show-toast"; workspaceId: string; toast: WorkspaceToastNotice }
   | { kind: "ready"; id: string }
   | { kind: "failed"; id: string; reason?: string }
   | { kind: "chart-sheet"; id: string; chartTarget: string }
@@ -50,6 +69,28 @@ export function WorkspaceWindows({ home }: { home: ReactNode }) {
   return <TxToastProvider><WorkspaceWindowsBody home={home} /></TxToastProvider>;
 }
 
+function WorkspaceIframe({ id, name, active, controller }: {
+  id: string;
+  name: string;
+  active: boolean;
+  controller: WorkspaceWindowController;
+}) {
+  const [src] = useState(() => {
+    const url = new URL(location.href);
+    url.searchParams.set("workspaceId", id);
+    url.searchParams.set("workspaceFrame", "1");
+    url.hash = "";
+    return url.href;
+  });
+  const setFrame = useCallback((frame: HTMLIFrameElement | null) => {
+    controller.frame(id, frame);
+  }, [controller, id]);
+  const onError = useCallback(() => controller.frameFailed(id), [controller, id]);
+  return <iframe ref={setFrame} onError={onError}
+    data-workspace-id={id} title={t("Workspace {name}", { name })}
+    src={src} style={{ display: active ? "block" : "none", width: "100%", height: "calc(100dvh / var(--tx-ui-scale, 1))", border: 0 }} />;
+}
+
 function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
   const toast = useTxToast();
   const [view, setView] = useState<{ opened: OpenWorkspace[]; owned: string[]; active: string | null }>({ opened: [], owned: [], active: null });
@@ -73,17 +114,4 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
     {view.owned.map(id => <WorkspaceIframe key={id} id={id} active={view.active === id}
       name={view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled")} controller={controller} />)}
   </>;
-}
-
-function WorkspaceIframe({ id, active, name, controller }: {
-  id: string; active: boolean; name: string; controller: WorkspaceWindowController;
-}) {
-  const attach = useCallback((frame: HTMLIFrameElement | null) => controller.frame(id, frame), [controller, id]);
-  const url = new URL(location.href);
-  url.searchParams.set("workspaceId", id);
-  url.searchParams.set("workspaceFrame", "1");
-  url.hash = "";
-  return <iframe ref={attach} onError={() => controller.frameFailed(id)}
-    data-workspace-id={id} title={t("Workspace {name}", { name })}
-    src={url.href} style={{ display: active ? "block" : "none", width: "100%", height: "calc(100dvh / var(--tx-ui-scale, 1))", border: 0 }} />;
 }

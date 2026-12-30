@@ -110,9 +110,9 @@ export function SnapshotReport({ctx, run, title, state, update, onHome, onNotebo
     {!value && !error && <TxSkeleton width="60%" />}
     {value?.kind === "strategy" && <ResultsView api={value.api} run={value.summary} cell={cell} cellLabel={value.cellLabel} view={value.view}
       multi={value.view.work?.kind === "multi"} section={state.section} onSection={section => update({section})} />}
-    {value?.kind === "signal" && <SignalResults sapi={value.api} bundle={value.bundle} compareBundle={null}
+    {value?.kind === "signal" && <SignalResults sapi={value.api} bundle={value.bundle} compareBundle={null} legacyCalc={run.legacyCalc}
       activeTab={(state.tab as SignalTabId | undefined) ?? defaultSignalTab(value.bundle)} onTab={tab => update({tab})} />}
     {value?.kind === "allocation" && <AllocationResults aapi={value.api} bundle={value.bundle} cell={cell ?? undefined} compareBundle={null}
-      pool={value.pool} readOnly activeTab={(state.tab as AllocationTabId | undefined) ?? "summary"} onTab={tab => update({tab})} />}
+      legacyCalc={run.legacyCalc} pool={value.pool} readOnly activeTab={(state.tab as AllocationTabId | undefined) ?? "summary"} onTab={tab => update({tab})} />}
   </div>;
 }

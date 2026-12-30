@@ -59,7 +59,14 @@ def same_series_attrs(a_series: dict | None, b_series: dict | None) -> bool:
     )
 
 
-def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = False) -> dict:
+def bars_item(
+    feed,
+    op: str,
+    start: int,
+    end: int | None = None,
+    replay: bool = False,
+    replay_step: bool = False,
+) -> dict:
     columns = feed.columns
     item = {
         "type": "bars",
@@ -70,6 +77,8 @@ def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = 
             for name in ("time", "closeTime", "open", "high", "low", "close", "volume")
         },
     }
+    if replay_step:
+        item["replayStep"] = True
     if feed.projected:
         item["sourceTime"] = columns["sourceTime"][start:end]
     if op == "splice":
@@ -99,7 +108,7 @@ class ReplayListener:
 
     def on_replaced(self, feed) -> None:
         if self.flow.current:
-            self.flow.out.put(bars_item(feed, "replace", 0, replay=True))
+            self.flow.out.put(bars_item(feed, "replace", 0, replay=True, replay_step=True))
             if not feed.projected and feed.raw.forming is not None:
                 self.flow.out.put({"type": "update", "replay": True, "bar": feed.raw.forming})
                 for binding in self.flow.comparisons.values():
@@ -147,7 +156,7 @@ class ReplayController:
         self._flow = flow
         self.replay: Replay | None = None
         self.bindings: dict[str, IndicatorBinding] = {}
-        self.pending: tuple[str, int, ReplayFeed | None] | None = None
+        self.pending: tuple[str, int] | None = None
         # Whether active/pending replay switched off a shared live feed via jump_to and should restore live on stop.
         self._jumped_from_live: bool = False
         self._pending_jumped_from_live: bool = False
@@ -184,7 +193,7 @@ class ReplayController:
             and isinstance(inst_id, str)
             and prev_document.instrument.get("instrumentId") == inst_id
         ):
-            self.pending = (inst_id, self.replay.raw.at, self.replay.raw)
+            self.pending = (inst_id, self.replay.raw.at)
             self._pending_jumped_from_live = self._jumped_from_live
             self.end(announce=False, preserve_pending=True)
         elif not inst_switched and self.has_pending_for(inst_id):
@@ -208,14 +217,13 @@ class ReplayController:
         self,
         document: ChartDocument,
         saved_at: int,
-        saved_sub_raw: ReplayFeed | None,
         jumped_from_live: bool = False,
     ) -> None:
         flow = self._flow
         inst_id = document.instrument.get("instrumentId")
         latest_inst = flow.latest_document.instrument.get("instrumentId") if flow.latest_document is not None else None
         if not flow._instrument_switched and isinstance(inst_id, str) and inst_id and latest_inst == inst_id:
-            self.pending = (inst_id, saved_at, saved_sub_raw)
+            self.pending = (inst_id, saved_at)
             self._pending_jumped_from_live = jumped_from_live
         else:
             self._pending_jumped_from_live = False
@@ -238,11 +246,11 @@ class ReplayController:
         """Consume pending replay state and restore replay on the newly switched series."""
         if self.pending is None:
             return
-        _, saved_at, saved_sub_raw = self.pending
+        _, saved_at = self.pending
         jumped_from_live = self._pending_jumped_from_live
         self.pending = None
         self._pending_jumped_from_live = False
-        await self._restore_after_switch(document, saved_at, saved_sub_raw, jumped_from_live=jumped_from_live)
+        await self._restore_after_switch(document, saved_at, jumped_from_live=jumped_from_live)
 
     def _is_generation_current(self, base: Feed, revision: int, spec: tuple | None) -> bool:
         flow = self._flow
@@ -285,16 +293,6 @@ class ReplayController:
         return out_of_window and bool(base.has_more_before or getattr(base, "has_more_after", False))
 
     @staticmethod
-    def _pick_sub_source(base: Feed, saved_sub_raw: ReplayFeed | None) -> ReplayFeed | None:
-        if saved_sub_raw is None or not same_series_attrs(base.series, saved_sub_raw.series):
-            return None
-        prev_tf_ms = timeframe_ms(saved_sub_raw.series.get("timeframe"))
-        next_tf_ms = timeframe_ms(base.series.get("timeframe"))
-        if prev_tf_ms is not None and next_tf_ms is not None and prev_tf_ms < next_tf_ms:
-            return saved_sub_raw
-        return None
-
-    @staticmethod
     def _covers_target(base: Feed, target_ms: int) -> bool:
         times = base.columns["time"]
         if not times or target_ms < times[0]:
@@ -327,7 +325,6 @@ class ReplayController:
         spec: tuple | None,
         document: ChartDocument,
         saved_at: int,
-        saved_sub_raw: ReplayFeed | None,
         jumped_from_live: bool = False,
     ) -> bool:
         flow = self._flow
@@ -337,7 +334,7 @@ class ReplayController:
         except ContractError:
             async with flow.lock:
                 if not self._is_generation_current(base, revision, spec):
-                    self._stash_pending_if_superseded(document, saved_at, saved_sub_raw, jumped_from_live)
+                    self._stash_pending_if_superseded(document, saved_at, jumped_from_live)
                     return False
                 flow.out.put(self.item())
                 if flow.feed is not None and flow.feed.status is not None:
@@ -452,28 +449,28 @@ class ReplayController:
         self,
         document: ChartDocument,
         saved_at: int,
-        saved_sub_raw: ReplayFeed | None,
         *,
         jumped_from_live: bool = False,
     ) -> None:
         """Keep replay active across timeframe / adjustment / chartType switches on the same instrument,
-        jumping directly to ``saved_at`` outside ``flow.lock`` and rolling back cleanly on failure."""
+        aligning to the latest complete closed bar on the new timeframe (no detached developing bar)
+        and rolling back cleanly on failure."""
         flow = self._flow
         async with contextlib.AsyncExitStack() as stack:
             pinned = await self._pin_active_base_locked(stack)
             if pinned is None:
                 async with flow.lock:
-                    self._stash_pending_if_superseded(document, saved_at, saved_sub_raw, jumped_from_live)
+                    self._stash_pending_if_superseded(document, saved_at, jumped_from_live)
                 return
             base, revision, spec = pinned
             if not await self._wait_whole_for_restore(
-                base, revision, spec, document, saved_at, saved_sub_raw, jumped_from_live,
+                base, revision, spec, document, saved_at, jumped_from_live,
             ):
                 return
             plan = await self._prepare_jump_locked(stack, base, revision, spec, saved_at, document=document)
             if plan is None:
                 async with flow.lock:
-                    self._stash_pending_if_superseded(document, saved_at, saved_sub_raw, jumped_from_live)
+                    self._stash_pending_if_superseded(document, saved_at, jumped_from_live)
                 return
             suppressed = False
             if plan.need_jump:
@@ -483,7 +480,7 @@ class ReplayController:
                 jump_ok = await self._run_jump_unlocked(plan, saved_at, swallow_contract_error=True)
                 async with flow.lock:
                     if not self._is_generation_current(plan.base, plan.revision, plan.spec):
-                        self._stash_pending_if_superseded(document, saved_at, saved_sub_raw, jumped_from_live)
+                        self._stash_pending_if_superseded(document, saved_at, jumped_from_live)
                         return
                     if not jump_ok or not self._covers_target(plan.base, saved_at):
                         if suppressed:
@@ -496,7 +493,7 @@ class ReplayController:
                         saved_at,
                         document,
                         clock_ms=saved_at,
-                        sub_source=self._pick_sub_source(plan.base, saved_sub_raw),
+                        sub_source=None,
                         follow_indicators=False,
                     )
                     self._jumped_from_live = jumped_from_live or (plan.need_jump and not plan.was_extended)

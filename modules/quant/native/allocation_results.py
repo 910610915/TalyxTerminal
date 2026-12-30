@@ -1,6 +1,8 @@
 """Allocation run result tables, net-of-cost Cariño Brinson attribution, Price Styles v1 exposures, and risk measures."""
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 
@@ -71,6 +73,8 @@ def brinson(
     *,
     costs_series=None,
     benchmark_costs=None,
+    borrow_costs=None,
+    margin_interest=None,
     net_daily=None,
     cash_rate=0.0,
 ):
@@ -79,7 +83,7 @@ def brinson(
     Accounting identity on EVERY day ``t`` (including Day-0 buy-in where ``r_gross=0, r_bench=0, -c_eff=-c_0``):
         ``c_eff_t = (1 + r_gross_t) * c_t``
         ``r_net_t = (1 + r_gross_t) * (1 - c_t) - 1 = r_gross_t - c_eff_t``
-        ``r_net_t - r_bench_t = sum_g (alloc_{t,g} + selec_{t,g} + inter_{t,g}) - c_eff_t``
+        ``r_net_t - r_bench_t = sum_g (alloc_{t,g} + selec_{t,g} + inter_{t,g}) - c_eff_t - borrow_t - margin_t``
 
     Cariño linking factor ``alpha_t = k(r_net_t, r_bench_t) / K(R_net, R_bench)`` guarantees:
         ``sum_g (Alloc_g + Selec_g + Inter_g) + costDrag == R_net - R_bench`` to ``< 1e-14``.
@@ -92,9 +96,23 @@ def brinson(
     r_pool = returns.reindex(held.index).fillna(0.0)
     from .allocation_holdings import _cash_rate_array
 
-    cash_rf_all = _cash_rate_array(cash_rate, held.index, len(held))
-    p_cash_all = 1.0 - held.sum(axis=1).to_numpy(dtype=np.float64)
-    gross_daily = (held * r_pool).sum(axis=1) + pd.Series(p_cash_all * cash_rf_all, index=held.index)
+    cash_rf_all = _cash_rate_array(cash_rate, held.index, len(held)).copy()
+    held_arr_all = held.to_numpy(dtype=np.float64)
+    if len(held) > 0 and float(np.abs(held_arr_all[0]).sum()) <= 1e-12:
+        cash_rf_all[0] = 0.0
+    p_idle_cash_all = np.maximum(0.0, 1.0 - np.maximum(held_arr_all, 0.0).sum(axis=1))
+    b_series = (
+        pd.Series(borrow_costs, dtype=float).reindex(held.index).fillna(0.0)
+        if borrow_costs is not None
+        else pd.Series(0.0, index=held.index, dtype=float)
+    )
+    m_series = (
+        pd.Series(margin_interest, dtype=float).reindex(held.index).fillna(0.0)
+        if margin_interest is not None
+        else pd.Series(0.0, index=held.index, dtype=float)
+    )
+    gross_before_borrow = (held * r_pool).sum(axis=1) + pd.Series(p_idle_cash_all * cash_rf_all, index=held.index)
+    gross_daily = gross_before_borrow - b_series - m_series
 
     if costs_series is not None:
         c_series = pd.Series(costs_series, dtype=float).reindex(held.index).fillna(0.0)
@@ -119,8 +137,10 @@ def brinson(
         if b_valid.empty:
             return None
         p_sub = port_net.loc[b_valid.index]
-        g_sub = gross_daily.loc[b_valid.index]
-        c_sub = c_eff.loc[b_valid.index]
+        g_sub = gross_before_borrow.loc[b_valid.index]
+        c_sub = (c_eff + b_series + m_series).loc[b_valid.index]
+        brw_sub = b_series.loc[b_valid.index]
+        mrg_sub = m_series.loc[b_valid.index]
         rp_net = float(np.prod(1.0 + p_sub.to_numpy(dtype=np.float64)) - 1.0)
         rb_tot = float(np.prod(1.0 + b_valid.to_numpy(dtype=np.float64)) - 1.0)
         opening = (1 + p_sub).cumprod().shift(1, fill_value=1.)
@@ -129,22 +149,27 @@ def brinson(
         for asset, val in asset_contribs.items():
             grp = groups.get(asset, "Other")
             group_contribs[grp] = group_contribs.get(grp, 0.0) + float(val)
+        total_out: dict[str, float | None] = {
+            "allocation": None,
+            "selection": None,
+            "interaction": None,
+            "costDrag": float(-(c_sub * opening).sum()),
+            "grossReturn": float(np.prod(1.0 + g_sub.to_numpy(dtype=np.float64)) - 1.0),
+            "netReturn": rp_net,
+            "benchmarkReturn": rb_tot,
+            "excess": rp_net - rb_tot,
+        }
+        if float(np.abs(brw_sub.to_numpy(dtype=np.float64)).sum()) > 0.0:
+            total_out["borrowCostDrag"] = float(-(brw_sub * opening).sum())
+        if float(np.abs(mrg_sub.to_numpy(dtype=np.float64)).sum()) > 0.0:
+            total_out["marginInterestDrag"] = float(-(mrg_sub * opening).sum())
         return {
             "outOfPool": True,
             "netOfCost": True,
             "rows": [],
             "assetContributions": {str(k): float(v) for k, v in asset_contribs.items()},
             "groupContributions": group_contribs,
-            "total": {
-                "allocation": None,
-                "selection": None,
-                "interaction": None,
-                "costDrag": float(-(c_sub * opening).sum()),
-                "grossReturn": float(np.prod(1.0 + g_sub.to_numpy(dtype=np.float64)) - 1.0),
-                "netReturn": rp_net,
-                "benchmarkReturn": rb_tot,
-                "excess": rp_net - rb_tot,
-            },
+            "total": total_out,
         }
 
     if bench_weights is None or bench_weights.empty:
@@ -173,8 +198,12 @@ def brinson(
         wb_assets.iloc[0] = 0.0
 
     group_names = list(dict.fromkeys(groups.get(a, "Other") for a in returns.columns))
-    p_cash = 1.0 - wp_assets.sum(axis=1).to_numpy(dtype=np.float64)
-    b_cash = 1.0 - wb_assets.sum(axis=1).to_numpy(dtype=np.float64)
+    wp_arr_common = wp_assets.to_numpy(dtype=np.float64)
+    wb_arr_common = wb_assets.to_numpy(dtype=np.float64)
+    p_cash = 1.0 - wp_arr_common.sum(axis=1)
+    b_cash = 1.0 - wb_arr_common.sum(axis=1)
+    p_idle_cash = np.maximum(0.0, 1.0 - np.maximum(wp_arr_common, 0.0).sum(axis=1))
+    b_idle_cash = np.maximum(0.0, 1.0 - np.maximum(wb_arr_common, 0.0).sum(axis=1))
     has_cash = bool(np.max(np.abs(p_cash)) > 1e-12 or np.max(np.abs(b_cash)) > 1e-12)
     cash_label = "Uninvested cash" if "Cash" in group_names else "Cash"
     all_entries = [(g, False) for g in group_names] + ([(cash_label, True)] if has_cash else [])
@@ -188,15 +217,21 @@ def brinson(
     rp_g = np.zeros((n_days, n_groups), dtype=np.float64)
     rb_g = np.zeros((n_days, n_groups), dtype=np.float64)
 
-    cash_rf_common = _cash_rate_array(cash_rate, common, n_days)
+    cash_rf_common = _cash_rate_array(cash_rate, common, n_days).copy()
+    if n_days > 0 and float(np.abs(wp_arr_common[0]).sum()) <= 1e-12:
+        cash_rf_common[0] = 0.0
     for j, (g, is_uninvested_cash) in enumerate(all_entries):
         if is_uninvested_cash:
             wp[:, j] = p_cash
             wb[:, j] = b_cash
-            rp_g[:, j] = cash_rf_common
-            rb_g[:, j] = cash_rf_common
-            p_contrib[:, j] = p_cash * cash_rf_common
-            b_contrib[:, j] = b_cash * cash_rf_common
+            p_c = p_idle_cash * cash_rf_common
+            b_c = b_idle_cash * cash_rf_common
+            p_contrib[:, j] = p_c
+            b_contrib[:, j] = b_c
+            has_wb_c = np.abs(b_cash) > 1e-12
+            has_wp_c = np.abs(p_cash) > 1e-12
+            rb_g[:, j] = np.where(has_wb_c, b_c / np.where(has_wb_c, b_cash, 1.0), cash_rf_common)
+            rp_g[:, j] = np.where(has_wp_c, p_c / np.where(has_wp_c, p_cash, 1.0), rb_g[:, j])
             continue
         members = [a for a in returns.columns if groups.get(a, "Other") == g]
         wp_m = wp_assets[members].to_numpy(dtype=np.float64)
@@ -221,7 +256,9 @@ def brinson(
     bench_fee = (1 + rb_gross_t) * benchmark_costs.loc[common].to_numpy() if benchmark_costs is not None else 0.
     rb_t = rb_gross_t - bench_fee
     c_eff_t = c_eff.loc[common].to_numpy(dtype=np.float64)
-    rp_net_t = rp_gross_t - c_eff_t
+    b_cost_t = b_series.loc[common].to_numpy(dtype=np.float64)
+    m_cost_t = m_series.loc[common].to_numpy(dtype=np.float64)
+    rp_net_t = rp_gross_t - c_eff_t - b_cost_t - m_cost_t
 
     rp_net_total = float(np.prod(1.0 + rp_net_t) - 1.0)
     rb_total = float(np.prod(1.0 + rb_t) - 1.0)
@@ -242,7 +279,9 @@ def brinson(
     alloc = (alpha[:, None] * alloc_t).sum(axis=0)
     selec = (alpha[:, None] * selec_t).sum(axis=0)
     inter = (alpha[:, None] * inter_t).sum(axis=0)
-    linked_cost_drag = float((alpha * (bench_fee - c_eff_t)).sum())
+    linked_borrow_drag = float((alpha * (-b_cost_t)).sum())
+    linked_margin_drag = float((alpha * (-m_cost_t)).sum())
+    linked_cost_drag = float((alpha * (bench_fee - c_eff_t - b_cost_t - m_cost_t)).sum())
 
     rows = [
         {
@@ -256,34 +295,64 @@ def brinson(
     ]
     net_excess = float(rp_net_total - rb_total)
     sum_parts = float(alloc.sum() + selec.sum() + inter.sum() + linked_cost_drag)
+    total_dict: dict[str, float] = {
+        "allocation": float(alloc.sum()),
+        "selection": float(selec.sum()),
+        "interaction": float(inter.sum()),
+        "costDrag": linked_cost_drag,
+        "netReturn": rp_net_total,
+        "benchmarkReturn": rb_total,
+        "excess": net_excess,
+        "closureError": abs(sum_parts - net_excess),
+    }
+    if float(np.abs(b_cost_t).sum()) > 0.0:
+        total_dict["borrowCostDrag"] = linked_borrow_drag
+    if float(np.abs(m_cost_t).sum()) > 0.0:
+        total_dict["marginInterestDrag"] = linked_margin_drag
     return {
         "outOfPool": False,
         "netOfCost": True,
         "includesDayZero": True,
         "rows": rows,
-        "total": {
-            "allocation": float(alloc.sum()),
-            "selection": float(selec.sum()),
-            "interaction": float(inter.sum()),
-            "costDrag": linked_cost_drag,
-            "netReturn": rp_net_total,
-            "benchmarkReturn": rb_total,
-            "excess": net_excess,
-            "closureError": abs(sum_parts - net_excess),
-        },
+        "total": total_dict,
     }
 
 
 class PoolPanel:
-    """The pool's stocks as the small panel ``styles.price_styles`` reads: finite bars mark membership so ended assets never get fake 0% returns."""
+    """The pool's stocks as the small panel ``styles.price_styles`` reads: finite bars within each asset's live span mark membership so ended assets never get fake 0% returns."""
 
-    def __init__(self, returns: pd.DataFrame, amount: pd.DataFrame | None):
+    def __init__(
+        self,
+        returns: pd.DataFrame,
+        amount: pd.DataFrame | None,
+        *,
+        active_mask: Any = None,
+        last: dict[str, pd.Timestamp] | None = None,
+    ):
         from . import styles
 
         self.names = list(returns.columns)
-        self.returns = returns.to_numpy(dtype=np.float64)
+        masked = returns.copy()
+        if active_mask is not None:
+            am = active_mask.reindex(index=returns.index, columns=returns.columns).fillna(False).to_numpy(dtype=bool)
+            masked = masked.where(am)
+        if last:
+            idx = returns.index
+            idx_naive = (
+                idx.tz_convert("UTC").tz_localize(None)
+                if isinstance(idx, pd.DatetimeIndex) and idx.tz is not None
+                else idx
+            )
+            for col in masked.columns:
+                end_ts = last.get(str(col))
+                if end_ts is not None:
+                    end_naive = pd.Timestamp(end_ts)
+                    if end_naive.tzinfo is not None:
+                        end_naive = end_naive.tz_convert("UTC").tz_localize(None)
+                    masked[col] = masked[col].where(idx_naive <= end_naive)
+        self.returns = masked.to_numpy(dtype=np.float64)
         self.member = np.isfinite(self.returns)
-        cum_close = (1.0 + returns.fillna(0.0)).cumprod().where(returns.notna())
+        cum_close = (1.0 + masked.fillna(0.0)).cumprod().where(masked.notna())
         self.fields = {"close": cum_close.to_numpy(dtype=np.float64)}
         self._derived = {"returns": self.returns}
         if amount is not None:
@@ -302,7 +371,17 @@ class PoolPanel:
         return compute()
 
 
-def style_exposures(returns, held, groups=None, amount=None, annual=252, daily=None):
+def style_exposures(
+    returns,
+    held,
+    groups=None,
+    amount=None,
+    annual=252,
+    daily=None,
+    *,
+    active_mask: pd.DataFrame | None = None,
+    last: dict[str, pd.Timestamp] | None = None,
+):
     """The portfolio's exposure to the price styles ``styles.py`` defines over the pool's non-strategy market assets."""
     from . import styles
 
@@ -316,9 +395,11 @@ def style_exposures(returns, held, groups=None, amount=None, annual=252, daily=N
     stocks = eligible
     r = returns[stocks]
     amt_sub = amount[stocks].reindex(r.index) if amount is not None and all(s in amount.columns for s in stocks) else None
-    values = styles.price_styles(PoolPanel(r, amt_sub))
+    am_sub = active_mask[stocks].reindex(r.index) if active_mask is not None and all(s in active_mask.columns for s in stocks) else None
+    panel = PoolPanel(r, amt_sub, active_mask=am_sub, last=last)
+    values = styles.price_styles(panel)
     held_stocks = held.reindex(index=returns.index, columns=list(returns.columns)).fillna(0.0)[stocks]
-    r_arr = r.to_numpy(dtype=np.float64)
+    r_arr = panel.returns
     held_arr = held_stocks.to_numpy(dtype=np.float64)
     live = held_arr.sum(axis=1) > 1e-9
 

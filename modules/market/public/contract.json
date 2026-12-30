@@ -288,6 +288,50 @@
     "cost_exceeded"
    ]
   },
+  "import_community": {
+   "description": "Import a verified community screener (conditions, formula, or AST-checked Python script) into the active workspace.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/CommunityImportInput"
+   },
+   "output": {
+    "$ref": "#/$defs/CommunityImportResult"
+   },
+   "errors": [
+    "invalid_input",
+    "conflict"
+   ]
+  },
+  "install_mt5_bridge": {
+   "description": "Install or update the precompiled TALYXBridge.ex5 MQL5 background service in the target MetaTrader 5\nterminal's MQL5/Services directory.",
+   "effects": [
+    "write"
+   ],
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/InstallMt5Bridge"
+   },
+   "output": {
+    "$ref": "#/$defs/InstallMt5BridgeResult"
+   },
+   "examples": [
+    {}
+   ],
+   "errors": [
+    "not_found",
+    "unsupported",
+    "unavailable"
+   ]
+  },
   "instruments.get": {
    "description": "Instrument records for up to 500 symbols or instrumentIds, one item each in input order: found, redirect\n(the ID was merged into another; previousId is the one given), ambiguous (with candidates; qualify the code,\ne.g. US:DASH) or not_found. at reads a code as it was on that date. include [\"codes\"] adds the code history.\nrecords is for modules moving saved instrument records between data directories.",
    "effects": [
@@ -423,6 +467,68 @@
      "market": "US",
      "query": "AAPL"
     }
+   ]
+  },
+  "read_crypto_aggregate_series": {
+   "description": "Cross-exchange historical aggregate series for a normalized crypto coin (open_interest, liquidations, or\nfunding_rate). Prefers configured native aggregate providers (provider_aggregate) and falls back to an anti-cliff\n>=95%-coverage fixed-venue-set local_sum (with historical equal-weighted 8h funding fallback when OI < 2 venues).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadCryptoAggregateSeries"
+   },
+   "output": {
+    "$ref": "#/$defs/CryptoAggregateSeriesOutput"
+   },
+   "examples": [
+    {
+     "coin": "BTC",
+     "metric": "open_interest",
+     "timeframe": "1h"
+    },
+    {
+     "coin": "ETH",
+     "metric": "funding_rate",
+     "timeframe": "8h",
+     "fill": "none"
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "no_data",
+    "too_large",
+    "unsupported"
+   ]
+  },
+  "read_crypto_derivatives_aggregate": {
+   "description": "Cross-exchange perpetual derivatives snapshot aggregated per normalized coin (total OI USD/coin, OI-weighted\n8h/annual funding rate as decimals, funding spread, honest 24h liquidations, and optional per-venue breakdown).\nEnforces a 20,000-char page cap with cursor continuation (includeVenues caps limit to 15 unless coins is set).",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/ReadCryptoDerivativesAggregate"
+   },
+   "output": {
+    "$ref": "#/$defs/CryptoDerivativesAggregateOutput"
+   },
+   "examples": [
+    {
+     "sortBy": "oi",
+     "limit": 20
+    },
+    {
+     "coins": [
+      "BTC",
+      "ETH"
+     ],
+     "includeVenues": true
+    }
+   ],
+   "errors": [
+    "invalid_input",
+    "too_large"
    ]
   },
   "read_data": {
@@ -1297,6 +1403,30 @@
   }
  },
  "streams": {
+  "aggregate_session": {
+   "description": "Live cross-exchange aggregate series stream: initial replace followed by same-source update/append/status items.",
+   "cursor": false,
+   "trigger": false,
+   "params": {
+    "$ref": "#/$defs/AggregateSessionParams"
+   },
+   "item": {
+    "anyOf": [
+     {
+      "$ref": "#/$defs/AggregateSessionItem1"
+     },
+     {
+      "$ref": "#/$defs/AggregateSessionItem2"
+     },
+     {
+      "$ref": "#/$defs/AggregateSessionItem3"
+     },
+     {
+      "$ref": "#/$defs/AggregateSessionItem4"
+     }
+    ]
+   }
+  },
   "footprint_session": {
    "description": "Live footprint clusters for one instrument: initial snapshot followed by forming and closed footprint bars.",
    "cursor": false,
@@ -1481,6 +1611,9 @@
        },
        {
         "$ref": "#/$defs/SourceLiveItem6"
+       },
+       {
+        "$ref": "#/$defs/SourceLiveItem7"
        }
       ]
      }
@@ -1509,6 +1642,220 @@
   "Add": {
    "maxLength": 200,
    "type": "string"
+  },
+  "AggregateSessionItem1": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "replace",
+     "title": "Type",
+     "type": "string"
+    },
+    "page": {
+     "$ref": "#/$defs/CryptoAggregateSeriesPage"
+    }
+   },
+   "required": [
+    "type",
+    "page"
+   ],
+   "title": "AggregateSessionItem1",
+   "type": "object"
+  },
+  "AggregateSessionItem2": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "append",
+     "title": "Type",
+     "type": "string"
+    },
+    "columns": {
+     "$ref": "#/$defs/CryptoAggregateColumns"
+    },
+    "revision": {
+     "default": 0,
+     "minimum": 0,
+     "title": "Revision",
+     "type": "integer"
+    }
+   },
+   "required": [
+    "type",
+    "columns"
+   ],
+   "title": "AggregateSessionItem2",
+   "type": "object"
+  },
+  "AggregateSessionItem3": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "update",
+     "title": "Type",
+     "type": "string"
+    },
+    "row": {
+     "$ref": "#/$defs/CryptoAggregateRow"
+    },
+    "receivedAt": {
+     "description": "Unix epoch nanoseconds as a decimal string",
+     "pattern": "^(0|[1-9][0-9]*)$",
+     "title": "Receivedat",
+     "type": "string"
+    }
+   },
+   "required": [
+    "type",
+    "row",
+    "receivedAt"
+   ],
+   "title": "AggregateSessionItem3",
+   "type": "object"
+  },
+  "AggregateSessionItem4": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "status",
+     "title": "Type",
+     "type": "string"
+    },
+    "state": {
+     "enum": [
+      "connecting",
+      "live",
+      "delayed",
+      "history_only",
+      "market_closed",
+      "recovering",
+      "failed"
+     ],
+     "title": "State",
+     "type": "string"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Problem"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "statusText": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statustext"
+    },
+    "statusDetail": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statusdetail"
+    },
+    "delayMinutes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Delayminutes"
+    },
+    "since": {
+     "description": "Unix epoch nanoseconds as a decimal string",
+     "pattern": "^(0|[1-9][0-9]*)$",
+     "title": "Since",
+     "type": "string"
+    }
+   },
+   "required": [
+    "type",
+    "state",
+    "since"
+   ],
+   "title": "AggregateSessionItem4",
+   "type": "object"
+  },
+  "AggregateSessionParams": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "anyOf": [
+      {
+       "maxLength": 32,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coin"
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "maxLength": 128,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "metric": {
+     "enum": [
+      "open_interest",
+      "liquidations",
+      "funding_rate"
+     ],
+     "title": "Metric",
+     "type": "string"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe"
+    },
+    "marginScope": {
+     "default": "all_perp",
+     "enum": [
+      "all_perp",
+      "linear_only",
+      "inverse_only"
+     ],
+     "title": "Marginscope",
+     "type": "string"
+    }
+   },
+   "required": [
+    "metric",
+    "timeframe"
+   ],
+   "title": "AggregateSessionParams",
+   "type": "object"
   },
   "Archive": {
    "additionalProperties": false,
@@ -2784,6 +3131,225 @@
    "title": "Commission",
    "type": "object"
   },
+  "CommunityConflictInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "existingName": {
+     "title": "Existingname",
+     "type": "string"
+    },
+    "hasUnsavedEdits": {
+     "default": false,
+     "title": "Hasunsavededits",
+     "type": "boolean"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    }
+   },
+   "required": [
+    "existingName",
+    "message"
+   ],
+   "title": "CommunityConflictInfo",
+   "type": "object"
+  },
+  "CommunityImportInput": {
+   "additionalProperties": false,
+   "properties": {
+    "itemId": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Itemid",
+     "type": "string"
+    },
+    "category": {
+     "maxLength": 64,
+     "minLength": 1,
+     "title": "Category",
+     "type": "string"
+    },
+    "title": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Title",
+     "type": "string"
+    },
+    "payload": {
+     "additionalProperties": true,
+     "title": "Payload",
+     "type": "object"
+    },
+    "files": {
+     "additionalProperties": {
+      "type": "string"
+     },
+     "title": "Files",
+     "type": "object"
+    },
+    "extraPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Extrapackages",
+     "type": "array"
+    },
+    "conflictResolution": {
+     "default": "ask",
+     "enum": [
+      "ask",
+      "overwrite",
+      "copy"
+     ],
+     "title": "Conflictresolution",
+     "type": "string"
+    },
+    "openInWorkspace": {
+     "default": false,
+     "title": "Openinworkspace",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "itemId",
+    "category",
+    "title"
+   ],
+   "title": "CommunityImportInput",
+   "type": "object"
+  },
+  "CommunityImportResult": {
+   "additionalProperties": false,
+   "properties": {
+    "status": {
+     "enum": [
+      "imported",
+      "conflict"
+     ],
+     "title": "Status",
+     "type": "string"
+    },
+    "conflict": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityConflictInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "importedName": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Importedname"
+    },
+    "openTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "missingPackages": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Missingpackages",
+     "type": "array"
+    },
+    "notice": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityNoticeInfo"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "status"
+   ],
+   "title": "CommunityImportResult",
+   "type": "object"
+  },
+  "CommunityNoticeInfo": {
+   "additionalProperties": false,
+   "properties": {
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "actionLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Actionlabel"
+    },
+    "actionTarget": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CommunityPanelTarget"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "message"
+   ],
+   "title": "CommunityNoticeInfo",
+   "type": "object"
+  },
+  "CommunityPanelTarget": {
+   "additionalProperties": false,
+   "properties": {
+    "module": {
+     "title": "Module",
+     "type": "string"
+    },
+    "panelType": {
+     "title": "Paneltype",
+     "type": "string"
+    },
+    "objectId": {
+     "title": "Objectid",
+     "type": "string"
+    }
+   },
+   "required": [
+    "module",
+    "panelType",
+    "objectId"
+   ],
+   "title": "CommunityPanelTarget",
+   "type": "object"
+  },
   "Conflict": {
    "additionalProperties": false,
    "properties": {
@@ -3174,11 +3740,937 @@
    "title": "CoverageResult",
    "type": "object"
   },
+  "CryptoAggregateCoinRow": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "title": "Coin",
+     "type": "string"
+    },
+    "refPrice": {
+     "title": "Refprice",
+     "type": "number"
+    },
+    "change24hPct": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Change24Hpct"
+    },
+    "oiUsd": {
+     "title": "Oiusd",
+     "type": "number"
+    },
+    "oiCoin": {
+     "title": "Oicoin",
+     "type": "number"
+    },
+    "oiChange24hPct": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oichange24Hpct"
+    },
+    "turnover24hUsd": {
+     "title": "Turnover24Husd",
+     "type": "number"
+    },
+    "marketCapUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Marketcapusd"
+    },
+    "oiToTurnover": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oitoturnover"
+    },
+    "oiToMarketCap": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oitomarketcap"
+    },
+    "funding8h": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Funding8H"
+    },
+    "fundingAnnual": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Fundingannual"
+    },
+    "fundingSpread8h": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Fundingspread8H"
+    },
+    "liqLong24hUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Liqlong24Husd"
+    },
+    "liqShort24hUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Liqshort24Husd"
+    },
+    "liqTotal24hUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Liqtotal24Husd"
+    },
+    "liqCoveredVenues": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Liqcoveredvenues",
+     "type": "array"
+    },
+    "defaultInstrumentId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Defaultinstrumentid"
+    },
+    "venues": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/CryptoAggregateVenueBreakdown"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Venues"
+    }
+   },
+   "required": [
+    "coin",
+    "refPrice",
+    "oiUsd",
+    "oiCoin",
+    "turnover24hUsd"
+   ],
+   "title": "CryptoAggregateCoinRow",
+   "type": "object"
+  },
+  "CryptoAggregateCollision": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "title": "Coin",
+     "type": "string"
+    },
+    "venueId": {
+     "title": "Venueid",
+     "type": "string"
+    },
+    "unitPrice": {
+     "title": "Unitprice",
+     "type": "number"
+    },
+    "refPrice": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Refprice"
+    },
+    "reason": {
+     "enum": [
+      "ticker_collision",
+      "ticker_collision_no_reference"
+     ],
+     "title": "Reason",
+     "type": "string"
+    }
+   },
+   "required": [
+    "coin",
+    "venueId",
+    "unitPrice",
+    "reason"
+   ],
+   "title": "CryptoAggregateCollision",
+   "type": "object"
+  },
+  "CryptoAggregateColumns": {
+   "additionalProperties": false,
+   "properties": {
+    "time": {
+     "items": {
+      "$ref": "#/$defs/TimestampNs"
+     },
+     "title": "Time",
+     "type": "array"
+    },
+    "oiUsd": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oiusd"
+    },
+    "oiCoin": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oicoin"
+    },
+    "longUsd": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Longusd"
+    },
+    "shortUsd": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Shortusd"
+    },
+    "rate8h": {
+     "anyOf": [
+      {
+       "items": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rate8H"
+    }
+   },
+   "required": [
+    "time"
+   ],
+   "title": "CryptoAggregateColumns",
+   "type": "object"
+  },
+  "CryptoAggregateExcludedVenue": {
+   "additionalProperties": false,
+   "properties": {
+    "venueId": {
+     "title": "Venueid",
+     "type": "string"
+    },
+    "venueName": {
+     "title": "Venuename",
+     "type": "string"
+    },
+    "reason": {
+     "title": "Reason",
+     "type": "string"
+    },
+    "reasonLabel": {
+     "title": "Reasonlabel",
+     "type": "string"
+    }
+   },
+   "required": [
+    "venueId",
+    "venueName",
+    "reason",
+    "reasonLabel"
+   ],
+   "title": "CryptoAggregateExcludedVenue",
+   "type": "object"
+  },
+  "CryptoAggregateRow": {
+   "additionalProperties": false,
+   "properties": {
+    "time": {
+     "$ref": "#/$defs/TimestampNs"
+    },
+    "oiUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oiusd"
+    },
+    "oiCoin": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oicoin"
+    },
+    "longUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Longusd"
+    },
+    "shortUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Shortusd"
+    },
+    "rate8h": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Rate8H"
+    }
+   },
+   "required": [
+    "time"
+   ],
+   "title": "CryptoAggregateRow",
+   "type": "object"
+  },
+  "CryptoAggregateSeriesOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "title": "Coin",
+     "type": "string"
+    },
+    "metric": {
+     "enum": [
+      "open_interest",
+      "liquidations",
+      "funding_rate"
+     ],
+     "title": "Metric",
+     "type": "string"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe"
+    },
+    "mode": {
+     "enum": [
+      "provider_aggregate",
+      "local_sum"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "source": {
+     "title": "Source",
+     "type": "string"
+    },
+    "sourceLabel": {
+     "title": "Sourcelabel",
+     "type": "string"
+    },
+    "includedVenues": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedvenues",
+     "type": "array"
+    },
+    "includedVenueNames": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedvenuenames",
+     "type": "array"
+    },
+    "excludedVenues": {
+     "items": {
+      "$ref": "#/$defs/CryptoAggregateExcludedVenue"
+     },
+     "title": "Excludedvenues",
+     "type": "array"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    },
+    "statusText": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statustext"
+    },
+    "statusDetail": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statusdetail"
+    },
+    "remedy": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Remedy"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "coveredSpans": {
+     "items": {
+      "$ref": "#/$defs/TimeRange"
+     },
+     "title": "Coveredspans",
+     "type": "array"
+    },
+    "nextBefore": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TimestampNs"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "columns": {
+     "$ref": "#/$defs/CryptoAggregateColumns"
+    }
+   },
+   "required": [
+    "coin",
+    "metric",
+    "timeframe",
+    "mode",
+    "source",
+    "sourceLabel",
+    "includedVenues",
+    "includedVenueNames",
+    "excludedVenues",
+    "warnings",
+    "coveredSpans",
+    "columns"
+   ],
+   "title": "CryptoAggregateSeriesOutput",
+   "type": "object"
+  },
+  "CryptoAggregateSeriesPage": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "title": "Coin",
+     "type": "string"
+    },
+    "metric": {
+     "enum": [
+      "open_interest",
+      "liquidations",
+      "funding_rate"
+     ],
+     "title": "Metric",
+     "type": "string"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe"
+    },
+    "mode": {
+     "enum": [
+      "provider_aggregate",
+      "local_sum"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "source": {
+     "title": "Source",
+     "type": "string"
+    },
+    "sourceLabel": {
+     "title": "Sourcelabel",
+     "type": "string"
+    },
+    "includedVenues": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedvenues",
+     "type": "array"
+    },
+    "includedVenueNames": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Includedvenuenames",
+     "type": "array"
+    },
+    "excludedVenues": {
+     "items": {
+      "$ref": "#/$defs/CryptoAggregateExcludedVenue"
+     },
+     "title": "Excludedvenues",
+     "type": "array"
+    },
+    "warnings": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Warnings",
+     "type": "array"
+    },
+    "statusText": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statustext"
+    },
+    "statusDetail": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Statusdetail"
+    },
+    "remedy": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Remedy"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "coveredSpans": {
+     "items": {
+      "$ref": "#/$defs/TimeRange"
+     },
+     "title": "Coveredspans",
+     "type": "array"
+    },
+    "nextBefore": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TimestampNs"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "columns": {
+     "$ref": "#/$defs/CryptoAggregateColumns"
+    }
+   },
+   "required": [
+    "coin",
+    "metric",
+    "timeframe",
+    "mode",
+    "source",
+    "sourceLabel",
+    "includedVenues",
+    "includedVenueNames",
+    "excludedVenues",
+    "warnings",
+    "coveredSpans",
+    "columns"
+   ],
+   "title": "CryptoAggregateSeriesPage",
+   "type": "object"
+  },
+  "CryptoAggregateVenueBreakdown": {
+   "additionalProperties": false,
+   "properties": {
+    "venueId": {
+     "title": "Venueid",
+     "type": "string"
+    },
+    "venueName": {
+     "title": "Venuename",
+     "type": "string"
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "symbol": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Symbol"
+    },
+    "oiUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oiusd"
+    },
+    "oiShare": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Oishare"
+    },
+    "funding8h": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Funding8H"
+    },
+    "basisPct": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Basispct"
+    },
+    "lsRatio": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Lsratio"
+    },
+    "liq24hUsd": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Liq24Husd"
+    }
+   },
+   "required": [
+    "venueId",
+    "venueName"
+   ],
+   "title": "CryptoAggregateVenueBreakdown",
+   "type": "object"
+  },
+  "CryptoDerivativesAggregateOutput": {
+   "additionalProperties": false,
+   "properties": {
+    "asOf": {
+     "$ref": "#/$defs/TimestampNs"
+    },
+    "marginScope": {
+     "enum": [
+      "all_perp",
+      "linear_only",
+      "inverse_only"
+     ],
+     "title": "Marginscope",
+     "type": "string"
+    },
+    "oiCoverage": {
+     "additionalProperties": {
+      "enum": [
+       "full",
+       "top_n"
+      ],
+      "type": "string"
+     },
+     "title": "Oicoverage",
+     "type": "object"
+    },
+    "nextCursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nextcursor"
+    },
+    "rows": {
+     "items": {
+      "$ref": "#/$defs/CryptoAggregateCoinRow"
+     },
+     "title": "Rows",
+     "type": "array"
+    },
+    "collisions": {
+     "items": {
+      "$ref": "#/$defs/CryptoAggregateCollision"
+     },
+     "title": "Collisions",
+     "type": "array"
+    }
+   },
+   "required": [
+    "asOf",
+    "marginScope",
+    "oiCoverage",
+    "rows",
+    "collisions"
+   ],
+   "title": "CryptoDerivativesAggregateOutput",
+   "type": "object"
+  },
   "DataKindRef": {
    "additionalProperties": false,
    "properties": {
     "kind": {
-     "description": "bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.",
+     "description": "bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, liquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.",
      "title": "Kind",
      "type": "string"
     },
@@ -3908,6 +5400,17 @@
      "maxItems": 40,
      "title": "Adds",
      "type": "array"
+    },
+    "mt5": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Mt5StatusDetail"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "required": [
@@ -7331,6 +8834,52 @@
    "title": "Index",
    "type": "object"
   },
+  "InstallMt5Bridge": {
+   "additionalProperties": false,
+   "properties": {
+    "terminalPath": {
+     "anyOf": [
+      {
+       "maxLength": 1024,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional discovered MetaTrader 5 terminal path (.app bundle or terminal64.exe).",
+     "title": "Terminalpath"
+    }
+   },
+   "title": "InstallMt5Bridge",
+   "type": "object"
+  },
+  "InstallMt5BridgeResult": {
+   "additionalProperties": false,
+   "properties": {
+    "installedPath": {
+     "title": "Installedpath",
+     "type": "string"
+    },
+    "protocolVersion": {
+     "title": "Protocolversion",
+     "type": "integer"
+    },
+    "alreadyUpToDate": {
+     "title": "Alreadyuptodate",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "installedPath",
+    "protocolVersion",
+    "alreadyUpToDate"
+   ],
+   "title": "InstallMt5BridgeResult",
+   "type": "object"
+  },
   "Instrument": {
    "additionalProperties": false,
    "properties": {
@@ -9036,6 +10585,282 @@
    "title": "MonitorSnapshot",
    "type": "object"
   },
+  "Mt5BridgeStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "mode": {
+     "enum": [
+      "native",
+      "service"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "installed": {
+     "title": "Installed",
+     "type": "boolean"
+    },
+    "running": {
+     "title": "Running",
+     "type": "boolean"
+    },
+    "protocolVersion": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Protocolversion"
+    },
+    "expectedProtocolVersion": {
+     "title": "Expectedprotocolversion",
+     "type": "integer"
+    },
+    "needsUpdate": {
+     "title": "Needsupdate",
+     "type": "boolean"
+    },
+    "servicePath": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Servicepath"
+    }
+   },
+   "required": [
+    "mode",
+    "installed",
+    "running",
+    "expectedProtocolVersion",
+    "needsUpdate"
+   ],
+   "title": "Mt5BridgeStatus",
+   "type": "object"
+  },
+  "Mt5StatusDetail": {
+   "additionalProperties": false,
+   "properties": {
+    "terminals": {
+     "items": {
+      "$ref": "#/$defs/Mt5TerminalStatus"
+     },
+     "title": "Terminals",
+     "type": "array"
+    },
+    "path": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Path"
+    },
+    "selectedPath": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Selectedpath"
+    },
+    "running": {
+     "title": "Running",
+     "type": "boolean"
+    },
+    "server": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Server"
+    },
+    "account": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Account"
+    },
+    "maxbars": {
+     "title": "Maxbars",
+     "type": "integer"
+    },
+    "earliest1mMonth": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Earliest1Mmonth"
+    },
+    "timezoneRule": {
+     "title": "Timezonerule",
+     "type": "string"
+    },
+    "inferredTimezoneRule": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Inferredtimezonerule"
+    },
+    "effectiveTimezoneRule": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Effectivetimezonerule"
+    },
+    "timezoneInferred": {
+     "title": "Timezoneinferred",
+     "type": "boolean"
+    },
+    "timezoneLabel": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Timezonelabel"
+    },
+    "needsTimezoneSelection": {
+     "title": "Needstimezoneselection",
+     "type": "boolean"
+    },
+    "observedAt": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Observedat"
+    },
+    "bridge": {
+     "$ref": "#/$defs/Mt5BridgeStatus"
+    }
+   },
+   "required": [
+    "terminals",
+    "running",
+    "maxbars",
+    "timezoneRule",
+    "timezoneInferred",
+    "needsTimezoneSelection",
+    "bridge"
+   ],
+   "title": "Mt5StatusDetail",
+   "type": "object"
+  },
+  "Mt5TerminalStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "label": {
+     "title": "Label",
+     "type": "string"
+    },
+    "folder": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Folder"
+    },
+    "path": {
+     "title": "Path",
+     "type": "string"
+    },
+    "running": {
+     "title": "Running",
+     "type": "boolean"
+    },
+    "server": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Server"
+    },
+    "account": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Account"
+    }
+   },
+   "required": [
+    "label",
+    "path",
+    "running"
+   ],
+   "title": "Mt5TerminalStatus",
+   "type": "object"
+  },
   "Operation": {
    "additionalProperties": false,
    "properties": {
@@ -10142,6 +11967,184 @@
    "title": "QuotesStreamParams",
    "type": "object"
   },
+  "ReadCryptoAggregateSeries": {
+   "additionalProperties": false,
+   "properties": {
+    "coin": {
+     "anyOf": [
+      {
+       "maxLength": 32,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coin"
+    },
+    "instrumentId": {
+     "anyOf": [
+      {
+       "maxLength": 128,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
+    },
+    "metric": {
+     "enum": [
+      "open_interest",
+      "liquidations",
+      "funding_rate"
+     ],
+     "title": "Metric",
+     "type": "string"
+    },
+    "timeframe": {
+     "$ref": "#/$defs/Timeframe"
+    },
+    "start": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TimestampNs"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "end": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/TimestampNs"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "marginScope": {
+     "default": "all_perp",
+     "enum": [
+      "all_perp",
+      "linear_only",
+      "inverse_only"
+     ],
+     "title": "Marginscope",
+     "type": "string"
+    },
+    "fill": {
+     "default": "await",
+     "enum": [
+      "await",
+      "none"
+     ],
+     "title": "Fill",
+     "type": "string"
+    },
+    "limit": {
+     "anyOf": [
+      {
+       "maximum": 5000,
+       "minimum": 1,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Limit"
+    }
+   },
+   "required": [
+    "metric",
+    "timeframe"
+   ],
+   "title": "ReadCryptoAggregateSeries",
+   "type": "object"
+  },
+  "ReadCryptoDerivativesAggregate": {
+   "additionalProperties": false,
+   "properties": {
+    "coins": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 32,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 100,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coins"
+    },
+    "marginScope": {
+     "default": "all_perp",
+     "enum": [
+      "all_perp",
+      "linear_only",
+      "inverse_only"
+     ],
+     "title": "Marginscope",
+     "type": "string"
+    },
+    "sortBy": {
+     "default": "oi",
+     "enum": [
+      "oi",
+      "funding",
+      "funding_spread",
+      "liq_24h",
+      "oi_turnover",
+      "oi_change_24h"
+     ],
+     "title": "Sortby",
+     "type": "string"
+    },
+    "includeVenues": {
+     "default": false,
+     "title": "Includevenues",
+     "type": "boolean"
+    },
+    "limit": {
+     "default": 50,
+     "maximum": 50,
+     "minimum": 1,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "cursor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Cursor"
+    }
+   },
+   "title": "ReadCryptoDerivativesAggregate",
+   "type": "object"
+  },
   "ReadData": {
    "additionalProperties": false,
    "properties": {
@@ -10232,7 +12235,7 @@
     },
     "data": {
      "default": "bars",
-     "description": "bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,\nlong_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.",
+     "description": "bars, derived_value (requires provider and key), or a crypto/microstructure series: funding_rate, open_interest,\nliquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics, quotes, trades.",
      "title": "Data",
      "type": "string"
     },
@@ -11755,6 +13758,23 @@
      "default": null,
      "description": "derived_value only: metrics offered by this provider under this coverage row.",
      "title": "Metrics"
+    },
+    "granularity": {
+     "anyOf": [
+      {
+       "enum": [
+        "tick",
+        "periodic"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Dual-granularity capabilities (e.g. liquidations): 'tick' for raw event streams/history, 'periodic' for bucketed history.",
+     "title": "Granularity"
     }
    },
    "required": [
@@ -12049,6 +14069,61 @@
      "default": null,
      "title": "Formula"
     },
+    "sortBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "anyOf": [
+      {
+       "enum": [
+        "asc",
+        "desc"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortdir"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Columns"
+    },
     "scriptPath": {
      "anyOf": [
       {
@@ -12210,6 +14285,61 @@
      ],
      "default": null,
      "title": "Formula"
+    },
+    "sortBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "anyOf": [
+      {
+       "enum": [
+        "asc",
+        "desc"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortdir"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Columns"
     },
     "scriptPath": {
      "anyOf": [
@@ -12411,6 +14541,21 @@
       }
      ],
      "default": null
+    },
+    "warnings": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Warnings"
     }
    },
    "required": [
@@ -12559,6 +14704,68 @@
      ],
      "default": null,
      "title": "Script"
+    },
+    "sortBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "anyOf": [
+      {
+       "enum": [
+        "asc",
+        "desc"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortdir"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 50,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Columns"
     },
     "draftNote": {
      "anyOf": [
@@ -12758,6 +14965,21 @@
       }
      ],
      "default": null
+    },
+    "warnings": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Warnings"
     }
    },
    "required": [
@@ -12855,6 +15077,68 @@
      "default": null,
      "title": "Formula"
     },
+    "sortBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "anyOf": [
+      {
+       "enum": [
+        "asc",
+        "desc"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortdir"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 50,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Columns"
+    },
     "draftNote": {
      "anyOf": [
       {
@@ -12942,6 +15226,68 @@
      "minLength": 1,
      "title": "Script",
      "type": "string"
+    },
+    "sortBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortby"
+    },
+    "sortDir": {
+     "anyOf": [
+      {
+       "enum": [
+        "asc",
+        "desc"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sortdir"
+    },
+    "groupBy": {
+     "anyOf": [
+      {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Groupby"
+    },
+    "columns": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 50,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Columns"
     }
    },
    "required": [
@@ -13834,6 +16180,63 @@
      "minimum": 0,
      "title": "Revision",
      "type": "integer"
+    },
+    "coveredSpans": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/TimeRange"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Coveredspans"
+    },
+    "tickCoveredSpans": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/TimeRange"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Tickcoveredspans"
+    },
+    "mixedSources": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Mixedsources"
+    },
+    "sourceSegments": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/SourceSegment"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Sourcesegments"
     }
    },
    "required": [
@@ -14906,6 +17309,26 @@
      "description": "Optional default single-source role for third-party data sources (defaults to supplement for usageBilled or unkeyed optional-paid sources, else preferred).",
      "title": "Defaultrole"
     },
+    "category": {
+     "anyOf": [
+      {
+       "enum": [
+        "equities",
+        "crypto",
+        "fx_local",
+        "paid",
+        "reference"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "Optional declarative UX category grouping for the Sources settings view.",
+     "title": "Category"
+    },
     "settings": {
      "anyOf": [
       {
@@ -15320,6 +17743,70 @@
    "title": "SourceLiveItem6",
    "type": "object"
   },
+  "SourceLiveItem7": {
+   "additionalProperties": false,
+   "properties": {
+    "type": {
+     "const": "liquidation",
+     "title": "Type",
+     "type": "string"
+    },
+    "time": {
+     "description": "Unix epoch nanoseconds as a decimal string",
+     "pattern": "^(0|[1-9][0-9]*)$",
+     "title": "Time",
+     "type": "string"
+    },
+    "price": {
+     "description": "Exact decimal, no exponent or binary floating point conversion",
+     "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+     "title": "Price",
+     "type": "string"
+    },
+    "size": {
+     "description": "Exact decimal, no exponent or binary floating point conversion",
+     "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+     "title": "Size",
+     "type": "string"
+    },
+    "notionalUsd": {
+     "description": "Exact decimal, no exponent or binary floating point conversion",
+     "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+     "title": "Notionalusd",
+     "type": "string"
+    },
+    "side": {
+     "enum": [
+      "long",
+      "short"
+     ],
+     "title": "Side",
+     "type": "string"
+    },
+    "eventId": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Eventid"
+    }
+   },
+   "required": [
+    "type",
+    "time",
+    "price",
+    "size",
+    "notionalUsd",
+    "side"
+   ],
+   "title": "SourceLiveItem7",
+   "type": "object"
+  },
   "SourceLiveParams": {
    "additionalProperties": false,
    "properties": {
@@ -15339,6 +17826,11 @@
       "order_book",
       "funding_rate",
       "open_interest",
+      "liquidations",
+      "long_short_account_ratio",
+      "top_trader_account_ratio",
+      "top_trader_position_ratio",
+      "taker_volume",
       "derived_value",
       "observations"
      ],
@@ -15688,6 +18180,54 @@
     "candidates"
    ],
    "title": "SourceSearchOutput",
+   "type": "object"
+  },
+  "SourceSegment": {
+   "additionalProperties": false,
+   "properties": {
+    "start": {
+     "description": "Unix epoch nanoseconds as a decimal string",
+     "pattern": "^(0|[1-9][0-9]*)$",
+     "title": "Start",
+     "type": "string"
+    },
+    "end": {
+     "description": "Unix epoch nanoseconds as a decimal string",
+     "pattern": "^(0|[1-9][0-9]*)$",
+     "title": "End",
+     "type": "string"
+    },
+    "sourceId": {
+     "title": "Sourceid",
+     "type": "string"
+    },
+    "granularity": {
+     "enum": [
+      "tick",
+      "periodic"
+     ],
+     "title": "Granularity",
+     "type": "string"
+    },
+    "sourceTimeframe": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Timeframe"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    }
+   },
+   "required": [
+    "start",
+    "end",
+    "sourceId",
+    "granularity"
+   ],
+   "title": "SourceSegment",
    "type": "object"
   },
   "SourceTarget": {
@@ -18178,7 +20718,7 @@
  },
  "changes": true,
  "migration": {
-  "formatVersion": 9,
+  "formatVersion": 10,
   "replacePaths": [
    "data/workspace.sqlite",
    "data/source-settings.sqlite3",

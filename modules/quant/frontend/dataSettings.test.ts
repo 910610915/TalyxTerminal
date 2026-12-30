@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as Data from "./DataSettings";
+import { stripLiquidationsForTickMode } from "./strategy/useStrategySettings";
 import { inferMarketRuleKey } from "./strategy/capabilities";
 import { RESEARCH_KINDS, lastFullDay, monthsBack, periodText, rangeLabel, untilDay } from "./objects";
 
@@ -216,5 +217,37 @@ describe("Data settings pure helpers", () => {
     expect(Data.alignRunUpdatesForCapabilities("bars", perpCaps, "ohlc")).toBeUndefined();
     // In intrabar="tick" mode, switching from quotes-only FX to trades-only perp aligns tickKind="trades"
     expect(Data.alignRunUpdatesForCapabilities("bars", perpCaps, "tick")).toEqual({ tickKind: "trades" });
+  });
+
+  it("stripLiquidationsForTickMode strips liquidations on tick and intrabar=tick modes only", () => {
+    const baseData = {
+      symbols: ["binance:BTC/USDT:USDT"],
+      timeframe: "1h",
+      since: "2024-01-01",
+      until: "latest",
+      extras: ["open_interest", "liquidations"],
+      freezeId: "frz_1",
+    } as unknown as Parameters<typeof stripLiquidationsForTickMode>[0];
+
+    expect(stripLiquidationsForTickMode(baseData, { eventMode: "bars", intrabar: "ohlc" })).toBeNull();
+    expect(stripLiquidationsForTickMode(baseData, { eventMode: "bars", intrabar: "magnifier" })).toBeNull();
+    expect(stripLiquidationsForTickMode(baseData, { eventMode: "trades" })).toMatchObject({
+      extras: ["open_interest"],
+      freezeId: null,
+    });
+    expect(stripLiquidationsForTickMode(baseData, { eventMode: "quotes" })).toMatchObject({
+      extras: ["open_interest"],
+      freezeId: null,
+    });
+    expect(stripLiquidationsForTickMode(baseData, { eventMode: "bars", intrabar: "tick" })).toMatchObject({
+      extras: ["open_interest"],
+      freezeId: null,
+    });
+
+    const onlyLiq = { ...baseData, extras: ["liquidations"] } as unknown as Parameters<typeof stripLiquidationsForTickMode>[0];
+    expect(stripLiquidationsForTickMode(onlyLiq, { eventMode: "bars", intrabar: "tick" })).toMatchObject({
+      extras: null,
+      freezeId: null,
+    });
   });
 });

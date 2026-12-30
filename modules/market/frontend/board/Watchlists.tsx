@@ -19,7 +19,7 @@ import { compact, dir, fmtPrice, num, pct, priceDp } from "./format";
 import type { Keys } from "./nav";
 import { useBoardPoll } from "./polling";
 import { nextSort, ordered, QuoteTable, type Column, type Group, type RowDropTarget, type Sort } from "./QuoteTable";
-import { isAbortError } from "./screenerModel";
+import { isAbortError, isCryptoDerivativeSymbol } from "./screenerModel";
 import type { BoardInstrument, MarketCode, PerformanceFillState } from "./types";
 import {
   addWatchlistSection, buildAddWatchlistItemOp, buildRemoveWatchlistItemOp, buildRenameWatchlistOp,
@@ -52,7 +52,21 @@ function venueToMarket(venue: string): MarketCode {
   return "CR";
 }
 
-function columns(view: View, lastW: number, pctW: number): [Column<BoardInstrument>, number][] {
+const EQUITY_MARKETS = new Set<MarketCode>(["CN", "HK", "US", "TW"]);
+const NON_EQUITY_ASSET_CLASSES = new Set(["crypto", "fx", "forex", "precious_metal", "commodity", "index", "rate", "fixed_income"]);
+const EQUITY_ONLY_SORT_KEYS = new Set(["turnPct", "pe", "pb", "roe"]);
+
+export function isWatchlistEquityRow(r: Pick<BoardInstrument, "market" | "crypto" | "kind" | "assetClass" | "marketType">): boolean {
+  if (r.crypto || !EQUITY_MARKETS.has(r.market)) return false;
+  if (r.kind && r.kind !== "equity") return false;
+  const ac = String(r.assetClass ?? "").toLowerCase();
+  if (ac && NON_EQUITY_ASSET_CLASSES.has(ac)) return false;
+  const mt = String(r.marketType ?? "").toLowerCase();
+  if (mt === "swap" || mt === "perpetual" || mt === "future" || mt === "option" || mt === "cfd") return false;
+  return true;
+}
+
+function columns(view: View, lastW: number, pctW: number, showEquityCols: boolean): [Column<BoardInstrument>, number][] {
   const col = (
     k: string, label: string, w: number, min: number,
     cell: Column<BoardInstrument>["cell"], cls: Column<BoardInstrument>["cls"], sort?: keyof BoardInstrument,
@@ -70,7 +84,7 @@ function columns(view: View, lastW: number, pctW: number): [Column<BoardInstrume
   if (view === "Overview") return [
     last, change(t("Chg %")),
     col("turnover", t("Turnover"), 96, 620, r => compact(r.turnover), "q", "turnover"),
-    col("turnPct", t("Turn %"), 76, 900, r => r.crypto ? "–" : orDash(r.turnPct, 2), "q", "turnPct"),
+    ...(showEquityCols ? [col("turnPct", t("Turn %"), 76, 900, r => !isWatchlistEquityRow(r) ? "–" : orDash(r.turnPct, 2), "q", "turnPct")] : []),
     col("cap", t("Mkt cap"), 100, 900, r => compact(r.cap), "q", "cap"),
     col("ccy", t("Ccy"), 60, 900, r => r.ccy || "—", "q3"),
   ];
@@ -81,9 +95,9 @@ function columns(view: View, lastW: number, pctW: number): [Column<BoardInstrume
   ];
   return [
     last, change(t("Chg %")), col("cap", t("Mkt cap"), 100, 620, r => compact(r.cap), "q", "cap"),
-    col("pe", t("P/E"), 76, 620, r => r.crypto ? "–" : orDash(r.pe, 1), "q", "pe"),
-    col("pb", t("P/B"), 76, 900, r => r.crypto ? "–" : orDash(r.pb, 2), "q", "pb"),
-    col("roe", t("ROE"), 76, 900, r => r.crypto ? "–" : r.roe == null ? "–" : `${num(r.roe, 1)}%`, "q", "roe"),
+    col("pe", t("P/E"), 76, 620, r => !isWatchlistEquityRow(r) ? "–" : orDash(r.pe, 1), "q", "pe"),
+    col("pb", t("P/B"), 76, 900, r => !isWatchlistEquityRow(r) ? "–" : orDash(r.pb, 2), "q", "pb"),
+    col("roe", t("ROE"), 76, 900, r => !isWatchlistEquityRow(r) ? "–" : r.roe == null ? "–" : `${num(r.roe, 1)}%`, "q", "roe"),
   ];
 }
 
@@ -297,7 +311,11 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     const allIds = [...new Set(allInsts.map(i => i.instrumentId))];
     if (!allIds.length) return;
 
-    const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
+    const hasAnyEquity = allInsts.some(inst => {
+      const mkt = venueToMarket(inst.venueId);
+      return isWatchlistEquityRow({ market: mkt, crypto: mkt === "CR", assetClass: inst.assetClass, marketType: inst.marketType });
+    });
+    const viewParam = view === "Performance" ? "perf" : (view === "Fundamentals" && hasAnyEquity) ? "fund" : "overview";
     const initialVisibleIds = allIds.slice(0, 40);
     fetchedVisibleRef.current = new Set(initialVisibleIds);
     inflightVisibleRef.current = new Set();
@@ -394,6 +412,16 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
         const q = quotesById[inst.instrumentId];
         const met = metricsById[inst.instrumentId];
         const lastPx = q?.price ?? met?.last ?? null;
+        const ac = String(inst.assetClass ?? "").toLowerCase();
+        const mt = String(inst.marketType ?? "").toLowerCase();
+        const rowKind: BoardInstrument["kind"] = met?.kind
+          ?? (ac === "index"
+            ? "index"
+            : mkt === "CR"
+              ? (mt === "swap" || mt === "perpetual" || mt === "perp" || (mt !== "spot" && isCryptoDerivativeSymbol(inst.symbol)) ? "perp" : "spot")
+              : mkt === "FX" || NON_EQUITY_ASSET_CLASSES.has(ac) || mt === "future" || mt === "cfd" || mt === "option"
+                ? "fx"
+                : "equity");
         return {
           ...met,
           instrumentId: inst.instrumentId,
@@ -402,6 +430,9 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
           name: inst.name || inst.displaySymbol || inst.symbol,
           market: mkt,
           venue: inst.venueId,
+          kind: rowKind,
+          assetClass: inst.assetClass ?? met?.assetClass ?? null,
+          marketType: inst.marketType ?? met?.marketType ?? null,
           ccy: resolveWatchlistCurrency(inst, mkt, met?.ccy),
           dp: priceDp(lastPx, met?.dp ?? (mkt === "FX" ? 4 : 2)),
           sym: mkt === "US" || mkt === "CR",
@@ -415,6 +446,20 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
   }, [activeList, quotesById, metricsById]);
 
   const allRows = useMemo(() => groups.flatMap(g => g.rows), [groups]);
+  const hasEquityRows = useMemo(
+    () => allRows.length === 0 || allRows.some(isWatchlistEquityRow),
+    [allRows],
+  );
+  const effectiveView: View = !hasEquityRows && view === "Fundamentals" ? "Overview" : view;
+
+  useEffect(() => {
+    if (!hasEquityRows && view === "Fundamentals") {
+      setView("Overview");
+      setSort(null);
+    } else if (!hasEquityRows && sort?.key && EQUITY_ONLY_SORT_KEYS.has(sort.key)) {
+      setSort(null);
+    }
+  }, [hasEquityRows, view, sort?.key]);
 
   const removeSingleRow = useCallback(async (row: BoardInstrument) => {
     if (!activeList) return;
@@ -430,7 +475,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
 
   const tableWidth = Math.max(300, width - (open && !narrow ? 440 : 0));
   const widths = watchlistColumnWidths(tableWidth, narrow);
-  const shown = columns(view, widths.lastW, widths.pctW).filter(([, min]) => tableWidth >= min).map(([column]) => column);
+  const shown = columns(effectiveView, widths.lastW, widths.pctW, hasEquityRows).filter(([, min]) => tableWidth >= min).map(([column]) => column);
   const sparkCol: Column<BoardInstrument> = {
     key: "spark", label: t("Today"), w: widths.sparkW, thCls: "spark", cls: "spark",
     cell: r => <Spark r={r} w={widths.sparkSvgW} />,
@@ -468,7 +513,7 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
     if (!el || !activeList) return;
     let timer: number | null = null;
     const listId = activeList.id;
-    const viewParam = view === "Performance" ? "perf" : view === "Fundamentals" ? "fund" : "overview";
+    const viewParam = effectiveView === "Performance" ? "perf" : effectiveView === "Fundamentals" ? "fund" : "overview";
     const requestVisible = () => {
       const rows = visibleRowsRef.current;
       if (!rows.length) return;
@@ -818,8 +863,12 @@ export function Watchlists({ width, keys, selectedId, onSelectList }: {
             <TxIcon name="chevron-down" />
           </TxButton>
         } />
-        <TxSegmented value={view} onChange={next => { setView(next); setSort(null); }}
-          options={[{ value: "Overview", label: t("Overview") }, { value: "Performance", label: t("Performance") }, { value: "Fundamentals", label: t("Fundamentals") }]} />
+        <TxSegmented value={effectiveView} onChange={next => { setView(next); setSort(null); }}
+          options={[
+            { value: "Overview", label: t("Overview") },
+            { value: "Performance", label: t("Performance") },
+            ...(hasEquityRows ? [{ value: "Fundamentals" as const, label: t("Fundamentals") }] : []),
+          ]} />
         <div className="mkb-end">
           {barMode.kind === "create-list" ? <>
             <div className="mkb-w-add">

@@ -118,9 +118,9 @@ export function HkPage({ keys, go, refreshNonce = 0, onSelectScreen, onSelectWat
   };
 
   const lists: SlotList[] = [
-    { section: t("Lists"), label: t("Turnover leaders"), more: () => go({ area: "screener" }), tabs: [{ head: short, rows: (data?.movers.active ?? []).slice(0, 6).map(smallRow) }] },
-    { section: t("Lists"), label: t("Gainers"), more: () => go({ area: "screener" }), tabs: [{ head: short, rows: (data?.movers.gainers ?? []).slice(0, 6).map(smallRow) }] },
-    { section: t("Lists"), label: t("Losers"), more: () => go({ area: "screener" }), tabs: [{ head: short, rows: (data?.movers.losers ?? []).slice(0, 6).map(smallRow) }] },
+    { section: t("Lists"), label: t("Turnover leaders"), more: () => { if (onSelectScreen) onSelectScreen("preset:hk_turnover"); else go({ area: "screener" }); }, tabs: [{ head: short, rows: (data?.movers.active ?? []).slice(0, 6).map(smallRow) }] },
+    { section: t("Lists"), label: t("Gainers"), more: () => { if (onSelectScreen) onSelectScreen("preset:hk_gainers"); else go({ area: "screener" }); }, tabs: [{ head: short, rows: (data?.movers.gainers ?? []).slice(0, 6).map(smallRow) }] },
+    { section: t("Lists"), label: t("Losers"), more: () => { if (onSelectScreen) onSelectScreen("preset:hk_losers"); else go({ area: "screener" }); }, tabs: [{ head: short, rows: (data?.movers.losers ?? []).slice(0, 6).map(smallRow) }] },
   ];
 
   const pickInst = (item: Partial<BoardInstrument> & { name: string; code?: string }) => {

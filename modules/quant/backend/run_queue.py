@@ -7,50 +7,23 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ctypes
 import os
 import time
 from itertools import count
 
+import psutil
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 GB = 1024 ** 3
 
 
-def _memory_status():
-    """Return ``(total, available)`` bytes on Windows via GlobalMemoryStatusEx, or None elsewhere."""
-    if os.name != "nt":
-        return None
-
-    class Status(ctypes.Structure):
-        _fields_ = [
-            ("length", ctypes.c_ulong),
-            ("load", ctypes.c_ulong),
-            ("total", ctypes.c_ulonglong),
-            ("free", ctypes.c_ulonglong),
-            ("totalPage", ctypes.c_ulonglong),
-            ("freePage", ctypes.c_ulonglong),
-            ("totalVirtual", ctypes.c_ulonglong),
-            ("freeVirtual", ctypes.c_ulonglong),
-            ("freeExtended", ctypes.c_ulonglong),
-        ]
-
-    status = Status()
-    status.length = ctypes.sizeof(Status)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        raise ctypes.WinError()
-    return int(status.total), int(status.free)
-
-
 def physical_memory() -> int:
-    found = _memory_status()
-    return found[0] if found else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return int(psutil.virtual_memory().total)
 
 
 def available_memory() -> int:
-    found = _memory_status()
-    return found[1] if found else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+    return int(psutil.virtual_memory().available)
 
 
 def budget_of(total: int) -> int:

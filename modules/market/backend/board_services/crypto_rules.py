@@ -78,8 +78,20 @@ _NON_CRYPTO_ASSET_CLASSES: frozenset[str] = frozenset({
     "tokenized_equity", "equity", "index", "fx", "commodity", "precious_metal", "bond", "fund",
 })
 _TOKENIZED_EQUITY_INFO_TAGS: frozenset[str] = frozenset({
-    "equity", "hk_equity", "us_stock", "us_equity", "stock", "stocks", "xstocks",
-    "rstocks", "tokenized_stock", "tokenized_stocks", "tokenized_equity", "tradfi",
+    "equity", "hk_equity", "hk_stock", "kr_equity", "kr_stock", "us_stock", "us_equity",
+    "stock", "stocks", "xstocks", "rstocks", "rwa_stock", "tradfi_stock",
+    "tokenized_stock", "tokenized_stocks", "tokenized_equity", "tradfi", "etf",
+})
+# Unambiguous tokenized-stock / leveraged-ETF perpetual bases (strictly zero overlap with real crypto tickers).
+_TOKENIZED_EQUITY_BASES: frozenset[str] = frozenset({
+    "SKHYNIX", "SAMSUNG", "SOXL", "SOXS", "TQQQ", "SQQQ",
+    "NVDA", "NVDL", "NVDX", "NVDS", "TSLA", "TSLL", "TSLQ",
+    "AAPL", "AAPU", "MSFT", "MSFU", "AMZN", "AMZU", "GOOGL", "GOOG", "GGLL",
+    "PLTR", "PLTU", "MSTR", "MSTU", "MSTX", "MSTZ", "NFLX", "INTC", "AVGO",
+    "AMDL", "TSMC", "ASML", "QQQ", "SPY", "IWM", "SMH", "ARKK", "UVXY",
+    "IBIT", "BITX", "CONL", "SNDK", "NBIS", "KORU",
+    "XIAOMI", "TENCENT", "BABA", "PDD", "HOOD", "CRCL",
+    "NVIDIA", "ANTHROPIC", "SPX500", "NAS100", "USOIL", "UKOIL", "SILVER", "XAU", "XAG",
 })
 
 CRYPTO_SECTOR_LABELS: dict[str, str] = {
@@ -164,6 +176,26 @@ CRYPTO_MIN_TURNOVER_USD = 500_000.0
 CRYPTO_TREEMAP_POWER = 0.65
 
 
+def is_tokenized_equity_base(
+    base: str,
+    *,
+    asset_class: str | None = None,
+) -> bool:
+    """True for unambiguous tokenized-equity / leveraged-ETF symbols (never excludes real crypto coins)."""
+    if asset_class and str(asset_class).strip().lower() in _NON_CRYPTO_ASSET_CLASSES:
+        return True
+    b = (base or "").strip().upper()
+    if not b:
+        return False
+    if b in _TOKENIZED_EQUITY_BASES or _TOKENIZED_STOCK_RE.match(b):
+        return True
+    if len(b) > 5 and b.endswith("STOCK"):
+        return True
+    if _XSTOCKS_PREFIX_RE.match(b) and b not in _REAL_CRYPTO_X_PREFIX_WHITELIST:
+        return True
+    return bool(_RSTOCKS_PREFIX_RE.match(b) and b not in _REAL_CRYPTO_R_PREFIX_WHITELIST)
+
+
 def is_excluded_crypto_base(
     base: str,
     *,
@@ -171,16 +203,12 @@ def is_excluded_crypto_base(
     known_us_tickers: set[str] | frozenset[str] | None = None,
 ) -> bool:
     """True for non-crypto assets (tokenized equities), stablecoins, wrapped/pegged tokens, and leveraged tokens."""
-    if asset_class and str(asset_class).strip().lower() in _NON_CRYPTO_ASSET_CLASSES:
+    if is_tokenized_equity_base(base, asset_class=asset_class):
         return True
     b = (base or "").strip().upper()
     if not b or b in _STABLECOIN_BASES:
         return True
-    if _LEVERAGED_SUFFIX_RE.search(b) or _LEVERAGED_UPDOWN_RE.match(b) or _TOKENIZED_STOCK_RE.match(b):
-        return True
-    if _XSTOCKS_PREFIX_RE.match(b) and b not in _REAL_CRYPTO_X_PREFIX_WHITELIST:
-        return True
-    if _RSTOCKS_PREFIX_RE.match(b) and b not in _REAL_CRYPTO_R_PREFIX_WHITELIST:
+    if _LEVERAGED_SUFFIX_RE.search(b) or _LEVERAGED_UPDOWN_RE.match(b):
         return True
     if (
         len(b) >= 4 and b[-1] in ("B", "X")
@@ -225,10 +253,22 @@ def _market_asset_class(market_meta: dict[str, Any] | None) -> str:
     if underlying_type in ("INDEX", "COMMODITY", "FOREX"):
         return {"INDEX": "index", "COMMODITY": "commodity", "FOREX": "fx"}[underlying_type]
     contract_type = str(info.get("contract_type") or "").strip().lower()
-    if contract_type in ("stocks", "indices", "metals", "forex", "commodities"):
-        return {"stocks": "tokenized_equity", "indices": "index", "metals": "precious_metal",
-                "forex": "fx", "commodities": "commodity"}[contract_type]
-    for field in ("tags", "permissions", "permissionSets", "category", "instFamily", "symbolType", "zone"):
+    if contract_type in ("stock", "stocks", "equity", "etf", "tradfi", "indices", "metals", "forex", "commodities"):
+        return {
+            "stock": "tokenized_equity",
+            "stocks": "tokenized_equity",
+            "equity": "tokenized_equity",
+            "etf": "tokenized_equity",
+            "tradfi": "tokenized_equity",
+            "indices": "index",
+            "metals": "precious_metal",
+            "forex": "fx",
+            "commodities": "commodity",
+        }[contract_type]
+    for field in (
+        "tags", "permissions", "permissionSets", "category", "instFamily",
+        "symbolType", "zone", "conceptPlate", "assetType",
+    ):
         raw = info.get(field)
         if not raw:
             continue

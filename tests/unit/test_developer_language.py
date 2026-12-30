@@ -158,6 +158,104 @@ def test_the_environment_is_the_interpreter_and_changes_when_packages_do(tmp_pat
     assert packages_stamp({"interpreter": str(tmp_path / "gone" / "bin" / "python"), "environment": None}) == ""
 
 
+def test_packages_stamp_tracks_extra_paths_and_ignores_project_root(tmp_path):
+    environment = tmp_path / "venv"
+    (environment / "Lib" / "site-packages").mkdir(parents=True)
+    interpreter = str(environment / "Scripts" / "python.exe")
+    project_a = tmp_path / "objects" / "sig_a"
+    project_b = tmp_path / "objects" / "sig_b"
+    shared_common = tmp_path / "common"
+    ml_extras_site = tmp_path / "ml-extras" / "py3.13-win_amd64" / "xgboost-3.4.1" / "site-packages"
+    for folder in (project_a, project_b, shared_common):
+        folder.mkdir(parents=True)
+
+    # Two Quant projects with different rootPath sharing identical shared paths produce the same stamp.
+    spec_a = language_spec({
+        "environment": {
+            "rootPath": str(project_a),
+            "python": {"interpreterPath": interpreter, "environmentPath": str(environment)},
+        },
+        "languageMaterials": [
+            {"kind": "python-path", "path": str(project_a)},
+            {"kind": "python-path", "path": str(shared_common)},
+        ],
+    })
+    spec_b = language_spec({
+        "environment": {
+            "rootPath": str(project_b),
+            "python": {"interpreterPath": interpreter, "environmentPath": str(environment)},
+        },
+        "languageMaterials": [
+            {"kind": "python-path", "path": str(project_b)},
+            {"kind": "python-path", "path": str(shared_common)},
+        ],
+    })
+    assert spec_a is not None and spec_b is not None
+    stamp_before = packages_stamp(spec_a)
+    assert stamp_before == packages_stamp(spec_b)
+
+    # Installing an ml-extras package adds its site-packages path and changes the stamp.
+    ml_extras_site.mkdir(parents=True)
+    os.utime(ml_extras_site, ns=(1, 4_000_000_000))
+    spec_with_xgb = {**spec_a, "paths": [*spec_a["paths"], str(ml_extras_site)]}
+    stamp_installed = packages_stamp(spec_with_xgb)
+    assert stamp_installed != stamp_before
+
+    # Updating contents/mtime inside the extra path changes the stamp.
+    os.utime(ml_extras_site, ns=(1, 5_000_000_000))
+    stamp_updated = packages_stamp(spec_with_xgb)
+    assert stamp_updated != stamp_installed
+
+    # Deleting the extra path directory changes the stamp to missing; removing it restores the original stamp.
+    ml_extras_site.rmdir()
+    stamp_missing = packages_stamp(spec_with_xgb)
+    assert stamp_missing != stamp_updated
+    assert packages_stamp(spec_a) == stamp_before
+
+
+@pytest.mark.anyio
+async def test_ml_extras_path_install_and_uninstall_reloads_language_server(tmp_path, service):
+    interpreter = tmp_path / "research" / "Scripts" / "python.exe"
+    (tmp_path / "research" / "Lib" / "site-packages").mkdir(parents=True)
+    ml_extras_site = tmp_path / "ml-extras" / "py3.13-win_amd64" / "xgboost-3.4.1" / "site-packages"
+    document = service.documents.add("factor.py")
+    service.supports.answers[document] = research(str(interpreter))
+
+    first = await service.service.resolve(document)
+    first_server = service.service.servers[first["session"]]
+    window = Connection(Socket())
+    await first_server.start()
+    await first_server.attach(window)
+
+    # Simulate installing xgboost: Quant's source_language appends ml-extras site-packages.
+    ml_extras_site.mkdir(parents=True)
+    service.supports.answers[document] = research(
+        str(interpreter),
+        languageMaterials=[
+            {"kind": "python-path", "path": "D:\\quant"},
+            {"kind": "python-path", "path": str(ml_extras_site)},
+        ],
+    )
+    after_install = await service.service.resolve(document)
+    second_server = service.service.servers[after_install["session"]]
+    assert after_install["session"] == first["session"] and second_server is not first_server
+    await until(lambda: not running(first_server))
+    assert first_server.state == "stopped" and window.socket.closed and window.socket.closed[0] == 4002
+
+    # Simulate uninstalling xgboost: Quant drops the ml-extras path -> reloads server again.
+    window2 = Connection(Socket())
+    await second_server.start()
+    await second_server.attach(window2)
+    ml_extras_site.rmdir()
+    service.supports.answers[document] = research(str(interpreter))
+    after_uninstall = await service.service.resolve(document)
+    third_server = service.service.servers[after_uninstall["session"]]
+    assert after_uninstall["session"] == first["session"] and third_server is not second_server
+    await until(lambda: not running(second_server))
+    assert second_server.state == "stopped" and window2.socket.closed and window2.socket.closed[0] == 4002
+    await service.service.close()
+
+
 @pytest.mark.slow
 @pytest.mark.anyio
 async def test_the_server_is_initialized_once_and_the_editor_is_served_from_it(tmp_path, fake):
@@ -429,18 +527,74 @@ def test_the_editor_reaches_the_server_through_the_routes(tmp_path, service):
         assert not running(*servers)
 
 
-def test_the_launcher_names_the_installed_server_and_keeps_inherited_python_settings_out(monkeypatch):
-    assert server_command()[0].lower().endswith("basedpyright-langserver.exe" if os.name == "nt" else "basedpyright-langserver")
-    assert server_command()[-1] == "--stdio"
-    monkeypatch.setenv("PYTHONPATH", "Z:\\elsewhere")
-    monkeypatch.setenv("VIRTUAL_ENV", "Z:\\venv")
+def test_the_launcher_names_the_installed_server_and_keeps_inherited_python_settings_out(monkeypatch, tmp_path):
+    # Dev mode (no TALYX_NODE_EXECUTABLE): resolves system node + basedpyright/langserver.index.js
+    monkeypatch.delenv("TALYX_NODE_EXECUTABLE", raising=False)
+    monkeypatch.delenv("TALYX_NODE_RUN_AS_NODE", raising=False)
+    monkeypatch.delenv("ELECTRON_RUN_AS_NODE", raising=False)
+    cmd = server_command()
+    assert len(cmd) == 3
+    assert Path(cmd[0]).stem.lower() == "node"
+    assert Path(cmd[1]).name == "langserver.index.js"
+    assert Path(cmd[1]).parent.name == "basedpyright"
+    assert cmd[2] == "--stdio"
+
+    # Packaged Electron mode: prefers TALYX_NODE_EXECUTABLE and sets ELECTRON_RUN_AS_NODE=1 when TALYX_NODE_RUN_AS_NODE=1
+    fake_electron = tmp_path / "TALYX.exe"
+    fake_electron.write_bytes(b"")
+    monkeypatch.setenv("TALYX_NODE_EXECUTABLE", str(fake_electron))
+    monkeypatch.setenv("TALYX_NODE_RUN_AS_NODE", "1")
+    monkeypatch.setenv("PYTHONPATH", "D:\\elsewhere")
+    monkeypatch.setenv("VIRTUAL_ENV", "D:\\venv")
+    monkeypatch.setenv("HOME", "/Users/tester")
+    monkeypatch.setenv("USER", "tester")
+    monkeypatch.setenv("LOGNAME", "tester")
+    monkeypatch.setenv("TMPDIR", "/tmp/talyx")
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/cert.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/etc/ssl/certs")
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/Applications/TALYX.app/Contents/Resources/lib")
+    monkeypatch.setenv("TALYX_LIBOMP_PATH", "/Applications/TALYX.app/Contents/Resources/lib/libomp.dylib")
+
+    packaged_cmd = server_command()
+    assert packaged_cmd[0] == str(fake_electron)
+    assert Path(packaged_cmd[1]).name == "langserver.index.js"
+    assert packaged_cmd[2] == "--stdio"
+
     environment = server_environment()
-    assert "PYTHONPATH" not in environment and "VIRTUAL_ENV" not in environment and environment["PYTHONUTF8"] == "1"
-    monkeypatch.setattr(language_service.sys, "executable", str(Path(sys.executable).parent / "no-such-python.exe"))
-    monkeypatch.setattr(language_service.Path, "is_file", lambda self: False)
-    with pytest.raises(ContractError) as error:
+    assert "PYTHONPATH" not in environment and "VIRTUAL_ENV" not in environment
+    assert environment["PYTHONUTF8"] == "1"
+    assert environment["ELECTRON_RUN_AS_NODE"] == "1"
+    assert environment["HOME"] == "/Users/tester"
+    assert environment["USER"] == "tester"
+    assert environment["LOGNAME"] == "tester"
+    assert environment["TMPDIR"] == "/tmp/talyx"
+    assert environment["LANG"] == "en_US.UTF-8"
+    assert environment["LC_ALL"] == "en_US.UTF-8"
+    assert environment["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+    assert environment["SSL_CERT_DIR"] == "/etc/ssl/certs"
+    assert environment["DYLD_FALLBACK_LIBRARY_PATH"] == "/Applications/TALYX.app/Contents/Resources/lib"
+    assert environment["TALYX_LIBOMP_PATH"] == "/Applications/TALYX.app/Contents/Resources/lib/libomp.dylib"
+
+    # Missing configured runtime -> unavailable
+    monkeypatch.setenv("TALYX_NODE_EXECUTABLE", str(tmp_path / "missing-electron.exe"))
+    with pytest.raises(ContractError) as missing_node:
         server_command()
-    assert error.value.code == "unavailable"
+    assert missing_node.value.code == "unavailable"
+
+    # Dev mode without node on PATH -> unavailable
+    monkeypatch.delenv("TALYX_NODE_EXECUTABLE", raising=False)
+    monkeypatch.setattr(language_service.shutil, "which", lambda _name: None)
+    with pytest.raises(ContractError) as no_path_node:
+        server_command()
+    assert no_path_node.value.code == "unavailable"
+
+    # Missing basedpyright package -> unavailable
+    monkeypatch.setattr(language_service.importlib.util, "find_spec", lambda _name: None)
+    with pytest.raises(ContractError) as no_bp:
+        server_command()
+    assert no_bp.value.code == "unavailable"
 
 
 @pytest.mark.slow

@@ -574,6 +574,10 @@ class ModuleProcess:
                 log.error("Received invalid global network policy; switching to fail-closed state: %s", exc)
                 network.set_global_proxy_policy_error(str(exc))
             network.retire_network_connections()
+        elif kind == "power_resume":
+            from . import network, network_changes
+            network_changes.bump_route_epoch()
+            network.retire_network_connections()
 
     async def _run_extension_watcher(self, callback: Callable, payload: Any) -> None:
         try:
@@ -960,7 +964,29 @@ async def _upgrade_data(module: Module, ctx: Context) -> None:
         log.info("Data brought up to format %s", version)
 
 
+def raise_macos_nofile_limit(target: int = 10240) -> tuple[int, int] | None:
+    """Raise macOS's default 256 soft file descriptor limit up to ``min(hard, target)``."""
+    if sys.platform != "darwin":
+        return None
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    desired = target if hard == resource.RLIM_INFINITY else min(hard, target)
+    if desired <= soft:
+        return (soft, hard)
+    for candidate in (desired, min(desired, 10240), min(desired, 4096), min(desired, 2048)):
+        if candidate <= soft:
+            break
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (candidate, hard))
+            return (candidate, hard)
+        except (OSError, ValueError):
+            continue
+    return (soft, hard)
+
+
 async def main() -> None:
+    raise_macos_nofile_limit()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format=f"%(asctime)s {os.environ['TALYX_MODULE']} %(levelname)s %(name)s: %(message)s")
     package = os.environ["TALYX_PACKAGE"]

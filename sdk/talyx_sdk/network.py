@@ -244,6 +244,26 @@ def proxy_policy_version() -> int:
         return _policy_version
 
 
+def _macos_proxy_settings() -> dict[str, Any]:
+    if sys.platform != "darwin":
+        return {}
+    from .proxy_macos import read_proxy_settings
+
+    return read_proxy_settings()
+
+
+def _freeze_proxy_settings(settings: dict[str, Any]) -> tuple:
+    frozen = []
+    for key, value in sorted(settings.items()):
+        if isinstance(value, list):
+            frozen.append((key, tuple(value)))
+        elif isinstance(value, dict):
+            frozen.append((key, _freeze_proxy_settings(value)))
+        else:
+            frozen.append((key, value))
+    return tuple(frozen)
+
+
 def proxy_fingerprint() -> tuple:
     with _policy_lock:
         policy = _global_policy
@@ -259,7 +279,8 @@ def proxy_fingerprint() -> tuple:
         "system",
         version,
         tuple(sorted(request.getproxies_environment().items())),
-        tuple(sorted(_windows_proxy_settings().items())),
+        _freeze_proxy_settings(_windows_proxy_settings()),
+        _freeze_proxy_settings(_macos_proxy_settings()),
     )
 
 
@@ -355,8 +376,25 @@ def _pac_route(pac_url, origin, generation):
     return resolve(pac_url, origin)
 
 
+@lru_cache(maxsize=512)
+def _macos_pac_route(pac_url, pac_script, auto_discover, origin, generation):
+    """Evaluate a macOS PAC URL, inline PAC script, or CFNetwork WPAD route for one origin."""
+    from . import proxy_macos
+
+    attempted_urls: list[str] = []
+    if pac_url or pac_script:
+        if pac_url and not pac_script:
+            attempted_urls.append(pac_url)
+        resolved = proxy_macos.resolve_pac(pac_url, pac_script, origin)
+        if resolved is not None:
+            return resolved
+    if auto_discover:
+        return proxy_macos.resolve_cfnetwork_url(origin, skip_pac_urls=tuple(attempted_urls))
+    return None
+
+
 def _os_system_route(url: str) -> ProxyRoute:
-    """Resolve one destination using environment settings or Windows Internet Settings."""
+    """Resolve one destination using environment settings, Windows Internet Settings, or macOS SystemConfiguration."""
     target = parse.urlsplit(url)
     target = target._replace(netloc=target.netloc.rsplit("@", 1)[-1].lower())
     scheme = {"ws": "http", "wss": "https"}.get(target.scheme, target.scheme)
@@ -367,21 +405,43 @@ def _os_system_route(url: str) -> ProxyRoute:
         return ProxyRoute(None if _environment_bypass(target, proxies) else proxy)
 
     settings = _windows_proxy_settings()
-    scripts = ([None] if settings.get("AutoDetect") else []) + ([settings["AutoConfigURL"]] if settings.get("AutoConfigURL") else [])
-    if scripts:
-        origin = parse.urlunsplit((scheme, target.netloc, "/", "", ""))
-        generation = (tuple(sorted(settings.items())), system_route_epoch(), int(time.monotonic() // 60))
-        for pac in scripts:
+    if settings:
+        scripts = ([None] if settings.get("AutoDetect") else []) + ([settings["AutoConfigURL"]] if settings.get("AutoConfigURL") else [])
+        if scripts:
+            origin = parse.urlunsplit((scheme, target.netloc, "/", "", ""))
+            generation = (_freeze_proxy_settings(settings), system_route_epoch(), int(time.monotonic() // 60))
+            for pac in scripts:
+                try:
+                    resolved = _pac_route(pac, origin, generation)
+                except UnsupportedProxyScript:
+                    network_changes.report_pac_failure(origin)
+                    raise
+                if resolved is not None:
+                    return resolved
+        if settings.get("ProxyEnable"):
+            proxy = _manual_proxy(settings, scheme)
+            return ProxyRoute(None if _windows_bypass(target, settings.get("ProxyOverride", "")) else proxy)
+        return ProxyRoute()
+
+    mac_settings = _macos_proxy_settings()
+    if mac_settings:
+        from . import proxy_macos
+
+        pac_enabled = bool(mac_settings.get("ProxyAutoConfigEnable"))
+        pac_url = str(mac_settings.get("ProxyAutoConfigURLString") or "") if pac_enabled else ""
+        pac_script = str(mac_settings.get("ProxyAutoConfigJavaScript") or "") if pac_enabled else ""
+        auto_discover = bool(mac_settings.get("ProxyAutoDiscoveryEnable"))
+        if pac_url or pac_script or auto_discover:
+            origin = parse.urlunsplit((scheme, target.netloc, "/", "", ""))
+            generation = (_freeze_proxy_settings(mac_settings), system_route_epoch(), int(time.monotonic() // 60))
             try:
-                resolved = _pac_route(pac, origin, generation)
+                resolved = _macos_pac_route(pac_url or None, pac_script or None, auto_discover, origin, generation)
             except UnsupportedProxyScript:
                 network_changes.report_pac_failure(origin)
                 raise
             if resolved is not None:
                 return resolved
-    if settings.get("ProxyEnable"):
-        proxy = _manual_proxy(settings, scheme)
-        return ProxyRoute(None if _windows_bypass(target, settings.get("ProxyOverride", "")) else proxy)
+        return proxy_macos.resolve_manual_route(target, scheme, mac_settings)
     return ProxyRoute()
 
 

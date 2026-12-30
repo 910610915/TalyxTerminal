@@ -1,16 +1,24 @@
 """Accepted-observation provider opt-in for the approved PyneCore wheel."""
 # ruff: noqa: E501 -- native source lines are preserved verbatim for wheel identity
 
-import hashlib
+from . import detect_eol, encode_with_eol, verify_and_decode
+
+BASE_PATCHED_SECURITY_SHA256 = {
+    "\r\n": "e70060ba84dc55d1562cccae7dc8eabd8b86d77616617a396d40cce504c60d35",
+    "\n": "9fecc29d4320e9cc97ffa8ee827cbeeb9d2b16ff4dc314436b9adcea86742438",
+}
+UPSTREAM_LIVE_RUNNER_SHA256 = {
+    "\r\n": "0abf255ec24662b994c3c06850f4c5f3ae642bf4c3be9dc01bbb22beee924c61",
+    "\n": "772460505cd4c1c60666972769feba2c03034a441e07407773d34617732f7160",
+}
+UPSTREAM_SECURITY_PROCESS_SHA256 = {
+    "\r\n": "b7c30daa97d524faf2ad2d3c5890b0d7d195b3a8238f4c588b2dcedb8fef0c7e",
+    "\n": "c3362ff140748feea0535b4889a0b1bd6676d9116a22b6ad76a2785aa36d55d6",
+}
 
 
 def patched_security_dispatch(raw: bytes) -> bytes:
-    if (
-        hashlib.sha256(raw).hexdigest()
-        != "e70060ba84dc55d1562cccae7dc8eabd8b86d77616617a396d40cce504c60d35"
-    ):
-        raise ValueError("The approved base security.py identity differs")
-    source = raw.decode().replace("\r\n", "\n")
+    source, eol = verify_and_decode(raw, BASE_PATCHED_SECURITY_SHA256, "approved base security.py")
     replacements = [
         (
             "    is_live: bool = False\n",
@@ -29,16 +37,12 @@ def patched_security_dispatch(raw: bytes) -> bytes:
         if source.count(before) != 1:
             raise ValueError("Captured security dispatch patch location differs")
         source = source.replace(before, after)
-    return source.replace("\n", "\r\n").encode()
+    return encode_with_eol(source, eol)
 
 
 def patched_live_runner(raw: bytes) -> bytes:
-    if (
-        hashlib.sha256(raw).hexdigest()
-        != "0abf255ec24662b994c3c06850f4c5f3ae642bf4c3be9dc01bbb22beee924c61"
-    ):
-        raise ValueError("The upstream live_runner.py identity differs")
-    lines = raw.decode().replace("\r\n", "\n").splitlines(keepends=True)
+    source, eol = verify_and_decode(raw, UPSTREAM_LIVE_RUNNER_SHA256, "upstream live_runner.py")
+    lines = source.splitlines(keepends=True)
     lines[1311:1311] = """\
                     if authoritative_observations:
                         # Absence of an accepted close is not a close or a new bar.
@@ -68,16 +72,12 @@ def patched_live_runner(raw: bytes) -> bytes:
         return time.time() * 1000.0
 
 """.splitlines(keepends=True)
-    return "".join(lines).replace("\n", "\r\n").encode()
+    return encode_with_eol("".join(lines), eol)
 
 
 def patched_security_process(raw: bytes) -> bytes:
-    if (
-        hashlib.sha256(raw).hexdigest()
-        != "b7c30daa97d524faf2ad2d3c5890b0d7d195b3a8238f4c588b2dcedb8fef0c7e"
-    ):
-        raise ValueError("The upstream security_process.py identity differs")
-    lines = raw.decode().replace("\r\n", "\n").splitlines(keepends=True)
+    source, eol = verify_and_decode(raw, UPSTREAM_SECURITY_PROCESS_SHA256, "upstream security_process.py")
+    lines = source.splitlines(keepends=True)
     lines[1755:1765] = """\
                         if dev_values is None:
                             (dev_open, dev_high, dev_low, dev_close, dev_volume,
@@ -223,7 +223,7 @@ def patched_security_process(raw: bytes) -> bytes:
     )
     if source.count(before) != 1:
         raise ValueError("Captured absent-observation patch location differs")
-    return source.replace(before, after).replace("\n", "\r\n").encode()
+    return encode_with_eol(source.replace(before, after), eol)
 
 
 def patched_own_symbol_feed(security_raw: bytes, script_runner_raw: bytes) -> tuple[bytes, bytes]:
@@ -247,10 +247,11 @@ def patched_own_symbol_feed(security_raw: bytes, script_runner_raw: bytes) -> tu
     ]
     patched = []
     for raw, (before, after) in replacements:
-        source = raw.decode().replace("\r\n", "\n")
+        eol = detect_eol(raw)
+        source = raw.decode("utf-8").replace("\r\n", "\n")
         if source.count(before) != 1:
             raise ValueError("Own-symbol feed patch location differs")
-        patched.append(source.replace(before, after).replace("\n", "\r\n").encode())
+        patched.append(encode_with_eol(source.replace(before, after), eol))
     return patched[0], patched[1]
 
 
@@ -258,7 +259,8 @@ def patched_last_history_bar(script_runner_raw: bytes) -> bytes:
     """TradingView's barstate.islast: the dataset's last bar. In a live run with no real-time
     bar after the history (a closed market) that is the last historical bar; the chart provider
     says so (``history_ends_dataset``). Real-time bars keep islast as they are."""
-    source = script_runner_raw.decode().replace("\r\n", "\n")
+    eol = detect_eol(script_runner_raw)
+    source = script_runner_raw.decode("utf-8").replace("\r\n", "\n")
     before = (
         "                if is_live:\n"
         "                    barstate.islast = False\n"
@@ -273,14 +275,15 @@ def patched_last_history_bar(script_runner_raw: bytes) -> bytes:
     )
     if source.count(before) != 1:
         raise ValueError("Last history bar patch location differs")
-    return source.replace(before, after).replace("\n", "\r\n").encode()
+    return encode_with_eol(source.replace(before, after), eol)
 
 
 def patched_captured_lookahead(raw: bytes) -> bytes:
     """Captured higher-timeframe feeds have the requested symbol's actual bars, including
     other symbols. Lookahead-on selects the containing historical bar. In real time the
     provider already hands over only accepted observations of the forming bar."""
-    source = raw.decode().replace("\r\n", "\n")
+    eol = detect_eol(raw)
+    source = raw.decode("utf-8").replace("\r\n", "\n")
     replacements = [
         ("    if (ALLOW_LOOKAHEAD and state.lookahead is Lookahead.ON\n"
          "            and state.htf_aggregator is not None):",
@@ -293,4 +296,4 @@ def patched_captured_lookahead(raw: bytes) -> bytes:
         if source.count(before) != 1:
             raise ValueError("Captured lookahead patch location differs")
         source = source.replace(before, after)
-    return source.replace("\n", "\r\n").encode()
+    return encode_with_eol(source, eol)

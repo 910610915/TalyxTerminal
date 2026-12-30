@@ -171,10 +171,76 @@ class AllocationAdapter(DomainAdapter):
         return updated, changed
 
     async def read_options(self, obj: dict[str, Any], services: Any) -> dict[str, Any]:
+        from ...native import capabilities as CAP
+        from ...native.allocation_holdings import is_perpetual_instrument
+        from .. import strategy_capabilities
+
         mode = obj.get("mode") or self.default_mode
         params, errors = [], []
         if mode == "code" and obj.get("directory"):
             params, errors = project_parameters(obj["directory"], obj["entry"])
+        settings = obj.get("settings") or {}
+        data_cfg = settings.get("data") or {}
+        pool_rows = allocation_pool(settings)
+        insts = await strategy_capabilities.resolve_object_instruments(obj, services, include_index_fallback=True)
+        non_strategy_pool = [
+            row for row in pool_rows
+            if isinstance(row, dict)
+            and not row.get("versionId")
+            and not row.get("strategyObjectId")
+            and row.get("kind") not in ("strategy_returns", "workspace_strategy")
+            and (row.get("group") or "") != "Strategies"
+        ]
+        seen_keys: set[str] = set()
+        all_market_items: list[dict[str, Any]] = []
+        for item in insts:
+            if not isinstance(item, dict):
+                continue
+            all_market_items.append(item)
+            for k in (item.get("instrumentId"), item.get("column"), item.get("symbol"), item.get("displaySymbol")):
+                if k:
+                    seen_keys.add(str(k).upper())
+        for row in non_strategy_pool:
+            keys = [str(k).upper() for k in (row.get("instrumentId"), row.get("ticker"), row.get("symbol")) if k]
+            if any(k in seen_keys for k in keys):
+                continue
+            seen_keys.update(keys)
+            all_market_items.append({**row, "symbol": row.get("symbol") or row.get("ticker") or ""})
+
+        markets = list(dict.fromkeys(
+            CAP.classify_instrument(item).market
+            for item in all_market_items
+        ))
+        is_code_universe = data_cfg.get("universe") == "code"
+        has_dynamic = bool(
+            data_cfg.get("list")
+            or data_cfg.get("listId")
+            or data_cfg.get("index")
+            or is_code_universe
+        )
+        has_perpetuals = any(
+            is_perpetual_instrument(
+                str(item.get("symbol") or item.get("displaySymbol") or item.get("ticker") or ""),
+                item,
+            )
+            for item in all_market_items
+        )
+        universe_resolved = bool(
+            (all_market_items and (not has_dynamic or bool(insts)))
+            or (pool_rows and not has_dynamic)
+        )
+        if all_market_items:
+            has_borrow_eligible = any(
+                not is_perpetual_instrument(
+                    str(item.get("symbol") or item.get("displaySymbol") or item.get("ticker") or ""),
+                    item,
+                )
+                for item in all_market_items
+            )
+        elif universe_resolved:
+            has_borrow_eligible = False
+        else:
+            has_borrow_eligible = True
         return {
             "kind": self.kind,
             "mode": mode,
@@ -185,6 +251,10 @@ class AllocationAdapter(DomainAdapter):
             "advancedObjectives": list(O.ADVANCED_OBJECTIVES),
             "covariances": list(O.COVARIANCES.keys()),
             "frequencies": ["daily", "weekly", "monthly", "quarterly", "yearly"],
+            "markets": markets,
+            "universeResolved": universe_resolved,
+            "hasPerpetuals": has_perpetuals,
+            "hasBorrowEligible": has_borrow_eligible,
             "parameters": params,
             "codeErrors": errors,
         }

@@ -262,7 +262,7 @@ def test_weekly_page_uses_whole_bucket_and_separates_forming(tmp_path, monkeypat
                        fetched=[(start, start + 7 * DAY_NS)])
     from dataclasses import replace
     plan = replace(plan, base="1d", key=key)
-    monkeypatch.setattr(market.registry, "rank", lambda *args: [("fixture", {})])
+    monkeypatch.setattr(market.registry, "rank", lambda *args, granularity=None: [("fixture", {})])
     _, action_gaps = market.data.action_gaps(plan, start, start + 2 * DAY_NS)
     assert action_gaps == [(start, start + 7 * DAY_NS)]
     for end in (start + 2 * DAY_NS, start + 7 * DAY_NS):

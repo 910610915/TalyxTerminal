@@ -88,6 +88,7 @@ function capabilityLabel(capability: string): string {
   switch (capability) {
     case "funding_rate": return t("Funding");
     case "open_interest": return t("Open interest");
+    case "liquidations": return t("Liquidations");
     case "long_short_account_ratio": return t("Long/short ratio");
     case "top_trader_account_ratio": return t("Top trader account ratio");
     case "top_trader_position_ratio": return t("Top trader position ratio");
@@ -172,11 +173,20 @@ export interface EligibleSourceRow {
   paid: boolean;
   usageBilled: boolean;
 }
+export interface SampleInstrumentRow {
+  instrumentId: string;
+  symbol: string;
+  displaySymbol: string;
+  timeframe?: string | null;
+}
 /** One dataset as Market's library counts it: one market or venue × stored kind × period, or one import. `held` is
     [source, instruments, bytes] per source; `density` the share of its instruments with rows in each slice of the
     overview's axis (axisFrom the earliest dataset's first day). */
 export interface DatasetRow {
   id: string; dataset: string; kind: string; capability?: string | null; timeframe: string | null; importId: string | null; instruments: number; rows: number;
+  priceBasis?: string; sampleInstrumentId?: string | null;
+  sampleInstruments?: SampleInstrumentRow[];
+  sampleInstrumentsTruncated?: boolean;
   bytes: number; fillableGaps: number; first: string; last: string; sources: string[]; statuses: Partial<Record<LibraryRow["status"], number>>;
   held: [string, number, number][]; density: number[];
   eligibleSources?: EligibleSourceRow[];

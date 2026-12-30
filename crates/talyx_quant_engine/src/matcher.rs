@@ -147,6 +147,9 @@ impl PricePointMatcher {
         start: f64,
         end: f64,
     ) -> Option<f64> {
+        if order.order_type == OrderType::Market {
+            return Some(0.0);
+        }
         let side = order.side;
         let s = order.symbol_idx;
         let spec = &core.ledger.specs[s];
@@ -155,12 +158,28 @@ impl PricePointMatcher {
             let tick = tick_size(spec, start, day_ord);
             // `limit_through_ticks` is a passive queue-clearance trigger barrier only (never for
             // aggressive / marketable non-rested limits or newly converted StopLimits).
-            let through_ticks = if order.rested_on_book {
-                spec.limit_through_ticks as f64
+            // Marketable limits that exceeded `limit_price` after slippage/impact and rested back
+            // onto the book (`requires_trade_through == true`) must trade through by at least 1 tick
+            // past `min(limit_price, trade_through_ref_px)` (Buy) / `max(...)` (Sell).
+            let (through_ticks, anchor_px) = if order.rested_on_book {
+                let base_ticks = spec.limit_through_ticks.max(0);
+                if order.requires_trade_through {
+                    let anchor = if order.trade_through_ref_px > 0.0 {
+                        match side {
+                            OrderSide::Buy => order.limit_price.min(order.trade_through_ref_px),
+                            OrderSide::Sell => order.limit_price.max(order.trade_through_ref_px),
+                        }
+                    } else {
+                        order.limit_price
+                    };
+                    (base_ticks.max(1) as f64, anchor)
+                } else {
+                    (base_ticks as f64, order.limit_price)
+                }
             } else {
-                0.0
+                (0.0, order.limit_price)
             };
-            let lim = order.limit_price - side.sign() * through_ticks * tick;
+            let lim = anchor_px - side.sign() * through_ticks * tick;
             let (iv, ia) = (data.impact_vol_at(bar, s), data.impact_adv_at(bar, s));
             let rem = order.remaining_qty();
             let q1 = execution_price(
@@ -252,6 +271,7 @@ impl PricePointMatcher {
             OrderType::TakeProfit => true,
             _ => false,
         };
+        let keep_open = ord_snap.order_type != OrderType::Market;
         core.try_fill_order(
             Some(data),
             order_id,
@@ -259,7 +279,7 @@ impl PricePointMatcher {
             price,
             phase,
             is_maker,
-            true,
+            keep_open,
             false,
             None,
         )
@@ -406,6 +426,7 @@ impl PricePointMatcher {
         index_path: Option<&[[f64; 4]]>,
         leg: usize,
         is_magnifier: bool,
+        started_sides: Option<&[(bool, bool)]>,
         mut sub_filled: Option<&mut HashSet<u64>>,
         raw: &mut Vec<QuoteVal>,
         marks: &mut Vec<QuoteVal>,
@@ -421,18 +442,40 @@ impl PricePointMatcher {
             }
             q
         };
-        let interpolate_marks = |progress: f64, raw_q: &[QuoteVal]| -> Vec<QuoteVal> {
-            let Some(mp) = mark_path else {
-                return raw_q.to_vec();
-            };
-            let mut out = raw_q.to_vec();
-            for &s in active_syms {
-                if use_mark_flags[s] {
-                    let v = mp[s];
-                    out[s] = QuoteVal::from_single(v[leg] + progress * (v[leg + 1] - v[leg]));
+        let interpolate_marks =
+            |base_marks: &[QuoteVal], progress: f64, raw_q: &[QuoteVal]| -> Vec<QuoteVal> {
+                let mut out = raw_q.to_vec();
+                for (k, q) in out.iter_mut().enumerate() {
+                    if use_mark_flags[k]
+                        && !active_set.contains(&k)
+                        && base_marks[k].last.is_finite()
+                        && base_marks[k].last > 0.0
+                    {
+                        *q = base_marks[k];
+                    }
                 }
-            }
-            out
+                if let Some(mp) = mark_path {
+                    for &s in active_syms {
+                        if use_mark_flags[s] {
+                            let v = mp[s];
+                            out[s] = QuoteVal::from_single(v[leg] + progress * (v[leg + 1] - v[leg]));
+                        }
+                    }
+                }
+                out
+            };
+
+        let blocked_by_coarse_tp = |o: &OrderRs| -> bool {
+            !is_magnifier
+                && o.order_type == OrderType::TakeProfit
+                && started_sides.is_some_and(|ss| {
+                    let (had_long, had_short) =
+                        ss.get(o.symbol_idx).copied().unwrap_or((false, false));
+                    match o.side {
+                        OrderSide::Sell => !had_long,
+                        OrderSide::Buy => !had_short,
+                    }
+                })
         };
 
         let mut progress = 0.0;
@@ -508,6 +551,9 @@ impl PricePointMatcher {
                 {
                     continue;
                 }
+                if blocked_by_coarse_tp(o) {
+                    continue;
+                }
                 if let Some(now_ns) = now_gate {
                     if o.activate_time_ns > now_ns {
                         continue;
@@ -555,7 +601,7 @@ impl PricePointMatcher {
             let step = best_hit.map_or(1.0, |h| h.0);
             progress += step * (1.0 - progress);
             let next_raw = interpolate_raw(raw, progress);
-            let next_marks = interpolate_marks(progress, &next_raw);
+            let next_marks = interpolate_marks(marks, progress, &next_raw);
             core.event_quotes = next_raw.clone();
             if is_magnifier {
                 for &s in active_syms {
@@ -614,6 +660,7 @@ impl PricePointMatcher {
                     if other.symbol_idx != s
                         || other.order_type != OrderType::TakeProfit
                         || !Self::eligible_bar(data, other, bar)
+                        || blocked_by_coarse_tp(other)
                     {
                         continue;
                     }
@@ -634,12 +681,12 @@ impl PricePointMatcher {
                     core.venue.assumptions.stop_first += 1;
                 }
             }
-            // For passive resting Limits crossing intraday (`hit_delta > 0.0`), `limit_through_ticks`
-            // is a trigger barrier only — fill at `order.limit_price`, never giving free improvement
-            // of `limit_through_ticks * tick`!
+            // For passive resting Limits crossing intraday (`hit_delta > 0.0`), subsequent legs (`leg > 0`),
+            // or slipped marketable limits returned to the book (`requires_trade_through`), fill at
+            // `order.limit_price`, never giving free improvement to a bar extreme!
             let fill_px = if hit_ord.order_type == OrderType::Limit
                 && hit_ord.rested_on_book
-                && hit_delta > 0.0
+                && (hit_delta > 0.0 || leg > 0 || hit_ord.requires_trade_through)
             {
                 maker_base_price_for_limit(
                     &core.ledger.specs[hit_ord.symbol_idx],
@@ -651,6 +698,7 @@ impl PricePointMatcher {
                 raw[hit_ord.symbol_idx].last
             };
             let was_stop_limit = hit_ord.order_type == OrderType::StopLimit;
+            let was_rested = hit_ord.rested_on_book;
             if Self::match_bar_order(core, data, hit_oid, bar, fill_px, 2)? {
                 if !was_stop_limit {
                     if let Some(sf) = sub_filled.as_deref_mut() {
@@ -658,7 +706,15 @@ impl PricePointMatcher {
                     }
                 }
             } else {
-                blocked.insert(hit_oid);
+                let transitioned_to_trade_through = hit_ord.order_type == OrderType::Limit
+                    && !was_rested
+                    && core
+                        .venue
+                        .find_open_order(hit_oid)
+                        .is_some_and(|o| o.rested_on_book && o.requires_trade_through);
+                if !transitioned_to_trade_through {
+                    blocked.insert(hit_oid);
+                }
             }
         }
         Ok(false)
@@ -854,14 +910,30 @@ impl PricePointMatcher {
                             core.venue.mark_order_rested(oid);
                         }
                     } else {
-                        // Passive resting limit order on the book: honor `limit_through_ticks` and fill as MAKER.
-                        let eff_limit = if spec.limit_through_ticks > 0 {
-                            let day_ord = (now_ns.div_euclid(DAY_NS) + 719_163) as i32;
-                            let tk = tick_size(spec, ord.limit_price, day_ord);
-                            ord.limit_price
-                                - ord.side.sign() * (spec.limit_through_ticks as f64) * tk
+                        // Passive resting limit order on the book: honor `limit_through_ticks`
+                        // (or >= 1 tick past breach anchor for slipped marketable limits returned
+                        // to the book) and fill as MAKER.
+                        let (eff_through_ticks, anchor_px) = if ord.requires_trade_through {
+                            let anchor = if ord.trade_through_ref_px > 0.0 {
+                                match ord.side {
+                                    OrderSide::Buy => ord.limit_price.min(ord.trade_through_ref_px),
+                                    OrderSide::Sell => {
+                                        ord.limit_price.max(ord.trade_through_ref_px)
+                                    }
+                                }
+                            } else {
+                                ord.limit_price
+                            };
+                            (spec.limit_through_ticks.max(1), anchor)
                         } else {
-                            ord.limit_price
+                            (spec.limit_through_ticks.max(0), ord.limit_price)
+                        };
+                        let eff_limit = if eff_through_ticks > 0 {
+                            let day_ord = (now_ns.div_euclid(DAY_NS) + 719_163) as i32;
+                            let tk = tick_size(spec, anchor_px, day_ord);
+                            anchor_px - ord.side.sign() * (eff_through_ticks as f64) * tk
+                        } else {
+                            anchor_px
                         };
                         let htol = rel_tol(eff_limit.max(eff_maker_px).max(1e-15));
                         let hit = match ord.side {
@@ -869,9 +941,8 @@ impl PricePointMatcher {
                             OrderSide::Sell => eff_maker_px >= eff_limit - htol,
                         };
                         if hit {
-                            // Fill at the better of limit and live executable price on gap-through
-                            // (`min(limit, ask)` for Buy / `max(limit, bid)` for Sell; synthetic-spread-adjusted
-                            // in trade mode), while keeping `limit_through_ticks > 0` as a trigger barrier only.
+                            // Passive resting limit orders strictly fill at their own posted limit price
+                            // (`limit_base_px`), never capturing free gap improvement across jumped ticks.
                             let limit_base_px = if is_real_quote {
                                 ord.limit_price
                             } else {
@@ -882,14 +953,7 @@ impl PricePointMatcher {
                                     core.config.cost_multiple,
                                 )
                             };
-                            let fill_px = if spec.limit_through_ticks > 0 {
-                                limit_base_px
-                            } else {
-                                match ord.side {
-                                    OrderSide::Buy => limit_base_px.min(exec_side_px),
-                                    OrderSide::Sell => limit_base_px.max(exec_side_px),
-                                }
-                            };
+                            let fill_px = limit_base_px;
                             core.try_fill_order(
                                 data,
                                 oid,

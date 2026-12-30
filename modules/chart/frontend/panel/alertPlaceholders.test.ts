@@ -117,4 +117,52 @@ describe("AlertDialog placeholder groups and cursor insertion", () => {
       { token: '{{plot("Sentiment")}}', secondaryToken: "{{plot_0}}", label: "Sentiment" },
     ]);
   });
+
+  it("never emits {{plot(\"\")}} for empty or whitespace-only plot titles and ids, falling back to {{plot_N}} with Plot N+1 label", () => {
+    const feed = new ChartFeed();
+    feed.indicators.set("ind-untitled", {
+      meta: [
+        { id: "", kind: "plot", title: "", style: "line" },
+        { id: "   ", kind: "plot", title: "   ", style: "line" },
+        { id: "upper", kind: "plot", title: "   ", style: "line" },
+        { id: "mid", kind: "plot", title: "Middle", style: "line" },
+      ],
+      values: { "": [1], "   ": [2], upper: [3], mid: [4] },
+      colors: {},
+      drawings: null,
+      barIndexOffset: 0,
+      behindChart: false,
+      noScale: false,
+      received: true,
+    });
+    const doc = {
+      id: "c1",
+      indicators: [
+        { id: "ind-untitled", definition: { source: "user", id: "custom.py" }, params: {}, paneId: "price", visible: true, styles: {} },
+      ],
+    } as unknown as ChartDocument;
+    const entry = {
+      chart: { chartId: "c1", revision: 1, drawingGroup: "g", canUndo: false, canRedo: false, document: doc },
+      feed,
+    } as ChartEntry;
+    const conditions: Condition[] = [
+      {
+        left: { kind: "indicator", definition: { source: "user", id: "custom.py" }, params: {}, output: "mid" },
+        op: "greater",
+        right: { kind: "value", value: 0 },
+      },
+    ];
+    const groups = buildAlertPlaceholderGroups(conditions, entry, null);
+    const plots = groups.find(g => g.id === "plots");
+    expect(plots?.items).toEqual([
+      { token: "{{plot_0}}", label: "Plot 1" },
+      { token: "{{plot_1}}", label: "Plot 2" },
+      { token: '{{plot("upper")}}', secondaryToken: "{{plot_2}}", label: "upper" },
+      { token: '{{plot("Middle")}}', secondaryToken: "{{plot_3}}", label: "Middle" },
+    ]);
+    for (const item of plots!.items) {
+      expect(item.token).not.toContain('plot("")');
+      expect(item.label.trim().length).toBeGreaterThan(0);
+    }
+  });
 });

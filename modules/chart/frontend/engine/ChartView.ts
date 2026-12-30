@@ -24,12 +24,14 @@ import type { Drawing, Point } from "../drawings/types";
 import type { AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
 import {
   ChartScaleController,
+  DEFAULT_BAR_SPACING,
   FOOTPRINT_SCALE_MARGINS,
   MAIN_SCALE_MARGINS,
   SUBPANE_SCALE_MARGINS,
   WINDOW_MARGIN,
   buildChartOptions,
   buildRestyleOptions,
+  computeAnchoredRange,
   computeFutureWhitespaceTimes,
   computeLeftEdgeRevealFrom,
   footprintInitialSpacing,
@@ -37,11 +39,13 @@ import {
   type ChartViewOptions,
   type ScaleMode,
   type ScaleSide,
+  type SetBarsOptions,
+  type TimeWindow,
 } from "./chartViewScale";
 import { ChartOverlayManager, type AlertLook } from "./chartViewOverlays";
 import { ALERT_GRAB, AlertLineDrag } from "./alertLineDrag";
 import type { AlertLine } from "./alertLines";
-import { ChartNavigationController, observeSize, unobserveSize, type CrosshairAt, type CrosshairShowOptions } from "./chartViewNavigation";
+import { ChartNavigationController, centeredRange, observeSize, unobserveSize, type CrosshairAt, type CrosshairShowOptions } from "./chartViewNavigation";
 
 export {
   DEFAULT_WHEEL_ZOOM,
@@ -60,6 +64,7 @@ export {
   type ChartViewOptions,
   type ScaleMode,
   type ScaleSide,
+  type SetBarsOptions,
   type WheelRangeState,
   type WheelZoomInput,
 } from "./chartViewScale";
@@ -99,8 +104,9 @@ export function chartWindowMoveAction(
 }
 
 /** Shared bar-flush transition used by `ChartView.flushBars`: resets window on 0 -> 1+ or truncation,
-    otherwise applies incremental tail updates (or a single viewport-preserving `replaceSeriesData` on large bursts)
-    and shifts if following latest. */
+    otherwise clears/rebuilds future whitespace before applying incremental tail updates (or a single
+    viewport-preserving `replaceSeriesData` on large bursts) and restores the exact logical range shifted
+    by `count - before` when following (0 when not following) so whitespace shrinkage never teleports the viewport. */
 export function flushChartBarsWindow(host: {
   bars: Bars;
   applied: number;
@@ -115,6 +121,9 @@ export function flushChartBarsWindow(host: {
   isFollowing(): boolean;
   extendFuture(): void;
   shift(delta: number): void;
+  snapshotRange?(): { from: number; to: number } | null;
+  restoreRange?(range: { from: number; to: number }, delta: number): void;
+  withMutedRange?(fn: () => void): void;
 }): void {
   const { bars } = host;
   const count = bars.time.length;
@@ -125,18 +134,33 @@ export function flushChartBarsWindow(host: {
     return;
   }
   const following = host.isFollowing();
+  const savedRange = host.snapshotRange?.() ?? null;
   const before = host.applied;
-  if (count - before > BULK_BAR_FLUSH_THRESHOLD && host.replaceSeriesData) {
-    host.setApplied(count);
-    host.replaceSeriesData();
-  } else {
-    for (let index = Math.max(host.firstRow, host.applied - 1); index < count; index++) host.updateBar(index);
-    host.setApplied(count);
-  }
+  const appended = count > before;
+  const mutate = () => {
+    if (appended) {
+      // Rebuild whitespace BEFORE mutating main so obsolete future timestamps <= newBar.time are removed
+      // instead of interleaving before newly appended bars.
+      host.extendFuture();
+    }
+    if (count - before > BULK_BAR_FLUSH_THRESHOLD && host.replaceSeriesData) {
+      host.setApplied(count);
+      host.replaceSeriesData();
+    } else {
+      for (let index = Math.max(host.firstRow, before - 1); index < count; index++) host.updateBar(index);
+      host.setApplied(count);
+    }
+  };
+  if (appended && host.withMutedRange) host.withMutedRange(mutate);
+  else mutate();
   host.syncMainPriceLineColor();
-  if (count > before) {
-    host.extendFuture();
-    if (following) host.shift(count - before);
+  if (appended) {
+    const shiftDelta = following ? count - before : 0;
+    if (savedRange && host.restoreRange) {
+      host.restoreRange(savedRange, shiftDelta);
+    } else if (following) {
+      host.shift(shiftDelta);
+    }
   }
 }
 
@@ -222,7 +246,7 @@ export class ChartView implements DrawingSurface {
     observeSize(element, this);
     element.tabIndex = -1;
     element.style.outline = "none";
-    this.setBars(bars, options.box);
+    this.setBars(bars, options.box, options.initialViewport);
     this.attachDrawingLayers();
   }
 
@@ -291,57 +315,114 @@ export class ChartView implements DrawingSurface {
 
   // ── data ──────────────────────────────────────────────────────────────
 
-  /** A whole new window of bars (open, replace, scrolled back) and their box. The view keeps its place in time
-      unless `anchorLatest` is set (e.g. entering historical replay) or the saved window cannot map onto the new bars. */
-  setBars(bars: Bars, box: number | null, options?: { anchorLatest?: boolean }): void {
+  /** A whole new window of bars (open, replace, scrolled back) and their box. Computes `firstRow` once against the
+      final target viewport (`centerAt` / `resetView` / `anchorLatest` / kept window) BEFORE writing series data, and
+      guards all main/whitespace writes against synchronous LWC 5.3 `followWindow` re-entry. */
+  setBars(bars: Bars, box: number | null, options?: SetBarsOptions): void {
     this.nav.resetPendingWheel();
     this.nav.resetPriceWheelCache();
     const prevFirst = this.bars.time[0];
     const revealLeft = this.nav.consumeLeftEdgeReveal();
-    const rawKeep = options?.anchorLatest ? null : this.nav.keptWindow();
+    const hasExplicitTarget = Boolean(options?.anchorLatest || options?.resetView || options?.centerAt !== undefined);
+    const prevKeep = this.nav.keptWindow();
+    const rawKeep = hasExplicitTarget ? null : prevKeep;
     this.bars = bars;
     this.overlays.invalidateGeometry();
     this.options = { ...this.options, box };
     this.timeMap = new TimeMap(bars, this.future);
-    const last = bars.time.length - 1;
+    const count = bars.time.length;
+    const last = count - 1;
+    const defaultSpacing = this.type === "footprint" ? footprintInitialSpacing(this.viewportWidth()) : DEFAULT_BAR_SPACING;
+    const anchorSpacing = this.type === "footprint"
+      ? Math.max(this.nav.anchorBaseSpacing(), defaultSpacing)
+      : this.nav.anchorBaseSpacing();
+
+    let targetCenterRange: { from: number; to: number } | null = null;
+    let targetKeep: TimeWindow | null = null;
     let revealedFrom: number | null = null;
-    if (revealLeft && rawKeep && prevFirst !== undefined && bars.time.length > 0 && bars.time[0] < prevFirst) {
-      const oldStartLogical = this.timeMap.toLogical(prevFirst);
-      if (oldStartLogical !== null && oldStartLogical > 0) {
-        const anchorLogical = rawKeep.from !== null
-          ? (this.timeMap.toLogical(rawKeep.from) ?? oldStartLogical)
-          : oldStartLogical;
-        revealedFrom = computeLeftEdgeRevealFrom(oldStartLogical, anchorLogical, rawKeep.width);
+    let from: number;
+    let marginWidth = 0;
+
+    if (options?.centerAt !== undefined && count > 0) {
+      const at = this.timeMap.toLogical(options.centerAt);
+      if (at !== null) {
+        const fallbackSpacing = this.applied > 0 ? anchorSpacing : defaultSpacing;
+        const width = prevKeep?.width ?? Math.max(1, this.viewportWidth() / fallbackSpacing - 1);
+        targetCenterRange = centeredRange(at, { from: 0, to: width }, count);
+        targetKeep = {
+          following: targetCenterRange.to >= last,
+          right: last - targetCenterRange.to,
+          width: targetCenterRange.to - targetCenterRange.from,
+          from: this.timeMap.toTime(targetCenterRange.from),
+        };
+        from = targetCenterRange.from;
+        marginWidth = targetKeep.width;
+      } else {
+        const anchored = computeAnchoredRange(count, this.viewportWidth(), anchorSpacing);
+        from = anchored ? anchored.from : last - 200;
+        marginWidth = anchored ? anchored.to - anchored.from : 0;
       }
-    }
-    const mappedKeepFrom = rawKeep && !rawKeep.following && rawKeep.from !== null
-      ? this.timeMap.toLogical(rawKeep.from)
-      : null;
-    // Drop a stale/future/past keptWindow when its saved range has zero overlap with the new bars (e.g. multi-year jump).
-    const keep = rawKeep && revealedFrom === null && !rawKeep.following && rawKeep.from !== null
-      && !isKeptWindowInRange(mappedKeepFrom, rawKeep.width, bars.time.length)
-      ? null
-      : rawKeep;
-    // An empty window (another series loading) has no place of its own: the next one opens at the newest bar.
-    const placing = this.nav.beginPlacing(bars.time.length ? keep : null);
-    const from = revealedFrom !== null
-      ? revealedFrom
-      : !keep
-        ? last - 200
-        : keep.following || keep.from === null
+    } else if (options?.resetView || options?.anchorLatest) {
+      const spacing = options.resetView ? defaultSpacing : anchorSpacing;
+      const anchored = computeAnchoredRange(count, this.viewportWidth(), spacing);
+      from = anchored ? anchored.from : last - 200;
+      marginWidth = anchored ? anchored.to - anchored.from : 0;
+    } else {
+      if (revealLeft && rawKeep && prevFirst !== undefined && count > 0 && bars.time[0] < prevFirst) {
+        const oldStartLogical = this.timeMap.toLogical(prevFirst);
+        if (oldStartLogical !== null && oldStartLogical > 0) {
+          const anchorLogical = rawKeep.from !== null
+            ? (this.timeMap.toLogical(rawKeep.from) ?? oldStartLogical)
+            : oldStartLogical;
+          revealedFrom = computeLeftEdgeRevealFrom(oldStartLogical, anchorLogical, rawKeep.width);
+        }
+      }
+      const mappedKeepFrom = rawKeep && !rawKeep.following && rawKeep.from !== null
+        ? this.timeMap.toLogical(rawKeep.from)
+        : null;
+      // Drop a stale/future/past keptWindow when its saved range has zero overlap with the new bars (e.g. multi-year jump).
+      const keep = rawKeep && revealedFrom === null && !rawKeep.following && rawKeep.from !== null
+        && !isKeptWindowInRange(mappedKeepFrom, rawKeep.width, count)
+        ? null
+        : rawKeep;
+      targetKeep = keep;
+      if (revealedFrom !== null) {
+        from = revealedFrom;
+        marginWidth = keep?.width ?? 0;
+      } else if (keep) {
+        from = keep.following || keep.from === null
           ? last - keep.right - keep.width
           : mappedKeepFrom ?? 0;
-    this.firstRow = Math.max(0, Math.floor(from - Math.max(WINDOW_MARGIN, keep?.width ?? 0) * 2));
-    this.applied = bars.time.length;
-    this.main.setData(this.allPoints());
-    this.syncMainPriceLineColor();
-    if (isBaseline(this.type) && bars.time.length) this.main.applyOptions({ baseValue: { type: "price", price: baselineValue(bars) } });
-    this.futureFrom = Number.NaN;
-    this.extendFuture();
-    // The first bars of a window open at the newest bar; later windows keep the user's place in time. Not animated: a
-    // window that comes during the animation would take its passing place for the user's.
-    if (keep) this.nav.restoreWindow(keep, revealedFrom);
-    else if (bars.time.length) this.anchorToLatest(this.type === "footprint" ? footprintInitialSpacing(this.viewportWidth()) : undefined);
+        marginWidth = keep.width;
+      } else {
+        const anchored = computeAnchoredRange(count, this.viewportWidth(), anchorSpacing);
+        from = anchored ? anchored.from : last - 200;
+        marginWidth = anchored ? anchored.to - anchored.from : 0;
+      }
+    }
+
+    // An empty window (another series loading) has no place of its own: the next one opens at the newest bar.
+    const placing = this.nav.beginPlacing(count ? targetKeep : null);
+    this.firstRow = Math.max(0, Math.floor(from - Math.max(WINDOW_MARGIN, marginWidth) * 2));
+    this.applied = count;
+    this.withMovingWindow(() => {
+      this.main.setData(this.allPoints());
+      this.syncMainPriceLineColor();
+      if (isBaseline(this.type) && count) this.main.applyOptions({ baseValue: { type: "price", price: baselineValue(bars) } });
+      this.futureFrom = Number.NaN;
+      this.extendFuture();
+      if (targetCenterRange) {
+        this.nav.applyCenteredRange(targetCenterRange, Boolean(options?.interactive));
+      } else if (options?.resetView) {
+        this.nav.resetView(Boolean(options.interactive));
+      } else if (options?.anchorLatest) {
+        if (count) this.anchorToLatest(undefined, Boolean(options.interactive));
+      } else if (targetKeep) {
+        this.nav.restoreWindow(targetKeep, revealedFrom);
+      } else if (count) {
+        this.anchorToLatest();
+      }
+    });
     this.nav.finishPlacing(placing);
   }
 
@@ -350,12 +431,38 @@ export class ChartView implements DrawingSurface {
 
   /** What follows the loaded bars (Market's bar times, or a fixed step). */
   setFuture(future: FutureBars): void {
+    const savedRange = this.applied > 0 ? this.nav.logicalRangeForUpdate() : null;
     this.future = future;
     this.timeMap = new TimeMap(this.bars, future);
     this.futureFrom = Number.NaN;
-    this.extendFuture();
+    this.withMutedRange(() => {
+      this.extendFuture();
+    });
+    if (savedRange) this.nav.restoreLogicalRange(savedRange, 0);
     this.overlays.redrawDrawingLayers();
     this.overlays.notifyPaint();
+  }
+
+  private withMovingWindow<T>(fn: () => T): T {
+    const prevMoving = this.movingWindow;
+    this.movingWindow = true;
+    try {
+      return fn();
+    } finally {
+      this.movingWindow = prevMoving;
+    }
+  }
+
+  private withMutedRange(fn: () => void): void {
+    const prevMoving = this.movingWindow;
+    this.movingWindow = true;
+    this.nav.setRangeEventsMuted(true);
+    try {
+      fn();
+    } finally {
+      this.nav.setRangeEventsMuted(false);
+      this.movingWindow = prevMoving;
+    }
   }
 
   fitSnapshot(hasFills = false): void { this.nav.fitSnapshot(hasFills); }
@@ -411,8 +518,7 @@ export class ChartView implements DrawingSurface {
     if (first === this.firstRow) return;
     // Every time stays on the scale throughout (else the view would slide): the whitespace grows before the series give
     // up their first rows, and shrinks after they took them.
-    this.movingWindow = true;
-    try {
+    this.withMovingWindow(() => {
       const grow = first > this.firstRow;
       this.firstRow = first;
       const whitespace = () => { this.futureFrom = Number.NaN; this.extendFuture(); };
@@ -420,9 +526,7 @@ export class ChartView implements DrawingSurface {
       this.main.setData(this.allPoints());
       for (const listener of this.windowListeners) listener();
       if (!grow) whitespace();
-    } finally {
-      this.movingWindow = false;
-    }
+    });
   };
 
   /** The series window moved: series that follow the bars set their data again from `firstRow`. */
@@ -446,6 +550,9 @@ export class ChartView implements DrawingSurface {
       isFollowing: () => this.nav.isFollowing(),
       extendFuture: () => this.extendFuture(),
       shift: delta => this.nav.shift(delta),
+      snapshotRange: () => this.nav.logicalRangeForUpdate(),
+      restoreRange: (range, delta) => this.nav.restoreLogicalRange(range, delta),
+      withMutedRange: fn => this.withMutedRange(fn),
     });
   };
 
@@ -485,8 +592,12 @@ export class ChartView implements DrawingSurface {
     this.priceScale.applyMainScaleMargins(this.priceScale.desiredMainMargins());
     if (leavingFootprint) this.restoreNormalBarSpacing();
     if (brickChanged) {
+      const savedRange = this.applied > 0 ? this.nav.logicalRangeForUpdate() : null;
       this.futureFrom = Number.NaN;
-      this.extendFuture();
+      this.withMutedRange(() => {
+        this.extendFuture();
+      });
+      if (savedRange) this.nav.restoreLogicalRange(savedRange, 0);
     }
   }
 
@@ -505,15 +616,19 @@ export class ChartView implements DrawingSurface {
   private replaceMain(format: PriceFormat): void {
     const type = this.type, keep = this.nav.keptWindow();
     this.overlays.beforeReplaceMain();
-    this.removeSeries(this.main);
-    this.main = createMainSeries(this.chart, type, this.options.colors, format, this.side);
-    this.mainPriceLineColor = "";
-    if (this.pricePane !== 0) this.main.moveToPane(this.pricePane);
-    this.main.applyOptions({ priceLineVisible: this.overlays.isLastPriceLineVisible(), autoscaleInfoProvider: this.priceScale.mainAutoscale });
-    this.overlays.reattachMainLabels();
-    this.main.setData(this.allPoints());
-    this.syncMainPriceLineColor();
-    if (keep) this.nav.restoreWindow(keep);
+    this.withMovingWindow(() => {
+      this.withMutedRange(() => {
+        this.removeSeries(this.main);
+        this.main = createMainSeries(this.chart, type, this.options.colors, format, this.side);
+        this.mainPriceLineColor = "";
+        if (this.pricePane !== 0) this.main.moveToPane(this.pricePane);
+        this.main.applyOptions({ priceLineVisible: this.overlays.isLastPriceLineVisible(), autoscaleInfoProvider: this.priceScale.mainAutoscale });
+        this.overlays.reattachMainLabels();
+        this.main.setData(this.allPoints());
+        this.syncMainPriceLineColor();
+      });
+      if (keep) this.nav.restoreWindow(keep);
+    });
     this.overlays.afterReplaceMain();
     if (this.type !== "footprint") this.footprintCanvasActive = false;
     else if (this.footprintCanvasActive) this.applyMainFootprintVisibility();
@@ -538,7 +653,7 @@ export class ChartView implements DrawingSurface {
     if (next === this.footprintCanvasActive) return;
     this.footprintCanvasActive = next;
     this.applyMainFootprintVisibility();
-    if (this.barColorSources.size) this.main.setData(this.allPoints());
+    if (this.barColorSources.size) this.withMovingWindow(() => { this.main.setData(this.allPoints()); });
     this.syncMainPriceLineColor();
     this.overlays.updateMainLabels();
   }
@@ -576,7 +691,7 @@ export class ChartView implements DrawingSurface {
     } else {
       this.barColorSources.set(owner, color);
     }
-    this.main.setData(this.allPoints());
+    this.withMovingWindow(() => { this.main.setData(this.allPoints()); });
   }
 
   /** Bars from `start` drawn again (their colours changed). */
@@ -727,7 +842,7 @@ export class ChartView implements DrawingSurface {
   removeSeries(series: ISeriesApi<SeriesType, number>): void {
     this.overlays.forgetSeries(series);
     this.priceScale.forgetSeries(series);
-    this.chart.removeSeries(series);
+    this.withMovingWindow(() => { this.chart.removeSeries(series); });
   }
 
   autoScale(): boolean { return this.priceScale.autoScale(); }

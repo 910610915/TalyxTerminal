@@ -1,57 +1,21 @@
-"""Unit tests for Windows AUMID registration, Toasts delivery/failure handling, and Host in-app banners."""
+"""Unit tests for legacy AUMID cleanup, channel-bridged Toasts, and Host in-app banners."""
 from __future__ import annotations
 
 import asyncio
-import logging
 import sys
-import threading
-from dataclasses import dataclass
-from enum import IntEnum
 from types import SimpleNamespace
 
 import pytest
 from talyx_sdk.contract import build
 from talyx_sdk.errors import ContractError
 
-from host.app import Host, HostConfig
+from host.app import Host
+from host.desktop_channel import DesktopChannel
 from host.notifications import APP_USER_MODEL_ID, Toasts
 from host.notifications import aumid as aumid_mod
-from host.notifications import toast as toast_mod
 from host.platform.declarations import Toast
 from host.platform.declarations import module as platform_module
 from host.settings import Settings
-
-
-@dataclass
-class _FakeAudio:
-    sound: object
-    silent: bool = False
-
-
-class _FakeToast:
-    def __init__(self) -> None:
-        self.text_fields: list[str] = []
-        self.audio: object = None
-        self.on_activated = None
-        self.on_failed = None
-
-
-class _FakeToaster:
-    def __init__(self, *, notifier=None, on_show=None) -> None:
-        self.shown: list[_FakeToast] = []
-        self.toastNotifier = notifier
-        self._on_show = on_show
-
-    def show_toast(self, toast: _FakeToast) -> None:
-        self.shown.append(toast)
-        if self._on_show is not None:
-            self._on_show(toast)
-
-
-class _FakeNotificationSetting(IntEnum):
-    ENABLED = 0
-    DISABLED_FOR_APPLICATION = 1
-    DISABLED_FOR_USER = 2
 
 
 class _FakeWinReg:
@@ -109,134 +73,74 @@ def test_aumid_register_and_unregister_isolated(monkeypatch, tmp_path):
         "IconUri": str(icon.resolve()),
     }
 
-    # Missing icon file omits IconUri
     missing_icon = tmp_path / "missing.ico"
     fake_reg.keys.clear()
     assert aumid_mod.ensure_aumid_registered(missing_icon) is True
     assert "IconUri" not in fake_reg.keys[subkey]
 
-    # Unregister deletes key and is idempotent
     assert aumid_mod.unregister_aumid() is True
     assert subkey not in fake_reg.keys
     assert aumid_mod.unregister_aumid() is False
 
 
-def test_toasts_defaults_no_registry_touch_and_uses_interactable_toaster(monkeypatch):
-    registered: list[tuple] = []
-    created: list[tuple] = []
-
-    class _FakeModule:
-        Toast = _FakeToast
-        ToastAudio = _FakeAudio
-        AudioSource = SimpleNamespace(Default="Default")
-
-        class InteractableWindowsToaster:
-            def __init__(self, app_name: str, notifierAUMID: str | None = None):
-                created.append((app_name, notifierAUMID))
-                self.toastNotifier = None
-
-    monkeypatch.setattr(toast_mod.sys, "platform", "win32")
-    monkeypatch.setattr(toast_mod, "ensure_aumid_registered", lambda icon, *, aumid: registered.append((icon, aumid)))
-    monkeypatch.setattr(toast_mod.importlib, "import_module", lambda name: _FakeModule)
-
-    assert HostConfig(data_dir=aumid_mod.DEFAULT_ICON_PATH.parent, user_dir=aumid_mod.DEFAULT_ICON_PATH.parent).register_toast_aumid is False
-
-    # Default register_aumid=False must never touch HKCU
-    t_default = Toasts()
-    assert registered == []
-    assert created == [("TALYX-Fork", APP_USER_MODEL_ID)]
-    assert t_default.aumid == APP_USER_MODEL_ID
-
-    # Explicit register_aumid=True registers AUMID
-    Toasts(register_aumid=True)
-    assert registered == [(None, APP_USER_MODEL_ID)]
-
-
-def test_toasts_show_attaches_silent_audio_and_activate_callback():
+def test_toasts_without_desktop_channel_raises_unavailable():
     async def scenario():
-        toasts = Toasts(failed_wait_s=0)
-        toaster = _FakeToaster()
-        toasts.toaster = toaster
-        toasts.kind = _FakeToast
-        toasts.audio_kind = _FakeAudio
-        toasts.audio_default = "Default"
-
-        clicked = []
-        await toasts.show("Noisy", "Normal toast", activate=lambda: clicked.append("hit"))
-        await toasts.show("Quiet", "Silent toast", silent=True)
-
-        assert len(toaster.shown) == 2
-        assert toaster.shown[0].text_fields == ["Noisy", "Normal toast"]
-        assert toaster.shown[0].audio is None
-        assert callable(toaster.shown[0].on_activated)
-        toaster.shown[0].on_activated(None)
-        assert clicked == ["hit"]
-        assert toaster.shown[1].text_fields == ["Quiet", "Silent toast"]
-        assert toaster.shown[1].audio == _FakeAudio(sound="Default", silent=True)
-
-    asyncio.run(scenario())
-
-
-def test_toasts_detects_disabled_setting_and_ignores_e_notfound():
-    async def scenario():
-        # Disabled for application -> immediate ContractError without calling show_toast
-        disabled_toaster = _FakeToaster(notifier=SimpleNamespace(setting=_FakeNotificationSetting.DISABLED_FOR_APPLICATION))
-        toasts = Toasts(failed_wait_s=0)
-        toasts.toaster = disabled_toaster
-        toasts.kind = _FakeToast
+        disconnected = Toasts()
         with pytest.raises(ContractError) as exc:
-            await toasts.show("Alert", "Body")
+            await disconnected.show("Alert", "Body")
         assert exc.value.code == "unavailable"
-        assert disabled_toaster.shown == []
 
-        # Reading .setting raises OSError (E_NOTFOUND -2147023728) -> proceeds without false failure
-        class _NotFoundNotifier:
-            @property
-            def setting(self):
-                err = OSError("Element not found")
-                err.winerror = -2147023728
-                raise err
+        channel = DesktopChannel()
+        no_hello = Toasts(channel)
+        with pytest.raises(ContractError) as exc2:
+            await no_hello.show("Alert", "Body")
+        assert exc2.value.code == "unavailable"
 
-        ok_toaster = _FakeToaster(notifier=_NotFoundNotifier())
-        toasts.toaster = ok_toaster
-        await toasts.show("Alert", "Body")
-        assert len(ok_toaster.shown) == 1
+        # Desktop host connected without "toast" capability
+        endpoint = SimpleNamespace(deliver=lambda _env, _body=b"": None)
+        channel.handle_frame(endpoint, {"t": "desktop_hello", "capabilities": ["activate"]}, is_desktop_host=True)
+        with pytest.raises(ContractError) as exc3:
+            await no_hello.show("Alert", "Body")
+        assert exc3.value.code == "unavailable"
 
     asyncio.run(scenario())
 
 
-def test_toasts_detects_sync_async_and_late_on_failed(caplog):
+def test_toasts_show_bridges_silent_flag_and_click_callback_via_desktop_channel():
     async def scenario():
-        # Synchronous failure during show_toast (caught even when failed_wait_s=0)
-        sync_toaster = _FakeToaster(
-            on_show=lambda toast: toast.on_failed(SimpleNamespace(error_code=SimpleNamespace(value=-2147024891)))
-        )
-        toasts = Toasts(failed_wait_s=0)
-        toasts.toaster = sync_toaster
-        toasts.kind = _FakeToast
-        with pytest.raises(ContractError, match="0x80070005"):
-            await toasts.show("Alert", "Body")
+        sent: list[dict] = []
+        clicked: list[str] = []
+        activated_events: list[dict] = []
+        channel = DesktopChannel()
+        endpoint = SimpleNamespace(deliver=lambda env, _body=b"": sent.append(env))
+        channel.handle_frame(endpoint, {"t": "desktop_hello", "capabilities": ["toast"]}, is_desktop_host=True)
+        toasts = Toasts(channel, on_activate=activated_events.append)
+        channel.on_toast_clicked = toasts.handle_click
 
-        # Asynchronous failure within failed_wait_s
-        def fire_async(toast):
-            threading.Timer(0.02, lambda: toast.on_failed(SimpleNamespace(error_code=-2147467259))).start()
+        nav = {"workspaceId": "ws1", "panel": "chart.main", "state": {"id": "c1"}}
 
-        async_toaster = _FakeToaster(on_show=fire_async)
-        toasts_wait = Toasts(failed_wait_s=0.5)
-        toasts_wait.toaster = async_toaster
-        toasts_wait.kind = _FakeToast
-        with pytest.raises(ContractError, match="0x80004005"):
-            await toasts_wait.show("Alert", "Body")
+        async def show_and_ack(title: str, message: str, **kwargs) -> str:
+            task = asyncio.create_task(toasts.show(title, message, **kwargs))
+            await asyncio.sleep(0)
+            toast_id = sent[-1]["id"]
+            channel.handle_frame(
+                endpoint,
+                {"t": "desktop_toast_result", "id": toast_id, "ok": True, "error": None},
+                is_desktop_host=True,
+            )
+            return await task
 
-        # Late failure after show() already returned logs warning
-        late_toaster = _FakeToaster()
-        toasts_late = Toasts(failed_wait_s=0)
-        toasts_late.toaster = late_toaster
-        toasts_late.kind = _FakeToast
-        await toasts_late.show("Alert", "Body")
-        with caplog.at_level(logging.WARNING, logger="talyx.notifications.toast"):
-            late_toaster.shown[0].on_failed(SimpleNamespace(error_code=0x80070490))
-        assert "0x80070490" in caplog.text
+        id1 = await show_and_ack("Noisy", "Normal toast", activate=lambda: clicked.append("hit"))
+        id2 = await show_and_ack("Quiet", "Silent toast", navigation=nav, silent=True)
+
+        assert sent[0]["title"] == "Noisy" and sent[0]["message"] == "Normal toast" and sent[0]["silent"] is False
+        assert sent[1]["title"] == "Quiet" and sent[1]["message"] == "Silent toast" and sent[1]["silent"] is True
+        assert "navigation" not in sent[1]
+
+        channel.handle_frame(endpoint, {"t": "desktop_toast_clicked", "id": id1}, is_desktop_host=True)
+        channel.handle_frame(endpoint, {"t": "desktop_toast_clicked", "id": id2}, is_desktop_host=True)
+        assert clicked == ["hit"]
+        assert activated_events == [{"id": id2, "navigation": nav}]
 
     asyncio.run(scenario())
 
@@ -264,18 +168,19 @@ def _minimal_host(tmp_path, *, toasts, workspaces=("ws1", "ws2")):
     return host
 
 
-def test_host_toast_forwards_silent_flag_to_toasts_show(tmp_path):
+def test_host_toast_forwards_silent_and_navigation_to_toasts_show(tmp_path):
     async def scenario():
-        calls: list[tuple[str, str, bool]] = []
+        calls: list[tuple[str, str, dict | None, bool]] = []
 
         class _FakeToasts:
-            async def show(self, title: str, message: str, *, activate=None, silent: bool = False):
-                calls.append((title, message, silent))
+            async def show(self, title: str, message: str, *, activate=None, navigation=None, silent: bool = False):
+                calls.append((title, message, navigation, silent))
 
         host = _minimal_host(tmp_path, toasts=_FakeToasts())
-        await host.toast({}, {"title": "A", "message": "B", "silent": True})
+        nav = {"workspaceId": "ws1", "panel": "chart.main", "state": {"objectId": "c1"}}
+        await host.toast({}, {"title": "A", "message": "B", "navigation": nav, "silent": True})
         await host.toast({}, {"title": "C", "message": "D"})
-        assert calls == [("A", "B", True), ("C", "D", False)]
+        assert calls == [("A", "B", nav, True), ("C", "D", None, False)]
 
     asyncio.run(scenario())
 
@@ -288,10 +193,10 @@ def test_host_in_app_banner_two_layer_filtering_and_toast_fallback(tmp_path):
             def __init__(self):
                 self.calls = []
 
-            async def show(self, title: str, message: str, *, activate=None, silent: bool = False):
-                self.calls.append((title, message, silent))
+            async def show(self, title: str, message: str, *, activate=None, navigation=None, silent: bool = False):
+                self.calls.append((title, message, navigation, silent))
                 if toast_error:
-                    raise ContractError("unavailable", "Windows notifications are turned off for TALYX")
+                    raise ContractError("unavailable", "Desktop notifications are unavailable")
 
         fake_toasts = _ConfigurableToasts()
         host = _minimal_host(tmp_path, toasts=fake_toasts)
@@ -341,7 +246,7 @@ def test_host_in_app_banner_two_layer_filtering_and_toast_fallback(tmp_path):
         )
         assert q.empty()
 
-        # When Windows toast fails AND banner was delivered -> succeeds without raising!
+        # When desktop toast fails AND banner was delivered -> succeeds without raising!
         toast_error = True
         await host.toast(
             {"origin": "module", "module": "chart", "workspaceId": "ws1"},
@@ -349,7 +254,7 @@ def test_host_in_app_banner_two_layer_filtering_and_toast_fallback(tmp_path):
         )
         assert q.get_nowait()["title"] == "Still delivered"
 
-        # When Windows toast fails AND banner was NOT delivered (muted module or no listeners) -> re-raises!
+        # When desktop toast fails AND banner was NOT delivered (muted module or no listeners) -> re-raises!
         with pytest.raises(ContractError) as exc:
             await host.toast(
                 {"origin": "module", "module": "quant", "workspaceId": "ws1"},
@@ -368,50 +273,16 @@ def test_host_in_app_banner_two_layer_filtering_and_toast_fallback(tmp_path):
     asyncio.run(scenario())
 
 
-def test_installer_uninstall_cleans_up_aumid(monkeypatch, tmp_path):
-    import installer.launch as launcher
+def test_aumid_registration_uses_desktop_assets_icon_and_cleans_up(monkeypatch):
+    fake_reg = _FakeWinReg()
+    monkeypatch.setattr(aumid_mod, "winreg", fake_reg)
+    monkeypatch.setattr(sys, "platform", "win32")
 
-    calls: list[tuple] = []
-
-    class _FakeLoginStartup:
-        def __init__(self, data):
-            self.data = data
-
-        def configure(self, enabled):
-            calls.append(("login_startup", self.data, enabled))
-
-    monkeypatch.setattr("host.desktop.settings.LoginStartup", _FakeLoginStartup)
-    monkeypatch.setattr("host.notifications.aumid.unregister_aumid", lambda: calls.append(("unregister_aumid",)) or True)
-    monkeypatch.setattr(sys, "argv", ["launch.py", "--uninstall"])
-    monkeypatch.setattr(launcher, "ROOT", tmp_path)
-    monkeypatch.setattr("os.chdir", lambda _path: None)
-
-    launcher.main(tmp_path / "data")
-    assert calls == [("login_startup", tmp_path / "data", False), ("unregister_aumid",)]
-
-
-def test_is_setting_disabled_handles_casing_and_booleans_and_late_activate_after_loop_close(tmp_path):
-    from host.notifications.toast import _is_setting_disabled
-
-    assert _is_setting_disabled(SimpleNamespace(name="ENABLED")) is False
-    assert _is_setting_disabled(SimpleNamespace(name="Enabled")) is False
-    assert _is_setting_disabled(SimpleNamespace(name="DISABLED_FOR_USER")) is True
-    assert _is_setting_disabled(0) is False
-    assert _is_setting_disabled(2) is True
-    assert _is_setting_disabled(True) is False
-
-    captured = {}
-
-    class _CapturingToasts:
-        async def show(self, title: str, message: str, *, activate=None, silent: bool = False):
-            captured["activate"] = activate
-
-    async def scenario():
-        host = _minimal_host(tmp_path, toasts=_CapturingToasts())
-        nav = {"workspaceId": "ws1", "panel": "chart.main", "state": {"objectId": "chart:c1"}}
-        await host.toast({"origin": "module", "module": "chart", "workspaceId": "ws1"}, {"title": "A", "message": "B", "navigation": nav})
-
-    asyncio.run(scenario())
-    # Event loop is now closed; clicking the stale Windows toast must not raise RuntimeError.
-    assert callable(captured["activate"])
-    captured["activate"]()
+    assert aumid_mod.DEFAULT_ICON_PATH.parts[-3:] == ("desktop", "assets", "talyx.ico")
+    assert aumid_mod.DEFAULT_ICON_PATH.is_file()
+    assert aumid_mod.ensure_aumid_registered() is True
+    subkey = aumid_mod.aumid_registry_subkey(APP_USER_MODEL_ID)
+    assert fake_reg.keys[subkey]["IconUri"] == str(aumid_mod.DEFAULT_ICON_PATH.resolve())
+    assert aumid_mod.unregister_aumid() is True
+    assert subkey not in fake_reg.keys
+    assert aumid_mod.unregister_aumid() is False

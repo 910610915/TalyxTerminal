@@ -25,7 +25,7 @@ from pathlib import Path
 
 from talyx_sdk.i18n import t
 
-from ..derived import derived_of, parse_derived_suffix
+from ..derived import derived_of, parse_derived_suffix, suffix_label
 from ..marketdata import market_timeframe
 from . import history
 from .process import PineProcess, WorkerGone
@@ -82,8 +82,10 @@ def series_unavailable(symbol: str, timeframe: str, reason: str) -> str:
         if derived[0]:
             return t("No {kind} for {symbol}: {reason}", kind=metric, symbol=derived[0], reason=reason)
         return t("No {kind}: {reason}", kind=metric, reason=reason)
-    kind = {"_MARK": t("mark price"), "_INDEX": t("index price"), "_OI": t("open interest"),
-            "_FR": t("funding rate")}[derived[1]]
+    kind = suffix_label(derived[1])
+    display_sym = derived[0].split(":", 1)[-1] if ":" in derived[0] else derived[0]
+    if reason and kind.lower() in reason.lower() and display_sym.lower() in reason.lower():
+        return reason
     return t("No {kind} for {symbol}: {reason}", kind=kind, symbol=derived[0], reason=reason)
 
 

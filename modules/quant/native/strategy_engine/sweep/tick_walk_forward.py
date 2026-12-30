@@ -232,6 +232,7 @@ def _stitch_tick_wf_results(
     *,
     config: EngineConfig,
     subdaily_bucket_ns: int,
+    specs: Any = None,
 ) -> RunResult:
     """Combine ALL OOS tick walk-forward window results into ONE continuous RunResult."""
     from ..runtime import compute_subdaily_stats
@@ -273,6 +274,7 @@ def _stitch_tick_wf_results(
         subdaily_times_ns=sub_times_ns,
         subdaily_bucket_ns=eff_bucket_ns,
         initial_capital=init_cap,
+        specs=specs,
     )
     im = acc["intraday"]
     stats.update(
@@ -719,7 +721,7 @@ def run_tick_walk_forward(
             "cancel_token": eff_cancel,
         },
     )
-    stitched_res = _stitch_tick_wf_results(oos_results, config=config, subdaily_bucket_ns=subdaily_bucket_ns)
+    stitched_res = _stitch_tick_wf_results(oos_results, config=config, subdaily_bucket_ns=subdaily_bucket_ns, specs=specs)
     return _format_tick_wf_result(
         is_trade=is_trade, window_type=window_type, unit=unit,
         train_length=train_length, test_length=test_length,

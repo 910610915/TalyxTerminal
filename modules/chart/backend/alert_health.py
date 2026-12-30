@@ -18,14 +18,8 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .derived_native import is_derived_indicator, parse_derived_ref
-from .orderflow import is_native_builtin
+from .orderflow import NATIVE_OUTPUTS, is_native_builtin
 from .pine.indicators import ALERT_CONDITION, Catalog, Pins
-
-_NATIVE_OUTPUTS: dict[str, set[str]] = {
-    "footprint": {"buy_imbalance_runs", "sell_imbalance_runs", "poc", "delta"},
-    "cvd": {"cvd"},
-    "delta": {"delta"},
-}
 
 
 def inspect_script_outputs(path: Path) -> tuple[set[str], bool]:
@@ -105,6 +99,13 @@ async def validate_latest_indicators(catalog: Catalog, conditions: list[dict]) -
             continue
 
         if is_native_builtin(ref):
+            from .derivatives import derivative_reads_view
+
+            if derivative_reads_view(ref, operand.get("params")):
+                raise ContractError(
+                    "unsupported",
+                    t("{id} reads the chart's visible range, so it runs on charts only", id=ref["id"]),
+                )
             entry = await catalog.describe(ref)
             if operand["kind"] == "alertcondition":
                 cond = operand["condition"]
@@ -115,7 +116,7 @@ async def validate_latest_indicators(catalog: Catalog, conditions: list[dict]) -
                           name=ref["id"], condition=cond),
                     )
             else:
-                expected = _NATIVE_OUTPUTS.get(ref["id"])
+                expected = NATIVE_OUTPUTS.get(ref["id"])
                 if expected is not None and operand["output"] not in expected:
                     raise ContractError(
                         "invalid_input",

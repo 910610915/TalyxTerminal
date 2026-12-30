@@ -408,7 +408,8 @@ def test_open_interest_history_asks_one_request_window_at_a_time_in_base_units(t
                 values = set(answer.columns["value"].tolist())
                 cursor = answer.next
             assert rows == list(range(start, end, step_ms * 10**6))  # 288 points, three requests of 100
-            assert len(asked) == 3 and values == {500.0}
+            # Gate contract_stats open_interest is 2-sided (5,000,000 * 0.0001 / 2 = 250.0 1-sided BTC).
+            assert len(asked) == 3 and values == {250.0}
         finally:
             await market.close()
     run(scenario())

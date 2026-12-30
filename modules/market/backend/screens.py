@@ -290,6 +290,10 @@ def screen_summary(screen: dict[str, Any]) -> dict[str, Any]:
         "scope": screen["scope"],
         "timeframe": screen["timeframe"],
         "formula": screen.get("formula"),
+        "sortBy": screen.get("sortBy"),
+        "sortDir": screen.get("sortDir"),
+        "groupBy": screen.get("groupBy"),
+        "columns": screen.get("columns"),
         "scriptPath": screen.get("scriptPath"),
         "scriptMeta": screen.get("scriptMeta"),
         "draftNote": screen.get("draftNote"),
@@ -444,6 +448,10 @@ class Screens:
                     "conditions": item.get("conditions"),
                     "formula": item.get("formula"),
                     "script": item.get("script"),
+                    "sortBy": item.get("sortBy"),
+                    "sortDir": item.get("sortDir"),
+                    "groupBy": item.get("groupBy"),
+                    "columns": item.get("columns"),
                     "draftNote": item.get("draftNote"),
                     "legacyConditions": item.get("legacyConditions"),
                     "updatedAt": item.get("updatedAt") or now_ms(),
@@ -583,6 +591,10 @@ class Screens:
                 "timeframe": operation.get("timeframe", "1d"),
                 "conditions": operation.get("conditions"),
                 "formula": operation.get("formula"),
+                "sortBy": operation.get("sortBy"),
+                "sortDir": operation.get("sortDir"),
+                "groupBy": operation.get("groupBy"),
+                "columns": operation.get("columns"),
                 "draftNote": operation.get("draftNote"),
                 "legacyConditions": operation.get("legacyConditions"),
             }
@@ -596,6 +608,10 @@ class Screens:
                 "scope": scope,
                 "timeframe": operation.get("timeframe", "1d"),
                 "script": operation["script"],
+                "sortBy": operation.get("sortBy"),
+                "sortDir": operation.get("sortDir"),
+                "groupBy": operation.get("groupBy"),
+                "columns": operation.get("columns"),
             }
             saved = self.save(workspace, operation.get("screenId"), operation.get("revision"), spec, call=call)
             return {"screen": saved}

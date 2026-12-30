@@ -1,13 +1,13 @@
 /* A newer TALYX: a quiet mark in the top bar while one is published, its notes and getting it; the version and
-   "Check now" in Settings, General. The Host asks GitHub and downloads (host/updates.py). In the desktop app, when the
-   release has an installer with a published checksum, Update downloads it with progress (the update package when it fits
-   this installation, else the full installer: its size is shown), checks it, then quits, installs (the installer's own
-   progress) and opens TALYX again (host/desktop/install.py); otherwise the release page has the installer. After a new
-   version is installed, its notes are shown once. */
+   "Check now" in Settings, General. The Host asks GitHub and downloads (host/updates.py). Depending on the release's
+   `installMode`: `"in_app"` downloads, verifies SHA-256, then quits, installs, and reopens TALYX via the Electron
+   desktop helper; `"command"` displays a verified terminal command with Copy & Release page actions; `"manual"` opens
+   the release download page. After a new version is installed, its notes are shown once. */
 import { useCallback, useEffect, useRef, useState } from "react";
 import MarkdownIt from "markdown-it";
 import { TxButton, TxDialog, TxIcon, TxProgress, TxRow, TxSettingsGroup, TxTooltip, type Platform } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
+import { copyTextToClipboard } from "./clipboard";
 import { t } from "./i18n";
 import { useDesktop } from "./shellChrome";
 
@@ -40,11 +40,21 @@ const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1024 ** 2));
 function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open: boolean; onOpenChange: (open: boolean) => void }) {
   const desktop = useDesktop();
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   const latest = state.latest!;
   const download = state.download?.version === latest.version ? state.download : null;
+  const effectiveMode = latest.installMode ?? (latest.installer ? "in_app" : "manual");
   // In the desktop app with a checked installer: one press downloads, checks and installs (going on while this dialog is open).
-  const inApp = Boolean(desktop && latest.installer);
+  const inApp = Boolean(desktop && effectiveMode === "in_app" && latest.installer);
+  const commandMode = !inApp && effectiveMode === "command" && Boolean(latest.installCommand);
   const asked = useRef(false);
+  useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+  useEffect(() => {
+    if (!open) setCopied(false);
+  }, [open]);
   const install = useCallback(async () => {
     try { await desktop!.installUpdate(); onOpenChange(false); }
     catch (failure) { setError(reason(failure)); }
@@ -53,8 +63,32 @@ function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open
     if (open && asked.current && download?.state === "ready") { asked.current = false; void install(); }
   }, [open, download?.state, install]);
   const page = async () => {
-    try { await platformRuntime().platform["updates.open"]({}); onOpenChange(false); }
-    catch (failure) { setError(reason(failure)); }
+    setError(null);
+    try {
+      if (desktop?.openExternal && latest.url) {
+        await desktop.openExternal(latest.url);
+      } else {
+        await platformRuntime().platform["updates.open"]({});
+      }
+      onOpenChange(false);
+    } catch (failure) {
+      setError(reason(failure));
+    }
+  };
+  const copyCommand = async () => {
+    if (!latest.installCommand) return;
+    setError(null);
+    const ok = await copyTextToClipboard(latest.installCommand);
+    if (!ok) {
+      setError(t("Could not copy the update command. Select and copy it manually."));
+      return;
+    }
+    setCopied(true);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimer.current = null;
+    }, 2000);
   };
   const update = async () => {
     setError(null);
@@ -64,19 +98,29 @@ function ReleaseDialog({ state, open, onOpenChange }: { state: UpdateState; open
     catch (failure) { asked.current = false; setError(reason(failure)); }
   };
   const busy = download?.state === "downloading";
+  const leadText = inApp
+    ? t("You have {current}. Updating keeps your workspaces, data and settings; TALYX closes to install and opens again.", { current: state.current })
+    : commandMode
+      ? t("You have {current}. Run this command in Terminal to download, verify, and install TALYX {version} while keeping your workspaces, data and settings.", { current: state.current, version: latest.version })
+      : t("You have {current}. Run the new installer: it upgrades TALYX in place and keeps your workspaces, data and settings.", { current: state.current });
   return <TxDialog open={open} onOpenChange={onOpenChange} title={t("TALYX {version} is out", { version: latest.version }).replace("TALYX", "TALYX-Fork")}
     footer={<>
       <TxButton size="sm" variant="quiet" onClick={() => onOpenChange(false)}>{t("Later")}</TxButton>
       {inApp && download?.state === "failed" && <TxButton size="sm" onClick={() => void page()}>{t("Release page")}</TxButton>}
+      {commandMode && <TxButton size="sm" onClick={() => void page()}>{t("Open release page")}</TxButton>}
       {inApp
         ? <TxButton size="sm" variant="primary" disabled={busy} aria-busy={busy || undefined} onClick={() => void update()}>
           {download?.state === "ready" ? t("Restart and install") : download?.state === "failed" ? t("Try again")
-            : t("Update (about {size} MB)", { size: megabytes(latest.size!) })}</TxButton>
-        : <TxButton size="sm" variant="primary" onClick={() => void page()}>{t("Download")}</TxButton>}
+            : latest.size ? t("Update (about {size} MB)", { size: megabytes(latest.size) }) : t("Update")}</TxButton>
+        : commandMode
+          ? <TxButton size="sm" variant="primary" onClick={() => void copyCommand()}>
+            {copied ? t("Copied") : t("Copy command")}</TxButton>
+          : <TxButton size="sm" variant="primary" onClick={() => void page()}>{t("Open download page")}</TxButton>}
     </>}>
-    <p className="talyx-update-lead">{inApp
-      ? t("You have {current}. Updating keeps your workspaces, data and settings; TALYX closes to install and opens again.", { current: state.current })
-      : t("You have {current}. Run the new installer: it upgrades TALYX in place and keeps your workspaces, data and settings.", { current: state.current })}</p>
+    <p className="talyx-update-lead">{leadText.replace("TALYX", "TALYX-Fork")}</p>
+    {commandMode && latest.installCommand && <div className="talyx-update-command">
+      <pre className="talyx-update-command-code" aria-label={t("Update command")}><code>{latest.installCommand}</code></pre>
+    </div>}
     {latest.notes && <Notes text={latest.notes} />}
     {inApp && busy && <TxProgress className="talyx-update-progress" value={percent(download!)} label={t("Downloading {version}", { version: latest.version })} />}
     {download?.state === "failed" && download.problem && <p className="tx-error" role="alert">{download.problem}</p>}

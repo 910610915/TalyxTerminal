@@ -23,7 +23,7 @@ class DataKindRef(Model):
     )
     kind: str
     """
-    bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
+    bars (any timeframe; Market picks the daily or intraday source by timeframe), a crypto capability (funding_rate, open_interest, liquidations, long_short_account_ratio, top_trader_account_ratio, top_trader_position_ratio, taker_volume, option_metrics), derived_value (with provider and key), a research kind, or professional.
     """
     timeframe: Annotated[str | None, Field(pattern="^[1-9][0-9]*(s|m|h|d|w|M|mo|y)$")] = None
     """
@@ -610,6 +610,10 @@ class Row(Model):
     metrics: list[DerivedMetric] | None = None
     """
     derived_value only: metrics offered by this provider under this coverage row.
+    """
+    granularity: Literal["tick", "periodic"] | None = None
+    """
+    Dual-granularity capabilities (e.g. liquidations): 'tick' for raw event streams/history, 'periodic' for bucketed history.
     """
 
 

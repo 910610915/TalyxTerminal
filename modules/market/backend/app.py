@@ -983,6 +983,20 @@ class Market:
             "message": plan.get("message") or t("Started {source}", source=entry.descriptor["name"]),
         }
 
+    async def install_mt5_bridge(self, *, terminal_path: str | None = None) -> dict[str, Any]:
+        """Install or update precompiled ``TALYXBridge.ex5`` into the target MetaTrader 5 terminal."""
+        entry = self.registry.entries.get("mt5")
+        if entry is None:
+            raise MarketError("unsupported", t("MetaTrader 5 source is not available"), source_id="mt5")
+        installer = getattr(entry.source, "install_bridge", None)
+        if installer is None:
+            raise MarketError(
+                "unsupported",
+                t("MetaTrader 5 does not support installing the connection plugin"),
+                source_id="mt5",
+            )
+        return await installer(terminal_path=terminal_path)
+
     def source_ref(self, source_id: str | None) -> dict | None:
         if source_id is None:
             return None
@@ -998,7 +1012,9 @@ class Market:
 def _official_source_classes() -> tuple[type, ...]:
     from .sources.alpaca import AlpacaSource
     from .sources.baostock import BaostockSource
+    from .sources.coinalyze import CoinalyzeSource
     from .sources.coingecko import CoinGecko
+    from .sources.coinglass import CoinGlassSource
     from .sources.crypto import CryptoSource
     from .sources.databento import DatabentoSource
     from .sources.eastmoney import EastmoneySource
@@ -1022,6 +1038,7 @@ def _official_source_classes() -> tuple[type, ...]:
     return (
         YahooSource, CryptoSource, DukascopySource, Mt5Source,
         SinaSource, TencentSource, EastmoneySource, TardisSource,
+        CoinalyzeSource, CoinGlassSource,
         NasdaqListings, Sp500History, SecFilings, CoinGecko,
         BaostockSource, TushareSource, TwseSource, FugleSource, HkexListings,
         AlpacaSource, SharadarSource, DatabentoSource, IbSource,

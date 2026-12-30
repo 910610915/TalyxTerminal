@@ -246,18 +246,40 @@ class CryptoSource(Source):
     id = "ccxt"
     descriptor = {
         "name": "Crypto exchanges", "sourceIds": sorted(VENUES),
-        "kinds": ["bars", "quotes", "trades", "order_book", "funding_rate", "open_interest"],
+        "kinds": [
+            "bars", "quotes", "trades", "order_book", "funding_rate", "open_interest",
+            "liquidations", "long_short_account_ratio", "top_trader_account_ratio",
+            "top_trader_position_ratio", "taker_volume",
+        ],
         "assetClasses": ["crypto", "tokenized_equity", "equity", "index", "fx", "commodity", "precious_metal"],
         "credentials": "none", "paid": False, "supports": ["catalog", "history", "live"],
     }
 
     # Live endpoints (tests point these at local fake services).
-    urls = {"okx:business": crypto_live.OKX_BUSINESS, "okx:public": crypto_live.OKX_PUBLIC,
-            "binance:spot": crypto_live.BINANCE_SPOT, "binance:usdm": crypto_live.BINANCE_USDM,
-            "binance:coinm": crypto_live.BINANCE_COINM}
+    urls = {
+        "okx:business": crypto_live.OKX_BUSINESS,
+        "okx:public": crypto_live.OKX_PUBLIC,
+        "binance:spot": crypto_live.BINANCE_SPOT,
+        "binance:usdm": crypto_live.BINANCE_USDM,
+        "binance:coinm": crypto_live.BINANCE_COINM,
+        "binance:usdm:liquidations": crypto_derivatives.BINANCE_USDM_LIQ_WS,
+        "binance:coinm:liquidations": crypto_derivatives.BINANCE_COINM_LIQ_WS,
+        "gate:usdt:liquidations": crypto_derivatives.GATE_USDT_WS_URL,
+        "gate:btc:liquidations": crypto_derivatives.GATE_BTC_WS_URL,
+        "bybit:linear:liquidations": crypto_derivatives.BYBIT_LINEAR_WS_URL,
+        "bybit:inverse:liquidations": crypto_derivatives.BYBIT_INVERSE_WS_URL,
+        "bitget:liquidations": crypto_derivatives.BITGET_PUBLIC_WS_URL,
+    }
     binance_rotate = crypto_live.BINANCE_ROTATE
     heartbeat: float | None = None
-    poll_seconds = {"funding_rate": 10.0, "open_interest": 30.0}
+    poll_seconds = {
+        "funding_rate": 10.0,
+        "open_interest": 30.0,
+        "long_short_account_ratio": 300.0,
+        "top_trader_account_ratio": 300.0,
+        "top_trader_position_ratio": 300.0,
+        "taker_volume": 300.0,
+    }
 
     def __init__(self, market):
         super().__init__(market)
@@ -265,6 +287,8 @@ class CryptoSource(Source):
         self._pro: dict[tuple[str, str], Any] = {}
         self._loading: dict[tuple[str, str], asyncio.Task] = {}
         self._pools: dict[str, Any] = {}
+        self._native_id_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        self._native_id_cache_at: dict[str, float] = {}
         self._trade_hub = crypto_live.TradeStreamHub(self)
         # Strict sliding-window pacer for OKX /api/v5/market/history-trades (real limit: 10 req / 2s).
         self._okx_hist_times: deque[float] = deque()
@@ -339,14 +363,45 @@ class CryptoSource(Source):
             rows.append(row({**scope, "marketTypes": ["swap"]}, "funding_rate", [(base_tf, depth, 100)], live="realtime"))
         if (source_id in OPEN_INTEREST_LIVE or source_id in OPEN_INTEREST_HISTORY) and "open_interest" not in kinds:
             history = (
-                list(OKX_OI_PERIODS)
-                if source_id == "okx"
+                list(crypto_derivatives.OPEN_INTEREST_PERIODS[source_id])
+                if source_id in crypto_derivatives.OPEN_INTEREST_PERIODS
                 else [("5m", OPEN_INTEREST_HISTORY[source_id][1], OPEN_INTEREST_HISTORY[source_id][0])]
                 if source_id in OPEN_INTEREST_HISTORY
                 else []
             )
             rows.append(row({**scope, "marketTypes": ["swap", "future"]}, "open_interest", history,
                             live="realtime" if source_id in OPEN_INTEREST_LIVE else "none"))
+        deriv_scope = {**scope, "marketTypes": ["swap", "future"]}
+        if source_id == "binance":
+            for item in rows:
+                if item.get("kind") in binance_files.RATIOS and item.get("live", "none") == "none":
+                    item["live"] = "delayed"
+            if "liquidations" not in kinds:
+                rows.append(row(deriv_scope, "liquidations", [], live="realtime", granularity="tick"))
+        elif source_id == "bybit":
+            if "long_short_account_ratio" not in kinds:
+                rows.append(row(deriv_scope, "long_short_account_ratio",
+                                list(crypto_derivatives.BYBIT_RATIO_PERIODS), live="delayed"))
+            if "liquidations" not in kinds:
+                rows.append(row(deriv_scope, "liquidations", [], live="realtime", granularity="tick"))
+        elif source_id == "gate":
+            for r_kind in binance_files.RATIOS:
+                if r_kind not in kinds:
+                    rows.append(row(deriv_scope, r_kind,
+                                    list(crypto_derivatives.GATE_STATS_PERIODS), live="delayed"))
+            if "liquidations" not in kinds:
+                rows.append(row(deriv_scope, "liquidations", [("1m", "P7D", 100)],
+                                live="realtime", granularity="tick"))
+                rows.append(row(deriv_scope, "liquidations", list(crypto_derivatives.GATE_STATS_PERIODS),
+                                live="none", granularity="periodic"))
+        elif source_id == "bitget":
+            for r_kind in binance_files.RATIOS:
+                if r_kind not in kinds:
+                    rows.append(row(deriv_scope, r_kind,
+                                    list(crypto_derivatives.BITGET_RATIO_PERIODS), live="delayed"))
+            if "liquidations" not in kinds:
+                rows.append(row(deriv_scope, "liquidations", [("1m", "P3D", 100)],
+                                live="realtime", granularity="tick"))
         return rows
 
     async def describe(self, source_id: str) -> dict:
@@ -471,7 +526,23 @@ class CryptoSource(Source):
         if kind == "open_interest" and source_id in OPEN_INTEREST_HISTORY:
             return await self._open_interest(source_id, target, timeframe, start, end)
         if source_id == "binance" and kind in binance_files.RATIOS:
-            return await crypto_derivatives.fetch_binance_ratio_history(self, target, kind, start, end)
+            return await crypto_derivatives.fetch_binance_ratio_history(self, target, kind, start, end, timeframe=timeframe)
+        if source_id == "okx" and kind in binance_files.RATIOS:
+            return await crypto_derivatives.fetch_okx_ratio_history(self, target, kind, timeframe, start, end)
+        if source_id == "okx" and kind == "liquidations" and timeframe is None:
+            return await crypto_derivatives.fetch_okx_liquidations_history(self, target, start, end)
+        if source_id == "bybit" and kind == "long_short_account_ratio":
+            return await crypto_derivatives.fetch_bybit_ratio_history(self, target, kind, timeframe, start, end)
+        if source_id == "gate" and kind in binance_files.RATIOS:
+            return await crypto_derivatives.fetch_gate_contract_stats(self, target, kind, timeframe, start, end)
+        if source_id == "gate" and kind == "liquidations":
+            if timeframe is None:
+                return await crypto_derivatives.fetch_gate_liquidations_history(self, target, start, end)
+            return await crypto_derivatives.fetch_gate_contract_stats(self, target, kind, timeframe, start, end)
+        if source_id == "bitget" and kind in binance_files.RATIOS:
+            return await crypto_derivatives.fetch_bitget_ratio_history(self, target, kind, timeframe, start, end)
+        if source_id == "bitget" and kind == "liquidations" and timeframe is None:
+            return await crypto_derivatives.fetch_bitget_liquidations_history(self, target, start, end)
         if kind == "trades" and source_id in TRADES_VENUES:
             return await self._trades_history(source_id, target, start, end)
         if kind != "bars":
@@ -1620,14 +1691,49 @@ class CryptoSource(Source):
     def _pool(self, name: str):
         pool = self._pools.get(name)
         if pool is None:
-            url = self.urls[name]
-            if name.startswith("okx"):
+            if name == "okx:liquidations":
+                pool = crypto_derivatives.okx_liquidation_pool(
+                    self.egress, self.urls.get("okx:public", crypto_derivatives.OKX_LIQUIDATIONS_WS_URL)
+                )
+            elif name in ("binance:usdm:liquidations", "binance:coinm:liquidations"):
+                default_url = (
+                    crypto_derivatives.BINANCE_COINM_LIQ_WS
+                    if name == "binance:coinm:liquidations"
+                    else crypto_derivatives.BINANCE_USDM_LIQ_WS
+                )
+                pool = crypto_derivatives.binance_liquidation_pool(
+                    self.egress,
+                    self.urls.get(name, default_url),
+                    rotate_after=self.binance_rotate,
+                    **({"heartbeat": self.heartbeat} if self.heartbeat else {}),
+                )
+            elif name in ("gate:usdt:liquidations", "gate:btc:liquidations"):
+                default_url = (
+                    crypto_derivatives.GATE_BTC_WS_URL
+                    if name == "gate:btc:liquidations"
+                    else crypto_derivatives.GATE_USDT_WS_URL
+                )
+                pool = crypto_derivatives.gate_liquidation_pool(self.egress, self.urls.get(name, default_url))
+            elif name in ("bybit:linear:liquidations", "bybit:inverse:liquidations"):
+                default_url = (
+                    crypto_derivatives.BYBIT_INVERSE_WS_URL
+                    if name == "bybit:inverse:liquidations"
+                    else crypto_derivatives.BYBIT_LINEAR_WS_URL
+                )
+                pool = crypto_derivatives.bybit_liquidation_pool(self.egress, self.urls.get(name, default_url))
+            elif name == "bitget:liquidations":
+                pool = crypto_derivatives.bitget_liquidation_pool(
+                    self.egress, self.urls.get(name, crypto_derivatives.BITGET_PUBLIC_WS_URL)
+                )
+            elif name.startswith("okx"):
+                url = self.urls[name]
                 pool = crypto_live.okx_pool(self.egress, url, {})
             else:
+                url = self.urls[name]
                 pool = crypto_live.binance_pool(self.egress, url, self.binance_rotate,
                                                 inverse=(name == "binance:coinm"),
                                                 **({"heartbeat": self.heartbeat} if self.heartbeat else {}))
-            if self.heartbeat and name.startswith("okx"):
+            if self.heartbeat and not name.startswith("binance:"):
                 pool.heartbeat = self.heartbeat
             self._pools[name] = pool
         return pool
@@ -1636,9 +1742,338 @@ class CryptoSource(Source):
              depth: int | None = None):
         if kind in ("ticker", "order_book", "trades"):
             return self._observe(source_id, target, kind, depth or 0)
+        if kind == "liquidations":
+            return self._live_liquidations(source_id, target)
         if kind in ("funding_rate", "open_interest"):
             return self._poll(source_id, target, kind)
+        if kind in binance_files.RATIOS:
+            return self._poll_ratio(source_id, target, kind, timeframe or "5m")
         return self._live(source_id, target, kind, timeframe, price_basis)
+
+    async def _poll_ratio(self, source_id: str, target: Target, kind: str, timeframe: str):
+        interval = self.poll_seconds.get(kind, 300.0)
+        announced = False
+        while True:
+            end_ns = now_ns()
+            step = timeframe_nanoseconds(timeframe) or OPEN_INTEREST_STEP
+            start_ns = max(0, end_ns - 3 * step)
+            hist = await self._rest_history(source_id, target, kind, timeframe, "last", start_ns, end_ns)
+            if not announced:
+                announced = True
+                yield {"type": "subscribed", "mode": "live"}
+            if bars.length(hist.columns):
+                last_t = int(hist.columns["time"][-1])
+                last_r = float(hist.columns["ratio"][-1])
+                yield {
+                    "type": "observation",
+                    "row": {"time": str(last_t), "ratio": crypto_live.text(last_r)},
+                }
+            await asyncio.sleep(interval)
+
+    @staticmethod
+    def _format_liquidation_event(
+        parsed: dict[str, Any],
+        *,
+        native_id: str | None = None,
+        instrument_id: str | None = None,
+    ) -> dict[str, Any]:
+        ev: dict[str, Any] = {
+            "type": "liquidation",
+            "time": str(parsed["time"]),
+            "price": crypto_live.text(parsed["price"]),
+            "size": crypto_live.text(parsed["size"]),
+            "notionalUsd": crypto_live.text(parsed["notionalUsd"]),
+            "side": parsed["side"],
+            "eventId": parsed["eventId"] or None,
+        }
+        if native_id is not None:
+            ev["nativeId"] = native_id
+            ev["instrumentId"] = instrument_id
+        return ev
+
+    async def _live_liquidations(self, source_id: str, target: Target):
+        inst = target.instrument
+        native_id = inst.get("nativeId")
+        if not native_id:
+            markets = await self.markets(source_id, target.environment)
+            native_id = markets[inst["symbol"]]["id"]
+        native_str = str(native_id)
+
+        if source_id == "okx":
+            mt = str(inst.get("marketType") or "swap").strip().lower()
+            inst_type = "SWAP" if mt in ("swap", "perpetual") else "FUTURES"
+            pool = self._pool("okx:liquidations")
+            key = f"liquidation-orders:{inst_type}"
+            async for event in crypto_live.stream.events(pool, key):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation" and event.get("instId") == native_str:
+                    parsed = crypto_derivatives.parse_okx_liquidation_detail(event["detail"], inst)
+                    if parsed is not None:
+                        yield self._format_liquidation_event(parsed)
+            return
+
+        if source_id == "binance":
+            is_inv = inst.get("contractOrientation") == "inverse"
+            pool = self._pool("binance:coinm:liquidations" if is_inv else "binance:usdm:liquidations")
+            async for event in crypto_derivatives.binance_liquidation_events(pool):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation" and str(event.get("nativeId") or "").upper() == native_str.upper():
+                    raw_payload = event.get("payload")
+                    if not isinstance(raw_payload, dict):
+                        continue
+                    parsed = crypto_derivatives.parse_binance_liquidation(raw_payload, inst, inverse=is_inv)
+                    if parsed is not None:
+                        yield self._format_liquidation_event(parsed)
+            return
+
+        if source_id == "gate":
+            is_btc = crypto_derivatives._gate_settle(inst) == "btc"
+            pool = self._pool("gate:btc:liquidations" if is_btc else "gate:usdt:liquidations")
+            contract = crypto_derivatives._gate_contract(inst)
+            async for event in crypto_live.stream.events(pool, contract):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation" and str(event.get("nativeId") or "") == contract:
+                    parsed = crypto_derivatives.parse_gate_liquidation(event["item"], inst)
+                    if parsed is not None:
+                        yield self._format_liquidation_event(parsed)
+            return
+
+        if source_id == "bybit":
+            is_inv = inst.get("contractOrientation") == "inverse"
+            pool = self._pool("bybit:inverse:liquidations" if is_inv else "bybit:linear:liquidations")
+            topic = f"allLiquidation.{native_str}"
+            async for event in crypto_live.stream.events(pool, topic):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation":
+                    parsed = crypto_derivatives.parse_bybit_liquidation(event["item"], inst)
+                    if parsed is not None:
+                        yield self._format_liquidation_event(parsed)
+            return
+
+        if source_id == "bitget":
+            category = crypto_derivatives._bitget_category(inst).lower()
+            pool = self._pool("bitget:liquidations")
+            key = f"{category}:{native_str.upper()}"
+            async for event in crypto_live.stream.events(pool, key):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation":
+                    parsed = crypto_derivatives.parse_bitget_liquidation(event["item"], inst)
+                    if parsed is not None:
+                        yield self._format_liquidation_event(parsed)
+            return
+
+        raise MarketError(
+            "unsupported",
+            t("{Source} doesn't provide {kind}", Source=VENUES[source_id]["name"], kind=t("liquidations")),
+            source_id=source_id,
+        )
+
+    def _load_venue_native_map(self, venue_id: str) -> dict[str, dict[str, Any]]:
+        import json
+
+        identity = getattr(self.market, "identity", None)
+        db_fn = getattr(identity, "db", None) if identity is not None else None
+        db: Any = db_fn() if callable(db_fn) else None
+        if db is None:
+            return {}
+        recs: list[dict[str, Any]] = []
+        for (raw,) in db.execute(
+            "SELECT record FROM instruments WHERE merged_into IS NULL AND kind = 'contract' "
+            "AND json_extract(record, '$.venueId') = ? "
+            "AND json_extract(record, '$.marketType') IN ('swap', 'future')",
+            (venue_id,),
+        ).fetchall():
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("nativeId"):
+                recs.append(rec)
+        # Prefer perpetual swaps and active contracts on any key overlap.
+        recs.sort(
+            key=lambda r: (
+                1 if str(r.get("marketType") or "").lower() == "swap" else 0,
+                1 if r.get("active") is not False else 0,
+            )
+        )
+        out: dict[str, dict[str, Any]] = {}
+        for rec in recs:
+            nid = str(rec["nativeId"])
+            mt = str(rec.get("marketType") or "swap").lower()
+            orient = str(rec.get("contractOrientation") or "linear").lower()
+            out[f"{nid}|{mt}|{orient}"] = rec
+            out[f"{nid.upper()}|{mt}|{orient}"] = rec
+            out[f"{nid}|*|{orient}"] = rec
+            out[f"{nid.upper()}|*|{orient}"] = rec
+            out[f"{nid}|{mt}|*"] = rec
+            out[f"{nid.upper()}|{mt}|*"] = rec
+            out[nid] = rec
+        return out
+
+    async def _cached_venue_contract(
+        self,
+        venue_id: str,
+        native_id: str,
+        *,
+        market_type: str | None = None,
+        orientation: str | None = None,
+    ) -> dict[str, Any] | None:
+        from ..routing import in_worker
+
+        if not native_id:
+            return None
+
+        def _pick(cache_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+            mt = str(market_type or "").strip().lower() or None
+            orient = str(orientation or "").strip().lower() or None
+            keys: list[str] = []
+            if mt and orient:
+                keys.extend([f"{native_id}|{mt}|{orient}", f"{native_id.upper()}|{mt}|{orient}"])
+            if orient:
+                keys.extend([f"{native_id}|*|{orient}", f"{native_id.upper()}|*|{orient}"])
+            elif mt:
+                keys.extend([f"{native_id}|{mt}|*", f"{native_id.upper()}|{mt}|*"])
+            for k in keys:
+                if k in cache_map:
+                    return cache_map[k]
+            cand = cache_map.get(native_id) or cache_map.get(native_id.upper())
+            if cand is None:
+                return None
+            if cand.get("marketType") not in ("swap", "future"):
+                return None
+            if orient and str(cand.get("contractOrientation") or "").lower() != orient:
+                return None
+            if mt and str(cand.get("marketType") or "").lower() != mt:
+                return None
+            return cand
+
+        cache = self._native_id_cache.get(venue_id)
+        if cache is not None:
+            hit = _pick(cache)
+            if hit is not None:
+                return hit
+        now_m = asyncio.get_running_loop().time()
+        if cache is None or (now_m - self._native_id_cache_at.get(venue_id, 0.0)) >= 5.0:
+            cache = await in_worker(self._load_venue_native_map, venue_id)
+            self._native_id_cache[venue_id] = cache
+            self._native_id_cache_at[venue_id] = now_m
+        return _pick(cache)
+
+    async def live_exchange(
+        self,
+        source_id: str,
+        market_type: str,
+        kind: str,
+        *,
+        orientation: str | None = None,
+    ):
+        """Exchange-wide liquidation WebSocket stream for single-connection venue recording (Binance UM/CM, OKX, Gate)."""
+        from ..microstructure_parts import daily_store
+
+        if kind != "liquidations" or source_id not in ("binance", "okx", "gate"):
+            raise MarketError(
+                "unsupported",
+                t("{Source} does not support exchange-wide {kind} stream", Source=source_id, kind=kind),
+                source_id=source_id,
+            )
+        mt = daily_store.normalize_exchange_market_type(source_id, market_type, orientation=orientation)
+
+        if source_id == "okx":
+            want_mt = "future" if mt.startswith("future") else "swap"
+            inst_type = "SWAP" if want_mt == "swap" else "FUTURES"
+            pool = self._pool("okx:liquidations")
+            key = f"liquidation-orders:{inst_type}"
+            async for event in crypto_live.stream.events(pool, key):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation":
+                    inst_id = str(event.get("instId") or "")
+                    inst = await self._cached_venue_contract("okx", inst_id, market_type=want_mt)
+                    parsed = crypto_derivatives.parse_okx_liquidation_detail(
+                        event["detail"],
+                        inst or {"contractSize": "1", "contractOrientation": "linear"},
+                    )
+                    if parsed is not None:
+                        yield self._format_liquidation_event(
+                            parsed,
+                            native_id=inst_id,
+                            instrument_id=inst["instrumentId"] if inst else None,
+                        )
+            return
+
+        if source_id == "binance":
+            is_cm = mt in ("swap_inverse", "future_inverse")
+            want_orient = "inverse" if is_cm else "linear"
+            pool = self._pool("binance:coinm:liquidations" if is_cm else "binance:usdm:liquidations")
+            async for event in crypto_derivatives.binance_liquidation_events(pool):
+                etype = event.get("type")
+                if etype in ("subscribed", "gap"):
+                    yield event
+                    continue
+                if etype == "raw_liquidation":
+                    native_id = str(event.get("nativeId") or "")
+                    nid_u = native_id.upper()
+                    # Strict UM vs CM symbol guard even before catalog lookup: prevents dstream/fstream cross-contamination.
+                    if is_cm and nid_u.endswith(("USDT", "USDC", "BUSD")):
+                        continue
+                    if not is_cm and ("_PERP" in nid_u or (nid_u.endswith("USD") and not nid_u.endswith(("USDT", "USDC", "BUSD")))):
+                        continue
+                    inst = await self._cached_venue_contract("binance", native_id, orientation=want_orient)
+                    if inst is not None and str(inst.get("contractOrientation") or "linear").lower() != want_orient:
+                        continue
+                    cm_size = "100" if nid_u.startswith("BTC") else "10"
+                    fallback = {"contractSize": cm_size if is_cm else "1", "contractOrientation": want_orient}
+                    raw_payload = event.get("payload")
+                    if not isinstance(raw_payload, dict):
+                        continue
+                    parsed = crypto_derivatives.parse_binance_liquidation(
+                        raw_payload, inst or fallback, inverse=is_cm
+                    )
+                    if parsed is not None:
+                        yield self._format_liquidation_event(
+                            parsed,
+                            native_id=native_id,
+                            instrument_id=inst["instrumentId"] if inst else None,
+                        )
+            return
+
+        # Gate exchange-wide !all on futures.public_liquidates
+        is_btc = mt in ("swap_inverse", "future_inverse")
+        want_orient = "inverse" if is_btc else "linear"
+        pool = self._pool("gate:btc:liquidations" if is_btc else "gate:usdt:liquidations")
+        async for event in crypto_live.stream.events(pool, "!all"):
+            etype = event.get("type")
+            if etype in ("subscribed", "gap"):
+                yield event
+                continue
+            if etype == "raw_liquidation":
+                contract_id = str(event.get("nativeId") or "")
+                inst = await self._cached_venue_contract("gate", contract_id, orientation=want_orient)
+                fallback = {"contractSize": "1", "contractOrientation": want_orient}
+                parsed = crypto_derivatives.parse_gate_liquidation(event["item"], inst or fallback)
+                if parsed is not None:
+                    yield self._format_liquidation_event(
+                        parsed,
+                        native_id=contract_id,
+                        instrument_id=inst["instrumentId"] if inst else None,
+                    )
 
     async def _observe(self, source_id: str, target: Target, kind: str, depth: int):
         markets = await self.markets(source_id, target.environment)
@@ -1664,15 +2099,31 @@ class CryptoSource(Source):
 
     async def _poll(self, source_id: str, target: Target, kind: str):
         """Funding and open interest: few venues push them, so the REST value is polled."""
+        interval = self.poll_seconds[kind]
+        if source_id == "gate" and kind == "open_interest":
+            announced = False
+            while True:
+                row_obs = await crypto_derivatives.fetch_gate_live_oi(self, target)
+                if not announced:
+                    announced = True
+                    yield {"type": "subscribed", "mode": "live"}
+                yield {"type": "observation", "row": row_obs}
+                await asyncio.sleep(interval)
+            return
         await ensure_ccxt()
         client = self.client(source_id, target.environment)
         await self.markets(source_id, target.environment)
         symbol = target.instrument["symbol"]
         method = client.fetch_funding_rate if kind == "funding_rate" else client.fetch_open_interest
         instrument = target.instrument
-        convert = crypto_live.funding_row if kind == "funding_rate" else \
-            (lambda value: crypto_live.open_interest_row(value, instrument))
-        interval = self.poll_seconds[kind]
+        if kind == "funding_rate":
+            convert = crypto_live.funding_row
+        elif source_id == "bitget":
+            convert = lambda value: crypto_live.open_interest_row(
+                crypto_derivatives.normalize_bitget_live_oi(value), instrument
+            )
+        else:
+            convert = lambda value: crypto_live.open_interest_row(value, instrument)
         announced = False
         while True:
             value = await self._call(source_id, method, symbol)

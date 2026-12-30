@@ -106,6 +106,7 @@ class KernelSession:
         self.started_at: int | None = None
         self.lease: Any = None
         self.preparation: str | None = None
+        self.ml_extras_packages: set[str] = set()
         self.staging_dir: Path | None = None
         self.stopping = False
         self.restarting = False
@@ -223,6 +224,8 @@ class KernelSession:
         self.failed, self.stopping = None, False
         self.ready = asyncio.Event()
         self.epoch = uuid4().hex
+        ml_extras = getattr(self.manager, "ml_extras", None)
+        self.ml_extras_packages = set(ml_extras.installed_package_ids()) if ml_extras is not None else set()
         self.set_state("preparing")
         ctx = self.manager.ctx
         coro = self.run()
@@ -244,6 +247,8 @@ class KernelSession:
                 if not self.restarting:
                     break
                 self.epoch = uuid4().hex
+                ml_extras = getattr(self.manager, "ml_extras", None)
+                self.ml_extras_packages = set(ml_extras.installed_package_ids()) if ml_extras is not None else set()
                 self.set_state("restarting")
         except asyncio.CancelledError:
             if not self.restarting:
@@ -266,6 +271,10 @@ class KernelSession:
         self.set_state("preparing")
 
         environment = self.manager.packages.active_environment()
+        ml_extras = getattr(self.manager, "ml_extras", None)
+        extras_paths = ml_extras.installed_site_packages() if ml_extras is not None else []
+        extras_packages = ml_extras.installed_package_ids() if ml_extras is not None else []
+        self.ml_extras_packages = set(extras_packages)
         prep_id = environment.get("preparationId")
         self.environment = {
             "mode": environment.get("mode", "host"),
@@ -274,6 +283,7 @@ class KernelSession:
             "pythonVersion": environment["pythonVersion"],
             "interpreterPath": environment["interpreterPath"],
             "environmentPath": environment.get("environmentPath"),
+            "mlExtrasPackages": list(extras_packages),
         }
         epoch = self.epoch or uuid4().hex
         self.epoch = epoch
@@ -293,29 +303,32 @@ class KernelSession:
         )
         self.event = InterruptEvent()
         support = research_process.write_support(directory)
-        env = research_process.environment()
+        env = research_process.environment(ml_extras_paths=extras_paths)
         for name in PROCESS_FREE:
             env.pop(name, None)
         env.update(IPYTHONDIR=str(self.manager.root / "ipython"), MATPLOTLIBRC=str(MODULE / "native" / "notebook.matplotlibrc"))
+        argv = [
+            environment["interpreterPath"],
+            "-B",
+            str(LAUNCH),
+            "-f",
+            connection,
+        ]
+        if self.event.name:
+            argv.extend(["--interrupt-event", self.event.name])
+        argv.extend([
+            "--path",
+            str(support),
+            "--path",
+            str(MODULE),
+            "--path",
+            str(self.directory),
+            "--path",
+            str(self.manager.common.root),
+        ])
         launch = {
             "submission_key": "qkernel-" + epoch,
-            "argv": [
-                environment["interpreterPath"],
-                "-B",
-                str(LAUNCH),
-                "-f",
-                connection,
-                "--interrupt-event",
-                self.event.name,
-                "--path",
-                str(support),
-                "--path",
-                str(MODULE),
-                "--path",
-                str(self.directory),
-                "--path",
-                str(self.manager.common.root),
-            ],
+            "argv": argv,
             "cwd": str(self.directory),
             "env": env,
             "stdout_path": str(directory / "stdout.log"),
@@ -331,7 +344,9 @@ class KernelSession:
             self.lease = plain(await launching)
             raise
 
-        run_id = ctx.processes.running[self.lease].run["runId"]
+        proc_entry = ctx.processes.running[self.lease]
+        self.event.attach_pid(proc_entry.process.pid)
+        run_id = proc_entry.run["runId"]
         self.token_id = run_id
         self.staging_dir = ctx.data_dir / "run-staging" / run_id
         self.client = AsyncKernelClient(connection_file=connection)
@@ -453,6 +468,7 @@ class KernelSession:
             staging, self.staging_dir = self.staging_dir, None
             if staging.exists():
                 shutil.rmtree(staging)
+        self.ml_extras_packages = set()
 
     async def release_environment(self) -> None:
         if self.preparation is not None:
@@ -795,8 +811,8 @@ class KernelSession:
 
 
 class Kernels:
-    def __init__(self, ctx, records, common, packages):
-        self.ctx, self.common, self.packages = ctx, common, packages
+    def __init__(self, ctx, records, common, packages, ml_extras=None):
+        self.ctx, self.common, self.packages, self.ml_extras = ctx, common, packages, ml_extras
         self.root = records.root / "kernels"
         self.root.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[tuple[str, str], KernelSession] = {}

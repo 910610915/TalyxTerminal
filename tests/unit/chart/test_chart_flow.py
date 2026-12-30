@@ -389,8 +389,10 @@ def test_routes_validate_bodies_and_responses(tmp_path):
         assert {"rsi", "macd", "volume"} <= {entry["id"] for entry in entries if entry["source"] == "builtin"}
         rsi = next(entry for entry in entries if entry["id"] == "rsi")
         assert (rsi["title"], rsi["shortTitle"], rsi["category"]) == ("Relative Strength Index", "RSI", "Oscillators")
-        assert {entry["category"] for entry in entries if entry["source"] == "builtin"} == {"Trend", "Oscillators", "Volume", "Volatility",
-                                                            "Moving Averages", "Order flow", "Signals"}
+        assert {entry["category"] for entry in entries if entry["source"] == "builtin"} == {
+            "Trend", "Oscillators", "Volume", "Volatility",
+            "Moving Averages", "Order flow", "Derivatives", "Signals",
+        }
 
         # Alert defaults: Chart's settings as they apply in each open workspace, in its snapshot; a change is sent.
         client.portal.call(composed["app"].read_alert_defaults, "w2")

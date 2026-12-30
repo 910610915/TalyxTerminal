@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -135,10 +136,42 @@ PRICE_FIELDS = {
     "$delta": mark("Order-flow volume delta (buy_volume - sell_volume)"),
     "$spread": mark("Bid-ask spread on bar (when provided by Market)"),
     "$open_interest": mark("Derivatives open interest (point-in-time)"),
+    "$open_interest_value": mark("Derivatives open interest notional value in quote currency (point-in-time)"),
     "$long_short_account_ratio": mark("Long/short account ratio (point-in-time)"),
+    "$long_account_ratio": mark("Long account share (point-in-time)"),
+    "$short_account_ratio": mark("Short account share (point-in-time)"),
     "$top_trader_account_ratio": mark("Top trader long/short account ratio (point-in-time)"),
+    "$top_trader_long_account": mark("Top trader long account share (point-in-time)"),
+    "$top_trader_short_account": mark("Top trader short account share (point-in-time)"),
     "$top_trader_position_ratio": mark("Top trader long/short position ratio (point-in-time)"),
+    "$top_trader_long_position": mark("Top trader long position share (point-in-time)"),
+    "$top_trader_short_position": mark("Top trader short position share (point-in-time)"),
     "$taker_volume": mark("Taker buy/sell volume ratio (point-in-time)"),
+    "$liq_long": mark("Long position liquidations in USD (causal bar flow)"),
+    "$liq_short": mark("Short position liquidations in USD (causal bar flow)"),
+    "$liq_total": mark("Total liquidations in USD (long + short, causal bar flow)"),
+    "$liq_net": mark("Net liquidation flow in USD (short - long, causal bar flow)"),
+    "$liq_count": mark("Liquidation event count (tick-covered bars only; NaN for periodic aggregators)"),
+    "$funding_rate": mark("Latest settled perpetual funding rate (causal)"),
+    "$mark_open": mark("Perpetual mark price open (causal)"),
+    "$mark_high": mark("Perpetual mark price high (causal)"),
+    "$mark_low": mark("Perpetual mark price low (causal)"),
+    "$mark_close": mark("Perpetual mark price close (causal)"),
+    "$index_open": mark("Perpetual index price open (causal)"),
+    "$index_high": mark("Perpetual index price high (causal)"),
+    "$index_low": mark("Perpetual index price low (causal)"),
+    "$index_close": mark("Perpetual index price close (causal)"),
+    "$premium": mark("Perpetual premium index close (causal)"),
+    "$premium_open": mark("Perpetual premium index open (causal)"),
+    "$premium_high": mark("Perpetual premium index high (causal)"),
+    "$premium_low": mark("Perpetual premium index low (causal)"),
+    "$premium_close": mark("Perpetual premium index close (causal)"),
+    "$is_st": mark("China A-share ST / *ST status flag (1 = ST, 0 = normal, NaN non-CN)"),
+    "$margin_balance": mark("China A-share margin financing balance (causal T+1 15:00 CST)"),
+    "$margin_buy": mark("China A-share margin financing buy amount (causal T+1 15:00 CST)"),
+    "$margin_net_buy": mark("China A-share margin financing net buy amount (causal T+1 15:00 CST)"),
+    "$short_balance": mark("China A-share securities lending balance (causal T+1 15:00 CST)"),
+    "$margin_total": mark("China A-share total margin & securities lending balance (causal T+1 15:00 CST)"),
 }
 FUNDAMENTAL_FIELDS: dict[str, str] = {f"${name}": name for name in STANDARD_FINANCIAL_METRICS}
 CLASSIFICATION = {"$industry"}
@@ -1432,16 +1465,39 @@ def industry_codes(industry, values):
     return codes.reshape(values.shape)
 
 
+def _finite_array(arr) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float64)
+    if not np.isfinite(a).all():
+        a = np.where(np.isfinite(a), a, np.nan)
+    return a
+
+
+def _finite_frame(value: Any) -> Any:
+    import pandas as pd
+
+    if isinstance(value, pd.DataFrame):
+        arr = value.to_numpy(dtype=np.float64)
+        if not np.isfinite(arr).all():
+            return pd.DataFrame(np.where(np.isfinite(arr), arr, np.nan), index=value.index, columns=value.columns)
+        return value
+    if isinstance(value, pd.Series):
+        arr = value.to_numpy(dtype=np.float64)
+        if not np.isfinite(arr).all():
+            return pd.Series(np.where(np.isfinite(arr), arr, np.nan), index=value.index, name=value.name)
+        return value
+    return _finite_array(value)
+
+
 def neutralize(values, industry=None, size=None):
     """Cross-sectional residual of ``values`` on industry dummies and log size (exact Frisch-Waugh)."""
     import pandas as pd
 
     y = values.to_numpy(dtype=np.float64)
-    ok = ~np.isnan(y)
+    ok = np.isfinite(y)
     x = None
     if size is not None:
         x = size.reindex_like(values).to_numpy(dtype=np.float64)
-        ok &= ~np.isnan(x)
+        ok &= np.isfinite(x)
     if industry is not None:
         codes = industry_codes(industry, values)
         ok &= codes >= 0
@@ -1466,24 +1522,27 @@ def neutralize(values, industry=None, size=None):
         with np.errstate(invalid="ignore", divide="ignore"):
             beta = (xd * out).sum(axis=1) / (xd * xd).sum(axis=1)
         out = out - np.nan_to_num(beta)[:, None] * xd
-    out[~ok] = np.nan
+    out[~ok | ~np.isfinite(out)] = np.nan
     return pd.DataFrame(out, index=values.index, columns=values.columns)
 
 
 def _log_size(frame):
-    return np.log(frame.where(frame > 0))
+    clean = _finite_frame(frame)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return _finite_frame(np.log(clean.where(clean > 0)))
 
 
 def _cross(name, args, context):
     import pandas as pd
 
-    x = args[0]
+    x = _finite_frame(args[0])
     if name == "CSRank":
         return x.rank(axis=1, pct=True)
     if name == "CSZScore":
-        return x.sub(x.mean(axis=1), axis=0).div(x.std(axis=1, ddof=1), axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return _finite_frame(x.sub(x.mean(axis=1), axis=0).div(x.std(axis=1, ddof=1), axis=0))
     if name == "CSDemean":
-        return x.sub(x.mean(axis=1), axis=0)
+        return _finite_frame(x.sub(x.mean(axis=1), axis=0))
     industry = next((arg for arg in args[1:] if is_labels(arg)), context.industry)
     codes = None if industry is None else industry_codes(industry, x)
     if codes is None or (codes < 0).all():
@@ -1491,11 +1550,12 @@ def _cross(name, args, context):
     if name == "IndRank":
         rows = x.shape[0]
         key = (codes + np.arange(rows)[:, None] * (int(codes.max()) + 1)).ravel()
-        flat = pd.Series(np.where(codes >= 0, x.to_numpy(dtype=np.float64), np.nan).ravel())
+        arr = x.to_numpy(dtype=np.float64)
+        flat = pd.Series(np.where((codes >= 0) & np.isfinite(arr), arr, np.nan).ravel())
         return pd.DataFrame(flat.groupby(key).rank(pct=True).to_numpy().reshape(x.shape), index=x.index, columns=x.columns)
     groups = industry if (len(args) == 1 or any(is_labels(arg) for arg in args[1:])) else None
     size = next((arg for arg in args[1:] if isinstance(arg, pd.DataFrame) and not is_labels(arg)), None)
-    return neutralize(x, groups, None if size is None else np.log(size.where(size > 0)))
+    return neutralize(x, groups, None if size is None else _log_size(size))
 
 
 def _resample(frame, period):
@@ -1522,16 +1582,16 @@ def _arr_of(val, shape) -> np.ndarray:
 
 def _eval_binary(op: str, left, right, shape) -> np.ndarray:
     a, b = _arr_of(left, shape), _arr_of(right, shape)
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if op == "+":
-            return a + b
+            return _finite_array(a + b)
         if op == "-":
-            return a - b
+            return _finite_array(a - b)
         if op == "*":
-            return a * b
+            return _finite_array(a * b)
         if op == "/":
-            return a / b
-        bad = np.isnan(a) | np.isnan(b)
+            return _finite_array(a / b)
+        bad = ~np.isfinite(a) | ~np.isfinite(b)
         if op == ">":
             return np.where(bad, np.nan, (a > b).astype(np.float64))
         if op == "<":
@@ -1598,14 +1658,14 @@ class _Evaluator:
         if self.known and self.source is not None and node.kind not in {"field", "str"}:
             key = _unwrap(node.text(self.source).strip())
             if key in self.known:
-                return self.known[key].to_numpy(dtype=np.float64)
+                return _finite_array(self.known[key].to_numpy(dtype=np.float64))
         if node.kind == "field":
             if node.value in CLASSIFICATION:
                 raise FormulaError("function", node.at, node.length, f"{node.value} names a group; use it in Neutralize or IndRank")
-            return self.context.table(node.value).to_numpy(dtype=np.float64)
+            return _finite_array(self.context.table(node.value).to_numpy(dtype=np.float64))
         if node.kind == "neg":
             inner = self._eval(node.args[0])
-            return -inner
+            return -inner if isinstance(inner, (int, float)) else _finite_array(-inner)
         if node.kind == "bin":
             left = self._eval(node.args[0])
             right = self._eval(node.args[1])
@@ -1633,56 +1693,57 @@ class _Evaluator:
 
         if operator.kind == "series":
             if name == "TResample":
-                return _resample(self.eval_frame(node.args[0]), node.args[1].value).to_numpy(dtype=np.float64)
+                return _finite_array(_resample(self.eval_frame(node.args[0]), node.args[1].value).to_numpy(dtype=np.float64))
             target = node.args[0].value
             table = self.eval_frame(node.args[1])
             if target not in table.columns:
                 raise FormulaError("field", node.args[0].at, node.args[0].length, f"{target} is not in this run's data; add it to the symbols")
-            return np.broadcast_to(table[target].to_numpy(dtype=np.float64)[:, None], self.shape).copy()
+            return _finite_array(np.broadcast_to(table[target].to_numpy(dtype=np.float64)[:, None], self.shape).copy())
 
         if operator.kind == "ts":
             if name in _UNARY_TS:
-                arr = self.eval_array(node.args[0])
+                arr = _finite_array(self.eval_array(node.args[0]))
                 n = int(_whole(node.args[1]))
-                return _UNARY_TS[name](arr, n)
+                return _finite_array(_UNARY_TS[name](arr, n))
             if name == "Quantile":
-                arr = self.eval_array(node.args[0])
+                arr = _finite_array(self.eval_array(node.args[0]))
                 n = int(_whole(node.args[1]))
                 q = float(_whole(node.args[2]))
-                return op_quantile(arr, n, q)
+                return _finite_array(op_quantile(arr, n, q))
             if name == "Cov":
-                return op_cov(self.eval_array(node.args[0]), self.eval_array(node.args[1]), int(_whole(node.args[2])))
+                return _finite_array(op_cov(_finite_array(self.eval_array(node.args[0])), _finite_array(self.eval_array(node.args[1])), int(_whole(node.args[2]))))
             if name == "Corr":
-                return op_corr(self.eval_array(node.args[0]), self.eval_array(node.args[1]), int(_whole(node.args[2])))
+                return _finite_array(op_corr(_finite_array(self.eval_array(node.args[0])), _finite_array(self.eval_array(node.args[1])), int(_whole(node.args[2]))))
 
         # Element-wise operators (16)
-        with np.errstate(divide="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             if name == "Abs":
-                return np.abs(self.eval_array(node.args[0]))
+                return _finite_array(np.abs(self.eval_array(node.args[0])))
             if name == "Log":
                 a = self.eval_array(node.args[0])
-                return np.where(a > 0.0, np.log(np.where(a > 0.0, a, 1.0)), np.nan)
+                ok = np.isfinite(a) & (a > 0.0)
+                return _finite_array(np.where(ok, np.log(np.where(ok, a, 1.0)), np.nan))
             if name == "Sign":
-                return np.sign(self.eval_array(node.args[0]))
+                return _finite_array(np.sign(_finite_array(self.eval_array(node.args[0]))))
             if name == "Power":
-                a = self.eval_array(node.args[0])
+                a = _finite_array(self.eval_array(node.args[0]))
                 q = float(_whole(node.args[1]))
-                return np.power(a, q)
+                return _finite_array(np.power(a, q))
             if name == "If":
                 c = self.eval_array(node.args[0])
-                y = self.eval_array(node.args[1])
-                z = self.eval_array(node.args[2])
-                return np.where(np.isnan(c), np.nan, np.where(c != 0.0, y, z))
+                y = _finite_array(self.eval_array(node.args[1]))
+                z = _finite_array(self.eval_array(node.args[2]))
+                return np.where(~np.isfinite(c), np.nan, np.where(c != 0.0, y, z))
             if name == "Greater":
-                return np.maximum(self.eval_array(node.args[0]), self.eval_array(node.args[1]))
+                return _finite_array(np.maximum(_finite_array(self.eval_array(node.args[0])), _finite_array(self.eval_array(node.args[1]))))
             if name == "Less":
-                return np.minimum(self.eval_array(node.args[0]), self.eval_array(node.args[1]))
+                return _finite_array(np.minimum(_finite_array(self.eval_array(node.args[0])), _finite_array(self.eval_array(node.args[1]))))
             if name in ("Gt", "Ge", "Lt", "Le", "Eq", "Ne", "And", "Or"):
                 sym = {"Gt": ">", "Ge": ">=", "Lt": "<", "Le": "<=", "Eq": "==", "Ne": "!=", "And": "&", "Or": "|"}[name]
                 return _eval_binary(sym, self.eval_array(node.args[0]), self.eval_array(node.args[1]), self.shape)
             if name == "Not":
                 a = self.eval_array(node.args[0])
-                return np.where(np.isnan(a), np.nan, (a == 0.0).astype(np.float64))
+                return np.where(~np.isfinite(a), np.nan, (a == 0.0).astype(np.float64))
 
         raise FormulaError("function", node.at, len(name), f"Unsupported operator: {name}")
 
@@ -1728,26 +1789,34 @@ class _OpsNamespace:
         import pandas as pd
 
         if isinstance(arg, pd.DataFrame):
-            arr = fn(arg.to_numpy(dtype=np.float64), *rest)
+            arr = _finite_array(fn(_finite_array(arg.to_numpy(dtype=np.float64)), *rest))
             return pd.DataFrame(arr, index=arg.index, columns=arg.columns)
         if isinstance(arg, pd.Series):
-            arr = fn(arg.to_numpy(dtype=np.float64), *rest)
+            arr = _finite_array(fn(_finite_array(arg.to_numpy(dtype=np.float64)), *rest))
             return pd.Series(arr, index=arg.index, name=arg.name)
-        return fn(np.asarray(arg, dtype=np.float64), *rest)
+        return _finite_array(fn(_finite_array(arg), *rest))
 
     @staticmethod
     def _wrap2(left, right, fn, *rest):
         import pandas as pd
 
         if isinstance(left, pd.DataFrame):
-            r_arr = right.reindex_like(left).to_numpy(dtype=np.float64) if isinstance(right, pd.DataFrame) else np.broadcast_to(np.asarray(right, dtype=np.float64), left.shape)
-            arr = fn(left.to_numpy(dtype=np.float64), r_arr, *rest)
+            r_arr = _finite_array(
+                right.reindex_like(left).to_numpy(dtype=np.float64)
+                if isinstance(right, pd.DataFrame)
+                else np.broadcast_to(np.asarray(right, dtype=np.float64), left.shape)
+            )
+            arr = _finite_array(fn(_finite_array(left.to_numpy(dtype=np.float64)), r_arr, *rest))
             return pd.DataFrame(arr, index=left.index, columns=left.columns)
         if isinstance(left, pd.Series):
-            r_arr = right.reindex_like(left).to_numpy(dtype=np.float64) if isinstance(right, pd.Series) else np.broadcast_to(np.asarray(right, dtype=np.float64), left.shape)
-            arr = fn(left.to_numpy(dtype=np.float64), r_arr, *rest)
+            r_arr = _finite_array(
+                right.reindex_like(left).to_numpy(dtype=np.float64)
+                if isinstance(right, pd.Series)
+                else np.broadcast_to(np.asarray(right, dtype=np.float64), left.shape)
+            )
+            arr = _finite_array(fn(_finite_array(left.to_numpy(dtype=np.float64)), r_arr, *rest))
             return pd.Series(arr, index=left.index, name=left.name)
-        return fn(np.asarray(left, dtype=np.float64), np.asarray(right, dtype=np.float64), *rest)
+        return _finite_array(fn(_finite_array(left), _finite_array(right), *rest))
 
     def Ref(self, x, n): return self._wrap(x, op_ref, int(n))
     def Delta(self, x, n): return self._wrap(x, op_delta, int(n))
@@ -1774,36 +1843,59 @@ class _OpsNamespace:
     def Cov(self, x, y, n): return self._wrap2(x, y, op_cov, int(n))
     def Corr(self, x, y, n): return self._wrap2(x, y, op_corr, int(n))
 
-    def CSRank(self, x): return x.rank(axis=1, pct=True)
-    def CSZScore(self, x): return x.sub(x.mean(axis=1), axis=0).div(x.std(axis=1, ddof=1), axis=0)
-    def CSDemean(self, x): return x.sub(x.mean(axis=1), axis=0)
+    def CSRank(self, x):
+        clean = _finite_frame(x)
+        return clean.rank(axis=1, pct=True)
+
+    def CSZScore(self, x):
+        clean = _finite_frame(x)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return _finite_frame(clean.sub(clean.mean(axis=1), axis=0).div(clean.std(axis=1, ddof=1), axis=0))
+
+    def CSDemean(self, x):
+        clean = _finite_frame(x)
+        return _finite_frame(clean.sub(clean.mean(axis=1), axis=0))
 
     def IndRank(self, x, industry):
-        ctx = Context({"$x": x}, industry=industry)
-        return _cross("IndRank", [x, industry], ctx)
+        clean = _finite_frame(x)
+        ctx = Context({"$x": clean}, industry=industry)
+        return _cross("IndRank", [clean, industry], ctx)
 
     def Neutralize(self, x, industry=None, size=None):
         if size is None and industry is not None and not is_labels(industry):
             size, industry = industry, None
-        return neutralize(x, industry, None if size is None else _log_size(size))
+        return neutralize(_finite_frame(x), industry, None if size is None else _log_size(size))
 
-    def Abs(self, x): return np.abs(x)
-    def Log(self, x): return np.log(x.where(x > 0)) if hasattr(x, "where") else np.where(x > 0, np.log(np.where(x > 0, x, 1.0)), np.nan)
-    def Sign(self, x): return np.sign(x)
-    def Power(self, x, q): return np.power(x, float(q))
-    def Greater(self, x, y): return np.maximum(x, y)
-    def Less(self, x, y): return np.minimum(x, y)
+    def Abs(self, x): return _finite_frame(np.abs(_finite_frame(x)))
+
+    def Log(self, x):
+        clean = _finite_frame(x)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if hasattr(clean, "where"):
+                return _finite_frame(np.log(clean.where(clean > 0)))
+            ok = np.isfinite(clean) & (clean > 0)
+            return _finite_array(np.where(ok, np.log(np.where(ok, clean, 1.0)), np.nan))
+
+    def Sign(self, x): return _finite_frame(np.sign(_finite_frame(x)))
+
+    def Power(self, x, q):
+        clean = _finite_frame(x)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            return _finite_frame(np.power(clean, float(q)))
+
+    def Greater(self, x, y): return _finite_frame(np.maximum(_finite_frame(x), _finite_frame(y)))
+    def Less(self, x, y): return _finite_frame(np.minimum(_finite_frame(x), _finite_frame(y)))
 
     def If(self, cond, y, z):
         import pandas as pd
 
         if isinstance(cond, pd.DataFrame):
             c = cond.to_numpy(dtype=np.float64)
-            ya = y.reindex_like(cond).to_numpy(dtype=np.float64) if isinstance(y, pd.DataFrame) else np.broadcast_to(np.asarray(y, dtype=np.float64), c.shape)
-            za = z.reindex_like(cond).to_numpy(dtype=np.float64) if isinstance(z, pd.DataFrame) else np.broadcast_to(np.asarray(z, dtype=np.float64), c.shape)
-            return pd.DataFrame(np.where(np.isnan(c), np.nan, np.where(c != 0.0, ya, za)), index=cond.index, columns=cond.columns)
+            ya = _finite_array(y.reindex_like(cond).to_numpy(dtype=np.float64) if isinstance(y, pd.DataFrame) else np.broadcast_to(np.asarray(y, dtype=np.float64), c.shape))
+            za = _finite_array(z.reindex_like(cond).to_numpy(dtype=np.float64) if isinstance(z, pd.DataFrame) else np.broadcast_to(np.asarray(z, dtype=np.float64), c.shape))
+            return pd.DataFrame(np.where(~np.isfinite(c), np.nan, np.where(c != 0.0, ya, za)), index=cond.index, columns=cond.columns)
         c = np.asarray(cond, dtype=np.float64)
-        return np.where(np.isnan(c), np.nan, np.where(c != 0.0, y, z))
+        return np.where(~np.isfinite(c), np.nan, np.where(c != 0.0, _finite_array(y), _finite_array(z)))
 
     def Gt(self, x, y): return self._wrap2(x, y, lambda a, b: _eval_binary(">", a, b, a.shape))
     def Ge(self, x, y): return self._wrap2(x, y, lambda a, b: _eval_binary(">=", a, b, a.shape))
@@ -1813,15 +1905,16 @@ class _OpsNamespace:
     def Ne(self, x, y): return self._wrap2(x, y, lambda a, b: _eval_binary("!=", a, b, a.shape))
     def And(self, x, y): return self._wrap2(x, y, lambda a, b: _eval_binary("&", a, b, a.shape))
     def Or(self, x, y): return self._wrap2(x, y, lambda a, b: _eval_binary("|", a, b, a.shape))
-    def Not(self, x): return self._wrap(x, lambda a: np.where(np.isnan(a), np.nan, (a == 0.0).astype(np.float64)))
-    def TResample(self, x, period): return _resample(x, period)
+    def Not(self, x): return self._wrap(x, lambda a: np.where(~np.isfinite(a), np.nan, (a == 0.0).astype(np.float64)))
+    def TResample(self, x, period): return _finite_frame(_resample(_finite_frame(x), period))
 
     def ChangeInstrument(self, symbol, x):
         import pandas as pd
 
-        if symbol not in x.columns:
+        clean = _finite_frame(x)
+        if symbol not in clean.columns:
             raise KeyError(f"{symbol} is not in columns")
-        return pd.DataFrame(np.broadcast_to(x[symbol].to_numpy(dtype=np.float64)[:, None], x.shape).copy(), index=x.index, columns=x.columns)
+        return pd.DataFrame(np.broadcast_to(clean[symbol].to_numpy(dtype=np.float64)[:, None], clean.shape).copy(), index=clean.index, columns=clean.columns)
 
 
 ops = _OpsNamespace()
