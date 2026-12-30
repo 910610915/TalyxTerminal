@@ -18,27 +18,36 @@ const workspaceListeners = new Set<(workspaceId: string) => void>();
 const exitListeners = new Set<(request: DesktopExitRequest) => void>();
 const windowStateListeners = new Set<(state: DesktopWindowState) => void>();
 
+function dispatchListeners<T>(
+  listeners: Set<(payload: T) => void>,
+  payload: T,
+  channel: string,
+): void {
+  for (const listener of [...listeners]) {
+    try {
+      listener(payload);
+    } catch (error) {
+      // A workspace iframe that tore down abnormally can leave a freed callback on window.top;
+      // isolate and drop broken listeners so live frames continue receiving desktop events.
+      console.warn(`Desktop ${channel} listener failed; removing stale listener:`, error);
+      listeners.delete(listener);
+    }
+  }
+}
+
 ipcRenderer.on("talyx:workspace-requested", (_event, workspaceId: unknown) => {
   if (typeof workspaceId !== "string" || !workspaceId) return;
-  for (const listener of [...workspaceListeners]) {
-    listener(workspaceId);
-  }
+  dispatchListeners(workspaceListeners, workspaceId, "workspace-requested");
 });
 
 ipcRenderer.on("talyx:exit-requested", (_event, request: unknown) => {
   if (!request || typeof request !== "object") return;
-  const typed = request as DesktopExitRequest;
-  for (const listener of [...exitListeners]) {
-    listener(typed);
-  }
+  dispatchListeners(exitListeners, request as DesktopExitRequest, "exit-requested");
 });
 
 ipcRenderer.on("talyx:window-state-changed", (_event, state: unknown) => {
   if (!state || typeof state !== "object") return;
-  const typed = state as DesktopWindowState;
-  for (const listener of [...windowStateListeners]) {
-    listener(typed);
-  }
+  dispatchListeners(windowStateListeners, state as DesktopWindowState, "window-state-changed");
 });
 
 ipcRenderer.on("talyx:open-settings", () => {

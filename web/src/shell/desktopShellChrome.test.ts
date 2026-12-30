@@ -14,12 +14,14 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
   import { TxRoot } from "@talyx/sdk";
   import { ShellHomeBar, ShellTopBar } from "/src/shell/ShellTopBar.tsx";
   import { UpdateNoticeView } from "/src/shell/UpdateNotice.tsx";
+  import { WorkspaceDragProxy } from "/src/shell/workspaceDragProxy.tsx";
   import "/src/shell/PlatformUi.css";
 
   window.__copied = [];
   window.__openedExternal = [];
   window.__downloads = 0;
   window.__updatesOpened = 0;
+  window.__workspaceClicks = 0;
 
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -83,6 +85,19 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
     for (const cb of [...stateListeners]) cb(next);
   };
 
+  function IframeWorkspaceHost() {
+    const [frameEl, setFrameEl] = React.useState(null);
+    return React.createElement(React.Fragment, null,
+      React.createElement(WorkspaceDragProxy, { frame: frameEl }),
+      React.createElement("iframe", {
+        ref: setFrameEl,
+        "data-workspace-id": "ws-iframe-1",
+        src: "${fixturePath}?child=workspace",
+        style: { display: "block", width: "100%", height: "100%", border: 0 },
+      }),
+    );
+  }
+
   const root = createRoot(document.getElementById("root"));
   window.__renderMode = (mode, updateState) => {
     if (mode === "workspace") {
@@ -96,7 +111,12 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
           onCommunity: () => undefined,
           onFault: () => undefined,
           onSelectWorkspace: () => undefined,
+          onWorkspaceMenu: () => { window.top.__workspaceClicks += 1; },
         }),
+      ));
+    } else if (mode === "iframe-workspace") {
+      root.render(React.createElement(TxRoot, null,
+        React.createElement(IframeWorkspaceHost),
       ));
     } else if (mode === "home") {
       root.render(React.createElement(TxRoot, null,
@@ -114,6 +134,9 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
       ));
     }
   };
+  if (new URL(location.href).searchParams.get("child") === "workspace") {
+    window.__renderMode("workspace");
+  }
 </script>`;
 
 describe("Desktop shell chrome and UpdateNotice installMode branches", () => {
@@ -324,7 +347,104 @@ describe("Desktop shell chrome and UpdateNotice installMode branches", () => {
     await page.locator(".talyx-update-mark").click();
     const inAppDialog = page.getByRole("dialog", { name: "TALYX 0.7.0 is out" });
     await inAppDialog.waitFor({ state: "visible" });
+    // Dialog and its backdrop must opt out of `-webkit-app-region: drag` so the top bar cannot bleed through.
+    const overlayRegions = await page.evaluate(() => {
+      const overlay = document.querySelector(".tx-dialog-overlay");
+      const dlg = document.querySelector(".tx-dialog");
+      return {
+        overlay: overlay ? getComputedStyle(overlay).getPropertyValue("-webkit-app-region").trim() : null,
+        dialog: dlg ? getComputedStyle(dlg).getPropertyValue("-webkit-app-region").trim() : null,
+      };
+    });
+    expect(overlayRegions).toEqual({ overlay: "no-drag", dialog: "no-drag" });
     await inAppDialog.getByRole("button", { name: "Update (about 17 MB)" }).click();
     expect(await page.evaluate(() => (window as unknown as { __downloads: number }).__downloads)).toBe(1);
+  }, 180_000);
+
+  it("mirrors active workspace iframe top bar drag regions onto the top document and suspends for overlays", async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await page.goto(`${origin}${fixturePath}`, { waitUntil: "commit" });
+    await page.waitForFunction(() => typeof (window as unknown as { __renderMode?: unknown }).__renderMode === "function", null, { timeout: 120_000 });
+
+    await page.evaluate(() => {
+      const w = window as unknown as { __setDesktop: (p: string, c: unknown) => void; __renderMode: (m: string) => void };
+      w.__setDesktop("win32", { maximized: false, fullScreen: false, insetLeftPx: 0 });
+      w.__renderMode("iframe-workspace");
+    });
+
+    const dragBar = page.locator(".talyx-iframe-drag-bar");
+    await dragBar.waitFor({ state: "attached" });
+    const cutouts = page.locator(".talyx-iframe-drag-cutout");
+    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-cutout").length >= 3);
+
+    const proxyInfo = await page.evaluate(() => {
+      const bar = document.querySelector(".talyx-iframe-drag-bar") as HTMLElement;
+      const cs = getComputedStyle(bar);
+      const cutEls = Array.from(document.querySelectorAll<HTMLElement>(".talyx-iframe-drag-cutout"));
+      return {
+        barRect: bar.getBoundingClientRect().toJSON(),
+        barAppRegion: cs.getPropertyValue("-webkit-app-region").trim(),
+        barPointerEvents: cs.pointerEvents,
+        cutouts: cutEls.map(el => ({
+          rect: el.getBoundingClientRect().toJSON(),
+          appRegion: getComputedStyle(el).getPropertyValue("-webkit-app-region").trim(),
+          pointerEvents: getComputedStyle(el).pointerEvents,
+        })),
+      };
+    });
+    expect(proxyInfo.barAppRegion).toBe("drag");
+    expect(proxyInfo.barPointerEvents).toBe("none");
+    expect(proxyInfo.barRect.height).toBe(48);
+    expect(proxyInfo.barRect.width).toBe(1280);
+    expect(proxyInfo.cutouts.every(item => item.appRegion === "no-drag" && item.pointerEvents === "none")).toBe(true);
+    // Unmaximized Windows window includes the 4px top resize cutout across the full width.
+    expect(proxyInfo.cutouts.some(item => item.rect.top === 0 && item.rect.height === 4 && item.rect.width >= 1278)).toBe(true);
+
+    // Clicking the workspace tab inside the iframe passes right through the pointer-events:none cutout.
+    const frameLocator = page.frameLocator("iframe[data-workspace-id='ws-iframe-1']");
+    await frameLocator.locator(".talyx-ws-tab").click();
+    expect(await page.evaluate(() => (window as unknown as { __workspaceClicks: number }).__workspaceClicks)).toBe(1);
+
+    // Maximizing removes the top 4px resize strip cutout automatically.
+    await page.evaluate(() => {
+      (window as unknown as { __pushChrome: (c: unknown) => void }).__pushChrome({ maximized: true, fullScreen: false, insetLeftPx: 0 });
+    });
+    await page.waitForFunction(() => {
+      const cuts = Array.from(document.querySelectorAll<HTMLElement>(".talyx-iframe-drag-cutout"));
+      return !cuts.some(el => {
+        const r = el.getBoundingClientRect();
+        return r.top === 0 && r.height === 4 && r.width >= 1278;
+      });
+    });
+
+    // Opening a modal overlay inside the iframe immediately suspends the drag proxy; removing it restores it.
+    await page.evaluate(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-workspace-id='ws-iframe-1']")!;
+      const dlg = iframe.contentDocument!.createElement("div");
+      dlg.className = "tx-dialog-overlay";
+      dlg.style.cssText = "position:fixed;inset:0;z-index:50;";
+      iframe.contentDocument!.body.appendChild(dlg);
+    });
+    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-bar").length === 0);
+
+    await page.evaluate(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-workspace-id='ws-iframe-1']")!;
+      iframe.contentDocument!.querySelector(".tx-dialog-overlay")?.remove();
+    });
+    await dragBar.waitFor({ state: "attached" });
+
+    // Opening a dialog in the top document (e.g. exit confirmation) also suspends the drag proxy.
+    await page.evaluate(() => {
+      const overlay = document.createElement("div");
+      overlay.className = "tx-dialog-overlay";
+      overlay.style.cssText = "position:fixed;inset:0;z-index:50;";
+      document.body.appendChild(overlay);
+    });
+    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-bar").length === 0);
+    await page.evaluate(() => {
+      document.querySelector(".tx-dialog-overlay")?.remove();
+    });
+    await dragBar.waitFor({ state: "attached" });
   }, 180_000);
 });

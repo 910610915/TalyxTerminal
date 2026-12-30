@@ -63,6 +63,41 @@
   -webkit-app-region: no-drag;
 }
 
+/* Portalled dialogs, sheets, menus, and popovers sit above the top bar; opt them out of window dragging
+   so pressing or dragging their upper edge or backdrop never moves or restores the native window. */
+:is(
+  .tx-dialog-overlay,
+  .tx-dialog,
+  .tx-sheet-overlay,
+  .tx-sheet,
+  .tx-menu-catcher,
+  .tx-menu,
+  .tx-popover,
+  .tx-multiselect,
+  .tx-color-picker,
+  [role="dialog"],
+  [role="alertdialog"],
+  [role="menu"]
+) {
+  -webkit-app-region: no-drag;
+}
+
+/* Top-document drag proxy for active workspace iframes: Chromium ignores `-webkit-app-region: drag` inside
+   child frames, so the top window mirrors the iframe top bar's drag strip and interactive cutouts with
+   `pointer-events: none` (preserving native OS dragging, snapping, and click-through to iframe controls). */
+.talyx-iframe-drag-bar {
+  position: fixed;
+  z-index: 40;
+  pointer-events: none;
+  -webkit-app-region: drag;
+}
+.talyx-iframe-drag-cutout {
+  position: fixed;
+  z-index: 41;
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
 /* macOS traffic light left inset: workspace bar pads left; Home bar uses symmetric left/right padding and shifts
    only .talyx-brand so the center navigation capsule stays strictly horizontally centered in the window. */
 .talyx-topbar[data-desktop="darwin"] {

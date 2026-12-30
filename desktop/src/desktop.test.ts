@@ -1228,3 +1228,176 @@ describe("DesktopEffectsController login-item migration ordering", () => {
     assert.deepEqual(events, []);
   });
 });
+
+describe("Windows frameless BrowserWindow drag hit-testing (real Electron)", () => {
+  it("treats parent drag-proxy over an iframe as HTCAPTION while keeping cutouts, resize edge, and dialog overlays clickable", async (t) => {
+    if (process.platform !== "win32") {
+      t.skip("Win32 WM_NCHITTEST probe only runs on Windows");
+      return;
+    }
+    const repoRoot = findRepoRoot();
+    const electronExe = path.join(repoRoot, "desktop", "node_modules", "electron", "dist", "electron.exe");
+    const pythonExe = path.join(repoRoot, ".venv", "Scripts", "python.exe");
+    if (!fs.existsSync(electronExe) || !fs.existsSync(pythonExe)) {
+      t.skip("Local Electron binary or repo Python runtime not installed (e.g. ELECTRON_SKIP_BINARY_DOWNLOAD=1)");
+      return;
+    }
+
+    const tmp = makeTempDir("electron-drag-hit-");
+    const scriptPath = path.join(tmp, "probe.cjs");
+    const outPath = path.join(tmp, "result.json");
+    const probeScript = `
+const fs = require("node:fs");
+const http = require("node:http");
+const { execFile } = require("node:child_process");
+const { app, BrowserWindow } = require("electron");
+
+const PYTHON = ${JSON.stringify(pythonExe)};
+const OUT = ${JSON.stringify(outPath)};
+
+function probeRel(hwndNum, relPoints, useClientRect) {
+  const py = [
+    "import ctypes, ctypes.wintypes as wt, json, sys",
+    "user32 = ctypes.windll.user32",
+    "WM_NCHITTEST = 0x0084",
+    "hwnd = int(sys.argv[1])",
+    "pts = json.loads(sys.argv[2])",
+    "use_client = sys.argv[3] == '1'",
+    "dpi = user32.GetDpiForWindow(hwnd) or 96",
+    "scale = dpi / 96.0",
+    "if use_client:",
+    "    cr = wt.RECT()",
+    "    user32.GetClientRect(hwnd, ctypes.byref(cr))",
+    "    pt = wt.POINT(0, 0)",
+    "    user32.ClientToScreen(hwnd, ctypes.byref(pt))",
+    "    left, top, width = pt.x, pt.y, cr.right - cr.left",
+    "else:",
+    "    wr = wt.RECT()",
+    "    user32.GetWindowRect(hwnd, ctypes.byref(wr))",
+    "    left, top, width = wr.left, wr.top, wr.right - wr.left",
+    "out = {}",
+    "for label, x_spec, y_dip in pts:",
+    "    if x_spec == 'mid':",
+    "        sx = left + width // 2",
+    "    elif x_spec < 0:",
+    "        sx = left + width + round(x_spec * scale)",
+    "    else:",
+    "        sx = left + round(x_spec * scale)",
+    "    sy = top + round(y_dip * scale)",
+    "    lparam = ((sy & 0xFFFF) << 16) | (sx & 0xFFFF)",
+    "    out[label] = int(user32.SendMessageW(hwnd, WM_NCHITTEST, 0, lparam))",
+    "print(json.dumps(out))",
+  ].join("\\n");
+  return new Promise((resolve, reject) => {
+    execFile(PYTHON, ["-c", py, String(hwndNum), JSON.stringify(relPoints), useClientRect ? "1" : "0"], { encoding: "utf8", timeout: 10000 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(err.message + "\\n" + stderr));
+      else resolve(JSON.parse(stdout));
+    });
+  });
+}
+
+function hwndNumber(win) {
+  const buf = win.getNativeWindowHandle();
+  return buf.length === 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+}
+
+app.on("window-all-closed", () => {});
+app.whenReady().then(async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    if (req.url === "/inner") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%;background:#111}header{height:48px;display:flex;justify-content:space-between}button{width:140px;height:48px}</style><header><button id="tab">Tab</button><button id="close">X</button></header>');
+    } else if (req.url === "/iframe-proxy") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%}iframe{width:100%;height:100%;border:0;display:block}.bar{position:fixed;top:0;left:0;right:0;height:48px;z-index:40;pointer-events:none;-webkit-app-region:drag}.cut{position:fixed;z-index:41;pointer-events:none;-webkit-app-region:no-drag}</style><div class="bar"></div><div class="cut" style="top:0;left:0;right:0;height:4px"></div><div class="cut" style="top:0;left:0;width:140px;height:48px"></div><div class="cut" style="top:0;right:0;width:140px;height:48px"></div><iframe src="/inner"></iframe>');
+    } else if (req.url === "/iframe-proxy-max") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%}iframe{width:100%;height:100%;border:0;display:block}.bar{position:fixed;top:0;left:0;right:0;height:48px;z-index:40;pointer-events:none;-webkit-app-region:drag}.cut{position:fixed;z-index:41;pointer-events:none;-webkit-app-region:no-drag}</style><div class="bar"></div><div class="cut" style="top:0;left:0;width:140px;height:48px"></div><div class="cut" style="top:0;right:0;width:140px;height:48px"></div><iframe src="/inner"></iframe>');
+    } else if (req.url === "/dialog-overlay") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%}header{position:sticky;top:0;z-index:40;height:48px;-webkit-app-region:drag}.overlay{position:fixed;inset:0;z-index:50;-webkit-app-region:no-drag}</style><header></header><div class="overlay"></div>');
+    }
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const base = "http://127.0.0.1:" + srv.address().port;
+  const result = {};
+  try {
+    const win1 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
+    await win1.loadURL(base + "/iframe-proxy");
+    await new Promise((r) => setTimeout(r, 400));
+    result.unmaximized = await probeRel(hwndNumber(win1), [
+      ["topResize", "mid", 2],
+      ["emptyDrag", "mid", 24],
+      ["leftCutout", 70, 24],
+      ["rightCutout", -70, 24],
+      ["body", "mid", 200],
+    ], false);
+    win1.destroy();
+
+    const win2 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
+    await win2.loadURL(base + "/iframe-proxy-max");
+    win2.maximize();
+    await new Promise((r) => setTimeout(r, 400));
+    result.maximized = await probeRel(hwndNumber(win2), [
+      ["topEdgeDrag", "mid", 0],
+      ["midDrag", "mid", 24],
+      ["closeCorner", -2, 0],
+    ], true);
+    win2.destroy();
+
+    const win3 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
+    await win3.loadURL(base + "/dialog-overlay");
+    await new Promise((r) => setTimeout(r, 400));
+    result.dialogOverlay = await probeRel(hwndNumber(win3), [
+      ["overTopBar", "mid", 24],
+    ], false);
+    win3.destroy();
+  } catch (err) {
+    result.error = err && err.stack ? err.stack : String(err);
+  } finally {
+    fs.writeFileSync(OUT, JSON.stringify(result), "utf8");
+    srv.close();
+    app.quit();
+  }
+});
+`;
+    fs.writeFileSync(scriptPath, probeScript, "utf8");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const env = { ...process.env };
+        delete env.ELECTRON_RUN_AS_NODE;
+        const child = spawn(electronExe, [scriptPath], { cwd: tmp, env, stdio: "ignore" });
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("Electron WM_NCHITTEST probe timed out"));
+        }, 30_000);
+        child.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          if (code !== 0) reject(new Error(`Electron probe exited with code ${code}`));
+          else resolve();
+        });
+      });
+
+      const result = JSON.parse(fs.readFileSync(outPath, "utf8")) as {
+        error?: string;
+        unmaximized: Record<string, number>;
+        maximized: Record<string, number>;
+        dialogOverlay: Record<string, number>;
+      };
+      assert.equal(result.error, undefined, result.error);
+      // Win32 WM_NCHITTEST constants: HTCLIENT=1, HTCAPTION=2, HTTOP=12.
+      assert.equal(result.unmaximized.topResize, 12);
+      assert.equal(result.unmaximized.emptyDrag, 2);
+      assert.equal(result.unmaximized.leftCutout, 1);
+      assert.equal(result.unmaximized.rightCutout, 1);
+      assert.equal(result.unmaximized.body, 1);
+      assert.equal(result.maximized.topEdgeDrag, 2);
+      assert.equal(result.maximized.midDrag, 2);
+      assert.equal(result.maximized.closeCorner, 1);
+      assert.equal(result.dialogOverlay.overTopBar, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

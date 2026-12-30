@@ -5,6 +5,7 @@ import type { Platform } from "@talyx/sdk";
 import type { WorkspaceState } from "./workspaceChanges";
 import { WorkspaceCloseFlow, type WorkspaceCloseHandle } from "./WorkspaceCloseFlow";
 import { InAppNotificationBanner } from "./InAppNotificationBanner";
+import { WorkspaceDragProxy } from "./workspaceDragProxy";
 import { WorkspaceWindowController } from "./workspaceWindowController";
 type OpenRecord = Platform.OpenRecord;
 
@@ -66,11 +67,12 @@ export function WorkspaceWindows({ home }: { home: ReactNode }) {
   return <TxToastProvider><WorkspaceWindowsBody home={home} /></TxToastProvider>;
 }
 
-function WorkspaceIframe({ id, name, active, controller }: {
+function WorkspaceIframe({ id, name, active, controller, onFrameElement }: {
   id: string;
   name: string;
   active: boolean;
   controller: WorkspaceWindowController;
+  onFrameElement: (id: string, frame: HTMLIFrameElement | null) => void;
 }) {
   const [src] = useState(() => {
     const url = new URL(location.href);
@@ -81,7 +83,8 @@ function WorkspaceIframe({ id, name, active, controller }: {
   });
   const setFrame = useCallback((frame: HTMLIFrameElement | null) => {
     controller.frame(id, frame);
-  }, [controller, id]);
+    onFrameElement(id, frame);
+  }, [controller, id, onFrameElement]);
   const onError = useCallback(() => controller.frameFailed(id), [controller, id]);
   return <iframe ref={setFrame} onError={onError}
     data-workspace-id={id} title={t("Workspace {name}", { name })}
@@ -91,6 +94,15 @@ function WorkspaceIframe({ id, name, active, controller }: {
 function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
   const toast = useTxToast();
   const [view, setView] = useState<{ opened: OpenWorkspace[]; owned: string[]; active: string | null }>({ opened: [], owned: [], active: null });
+  const framesRef = useRef(new Map<string, HTMLIFrameElement>());
+  const [, bumpFrames] = useState(0);
+  const handleFrameElement = useCallback((id: string, frame: HTMLIFrameElement | null) => {
+    const prev = framesRef.current.get(id) ?? null;
+    if (prev === frame) return;
+    if (frame) framesRef.current.set(id, frame);
+    else framesRef.current.delete(id);
+    bumpFrames(count => count + 1);
+  }, []);
   const closeFlow = useRef<WorkspaceCloseHandle>(null);
   const [controller] = useState(() => new WorkspaceWindowController({
     show: setView, close: id => closeFlow.current!.close(id),
@@ -98,6 +110,7 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
       ...(retry ? { duration: Infinity, action: { label: t("Retry"), onClick: retry } } : {}) }),
   }));
   useEffect(() => controller.start(), [controller]);
+  const activeFrame = view.active ? (framesRef.current.get(view.active) ?? null) : null;
   return <>
     <WorkspaceCloseFlow ref={closeFlow} onClosing={id => controller.removeFrame(id)} onClosed={() => controller.refresh().then(() => undefined)}
       onError={reason => controller.fail(reason)}
@@ -107,6 +120,7 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
         options,
       )} />
     <InAppNotificationBanner onNavigate={target => void controller.navigate(target).catch(reason => controller.fail(reason))} />
+    <WorkspaceDragProxy frame={activeFrame} />
     <div hidden={view.active !== null}>{home}</div>
     {view.owned.map(id => (
       <WorkspaceIframe
@@ -115,6 +129,7 @@ function WorkspaceWindowsBody({ home }: { home: ReactNode }) {
         name={view.opened.find(item => item.workspaceId === id)?.name ?? t("Untitled")}
         active={view.active === id}
         controller={controller}
+        onFrameElement={handleFrameElement}
       />
     ))}
   </>;
